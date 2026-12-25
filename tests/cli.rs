@@ -279,3 +279,19 @@ ok5 = verify(fallthrough == "str:x", "typed binding fallthrough")
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("E_MATCH"), "stderr: {err}");
 }
+
+#[test]
+fn fold_numeric_specialization_preserves_order_and_fallback() {
+    let dir = tmp_dir("foldspec");
+    let plan = write_plan(&dir, r#"
+xs = [10, 3, 2]
+sub: number = fold(xs, 20, fn(acc, x) => acc - x)
+div: number = fold(xs, 120, fn(acc, x) => acc / x)
+mul: number = fold(xs, 1, fn(acc, x) => acc * x)
+swapped: number = fold([1, 2, 3], 0, fn(acc, x) => x + acc)
+words = fold(["a", "b"], "", fn(acc, x) => acc + x)
+ok = verify(sub == 5 && div == 2 && mul == 60 && swapped == 6 && words == "ab", "fold semantics")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+}

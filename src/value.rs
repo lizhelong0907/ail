@@ -7,7 +7,8 @@ use crate::ast::{Expr, TypeExpr};
 pub struct Lambda {
     pub params: Vec<String>,
     pub body: Expr,
-    pub env: Arc<BTreeMap<String, Value>>,
+    pub globals: Arc<BTreeMap<String, Value>>,
+    pub locals: Vec<(String, Value)>,
 }
 
 #[derive(Clone)]
