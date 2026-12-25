@@ -34,7 +34,7 @@ ok = verify(total == 3, "expected 3 lines")
 - **Effects are ordered by dataflow only** — there is no implicit statement order. `write_file` returns the path it wrote, so `read_file(report)` is a real dependency. Use data edges to sequence effects.
 - **No `if`**: `when` is pattern dispatch with guards — `when n { 0 => "zero", x: number if x > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings with optional `: contract`, `[...]`, `{k: p, ...}`; unmatched = `E_MATCH` (exit 13).
 - **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`. Violations exit 10 with `E_CONTRACT`.
-- **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` or `--resolve-cmd CMD` (a model/script is invoked with `AIL2_NODE`/`AIL2_CONTRACT` env vars and JSON on stdin; it must print a JSON value). Every resolved value is verified against the contract before use and written back to `--holes` as a cache. Missing hole = `E_HOLE` exit 13; wrong contract = `E_CONTRACT` exit 10.
+- **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` or `--resolve-cmd CMD` (a model/script is invoked with `AIL2_NODE`/`AIL2_CONTRACT` env vars and JSON on stdin; it must print a JSON value). Every resolved value is verified against the contract before use and written back to `--holes` as a cache. The resolver may answer `{"value": ..., "confidence": 0.0-1.0, "source": "..."}`; confidence/source land in the trace for that node. Missing hole = `E_HOLE` exit 13; wrong contract = `E_CONTRACT` exit 10.
 - **Provenance**: `--trace trace.jsonl` writes one record per node (`node`, `deps`, `ms`, `contract`).
 
 ## CLI & exit codes

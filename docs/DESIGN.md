@@ -8,7 +8,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 
 1. **Intent as a graph**: a plan is a set of named nodes; the compiler derives the order from data dependencies and executes every ready node in parallel.
 2. **Constraints as executable contracts**: instead of asking the model to learn a type system, every value can carry a contract that is checked at the boundary. The contract language is tiny (primitives, `list<T>`, `map<K,V>`, `record{...}`, `T?`, `T | U`) and structural.
-3. **Completion as a language primitive**: a hole `?{T}` is an explicit "I don't know yet", resolved from a verified provider and checked against `T` before any consumer runs. Providers: a JSON map via `--holes`, or `--resolve-cmd CMD` (the command receives `AIL2_NODE`/`AIL2_CONTRACT` and JSON on stdin, prints a JSON value; resolved values are contract-checked and cached back to `--holes`). An LLM resolver is just such a command.
+3. **Completion as a language primitive**: a hole `?{T}` is an explicit "I don't know yet", resolved from a verified provider and checked against `T` before any consumer runs. Providers: a JSON map via `--holes`, or `--resolve-cmd CMD` (the command receives `AIL2_NODE`/`AIL2_CONTRACT` and JSON on stdin, prints a JSON value; resolved values are contract-checked and cached back to `--holes`). An LLM resolver is just such a command. It may print either the raw JSON value or `{"value": ..., "confidence": 0..1, "source": "..."}`; confidence/source are recorded in the trace for the resolved node (cached holes store the plain value).
 
 ## Execution model
 
