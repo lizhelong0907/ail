@@ -7,7 +7,7 @@ mod value;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{exit, Command, Stdio};
+use std::process::{exit, Stdio};
 
 use eval::{run_plan, static_check, AilError, RunOptions};
 use value::{parse_json, Value};
@@ -114,7 +114,7 @@ fn main() {
                     if let Some(ct) = eval::first_hole_contract(&node.expr) {
                         let contract_s = ct.show();
                         let payload = format!("{{\"node\":{},\"contract\":{}}}", value::json_quote(&node.name), value::json_quote(&contract_s));
-                        let mut child = match Command::new("/bin/sh").arg("-c").arg(cmd)
+                        let mut child = match eval::shell_command(cmd)
                             .env("AIL2_NODE", &node.name).env("AIL2_CONTRACT", &contract_s)
                             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
                         {

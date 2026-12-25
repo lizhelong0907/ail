@@ -17,7 +17,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 - Edges: for each node, collect free identifiers; those that name other nodes become dependencies. No other ordering exists. A dependency cycle is `E_CYCLE` (exit 13).
 - Scheduler: Kahn layering. All nodes in the current layer are spawned on scoped threads against an immutable snapshot of completed values; results are merged after the layer joins. Errors surface as JSON with the node name.
 - Effects: builtins that touch the outside world (`read_file`, `write_file`, `glob`, `sh`, `exec`, `print`, ...) are not implicitly ordered. `write_file` returns the written path so downstream reads depend on it. This keeps independent effects parallel; sequencing is expressed by dataflow.
-  - Effect-conflict check: write/write and write/read (or read/write) to the same structurally equal path expression (literal, node id, or same-shape call like `join_path(dir, "x")`, including calls nested inside `verify`) with no dependency path between nodes are rejected with `E_EFFECT` (exit 15). The diagnostic suggests using the path returned by the writer. Dynamic paths that cannot be compared structurally are not tracked.
+  - Effect-conflict check: write/write and write/read (or read/write) to the same structurally equal path expression (literal, node id, or same-shape call like `join_path(dir, "x")`, including calls nested inside `verify`) with no dependency path between nodes are rejected with `E_EFFECT` (exit 15). The diagnostic suggests using the path returned by the writer. Directory scans (`glob(pattern, {root: dir})`) conflict with writes structurally inside that root (e.g. `join_path(dir, "a")`) unless ordered — derive the root from the written path (`parent(f)`) or add a data dependency. Dynamic paths that cannot be compared structurally are not tracked.
 - Trace (`--trace`): per node `{node, deps, ms, contract}` — enough to replay the dependency decisions and see which nodes ran in the same layer.
 
 ## Expression language
@@ -54,6 +54,11 @@ Checked immediately after a node's expression evaluates; failure reports `E_CONT
 | `E_CYCLE` | 13 | dependency cycle |
 | `E_MATCH` | 13 | no `when` arm matched |
 | `E_INDEX` / `E_ARITY` / `E_RUNTIME` | 13 | indexing / arity / misc |
+
+## Platforms
+
+- Linux/macOS: built directly with `cargo build --release`.
+- Windows: cross-compiled with `--target x86_64-pc-windows-gnu` (mingw-w64), tested on Windows 11 via PowerShell (`examples/windows_demo.ail2`). `sh(cmd)` uses `cmd /C` on Windows; paths/glob use native joins; HTTP builtins use `curl`.
 
 ## Roadmap
 

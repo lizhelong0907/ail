@@ -8,10 +8,13 @@ A plan-graph language for AI: **no statements, no `if`/`while`, no type-annotati
 
 ```bash
 cargo build --release
+# Windows cross-compile from Linux (needs mingw-w64):
+cargo build --release --target x86_64-pc-windows-gnu   # -> target/x86_64-pc-windows-gnu/release/ail2.exe
 ./target/release/ail2 check examples/scan_report.ail2
 ./target/release/ail2 run examples/scan_report.ail2 --show
 ./target/release/ail2 run examples/hole_plan.ail2 --holes examples/hole_values.json
 ./target/release/ail2 run plan.ail2 --trace trace.jsonl
+./target/release/ail2 run examples/windows_demo.ail2   # Windows build; sh() uses cmd /C
 ```
 
 ## The language in one plan
@@ -63,7 +66,7 @@ Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list)
 
 ## Builtins
 
-`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir glob lines split join replace map filter fold all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has verify print join_path env cwd sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
+`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir parent glob lines split join replace map filter fold all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has verify print join_path env cwd sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
 
 Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold(xs, init, fn(acc, x) => ...)`.
 

@@ -674,3 +674,29 @@ fn wrong_argument_order_error_includes_signature() {
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("map(xs, fn)"), "stderr: {err}");
 }
+
+#[test]
+fn glob_vs_write_in_same_dir_conflict_and_parent_ordering() {
+    let dir = tmp_dir("globconf");
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, r#"
+d = mkdir("/tmp/ail2-globconf")
+f = write_file(join_path(d, "a.txt"), "x")
+found = glob("*.txt", {root: d})
+v = verify(len(found) == 1, "one file")
+"#).unwrap();
+    let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out}");
+    assert!(out.contains("E_EFFECT") && out.contains("parent(path)"), "stdout: {out}");
+
+    let good = dir.join("good.ail2");
+    fs::write(&good, r#"
+d = mkdir("/tmp/ail2-globconf")
+f = write_file(join_path(d, "a.txt"), "x")
+found = glob("*.txt", {root: parent(f)})
+v = verify(len(found) == 1 && found[0] == f, "one file")
+"#).unwrap();
+    let (code, _, err) = run(&["run", good.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let _ = fs::remove_dir_all("/tmp/ail2-globconf");
+}

@@ -47,7 +47,7 @@ pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
     "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
-    "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
+    "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "parent", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
 ];
 
@@ -187,9 +187,9 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         false
     };
     // file effects per node (nested calls included): (node, "write"|"read", path-key)
-    let mut effects: Vec<(String, &'static str, String)> = Vec::new();
+    let mut effects: Vec<(String, &'static str, PathKey)> = Vec::new();
     for n in &plan.nodes {
-        let mut node_effects: Vec<(&'static str, String)> = Vec::new();
+        let mut node_effects: Vec<(&'static str, PathKey)> = Vec::new();
         collect_file_effects(&n.expr, &mut node_effects);
         for (kind, key) in node_effects {
             effects.push((n.name.clone(), kind, key));
@@ -200,15 +200,29 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         for j in (i + 1)..effects.len() {
             let (na, ka, pa) = &effects[i];
             let (nb, kb, pb) = &effects[j];
-            if pa != pb || (*ka == "read" && *kb == "read") { continue; }
+            if *ka == "read" && *kb == "read" { continue; }
+            let same = pa == pb;
+            let dir_conflict = match (*ka, *kb) {
+                ("dir", "write") => path_within(pa, pb),
+                ("write", "dir") => path_within(pb, pa),
+                _ => false,
+            };
+            if !same && !dir_conflict { continue; }
             if reaches(nb, na) || reaches(na, nb) { continue; }
-            let shown = describe_path_key(pb);
-            let msg = if *ka == "write" && *kb == "write" {
-                format!("effect conflict: `{nb}` writes {shown} and is not ordered after `{na}`; add a data dependency")
+            let msg = if dir_conflict && !same {
+                if *ka == "dir" {
+                    format!("effect conflict: `{nb}` writes {} inside directory {} scanned by `{na}` and is not ordered after it; derive the glob root from the written path (e.g. parent(path)) or add a data dependency", describe_path_key(pb), describe_path_key(pa))
+                } else {
+                    format!("effect conflict: `{nb}` scans directory {} containing a write from `{na}` and is not ordered after it; derive the glob root from the written path (e.g. parent(path)) or add a data dependency", describe_path_key(pb))
+                }
+            } else if *ka == "write" && *kb == "write" {
+                format!("effect conflict: `{nb}` writes {} and is not ordered after `{na}`; add a data dependency", describe_path_key(pb))
             } else if *ka == "write" && *kb == "read" {
-                format!("effect conflict: `{nb}` reads {shown} and is not ordered after `{na}` writes it; use the path returned by `{na}` or add a data dependency")
+                format!("effect conflict: `{nb}` reads {} and is not ordered after `{na}` writes it; use the path returned by `{na}` or add a data dependency", describe_path_key(pb))
+            } else if *ka == "dir" && *kb == "read" {
+                format!("effect conflict: `{nb}` reads {} and is not ordered after `{na}` scans the directory; add a data dependency", describe_path_key(pb))
             } else {
-                format!("effect conflict: `{nb}` writes {shown} and is not ordered after `{na}` reads it; add a data dependency")
+                format!("effect conflict: `{nb}` uses {} and is not ordered after `{na}` uses it; add a data dependency", describe_path_key(pb))
             };
             errors.push(AilError::new("E_EFFECT", msg).with_node(nb).with_line(line_of(nb)));
         }
@@ -271,39 +285,73 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
     }
 }
 
-fn expr_path_key(e: &Expr) -> Option<String> {
+#[derive(Clone, PartialEq, Debug)]
+enum PathKey {
+    Lit(String),
+    Node(String),
+    Call(String, Vec<PathKey>),
+}
+
+fn expr_path_key(e: &Expr) -> Option<PathKey> {
     match e {
-        Expr::Str(s) => Some(format!("str:{s}")),
-        Expr::Ident(n) => Some(format!("id:{n}")),
+        Expr::Str(s) => Some(PathKey::Lit(s.clone())),
+        Expr::Ident(n) => Some(PathKey::Node(n.clone())),
         Expr::Call(callee, args) => {
             if let Expr::Ident(f) = &**callee {
                 let mut keys = Vec::new();
                 for a in args { keys.push(expr_path_key(a)?); }
-                Some(format!("{f}({})", keys.join(",")))
+                Some(PathKey::Call(f.clone(), keys))
             } else { None }
         }
         _ => None,
     }
 }
 
-fn describe_path_key(key: &str) -> String {
-    if let Some(p) = key.strip_prefix("str:") { format!("`{p}`") }
-    else if let Some(p) = key.strip_prefix("id:") { format!("`{p}`") }
-    else { format!("`{key}`") }
+fn describe_path_key(key: &PathKey) -> String {
+    match key {
+        PathKey::Lit(p) | PathKey::Node(p) => format!("`{p}`"),
+        PathKey::Call(f, args) => {
+            let parts: Vec<String> = args.iter().map(describe_path_key).collect();
+            format!("`{f}({})`", parts.join(", "))
+        }
+    }
 }
 
-fn collect_file_effects(expr: &Expr, out: &mut Vec<(&'static str, String)>) {
+/// Is `target` inside (or equal to) directory `root`? Only structural joins are recognized.
+fn path_within(root: &PathKey, target: &PathKey) -> bool {
+    if root == target { return true; }
+    match target {
+        PathKey::Call(fname, args) if fname == "join_path" && !args.is_empty() => {
+            if &args[0] == root { return true; }
+            path_within(root, &args[0])
+        }
+        _ => false,
+    }
+}
+
+fn collect_file_effects(expr: &Expr, out: &mut Vec<(&'static str, PathKey)>) {
     if let Expr::Call(callee, args) = expr {
         if let Expr::Ident(name) = &**callee {
             let kind = match name.as_str() {
                 "write_file" | "write_json" => Some("write"),
                 "read_file" | "read_json" => Some("read"),
+                "glob" => Some("dir"),
                 _ => None,
             };
             if let Some(k) = kind {
-                if let Some(key) = args.first().and_then(expr_path_key) {
-                    out.push((k, key));
-                }
+                let key = if k == "dir" {
+                    let root_expr = match args.get(1) {
+                        Some(Expr::Map(ps)) => ps.iter().find(|(k, _)| k == "root").map(|(_, v)| v),
+                        _ => None,
+                    };
+                    match root_expr {
+                        Some(e) => expr_path_key(e),
+                        None => Some(PathKey::Lit(".".into())),
+                    }
+                } else {
+                    args.first().and_then(expr_path_key)
+                };
+                if let Some(key) = key { out.push((k, key)); }
             }
         }
     }
@@ -371,6 +419,22 @@ fn node_deps(plan: &Plan, names: &HashSet<String>) -> HashMap<String, Vec<String
         out.insert(n.name.clone(), deps);
     }
     out
+}
+
+/// Platform shell: `/bin/sh -c` on Unix, `cmd /C` on Windows.
+pub fn shell_command(cmd: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(cmd);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(cmd);
+        c
+    }
 }
 
 pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
@@ -1283,6 +1347,14 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             std::fs::write(&p, text).map_err(|e| err("E_IO", format!("write_file {p}: {e}"), node))?;
             Ok(Value::Str(p))
         }
+        "parent" => {
+            need_args("parent", &args, 1, 1, node)?;
+            let p = as_str(&args[0], "parent", node)?;
+            match std::path::Path::new(&p).parent() {
+                Some(par) if !par.as_os_str().is_empty() => Ok(Value::Str(par.to_string_lossy().to_string())),
+                _ => Ok(Value::Str(".".into())),
+            }
+        }
         "read_json" => {
             need_args("read_json", &args, 1, 1, node)?;
             let p = as_str(&args[0], "read_json", node)?;
@@ -1319,7 +1391,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let mut out = Vec::new();
             for rel in entries {
                 if glob_match(&pattern, &rel) {
-                    let full = if root.is_empty() { rel.clone() } else { format!("{}/{}", root.trim_end_matches('/'), rel) };
+                    let full = if root.is_empty() { rel.clone() } else { std::path::Path::new(&root).join(&rel).to_string_lossy().to_string() };
                     out.push(Value::Str(full));
                 }
             }
@@ -1550,7 +1622,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "sh" => {
             need_args("sh", &args, 1, 1, node)?;
             let cmd = as_str(&args[0], "sh", node)?;
-            let out = Command::new("/bin/sh").arg("-c").arg(&cmd).output().map_err(|e| err("E_IO", format!("sh: {e}"), node))?;
+            let out = shell_command(&cmd).output().map_err(|e| err("E_IO", format!("sh: {e}"), node))?;
             let mut m = BTreeMap::new();
             m.insert("code".into(), Value::Int(out.status.code().unwrap_or(-1) as i64));
             m.insert("out".into(), Value::Str(String::from_utf8_lossy(&out.stdout).to_string()));
