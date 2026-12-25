@@ -99,3 +99,5 @@
 [22:34:53] 2/2 deepseek-flash           t7_early_stop ail2   ok=True attempts=2 ctok=1462
 [22:34:54] 1/2 deepseek-flash           t6_map_counts python ok=True attempts=1 ctok=171
 [22:34:55] 2/2 deepseek-flash           t7_early_stop python ok=True attempts=1 ctok=178
+[22:40:17] 1/2 deepseek-flash           t6_map_counts ail2   ok=True attempts=1 ctok=693
+[22:40:20] 2/2 deepseek-flash           t7_early_stop ail2   ok=True attempts=2 ctok=656

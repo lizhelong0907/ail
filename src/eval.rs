@@ -46,7 +46,7 @@ impl AilError {
 pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
-    "has", "put", "merge", "entries", "values", "fold_while", "verify", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
+    "has", "put", "merge", "entries", "values", "get_or", "update", "stop", "continue", "fold_while", "verify", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
     "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "parent", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
 ];
@@ -82,6 +82,12 @@ pub fn collect_refs(expr: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<Str
             for p in &added { bound.push(p.clone()); }
             collect_refs(body, bound, out);
             for _ in &added { bound.pop(); }
+        }
+        Expr::Let(name, val, body) => {
+            collect_refs(val, bound, out);
+            bound.push(name.clone());
+            collect_refs(body, bound, out);
+            bound.pop();
         }
         Expr::When { subject, arms } => {
             collect_refs(subject, bound, out);
@@ -289,6 +295,7 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::Unary(op, _) if op == "-" => Some("number"),
         Expr::Binary(op, _, _) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") => Some("bool"),
         Expr::Ident(name) => contracts.get(name).and_then(|c| c.as_ref()).and_then(simple_kind),
+        Expr::Let(_, _, body) => infer_kind(body, contracts),
         _ => None,
     }
 }
@@ -385,6 +392,7 @@ fn collect_file_effects(expr: &Expr, out: &mut Vec<(&'static str, PathKey)>) {
 /// Find the contract of the first hole in an expression (used by resolver integration).
 pub fn first_hole_contract(expr: &Expr) -> Option<&TypeExpr> {
     match expr {
+        Expr::Let(_, val, body) => first_hole_contract(val).or_else(|| first_hole_contract(body)),
         Expr::Hole { contract } => Some(contract),
         Expr::List(xs) => xs.iter().find_map(first_hole_contract),
         Expr::Map(ps) => ps.iter().find_map(|(_, v)| first_hole_contract(v)),
@@ -569,6 +577,12 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
             let mut m = BTreeMap::new();
             for (k, v) in pairs { m.insert(k.clone(), eval_expr(v, globals, locals, node, holes)?); }
             Ok(Value::Map(m))
+        }
+        Expr::Let(name, val, body) => {
+            let v = eval_expr_impl(val, globals, locals, node, holes, false)?;
+            let mut frame: Vec<(&str, Value)> = locals.to_vec();
+            frame.push((name.as_str(), v));
+            eval_expr_impl(body, globals, &frame, node, holes, false)
         }
         Expr::Lambda { params, body } => {
             let mut self_name: Option<String> = None;
@@ -906,6 +920,7 @@ impl<'a> Compiler<'a> {
                 self.ops.push(Op::Hole(contract.clone()));
             }
             Expr::When { subject, arms } => self.compile_when(subject, arms)?,
+            Expr::Let(..) => return None,
             Expr::Lambda { .. } => return None,
         }
         Some(())
@@ -1704,6 +1719,38 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 other => Err(err("E_TYPE", format!("values: map or list expected, got {}", other.type_name()), node)),
             }
         }
+        "get_or" => {
+            need_args("get_or", &args, 3, 3, node)?;
+            match &args[0] {
+                Value::Map(m) => match &args[1] {
+                    Value::Str(k) => Ok(m.get(k).cloned().unwrap_or_else(|| args[2].clone())),
+                    other => Err(err("E_TYPE", format!("get_or: key must be a string, got {}", other.type_name()), node)),
+                },
+                other => Err(err("E_TYPE", format!("get_or: expects get_or(map, key, default) — map expected as first argument, got {}", other.type_name()), node)),
+            }
+        }
+        "update" => {
+            need_args("update", &args, 4, 4, node)?;
+            let mut m = match &args[0] {
+                Value::Map(m) => m.clone(),
+                other => return Err(err("E_TYPE", format!("update: expects update(map, key, default, fn) — map expected as first argument, got {}", other.type_name()), node)),
+            };
+            let k = match &args[1] {
+                Value::Str(k) => k.clone(),
+                other => return Err(err("E_TYPE", format!("update: key must be a string, got {}", other.type_name()), node)),
+            };
+            let old = m.get(&k).cloned().unwrap_or_else(|| args[2].clone());
+            let newv = call_value(&args[3], &[old], node, holes)?;
+            m.insert(k, newv);
+            Ok(Value::Map(m))
+        }
+        "stop" | "continue" => {
+            need_args(name, &args, 1, 1, node)?;
+            let key = if name == "stop" { "__ail2_stop__" } else { "__ail2_continue__" };
+            let mut m = BTreeMap::new();
+            m.insert(key.to_string(), args[0].clone());
+            Ok(Value::Map(m))
+        }
         "fold_while" => {
             if args.len() != 3 && args.len() != 4 {
                 return Err(err("E_ARITY", format!("fold_while: expects fold_while(xs, init, fn) or fold_while(xs, init, pred, fn) — got {} args", args.len()), node));
@@ -1717,8 +1764,12 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 let f = &args[2];
                 for x in xs.iter() {
                     let next = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
-                    if matches!(next, Value::Nil) { break; }
-                    acc = next;
+                    match &next {
+                        Value::Map(m) if m.len() == 1 && m.contains_key("__ail2_stop__") => return Ok(m["__ail2_stop__"].clone()),
+                        Value::Map(m) if m.len() == 1 && m.contains_key("__ail2_continue__") => acc = m["__ail2_continue__"].clone(),
+                        Value::Nil => break,
+                        _ => acc = next,
+                    }
                 }
             } else {
                 let pred = &args[2];
@@ -1726,7 +1777,13 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 for x in xs.iter() {
                     let keep = call_value(pred, &[acc.clone(), x.clone()], node, holes)?;
                     if !keep.truthy() { break; }
-                    acc = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
+                    let next = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
+                    match &next {
+                        Value::Map(m) if m.len() == 1 && m.contains_key("__ail2_stop__") => return Ok(m["__ail2_stop__"].clone()),
+                        Value::Map(m) if m.len() == 1 && m.contains_key("__ail2_continue__") => acc = m["__ail2_continue__"].clone(),
+                        Value::Nil => break,
+                        _ => acc = next,
+                    }
                 }
             }
             Ok(acc)

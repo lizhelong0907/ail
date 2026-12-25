@@ -363,6 +363,17 @@ impl Parser {
             Tok::Num(n) => Ok(Expr::Num(n)),
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::Ident(name) => match name.as_str() {
+                "let" => {
+                    let var = self.ident()?;
+                    self.expect(&Tok::Eq)?;
+                    let val = self.parse_expr()?;
+                    match self.next() {
+                        Tok::Ident(k) if k == "in" => {}
+                        other => return Err(format!("expected `in` after let binding, got {:?}", other)),
+                    }
+                    let body = self.parse_expr()?;
+                    Ok(Expr::Let(var, Box::new(val), Box::new(body)))
+                }
                 "nil" => Ok(Expr::Nil),
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),

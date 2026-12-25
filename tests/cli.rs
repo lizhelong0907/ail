@@ -847,6 +847,11 @@ fw1 = fold_while([1, 2, 3, 4], 0, (acc, x) => when acc + x { 6 => nil, _ => acc 
 v30 = verify(fw1 == 3, "fold_while stops on nil")
 fw2 = fold_while([1, 2, 3, 4], 0, (acc, x) => acc < 4, (acc, x) => acc + x)
 v31 = verify(fw2 == 6, "fold_while pred/fn")
+v32 = verify(get_or({a: 1}, "b", 7) == 7 && get_or({a: 1}, "a", 7) == 1, "get_or")
+v33 = verify(update({a: 1}, "a", 0, v => v + 1) == {a: 2} && update({}, "k", 5, v => v * 2) == {k: 10}, "update")
+v34 = verify(let a = 2 in let b = a * 3 in b + 1 == 7, "let binding")
+fw3 = fold_while([10, 20, 30, 40, 50, 60], 0, (acc, x) => let n = acc + x in when n > 100 { true => stop(n), _ => continue(n) })
+v35 = verify(fw3 == 150, "fold_while stop/continue with let")
 "#).unwrap();
     let holes = dir.join("holes.json");
     fs::write(&holes, r#"{"ans": 42}"#).unwrap();
@@ -980,4 +985,29 @@ v8 = verify(s3 == 6, "fold_while full fold")
     let (code, _, err) = run(&["run", bad4.to_str().unwrap()]);
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("fold_while: expects"), "stderr: {err}");
+}
+
+
+#[test]
+fn let_bindings_get_or_update_and_stop_continue() {
+    let dir = tmp_dir("ai_add");
+    let plan = write_plan(&dir, r#"
+words = ["apple", "banana", "apple", "cherry", "banana", "apple"]
+counts = fold(words, {}, (acc, w) => let old = get_or(acc, w, 0) in update(acc, w, 0, v => v + 1))
+v1 = verify(counts == {apple: 3, banana: 2, cherry: 1}, "get_or + update counts")
+v2 = verify(get_or(counts, "apple", 9) == 3 && get_or(counts, "zz", 9) == 9, "get_or")
+v3 = verify(update(counts, "apple", 100, v => v + 1)["apple"] == 4 && counts["apple"] == 3, "update persistent")
+res = fold_while([10, 20, 30, 40, 50, 60], 0, (acc, x) => let n = acc + x in when n > 100 { true => stop(n), _ => continue(n) })
+v4 = verify(res == 150, "fold_while stop/continue")
+res2 = fold_while([1, 2, 3, 4], 0, (acc, x) => when acc + x { 6 => nil, _ => acc + x })
+v5 = verify(res2 == 3, "fold_while legacy nil stop")
+res3 = fold_while([10, 20, 30, 40, 50, 60], 0, (acc, x) => acc <= 100, (acc, x) => acc + x)
+v6 = verify(res3 == 150, "fold_while predicate form")
+v7 = verify(let a = 2 in let b = a * 3 in b + 1 == 7, "nested let")
+v8 = verify(let xs = [1, 2, 3] in len(map(xs, x => let y = x * 2 in y + 1)) == 3, "let in inline lambda")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, out, _) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stdout: {out}");
 }

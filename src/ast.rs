@@ -15,6 +15,7 @@ pub enum Expr {
     Lambda { params: Vec<String>, body: Box<Expr> },
     Hole { contract: TypeExpr },
     When { subject: Box<Expr>, arms: Vec<Arm> },
+    Let(String, Box<Expr>, Box<Expr>),
 }
 
 #[derive(Debug, Clone)]

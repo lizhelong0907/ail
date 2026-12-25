@@ -459,6 +459,14 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                 cap_lets.join(" "), bindings.join(" ")
             )
         }
+        Expr::Let(name, val, body) => {
+            let v = expr_code(g, val, scope, node)?;
+            let fresh = g.fresh("letv");
+            let mut inner = scope.clone();
+            inner.insert(name.clone(), fresh.clone());
+            let b = expr_code(g, body, &inner, node)?;
+            format!("{{ let {fresh} = ({v})?; {b} }}")
+        }
         Expr::When { subject, arms } => {
             let subj = expr_code(g, subject, scope, node)?;
             let mut code = String::new();

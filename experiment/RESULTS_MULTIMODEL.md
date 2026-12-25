@@ -164,3 +164,21 @@
 | t7_early_stop | 2 次过，1462 tokens（首次输出里混了 `.` 词法错） | **1 次过，1392 tokens**（`fold_while` + `nil` 提前停） | 1 次过，178 tokens |
 
 结论：在这两个真正用得上 map 增改/提前停的任务上，新内置有实测收益（t6 token 降 59%，t7 返工 1→0）；但 AIL-2 总输出 token 仍明显高于 Python（502 vs 171、1392 vs 178），因为缺省没有命令式循环/字典原语，模型要写较长的 `fold`/状态 map。
+
+## 让 AI 自己提需求：deepseek-flash 反馈 → 补 `get_or` / `update` / `let` / `stop` / `continue`
+
+直接问 deepseek-flash（用 t6/t7 代码做上下文，让它骂 AIL-2 哪里别扭），它的原话（节选）：
+
+- 想 `update(acc, w, 0, (v) => v + 1)` / `get_or(acc, w, 0)`，别每次 `has`+`get`+两个 `put` 分支；
+- 想 `let next = s + x in ...`，别在两个分支里重复写 `s + x`；
+- `fold_while` 别用 `nil` 当哨兵，想显式 `stop(...)` / `continue(...)`；
+- 布尔条件只能写 `when cond { true => ..., _ => ... }` 太啰嗦，想要 `if cond then ... else ...`（暂时没加，保留 when 哲学）。
+
+已实现前三条（`get_or`、`update`、`let ... in`、`fold_while` 的 `stop(v)`/`continue(v)`，兼容旧的 `nil` 早停），41 个测试通过。再测 deepseek-flash 同两个任务：
+
+| 任务 | 旧 prompt 代码 token | 加 put/merge 等 | 再加 AI 点名功能 |
+|---|---|---|---|
+| t6_map_counts | 192 | 173 | **164**（`fold + put + get_or`，1 次过） |
+| t7_early_stop | 145（2 次过） | 132（1 次过） | **94**（`fold_while + stop/continue`，2 次过） |
+
+注：deepseek-flash 实际是推理模型（单次 completion_tokens 里约 3000 是 `reasoning_tokens`），所以 completion token 波动大（t6 新 502 → v2 693 是推理长度波动），代码 token 更能反映写法好坏：t7 代码从 145 降到 94（-35%），t6 从 192 降到 164。

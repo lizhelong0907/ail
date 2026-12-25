@@ -80,9 +80,11 @@ Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list)
 
 ## Builtins
 
-`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir parent glob lines split join replace map filter fold fold_while all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has put merge entries values verify attempt print join_path env cwd sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
+`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir parent glob lines split join replace map filter fold fold_while all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has put merge entries values get_or update stop continue verify attempt print join_path env cwd sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
 
-Map/list helpers: `put(m, k, v)` and `merge(m1, m2, ...)` return new maps (right side wins); `entries(m)` returns `[[key, value], ...]` sorted by key; `values(m)` returns values in key order (and `values(list)` returns the list). `fold_while(xs, init, (acc, x) => next)` stops early when the callback returns `nil` (returning the previous accumulator); `fold_while(xs, init, (acc, x) => pred, (acc, x) => next)` checks `pred` before each step.
+Local bindings: `let x = expr in body` works anywhere an expression is allowed (including inside lambdas).
+
+Map/list helpers: `put(m, k, v)` and `merge(m1, m2, ...)` return new maps (right side wins); `get_or(m, k, default)` reads with a default; `update(m, k, default, fn)` sets `k` to `fn(old_or_default)` and returns the new map; `entries(m)` returns `[[key, value], ...]` sorted by key; `values(m)` returns values in key order (and `values(list)` returns the list). `fold_while(xs, init, (acc, x) => next)` continues with `continue(new_acc)` and stops with `stop(value)` (returning `value`); returning `nil` still stops and keeps the previous accumulator; `fold_while(xs, init, (acc, x) => pred, (acc, x) => next)` checks `pred` before each step.
 
 Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold(xs, init, fn(acc, x) => ...)`.
 
