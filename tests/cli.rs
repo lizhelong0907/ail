@@ -1205,3 +1205,36 @@ v14 = verify(fold(split("a,b,c", ","), "", (acc, x) => acc + x) == "abc", "fold 
     let o = Command::new(&out_bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+
+#[test]
+fn compact_value_handles_big_ints_edges_and_threads() {
+    let dir = tmp_dir("compact_edges");
+    let plan = write_plan(&dir, r#"big = 9223372036854775807
+neg = -9223372036854775807
+mid = 140737488355328
+mids = 140737488355327
+v1 = verify(big == 9223372036854775807 && neg == -9223372036854775807, "big ints")
+v2 = verify(big - 1 == 9223372036854775806 && neg + 1 == -9223372036854775806, "big arithmetic")
+v3 = verify(mid - 1 == mids && mids + 1 == mid, "int48 boundary")
+v4 = verify([big, mid, mids, neg] == [big, mid, mids, neg] && rev([1, big]) == [big, 1], "big in lists")
+v5 = verify(json(big) == "9223372036854775807" && json(neg) == "-9223372036854775807", "big json")
+v6 = verify(str(big) == "9223372036854775807" && str(1.5) == "1.5", "number display")
+r = range(9223372036854775805, 9223372036854775807)
+v7 = verify(len(r) == 2 && get(r, 0) == 9223372036854775805 && r[1] == 9223372036854775806, "big range ints")
+v8 = verify(min([mid, mids]) == mids && max([mid, mids]) == mid, "min/max")
+m = {k: {nested: [big, neg]}}
+v9 = verify(m["k"]["nested"][0] == big && len(m["k"]["nested"]) == 2, "nested map/list")
+v10 = verify(fold([big, big], 0, (acc, x) => acc + x) == 18446744073709552000, "big overflow f64 fallback")
+g = gather([fn() => big, fn() => neg, fn() => mid], {on_error: "fail"})
+v11 = verify(g == [big, neg, mid], "gather threads with big ints")
+v12 = verify(validate([big, 1.5, "s"], {type: "list", items: "any"})["ok"] == true, "validate mixed")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {err}");
+    let out_bin = dir.join("edges_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

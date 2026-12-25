@@ -51,29 +51,144 @@ pub struct Lambda {
 }
 
 #[derive(Clone)]
-pub enum Value {
-    Nil,
-    Bool(bool),
-    Int(i64),
-    Num(f64),
-    Str(Arc<String>),
-    List(Arc<Vec<Value>>),
-    Ints(Arc<Vec<i64>>),
-    Strs(Arc<Vec<Arc<String>>>),
-    Map(Arc<BTreeMap<String, Value>>),
-    Lambda(Arc<Lambda>),
-    Native(Arc<NativeFn>),
-    Builtin(Arc<String>),
-}
-
-#[derive(Clone)]
 pub struct NativeFn(pub Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>);
 impl NativeFn {
     pub fn call(&self, args: &[Value]) -> Result<Value, AilError> { (self.0)(args) }
 }
 
+#[repr(transparent)]
+pub struct Value(u64);
+
+const _: () = assert!(std::mem::size_of::<Value>() == 8);
+
+// 8-byte NaN-boxed value representation.
+// - Any bit pattern with top 16 bits < 0xFFF1 is an IEEE f64 (all non-NaN values,
+//   including -inf at 0xFFF0; NaN is canonicalised to a positive quiet NaN).
+// - Top 16 bits >= 0xFFF1 are tags; low 48 bits hold either a small signed i64
+//   or a 48-bit user-space pointer to the Arc data allocation.
+const PAYLOAD_MASK: u64 = (1u64 << 48) - 1;
+const CANON_NAN: u64 = 0x7FF8_0000_0000_0001;
+const T_STR: u16 = 0xFFF1;
+const T_LIST: u16 = 0xFFF2;
+const T_INTS: u16 = 0xFFF3;
+const T_STRS: u16 = 0xFFF4;
+const T_MAP: u16 = 0xFFF5;
+const T_LAMBDA: u16 = 0xFFF6;
+const T_NATIVE: u16 = 0xFFF7;
+const T_BUILTIN: u16 = 0xFFF8;
+const T_INT48: u16 = 0xFFF9;
+const T_BIGINT: u16 = 0xFFFA;
+const T_NIL: u16 = 0xFFFB;
+const T_FALSE: u16 = 0xFFFC;
+const T_TRUE: u16 = 0xFFFD;
+
+#[inline(always)]
+fn tag_of(bits: u64) -> u16 { (bits >> 48) as u16 }
+
+#[inline(always)]
+fn is_ptr_tag(t: u16) -> bool { (T_STR..=T_BIGINT).contains(&t) }
+
+#[inline(always)]
+fn from_arc<T>(tag: u16, arc: Arc<T>) -> Value {
+    let p = Arc::into_raw(arc) as u64;
+    debug_assert!(p & !PAYLOAD_MASK == 0, "value heap pointer exceeds 48-bit payload");
+    Value(((tag as u64) << 48) | (p & PAYLOAD_MASK))
+}
+
+#[inline(always)]
+fn arc_raw<'a, T>(bits: u64) -> &'a T {
+    let p = (bits & PAYLOAD_MASK) as usize as *const T;
+    unsafe { &*p }
+}
+
+#[inline(always)]
+fn clone_arc<T>(bits: u64) -> Arc<T> {
+    let p = (bits & PAYLOAD_MASK) as usize as *const T;
+    unsafe { Arc::increment_strong_count(p); Arc::from_raw(p) }
+}
+
+#[inline(always)]
+fn inc_arc<T>(bits: u64) {
+    let p = (bits & PAYLOAD_MASK) as usize as *const T;
+    unsafe { Arc::increment_strong_count(p) }
+}
+
+#[inline(always)]
+fn dec_arc<T>(bits: u64) {
+    let p = (bits & PAYLOAD_MASK) as usize as *const T;
+    unsafe { drop(Arc::from_raw(p)) }
+}
+
+impl Clone for Value {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        let bits = self.0;
+        let t = tag_of(bits);
+        if is_ptr_tag(t) {
+            match t {
+                T_STR | T_BUILTIN => inc_arc::<String>(bits),
+                T_LIST => inc_arc::<Vec<Value>>(bits),
+                T_INTS => inc_arc::<Vec<i64>>(bits),
+                T_STRS => inc_arc::<Vec<Arc<String>>>(bits),
+                T_MAP => inc_arc::<BTreeMap<String, Value>>(bits),
+                T_LAMBDA => inc_arc::<Lambda>(bits),
+                T_NATIVE => inc_arc::<NativeFn>(bits),
+                T_BIGINT => inc_arc::<i64>(bits),
+                _ => {}
+            }
+        }
+        Value(bits)
+    }
+}
+
+impl Drop for Value {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let bits = self.0;
+        let t = tag_of(bits);
+        if is_ptr_tag(t) {
+            match t {
+                T_STR | T_BUILTIN => dec_arc::<String>(bits),
+                T_LIST => dec_arc::<Vec<Value>>(bits),
+                T_INTS => dec_arc::<Vec<i64>>(bits),
+                T_STRS => dec_arc::<Vec<Arc<String>>>(bits),
+                T_MAP => dec_arc::<BTreeMap<String, Value>>(bits),
+                T_LAMBDA => dec_arc::<Lambda>(bits),
+                T_NATIVE => dec_arc::<NativeFn>(bits),
+                T_BIGINT => dec_arc::<i64>(bits),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[allow(non_snake_case)]
 impl Value {
-    pub fn str(s: impl Into<String>) -> Value { Value::Str(Arc::new(s.into())) }
+    pub const Nil: Value = Value(((T_NIL as u64) << 48));
+    #[inline(always)]
+    pub fn Bool(b: bool) -> Value { Value(((if b { T_TRUE } else { T_FALSE } as u64) << 48)) }
+    #[inline(always)]
+    pub fn Int(i: i64) -> Value {
+        if i >= -(1i64 << 47) && i < (1i64 << 47) {
+            Value(((T_INT48 as u64) << 48) | ((i as u64) & PAYLOAD_MASK))
+        } else {
+            from_arc(T_BIGINT, Arc::new(i))
+        }
+    }
+    #[inline(always)]
+    pub fn Num(n: f64) -> Value {
+        if n.is_nan() { Value(CANON_NAN) } else { Value(n.to_bits()) }
+    }
+    pub fn Str(s: Arc<String>) -> Value { from_arc(T_STR, s) }
+    pub fn List(xs: Arc<Vec<Value>>) -> Value { from_arc(T_LIST, xs) }
+    pub fn Ints(xs: Arc<Vec<i64>>) -> Value { from_arc(T_INTS, xs) }
+    pub fn Strs(xs: Arc<Vec<Arc<String>>>) -> Value { from_arc(T_STRS, xs) }
+    pub fn Map(m: Arc<BTreeMap<String, Value>>) -> Value { from_arc(T_MAP, m) }
+    pub fn Lambda(l: Arc<Lambda>) -> Value { from_arc(T_LAMBDA, l) }
+    pub fn Native(n: Arc<NativeFn>) -> Value { from_arc(T_NATIVE, n) }
+    pub fn Builtin(s: Arc<String>) -> Value { from_arc(T_BUILTIN, s) }
+
+    pub fn str(s: impl IntoAilStr) -> Value { Value::Str(Arc::new(s.into_ail_str())) }
     pub fn builtin(name: impl Into<String>) -> Value { Value::Builtin(Arc::new(name.into())) }
     pub fn native<F>(f: F) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
         Value::Native(Arc::new(NativeFn(Arc::new(f))))
@@ -81,86 +196,195 @@ impl Value {
     pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(xs)) }
     pub fn ints(xs: Vec<i64>) -> Value { Value::Ints(Arc::new(xs)) }
     pub fn strs(xs: Vec<Arc<String>>) -> Value { Value::Strs(Arc::new(xs)) }
+    pub fn map(m: BTreeMap<String, Value>) -> Value { Value::Map(Arc::new(m)) }
+
     pub fn materialize_ints(&self) -> Value {
-        match self {
-            Value::Ints(xs) => Value::list(xs.iter().map(|i| Value::Int(*i)).collect()),
-            Value::Strs(xs) => Value::list(xs.iter().map(|s| Value::Str(s.clone())).collect()),
-            other => other.clone(),
+        if let Some(xs) = self.as_ints_ref() {
+            Value::list(xs.iter().map(|i| Value::Int(*i)).collect())
+        } else if let Some(xs) = self.as_strs_ref() {
+            Value::list(xs.iter().map(|s| Value::Str(s.clone())).collect())
+        } else {
+            self.clone()
         }
     }
-    pub fn map(m: BTreeMap<String, Value>) -> Value { Value::Map(Arc::new(m)) }
+
+    // ---------- accessors for pattern matching ----------
+    #[inline(always)]
+    pub fn is_nil(&self) -> bool { tag_of(self.0) == T_NIL }
+    #[inline(always)]
+    pub fn as_bool(&self) -> Option<bool> {
+        match tag_of(self.0) { T_TRUE => Some(true), T_FALSE => Some(false), _ => None }
+    }
+    #[inline(always)]
+    pub fn as_int(&self) -> Option<i64> {
+        let bits = self.0;
+        match tag_of(bits) {
+            T_INT48 => {
+                let v = ((bits & PAYLOAD_MASK) << 16) as i64 >> 16;
+                Some(v)
+            }
+            T_BIGINT => Some(*arc_raw::<i64>(bits)),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    pub fn as_num(&self) -> Option<f64> {
+        if tag_of(self.0) >= T_STR { None } else { Some(f64::from_bits(self.0)) }
+    }
+    #[inline(always)]
+    pub fn as_str_ref(&self) -> Option<&str> {
+        if tag_of(self.0) == T_STR { Some(arc_raw::<String>(self.0).as_str()) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_str(&self) -> Option<Arc<String>> {
+        if tag_of(self.0) == T_STR { Some(clone_arc::<String>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_list_ref(&self) -> Option<&Vec<Value>> {
+        if tag_of(self.0) == T_LIST { Some(arc_raw::<Vec<Value>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_list(&self) -> Option<Arc<Vec<Value>>> {
+        if tag_of(self.0) == T_LIST { Some(clone_arc::<Vec<Value>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_ints_ref(&self) -> Option<&Vec<i64>> {
+        if tag_of(self.0) == T_INTS { Some(arc_raw::<Vec<i64>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_ints(&self) -> Option<Arc<Vec<i64>>> {
+        if tag_of(self.0) == T_INTS { Some(clone_arc::<Vec<i64>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_strs_ref(&self) -> Option<&Vec<Arc<String>>> {
+        if tag_of(self.0) == T_STRS { Some(arc_raw::<Vec<Arc<String>>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_strs(&self) -> Option<Arc<Vec<Arc<String>>>> {
+        if tag_of(self.0) == T_STRS { Some(clone_arc::<Vec<Arc<String>>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_map_ref(&self) -> Option<&BTreeMap<String, Value>> {
+        if tag_of(self.0) == T_MAP { Some(arc_raw::<BTreeMap<String, Value>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_map(&self) -> Option<Arc<BTreeMap<String, Value>>> {
+        if tag_of(self.0) == T_MAP { Some(clone_arc::<BTreeMap<String, Value>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_lambda_ref(&self) -> Option<&Lambda> {
+        if tag_of(self.0) == T_LAMBDA { Some(arc_raw::<Lambda>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_lambda(&self) -> Option<Arc<Lambda>> {
+        if tag_of(self.0) == T_LAMBDA { Some(clone_arc::<Lambda>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_native_ref(&self) -> Option<&NativeFn> {
+        if tag_of(self.0) == T_NATIVE { Some(arc_raw::<NativeFn>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_native(&self) -> Option<Arc<NativeFn>> {
+        if tag_of(self.0) == T_NATIVE { Some(clone_arc::<NativeFn>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_builtin_ref(&self) -> Option<&str> {
+        if tag_of(self.0) == T_BUILTIN { Some(arc_raw::<String>(self.0).as_str()) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_builtin(&self) -> Option<Arc<String>> {
+        if tag_of(self.0) == T_BUILTIN { Some(clone_arc::<String>(self.0)) } else { None }
+    }
+    pub fn is_lambda(&self) -> bool { tag_of(self.0) == T_LAMBDA }
+    pub fn is_native(&self) -> bool { tag_of(self.0) == T_NATIVE }
+    pub fn is_builtin(&self) -> bool { tag_of(self.0) == T_BUILTIN }
+    pub fn is_list(&self) -> bool { matches!(tag_of(self.0), T_LIST | T_INTS | T_STRS) }
+
     pub fn truthy(&self) -> bool {
-        !matches!(self, Value::Nil | Value::Bool(false))
+        !(self.is_nil() || self.as_bool() == Some(false))
     }
 
     pub fn as_f64_unchecked(&self) -> f64 {
-        match self { Value::Int(i) => *i as f64, Value::Num(n) => *n, _ => f64::NAN }
+        if let Some(i) = self.as_int() { i as f64 } else { self.as_num().unwrap_or(f64::NAN) }
     }
 
     pub fn type_name(&self) -> &'static str {
-        match self {
-            Value::Nil => "nil",
-            Value::Bool(_) => "bool",
-            Value::Int(_) | Value::Num(_) => "number",
-            Value::Str(_) => "string",
-            Value::List(_) | Value::Ints(_) | Value::Strs(_) => "list",
-            Value::Map(_) => "map",
-            Value::Lambda(_) | Value::Native(_) | Value::Builtin(_) => "fn",
+        match tag_of(self.0) {
+            T_NIL => "nil",
+            T_TRUE | T_FALSE => "bool",
+            T_INT48 | T_BIGINT | 0..=0xFFF0 if self.as_int().is_some() || self.as_num().is_some() => "number",
+            T_STR => "string",
+            T_LIST | T_INTS | T_STRS => "list",
+            T_MAP => "map",
+            T_LAMBDA | T_NATIVE | T_BUILTIN => "fn",
+            _ => "number",
         }
     }
 
     pub fn display(&self) -> String {
-        match self {
-            Value::Nil => "nil".into(),
-            Value::Bool(b) => b.to_string(),
-            Value::Int(i) => i.to_string(),
-            Value::Num(n) => {
-                if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { format!("{n}") }
-            }
-            Value::Str(s) => (**s).clone(),
-            Value::List(xs) => format!("[{}]", xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(", ")),
-            Value::Ints(xs) => format!("[{}]", xs.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
-            Value::Strs(xs) => format!("[{}]", xs.iter().map(|s| format!("\"{}\"", s)).collect::<Vec<_>>().join(", ")),
-            Value::Map(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.display())).collect::<Vec<_>>().join(", ")),
-            Value::Lambda(_) | Value::Native(_) => "<fn>".into(),
-            Value::Builtin(n) => format!("<builtin {n}>"),
+        if let Some(i) = self.as_int() { return i.to_string(); }
+        if let Some(b) = self.as_bool() { return b.to_string(); }
+        if self.is_nil() { return "nil".into(); }
+        if let Some(n) = self.as_num() {
+            return if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") };
         }
+        if let Some(s) = self.as_str_ref() { return s.to_string(); }
+        if let Some(xs) = self.as_list_ref() {
+            return format!("[{}]", xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(xs) = self.as_ints_ref() {
+            return format!("[{}]", xs.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(xs) = self.as_strs_ref() {
+            return format!("[{}]", xs.iter().map(|s| format!("\"{}\"", s)).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(m) = self.as_map_ref() {
+            return format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.display())).collect::<Vec<_>>().join(", "));
+        }
+        if self.is_lambda() || self.is_native() { return "<fn>".into(); }
+        if let Some(n) = self.as_builtin_ref() { return format!("<builtin {n}>"); }
+        "nil".into()
     }
 
     pub fn to_json(&self) -> Result<String, String> {
-        match self {
-            Value::Nil => Ok("null".into()),
-            Value::Bool(b) => Ok(b.to_string()),
-            Value::Int(i) => Ok(i.to_string()),
-            Value::Num(n) => {
-                if !n.is_finite() { return Err("non-finite number in json".into()); }
-                if n.fract() == 0.0 && n.abs() < 1e15 { Ok(format!("{}", *n as i64)) } else { Ok(format!("{n}")) }
-            }
-            Value::Str(s) => Ok(json_quote(s)),
-            Value::List(xs) => {
-                let mut parts = Vec::new();
-                for x in xs.iter() { parts.push(x.to_json()?); }
-                Ok(format!("[{}]", parts.join(",")))
-            }
-            Value::Ints(xs) => {
-                let mut parts = Vec::new();
-                for x in xs.iter() { parts.push(x.to_string()); }
-                Ok(format!("[{}]", parts.join(",")))
-            }
-            Value::Strs(xs) => {
-                let mut parts = Vec::new();
-                for x in xs.iter() { parts.push(json_quote(x)); }
-                Ok(format!("[{}]", parts.join(",")))
-            }
-            Value::Map(m) => {
-                let mut parts = Vec::new();
-                for (k, v) in m.iter() { parts.push(format!("{}:{}", json_quote(k), v.to_json()?)); }
-                Ok(format!("{{{}}}", parts.join(",")))
-            }
-            Value::Lambda(_) | Value::Native(_) | Value::Builtin(_) => Err("cannot json-encode a function".into()),
+        if self.is_nil() { return Ok("null".into()); }
+        if let Some(b) = self.as_bool() { return Ok(b.to_string()); }
+        if let Some(i) = self.as_int() { return Ok(i.to_string()); }
+        if let Some(n) = self.as_num() {
+            if !n.is_finite() { return Err("non-finite number in json".into()); }
+            return if n.fract() == 0.0 && n.abs() < 1e15 { Ok(format!("{}", n as i64)) } else { Ok(format!("{n}")) };
         }
+        if let Some(s) = self.as_str_ref() { return Ok(json_quote(s)); }
+        if let Some(xs) = self.as_list_ref() {
+            let mut parts = Vec::new();
+            for x in xs.iter() { parts.push(x.to_json()?); }
+            return Ok(format!("[{}]", parts.join(",")));
+        }
+        if let Some(xs) = self.as_ints_ref() {
+            let mut parts = Vec::new();
+            for x in xs.iter() { parts.push(x.to_string()); }
+            return Ok(format!("[{}]", parts.join(",")));
+        }
+        if let Some(xs) = self.as_strs_ref() {
+            let mut parts = Vec::new();
+            for x in xs.iter() { parts.push(json_quote(x)); }
+            return Ok(format!("[{}]", parts.join(",")));
+        }
+        if let Some(m) = self.as_map_ref() {
+            let mut parts = Vec::new();
+            for (k, v) in m.iter() { parts.push(format!("{}:{}", json_quote(k), v.to_json()?)); }
+            return Ok(format!("{{{}}}", parts.join(",")));
+        }
+        Err("cannot json-encode a function".into())
     }
 }
+
+pub trait IntoAilStr { fn into_ail_str(self) -> String; }
+impl IntoAilStr for &str { fn into_ail_str(self) -> String { self.to_string() } }
+impl IntoAilStr for String { fn into_ail_str(self) -> String { self } }
+impl IntoAilStr for &String { fn into_ail_str(self) -> String { self.clone() } }
+impl IntoAilStr for Arc<String> { fn into_ail_str(self) -> String { (*self).clone() } }
+impl IntoAilStr for &Arc<String> { fn into_ail_str(self) -> String { (**self).clone() } }
 
 pub fn json_quote(s: &str) -> String {
     let mut out = String::from("\"");
@@ -285,28 +509,26 @@ impl TypeExpr {
     pub fn matches(&self, v: &Value) -> bool {
         match self {
             TypeExpr::Any => true,
-            TypeExpr::Number => matches!(v, Value::Int(_) | Value::Num(_)),
-            TypeExpr::String => matches!(v, Value::Str(_)),
-            TypeExpr::Bool => matches!(v, Value::Bool(_)),
-            TypeExpr::Nil => matches!(v, Value::Nil),
-            TypeExpr::List(None) => matches!(v, Value::List(_) | Value::Ints(_) | Value::Strs(_)),
-            TypeExpr::List(Some(t)) => match v {
-                Value::List(xs) => xs.iter().all(|x| t.matches(x)),
-                Value::Ints(xs) => xs.iter().all(|i| t.matches(&Value::Int(*i))),
-                Value::Strs(xs) => xs.iter().all(|s| t.matches(&Value::Str(s.clone()))),
-                _ => false,
-            },
-            TypeExpr::Map(None) => matches!(v, Value::Map(_)),
-            TypeExpr::Map(Some((kt, vt))) => match v {
-                Value::Map(m) => m.iter().all(|(k, val)| kt.matches(&Value::str(k.clone())) && vt.matches(val)),
-                _ => false,
-            },
-            TypeExpr::Record(fields) => match v {
-                Value::Map(m) => fields.iter().all(|(f, t)| m.get(f).map(|x| t.matches(x)).unwrap_or(false)),
-                _ => false,
-            },
+            TypeExpr::Number => v.as_int().is_some() || v.as_num().is_some(),
+            TypeExpr::String => v.as_str_ref().is_some(),
+            TypeExpr::Bool => v.as_bool().is_some(),
+            TypeExpr::Nil => v.is_nil(),
+            TypeExpr::List(None) => v.is_list(),
+            TypeExpr::List(Some(t)) => {
+                if let Some(xs) = v.as_list_ref() { xs.iter().all(|x| t.matches(x)) }
+                else if let Some(xs) = v.as_ints_ref() { xs.iter().all(|i| t.matches(&Value::Int(*i))) }
+                else if let Some(xs) = v.as_strs_ref() { xs.iter().all(|s| t.matches(&Value::Str(s.clone()))) }
+                else { false }
+            }
+            TypeExpr::Map(None) => v.as_map_ref().is_some(),
+            TypeExpr::Map(Some((kt, vt))) => {
+                if let Some(m) = v.as_map_ref() { m.iter().all(|(k, val)| kt.matches(&Value::str(k.clone())) && vt.matches(val)) } else { false }
+            }
+            TypeExpr::Record(fields) => {
+                if let Some(m) = v.as_map_ref() { fields.iter().all(|(f, t)| m.get(f).map(|x| t.matches(x)).unwrap_or(false)) } else { false }
+            }
             TypeExpr::Union(parts) => parts.iter().any(|p| p.matches(v)),
-            TypeExpr::Optional(t) => matches!(v, Value::Nil) || t.matches(v),
+            TypeExpr::Optional(t) => v.is_nil() || t.matches(v),
         }
     }
 }

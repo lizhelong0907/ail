@@ -33,11 +33,26 @@ What this shows:
 - AOT compiles pure numeric/boolean lambda bodies to raw `i128` expressions with checked range fallback, and fuses `map(filter(range/list,...),...)`.
 - All fast paths fall back to the generic path on overflow / non-int / divide-by-zero, verified by `numeric_fast_paths_preserve_interpreter_semantics_and_fall_back` and the unboxed-list parity tests (45 tests total).
 
+## Generic (boxed) workloads: 8-byte compact Value
+
+`Value` is now an 8-byte NaN-boxed word (see `src/value.rs`, compile-time `size_of == 8` assert): f64 bits inline, 48-bit signed ints inline (larger ints boxed as `Arc<i64>`), heap values tagged 48-bit `Arc` pointers (`Str/List/Ints/Strs/Map/Lambda/Native/Builtin`), `Nil/Bool` as immediate tags, NaN canonicalised. Boxed generic lists therefore drop from 16 to 8 bytes/element and inline elements need no per-element tag match on drop; pattern matching goes through `as_int/as_str/as_list/...` accessors (owned `Arc` clones for heap values, borrowed refs internally).
+
+Median of 5 runs, same plans, old commit `0325822` vs new (process-inclusive ms):
+
+| workload | interp old → new | AOT old → new | C -O2 reference (specialised structs/flat arrays) |
+|---|---|---|---|
+| 100k rows `map(range, i => {id,score})` + `fold` field sum | 57.48 → **43.73** (1.31×) | 45.40 → **37.50** (1.21×) | 0.99 (struct array) |
+| 200k floats `map(range, i => i/2.0)` + `fold` sum | 11.93 → **7.51** (1.59×) | 8.37 → **3.34** (2.51×) | 1.12 (Vec<f64>) |
+| 100k nested `map(range, i => [i,i+1])` + `fold p[0]` | 23.44 → **15.12** (1.55×) | 13.70 → **10.95** (1.25×) | 1.01 (flat pair array) |
+| 100k `map(range, i => str(i))` + len/index | 14.89 → **13.18** (1.13×) | 10.91 → 11.52 (0.95×, noise) | — |
+
+These workloads still pay for dynamic record maps (`BTreeMap` per row) and per-value `Arc` allocations; compact `Value` halves generic list memory and speeds them 1.2–2.5×, but C can lay the same data out in flat structs. Non-arithmetic callbacks remain dynamically typed `Value` operations in AOT (no LLVM type specialisation for arbitrary field/string expressions).
+
 ## Known limits
 
 - Integer overflow and non-exact division fall back to f64 silently (like JS number); exactness is guaranteed for i64-range integer arithmetic.
-- Boxed `Value::List` is still 16 bytes/element with drop glue; generic lists of records/maps/mixed/nested values (and float lists) still pay that cost. Int-heavy and string-list paths use 8-byte unboxed representations.
-- Non-arithmetic generic callbacks (field access, arbitrary string expressions) run inlined AOT loops / stack VM but still box `Value` per operation; no LLVM-level type specialization yet. Numeric shapes outside the recognized set (degree >2 polynomials, non-affine predicates) still use the stack VM.
+- Generic `Value::List` is now 8 bytes/element (compact NaN-boxed `Value`), but heap elements (records/maps/strings/nested lists) still require an `Arc` allocation each; records are dynamic `BTreeMap`s. Int-heavy and string-list paths additionally use unboxed `Ints`/`Strs` representations (8 bytes, no per-element `Arc`).
+- Non-arithmetic generic callbacks (field access, arbitrary string expressions) run inlined AOT loops / stack VM over dynamically typed `Value`s; no LLVM-level type specialisation of record/string shapes yet. Numeric shapes outside the recognized set (degree >2 polynomials, non-affine predicates) still use the stack VM.
 
 ## File-IO benchmark (200 txt files × 50 lines → JSON report)
 

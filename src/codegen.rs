@@ -89,32 +89,30 @@ fn pattern_binds(p: &Pattern, out: &mut Vec<String>) {
 }
 
 fn value_code(v: &Value) -> Result<String, AilError> {
-    Ok(match v {
-        Value::Nil => "Value::Nil".into(),
-        Value::Bool(b) => format!("Value::Bool({b})"),
-        Value::Int(i) => format!("Value::Int({i})"),
-        Value::Num(n) => format!("Value::Num({})", float_lit(*n)),
-        Value::Str(s) => format!("Value::str({})", rust_str(s.as_str())),
-        Value::List(xs) => {
-            let mut parts = Vec::new();
-            for x in xs.iter() { parts.push(value_code(x)?); }
-            format!("Value::list(vec![{}])", parts.join(", "))
-        }
-        Value::Ints(xs) => {
-            let parts: Vec<String> = xs.iter().map(|i| format!("{i}i64")).collect();
-            format!("Value::ints(vec![{}])", parts.join(", "))
-        }
-        Value::Strs(xs) => {
-            let parts: Vec<String> = xs.iter().map(|s| format!("Value::str({:?})", s.as_str())).collect();
-            format!("Value::list(vec![{}])", parts.join(", "))
-        }
-        Value::Map(m) => {
-            let mut parts = Vec::new();
-            for (k, x) in m.iter() { parts.push(format!("({}.to_string(), {})", rust_str(k), value_code(x)?)); }
-            format!("Value::map([{}].into_iter().collect())", parts.join(", "))
-        }
-        _ => return Err(AilError::new("E_AOT", "cannot embed a function value in generated code")),
-    })
+    if v.is_nil() { return Ok("Value::Nil".into()); }
+    if let Some(b) = v.as_bool() { return Ok(format!("Value::Bool({b})")); }
+    if let Some(i) = v.as_int() { return Ok(format!("Value::Int({i})")); }
+    if let Some(n) = v.as_num() { return Ok(format!("Value::Num({})", float_lit(n))); }
+    if let Some(s) = v.as_str_ref() { return Ok(format!("Value::str({})", rust_str(s))); }
+    if let Some(xs) = v.as_list_ref() {
+        let mut parts = Vec::new();
+        for x in xs.iter() { parts.push(value_code(x)?); }
+        return Ok(format!("Value::list(vec![{}])", parts.join(", ")));
+    }
+    if let Some(xs) = v.as_ints_ref() {
+        let parts: Vec<String> = xs.iter().map(|i| format!("{i}i64")).collect();
+        return Ok(format!("Value::ints(vec![{}])", parts.join(", ")));
+    }
+    if let Some(xs) = v.as_strs_ref() {
+        let parts: Vec<String> = xs.iter().map(|s| format!("Value::str({:?})", s.as_str())).collect();
+        return Ok(format!("Value::list(vec![{}])", parts.join(", ")));
+    }
+    if let Some(m) = v.as_map_ref() {
+        let mut parts = Vec::new();
+        for (k, x) in m.iter() { parts.push(format!("({}.to_string(), {})", rust_str(k), value_code(x)?)); }
+        return Ok(format!("Value::map([{}].into_iter().collect())", parts.join(", ")));
+    }
+    Err(AilError::new("E_AOT", "cannot embed a function value in generated code"))
 }
 
 struct Gen {
@@ -284,17 +282,17 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                                             let rcode = if rargs.len() == 2 {
                                                                 let a = expr_code(g, &rargs[0], scope, node)?;
                                                                 let b = expr_code(g, &rargs[1], scope, node)?;
-                                                                format!("let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__rs), Value::Int(__re)) => {{ let __cap = if __re > __rs {{ (*__re as i128 - *__rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if __rs < __re {{ for __k in *__rs..*__re {{ let __p = __k as i128; let __pred = (|| -> Option<bool> {{ Some({be}) }})(); match __pred {{ Some(true) => {{ let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(*__rs), Value::Int(*__re)], {nl})?; {} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; {} }} }}", fallback("__list".into()), fallback("__list".into()))
+                                                                format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if __rs < __re {{ for __k in __rs..__re {{ let __p = __k as i128; let __pred = (|| -> Option<bool> {{ Some({be}) }})(); match __pred {{ Some(true) => {{ let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(__rs), Value::Int(__re)], {nl})?; {} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; {} }} }}", fallback("__list".into()), fallback("__list".into()))
                                                             } else {
                                                                 let b = expr_code(g, &rargs[0], scope, node)?;
-                                                                format!("let __re = ({b})?; match &__re {{ Value::Int(__re) => {{ let __cap = if *__re > 0 {{ (*__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if 0 < *__re {{ for __k in 0i64..*__re {{ let __p = __k as i128; let __pred = (|| -> Option<bool> {{ Some({be}) }})(); match __pred {{ Some(true) => {{ let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; {} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; {} }} }}", fallback("__list".into()), fallback("__list".into()))
+                                                                format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if 0 < __re {{ for __k in 0i64..__re {{ let __p = __k as i128; let __pred = (|| -> Option<bool> {{ Some({be}) }})(); match __pred {{ Some(true) => {{ let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; {} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; {} }} }}", fallback("__list".into()), fallback("__list".into()))
                                                             };
                                                             return Ok(format!("{{ {rcode} }}"));
                                                         }
                                                         let xs = expr_code(g, &iargs[0], scope, node)?;
                                                         return Ok(format!(
-                                                            "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __out: Vec<i64> = Vec::with_capacity(__items.len()); let mut __ok = true; for __it in __items.iter() {{ if let Value::Int(__iv) = __it {{ let __p = *__iv as i128; let __pred = (|| -> Option<bool> {{ Some({be}) }})(); match __pred {{ Some(true) => {{ let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} else {{ __ok = false; break; }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ {} }} }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"filter: expects filter(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}",
-                                                            fallback("Value::List(__items.clone())".into())
+                                                            "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __out: Vec<i64> = Vec::with_capacity(__items.len()); let mut __ok = true; for __it in __items.iter() {{ if let Some(__iv) = __it.as_int() {{ let __p = __iv as i128; let __pred = (|| -> Option<bool> {{ Some({be}) }})(); match __pred {{ Some(true) => {{ let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} else {{ __ok = false; break; }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ {} }} }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"filter: expects filter(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}",
+                                                            fallback("__xs.clone()".into())
                                                         ));
                                                     }
                                                 }
@@ -314,16 +312,16 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                         let a = expr_code(g, &rargs[0], scope, node)?;
                                         let b = expr_code(g, &rargs[1], scope, node)?;
                                         if let Some(ne) = &ne {
-                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__rs), Value::Int(__re)) => {{ let __cap = if __re > __rs {{ (*__re as i128 - *__rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if __rs < __re {{ for __k in *__rs..*__re {{ let __p = __k as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(*__rs), Value::Int(*__re)], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if __rs < __re {{ for __k in __rs..__re {{ let __p = __k as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(__rs), Value::Int(__re)], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         } else {
-                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__rs), Value::Int(__re)) => {{ let __cap = if __re > __rs {{ (*__re as i128 - *__rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out = Vec::with_capacity(__cap); if __rs < __re {{ for __k in *__rs..*__re {{ let {item} = Value::Int(__k); __out.push(({bodyc})?); }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out = Vec::with_capacity(__cap); if __rs < __re {{ for __k in __rs..__re {{ let {item} = Value::Int(__k); __out.push(({bodyc})?); }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         }
                                     } else {
                                         let b = expr_code(g, &rargs[0], scope, node)?;
                                         if let Some(ne) = &ne {
-                                            format!("let __re = ({b})?; match &__re {{ Value::Int(__re) => {{ let __cap = if *__re > 0 {{ (*__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if 0 < *__re {{ for __k in 0i64..*__re {{ let __p = __k as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                            format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if 0 < __re {{ for __k in 0i64..__re {{ let __p = __k as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         } else {
-                                            format!("let __re = ({b})?; match &__re {{ Value::Int(__re) => {{ let __cap = if *__re > 0 {{ (*__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out = Vec::with_capacity(__cap); if 0 < *__re {{ for __k in 0i64..*__re {{ let {item} = Value::Int(__k); __out.push(({bodyc})?); }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                            format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out = Vec::with_capacity(__cap); if 0 < __re {{ for __k in 0i64..__re {{ let {item} = Value::Int(__k); __out.push(({bodyc})?); }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         }
                                     };
                                     return Ok(format!("{{ {rcode} }}"));
@@ -332,11 +330,11 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 if let Some(ne) = compile_num2(body, &params, &["__p"]) {
                                     let lambda_code = expr_code(g, &args[1].clone(), scope, node)?;
                                     return Ok(format!(
-                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __out: Vec<i64> = Vec::with_capacity(__items.len()); let mut __ok = true; for __it in __items.iter() {{ if let Value::Int(__iv) = __it {{ let __p = *__iv as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} else {{ __ok = false; break; }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ eval::rt::builtin(\"map\", vec![Value::List(__items.clone()), ({lambda_code})?], {nl}) }} }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"map: expects map(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __out: Vec<i64> = Vec::with_capacity(__items.len()); let mut __ok = true; for __it in __items.iter() {{ if let Some(__iv) = __it.as_int() {{ let __p = __iv as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} else {{ __ok = false; break; }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ eval::rt::builtin(\"map\", vec![Value::List(__items.clone()), ({lambda_code})?], {nl}) }} }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"map: expects map(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                     ));
                                 }
                                 return Ok(format!(
-                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __out = Vec::with_capacity(__items.len()); for {item} in __items.iter().cloned() {{ __out.push(({bodyc})?); }} Ok(Value::list(__out)) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"map: expects map(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __out = Vec::with_capacity(__items.len()); for {item} in __items.iter().cloned() {{ __out.push(({bodyc})?); }} Ok(Value::list(__out)) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"map: expects map(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                 ));
                             }
                         }
@@ -357,16 +355,16 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                         let a = expr_code(g, &rargs[0], scope, node)?;
                                         let b = expr_code(g, &rargs[1], scope, node)?;
                                         if let Some(be) = &be {
-                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__rs), Value::Int(__re)) => {{ let mut __out: Vec<i64> = Vec::new(); let mut __ok = true; if __rs < __re {{ for __k in *__rs..*__re {{ let __p = __k as i128; let __calc = (|| -> Option<bool> {{ Some({be}) }})(); match __calc {{ Some(true) => __out.push(__k), Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(*__rs), Value::Int(*__re)], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let mut __out: Vec<i64> = Vec::new(); let mut __ok = true; if __rs < __re {{ for __k in __rs..__re {{ let __p = __k as i128; let __calc = (|| -> Option<bool> {{ Some({be}) }})(); match __calc {{ Some(true) => __out.push(__k), Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(__rs), Value::Int(__re)], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         } else {
-                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__rs), Value::Int(__re)) => {{ let mut __out = Vec::new(); if __rs < __re {{ for __k in *__rs..*__re {{ let {param} = Value::Int(__k); if (({bodyc})?).truthy() {{ __out.push({param}); }} }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let mut __out = Vec::new(); if __rs < __re {{ for __k in __rs..__re {{ let {param} = Value::Int(__k); if (({bodyc})?).truthy() {{ __out.push({param}); }} }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         }
                                     } else {
                                         let b = expr_code(g, &rargs[0], scope, node)?;
                                         if let Some(be) = &be {
-                                            format!("let __re = ({b})?; match &__re {{ Value::Int(__re) => {{ let mut __out: Vec<i64> = Vec::new(); let mut __ok = true; if 0 < *__re {{ for __k in 0i64..*__re {{ let __p = __k as i128; let __calc = (|| -> Option<bool> {{ Some({be}) }})(); match __calc {{ Some(true) => __out.push(__k), Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                            format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let mut __out: Vec<i64> = Vec::new(); let mut __ok = true; if 0 < __re {{ for __k in 0i64..__re {{ let __p = __k as i128; let __calc = (|| -> Option<bool> {{ Some({be}) }})(); match __calc {{ Some(true) => __out.push(__k), Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         } else {
-                                            format!("let __re = ({b})?; match &__re {{ Value::Int(__re) => {{ let mut __out = Vec::new(); if 0 < *__re {{ for __k in 0i64..*__re {{ let {param} = Value::Int(__k); if (({bodyc})?).truthy() {{ __out.push({param}); }} }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                            format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let mut __out = Vec::new(); if 0 < __re {{ for __k in 0i64..__re {{ let {param} = Value::Int(__k); if (({bodyc})?).truthy() {{ __out.push({param}); }} }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         }
                                     };
                                     return Ok(format!("{{ {rcode} }}"));
@@ -375,11 +373,11 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 if let Some(be) = compile_bool2(body, &params, &["__p"]) {
                                     let lambda_code = expr_code(g, &args[1].clone(), scope, node)?;
                                     return Ok(format!(
-                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __out: Vec<i64> = Vec::new(); let mut __ok = true; for __it in __items.iter() {{ if let Value::Int(__iv) = __it {{ let __p = *__iv as i128; let __calc = (|| -> Option<bool> {{ Some({be}) }})(); match __calc {{ Some(true) => __out.push(*__iv), Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} else {{ __ok = false; break; }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ eval::rt::builtin(\"filter\", vec![Value::List(__items.clone()), ({lambda_code})?], {nl}) }} }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"filter: expects filter(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __out: Vec<i64> = Vec::new(); let mut __ok = true; for __it in __items.iter() {{ if let Some(__iv) = __it.as_int() {{ let __p = __iv as i128; let __calc = (|| -> Option<bool> {{ Some({be}) }})(); match __calc {{ Some(true) => __out.push(__iv), Some(false) => {{}}, None => {{ __ok = false; break; }} }} }} else {{ __ok = false; break; }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ eval::rt::builtin(\"filter\", vec![Value::List(__items.clone()), ({lambda_code})?], {nl}) }} }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"filter: expects filter(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                     ));
                                 }
                                 return Ok(format!(
-                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __out = Vec::new(); for __it in __items.iter().cloned() {{ let {param} = __it.clone(); if (({bodyc})?).truthy() {{ __out.push(__it); }} }} Ok(Value::list(__out)) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"filter: expects filter(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __out = Vec::new(); for __it in __items.iter().cloned() {{ let {param} = __it.clone(); if (({bodyc})?).truthy() {{ __out.push(__it); }} }} Ok(Value::list(__out)) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"filter: expects filter(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                 ));
                             }
                         }
@@ -402,7 +400,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     let hit = if *fname == "all" { "false" } else { "true" };
                                     let cond = if *fname == "all" { "!" } else { "" };
                                     return Ok(format!(
-                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __res = Value::Bool({init}); for {param} in __items.iter().cloned() {{ if {cond}(({bodyc})?).truthy() {{ __res = Value::Bool({hit}); break; }} }} Ok(__res) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"{sig} \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __res = Value::Bool({init}); for {param} in __items.iter().cloned() {{ if {cond}(({bodyc})?).truthy() {{ __res = Value::Bool({hit}); break; }} }} Ok(__res) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"{sig} \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                     ));
                                 }
                             }
@@ -419,11 +417,11 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 let nl = rust_str(node);
                                 if name == "find" {
                                     return Ok(format!(
-                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __found = Value::Nil; for {param} in __items.iter().cloned() {{ if (({bodyc})?).truthy() {{ __found = {param}; break; }} }} Ok(__found) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"find: expects find(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __found = Value::Nil; for {param} in __items.iter().cloned() {{ if (({bodyc})?).truthy() {{ __found = {param}; break; }} }} Ok(__found) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"find: expects find(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                     ));
                                 } else {
                                     return Ok(format!(
-                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __idx: i64 = -1; for (__i, {param}) in __items.iter().cloned().enumerate() {{ if (({bodyc})?).truthy() {{ __idx = __i as i64; break; }} }} Ok(Value::Int(__idx)) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"find_index: expects find_index(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __idx: i64 = -1; for (__i, {param}) in __items.iter().cloned().enumerate() {{ if (({bodyc})?).truthy() {{ __idx = __i as i64; break; }} }} Ok(Value::Int(__idx)) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"find_index: expects find_index(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                     ));
                                 }
                             }
@@ -439,7 +437,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 let bodyc = expr_code(g, body, &inner, node)?;
                                 let nl = rust_str(node);
                                 return Ok(format!(
-                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __out = Vec::new(); for {param} in __items.iter().cloned() {{ match ({bodyc})? {{ Value::List(__ys) => __out.extend(__ys.iter().cloned()), other => __out.push(other) }} }} Ok(Value::list(__out)) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"flat_map: expects flat_map(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __out = Vec::new(); for {param} in __items.iter().cloned() {{ match ({bodyc})? {{ __v => if let Some(__ys) = __v.as_list() {{ __out.extend(__ys.iter().cloned()); }} else {{ __out.push(__v); }} }} }} Ok(Value::list(__out)) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"flat_map: expects flat_map(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                 ));
                             }
                         }
@@ -463,10 +461,10 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     let (rcode, rfallback) = if rargs.len() == 2 {
                                         let a = expr_code(g, &rargs[0], scope, node)?;
                                         let b = expr_code(g, &rargs[1], scope, node)?;
-                                        (format!("let __ra = ({a})?; let __rb = ({b})?; match (&__init, &__ra, &__rb) {{ (Value::Int(__i0), Value::Int(__rs), Value::Int(__re)) => {{ let mut __ok = true; let mut __acc_i: i128 = *__i0 as i128; if __rs < __re {{ for __k in *__rs..*__re {{ let __acc_in = __acc_i; let __x_i = __k as i128; let __nv = ({bodyc}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} }} if __ok {{ Ok(eval::rt::int_or_num_pub(__acc_i)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"fold\", vec![__list, Value::Int(*__i0), ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"fold\", vec![__list, __init, ({lambda_code})?], {nl}) }} }}"), String::new())
+                                        (format!("let __ra = ({a})?; let __rb = ({b})?; match (__init.as_int(), __ra.as_int(), __rb.as_int()) {{ (Some(__i0), Some(__rs), Some(__re)) => {{ let mut __ok = true; let mut __acc_i: i128 = __i0 as i128; if __rs < __re {{ for __k in __rs..__re {{ let __acc_in = __acc_i; let __x_i = __k as i128; let __nv = ({bodyc}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} }} if __ok {{ Ok(eval::rt::int_or_num_pub(__acc_i)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"fold\", vec![__list, Value::Int(__i0), ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"fold\", vec![__list, __init, ({lambda_code})?], {nl}) }} }}"), String::new())
                                     } else {
                                         let b = expr_code(g, &rargs[0], scope, node)?;
-                                        (format!("let __re = ({b})?; match (&__init, &__re) {{ (Value::Int(__i0), Value::Int(__re)) => {{ let mut __ok = true; let mut __acc_i: i128 = *__i0 as i128; if 0 < *__re {{ for __k in 0i64..*__re {{ let __acc_in = __acc_i; let __x_i = __k as i128; let __nv = ({bodyc}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} }} if __ok {{ Ok(eval::rt::int_or_num_pub(__acc_i)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"fold\", vec![__list, Value::Int(*__i0), ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"fold\", vec![__list, __init, ({lambda_code})?], {nl}) }} }}"), String::new())
+                                        (format!("let __re = ({b})?; match (__init.as_int(), __re.as_int()) {{ (Some(__i0), Some(__re)) => {{ let mut __ok = true; let mut __acc_i: i128 = __i0 as i128; if 0 < __re {{ for __k in 0i64..__re {{ let __acc_in = __acc_i; let __x_i = __k as i128; let __nv = ({bodyc}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} }} if __ok {{ Ok(eval::rt::int_or_num_pub(__acc_i)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"fold\", vec![__list, Value::Int(__i0), ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"fold\", vec![__list, __init, ({lambda_code})?], {nl}) }} }}"), String::new())
                                     };
                                     let _ = rfallback;
                                     return Ok(format!("{{ let __init = ({init})?; {rcode} }}"));
@@ -481,13 +479,13 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 if let Some(int_body) = &int_body {
                                     let lambda_code = expr_code(g, &args[2].clone(), scope, node)?;
                                     let fast = format!(
-                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); let __init = ({init})?; match __xs {{ Value::List(__items) => {{ let __fast = match &__init {{ Value::Int(__i0) => {{ let mut __ok = true; let mut __acc_i: i128 = *__i0 as i128; for __it in __items.iter() {{ match __it {{ Value::Int(__x) => {{ let __acc_in = __acc_i; let __x_i = *__x as i128; let __nv = ({int_body}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} _ => {{ __ok = false; break; }} }} }} if __ok {{ Some(eval::rt::int_or_num_pub(__acc_i)) }} else {{ None }} }} _ => None }}; match __fast {{ Some(__v) => Ok(__v), None => {{ let mut __acc = __init; for {item} in __items.iter().cloned() {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} }} }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); let __init = ({init})?; match __xs.as_list() {{ Some(__items) => {{ let __fast = match __init.as_int() {{ Some(__i0) => {{ let mut __ok = true; let mut __acc_i: i128 = __i0 as i128; for __it in __items.iter() {{ match __it.as_int() {{ Some(__x) => {{ let __acc_in = __acc_i; let __x_i = __x as i128; let __nv = ({int_body}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} _ => {{ __ok = false; break; }} }} }} if __ok {{ Some(eval::rt::int_or_num_pub(__acc_i)) }} else {{ None }} }} _ => None }}; match __fast {{ Some(__v) => Ok(__v), None => {{ let mut __acc = __init; for {item} in __items.iter().cloned() {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} }} }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                     );
                                     let _ = lambda_code;
                                     return Ok(fast);
                                 }
                                 return Ok(format!(
-                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs {{ Value::List(__items) => {{ let mut __acc = ({init})?; for {item} in __items.iter().cloned() {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __acc = ({init})?; for {item} in __items.iter().cloned() {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                 ));
                             }
                         }
@@ -502,12 +500,12 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                             let a = expr_code(g, &rargs[0], scope, node)?;
                             let b = expr_code(g, &rargs[1], scope, node)?;
                             return Ok(format!(
-                                "{{ let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__s), Value::Int(__e)) => {{ let __calc: Option<i128> = (|| {{ let __n = if *__e > *__s {{ (*__e as i128).checked_sub(*__s as i128)? }} else {{ 0 }}; if __n == 0 {{ return Some(0); }} let __a = (*__s as i128).checked_mul(2)?.checked_add(__n)?.checked_sub(1)?; __a.checked_mul(__n)?.checked_div(2) }})(); match __calc {{ Some(__sum) => Ok(eval::rt::int_or_num_pub(__sum)), None => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }}"
+                                "{{ let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__s), Some(__e)) => {{ let __calc: Option<i128> = (|| {{ let __n = if __e > __s {{ (__e as i128).checked_sub(__s as i128)? }} else {{ 0 }}; if __n == 0 {{ return Some(0); }} let __a = (__s as i128).checked_mul(2)?.checked_add(__n)?.checked_sub(1)?; __a.checked_mul(__n)?.checked_div(2) }})(); match __calc {{ Some(__sum) => Ok(eval::rt::int_or_num_pub(__sum)), None => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }}"
                             ));
                         } else {
                             let b = expr_code(g, &rargs[0], scope, node)?;
                             return Ok(format!(
-                                "{{ let __re = ({b})?; match &__re {{ Value::Int(__e) => {{ let __calc: Option<i128> = (|| {{ let __n = if *__e > 0 {{ *__e as i128 }} else {{ 0 }}; if __n == 0 {{ return Some(0); }} (__n - 1).checked_mul(__n)?.checked_div(2) }})(); match __calc {{ Some(__sum) => Ok(eval::rt::int_or_num_pub(__sum)), None => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }}"
+                                "{{ let __re = ({b})?; match __re.as_int() {{ Some(__e) => {{ let __calc: Option<i128> = (|| {{ let __n = if __e > 0 {{ __e as i128 }} else {{ 0 }}; if __n == 0 {{ return Some(0); }} (__n - 1).checked_mul(__n)?.checked_div(2) }})(); match __calc {{ Some(__sum) => Ok(eval::rt::int_or_num_pub(__sum)), None => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }}"
                             ));
                         }
                     }

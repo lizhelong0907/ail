@@ -98,8 +98,10 @@ fn main() {
                     Ok(s) => s, Err(e) => fail(&AilError::new("E_IO", format!("cannot read holes {hp}: {e}"))),
                 };
                 match parse_json(&raw) {
-                    Ok(Value::Map(m)) => { for (k, v) in m.iter() { holes.insert(k.clone(), v.clone()); } }
-                    Ok(_) => fail(&AilError::new("E_HOLE", "holes file must be a JSON object")),
+                    Ok(v) => {
+                        if let Some(m) = v.as_map_ref() { for (k, v) in m.iter() { holes.insert(k.clone(), v.clone()); } }
+                        else { fail(&AilError::new("E_HOLE", "holes file must be a JSON object")); }
+                    }
                     Err(e) => fail(&AilError::new("E_HOLE", format!("holes json: {e}"))),
                 }
             }
@@ -157,8 +159,10 @@ fn main() {
                     Err(e) => fail(&AilError::new("E_IO", format!("cannot read holes {hp}: {e}"))),
                 };
                 match parse_json(&raw) {
-                    Ok(Value::Map(m)) => { for (k, v) in m.iter() { holes.insert(k.clone(), v.clone()); } }
-                    Ok(_) => fail(&AilError::new("E_HOLE", "holes file must be a JSON object")),
+                    Ok(v) => {
+                        if let Some(m) = v.as_map_ref() { for (k, v) in m.iter() { holes.insert(k.clone(), v.clone()); } }
+                        else { fail(&AilError::new("E_HOLE", "holes file must be a JSON object")); }
+                    }
                     Err(e) => fail(&AilError::new("E_HOLE", format!("holes json: {e}"))),
                 }
             }
@@ -191,21 +195,18 @@ fn main() {
                             Err(e) => fail(&AilError::new("E_HOLE", format!("resolver output is not JSON: {e} ({text})"))),
                         };
                         // Resolver may answer {"value": ..., "confidence": 0..1, "source": "..."}
-                        let (v, conf, src) = match &parsed {
-                            Value::Map(m) if m.contains_key("value") => {
+                        let (v, conf, src) = if let Some(m) = parsed.as_map_ref() {
+                            if m.contains_key("value") {
                                 let v = m.get("value").cloned().unwrap_or(Value::Nil);
                                 let conf = match m.get("confidence") {
-                                    Some(Value::Num(c)) => Some(*c),
-                                    Some(Value::Int(i)) => Some(*i as f64),
-                                    Some(_) => fail(&AilError::new("E_HOLE", "resolver confidence must be a number 0..1")),
+                                    Some(x) => if let Some(c) = x.as_num() { Some(c) } else if let Some(i) = x.as_int() { Some(i as f64) } else { fail(&AilError::new("E_HOLE", "resolver confidence must be a number 0..1")) },
                                     None => None,
                                 };
                                 if let Some(c) = conf { if !(0.0..=1.0).contains(&c) { fail(&AilError::new("E_HOLE", format!("resolver confidence {c} out of range 0..1"))); } }
-                                let src = match m.get("source") { Some(Value::Str(s)) => s.as_str().to_string(), _ => String::new() };
+                                let src = m.get("source").and_then(|x| x.as_str_ref()).unwrap_or("").to_string();
                                 (v, conf, src)
-                            }
-                            other => (other.clone(), None, String::new()),
-                        };
+                            } else { (parsed.clone(), None, String::new()) }
+                        } else { (parsed.clone(), None, String::new()) };
                         if !ct.matches(&v) {
                             fail(&AilError::new("E_CONTRACT", format!("resolved hole for `{}` violates {} (got {})", node.name, contract_s, v.display())).with_node(&node.name).with_line(node.line));
                         }
