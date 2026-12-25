@@ -1,0 +1,26 @@
+[
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t1_primes",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 4627,
+    "prompt_tokens": 661,
+    "code": "is_prime = n => when n {\n  1 => false,\n  _ => all(range(2, n), d => n % d != 0)\n}\n\nprimes = filter(range(1, 31), is_prime)\n\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t5_glob",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 2854,
+    "prompt_tokens": 699,
+    "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), l => len(trim(l)) > 0))})\nverify(len(rows) == 2, \"expected 2 files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row has 5 lines\")\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nprint(json(rows))",
+    "errors": []
+  }
+]

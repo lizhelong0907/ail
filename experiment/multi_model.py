@@ -24,6 +24,7 @@ Syntax cheat sheet:
 - A program is a list of line nodes: `name = expr` or `name: contract = expr`. A bare expression line like `verify(...)` or `print(...)` is allowed.
 - Lambdas: `x => expr` or `(a, b) => expr`.
 - Pattern dispatch (there is no if/else statement): `when x { 0 => "zero", n if n > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings, `x: number`, `[a, b]`, `{k: p}`.
+- Effects follow dataflow, not line order: a read of the same path written earlier is a static error (`E_EFFECT`). Always connect them by value: `w = write_file(p, t)` then `read_file(w)` (same for `write_json`/`mkdir`).
 - Indexing: `xs[0]`, `m["key"]`. Lists `[1, 2]`, maps `{k: v}`. Double-quoted strings. Comments start with #.
 - Builtins: print, json, parse_json, len, str, int, type, range, sum, min, max, sort, map(xs, f), filter(xs, f), fold(xs, init, (acc, x) => ...), all(xs, f), any(xs, f), count_lines(text), lines(s), split(s, sep), join(sep, xs), contains(s, sub), trim, upper, lower, get(m, k), keys(m), has(m, k), read_file(p), write_file(p, text) returns the path, read_json(p), write_json(p, value) returns the path, mkdir(p) returns the path, join_path(a, b), glob(pattern, {root: dir}) returns sorted paths, verify(cond, "message") fails if cond is false, sh(cmd) returns {code, out, err}.
 - Example:
@@ -42,7 +43,7 @@ Program: lines `name = expr`; bare calls allowed. Lambdas: `x => e` or `(a, b) =
 No if: `when x { pat if guard => e, _ => e }`; patterns: literals, `_`, `x`, `x: number`, `[a,b]`, `{k:p}`.
 Index `xs[0]`, `m["k"]`; lists `[1,2]`, maps `{k: v}`; ops `+ - * / % == != < <= > >= && || !` (`and or not`).
 Builtins: len str int json parse_json range sum map filter fold all any sort min max read_file write_file read_json write_json mkdir join_path glob count_lines lines split join contains trim upper lower get keys has verify print sh.
-`verify(cond, msg)` fails if false; `write_file`/`write_json` return the path; use that return value for a later read.
+`verify(cond, msg)` fails if false. Dataflow orders effects: after `w = write_file(p, t)` read `w`, never the original `p` (else `E_EFFECT`).
 Return ONLY the full program in one fenced code block."""
 
 PY_SYSTEM = "You write Python 3 programs using only the standard library. Return ONLY the complete program inside one fenced code block. No explanation."
@@ -74,7 +75,7 @@ def extract_code(text):
         return m.group(1).strip()
     return None
 
-def api_chat(model, messages, max_tokens=4096):
+def api_chat(model, messages, max_tokens=8192):
     body = json.dumps({"model": model["name"], "messages": messages, "max_tokens": max_tokens}).encode()
     req = urllib.request.Request(model["base"] + "/chat/completions", data=body, headers={
         "Content-Type": "application/json",

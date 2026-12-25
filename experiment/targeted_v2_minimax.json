@@ -1,0 +1,16 @@
+[
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t2_file",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 432,
+    "prompt_tokens": 1626,
+    "code": "dir = mkdir(\"/tmp/ail-exp\")\npath = join_path(dir, \"out.txt\")\nw = write_file(path, \"sum=15\")\ntext = read_file(w)\nverify(text == \"sum=15\", \"expected sum=15\")\nprint(\"written: sum=15\")",
+    "errors": [
+      "exit code 15: {\"code\":\"E_EFFECT\",\"node\":\"text\",\"line\":4,\"msg\":\"effect conflict: `text` reads `path` and is not ordered after `_1` writes it; fix: bind the write to a named node (`w = write_file(...)`) and read from `w` instead of the original path\"}"
+    ]
+  }
+]

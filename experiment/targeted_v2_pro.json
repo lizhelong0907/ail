@@ -1,0 +1,44 @@
+[
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t1_primes",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 6584,
+    "prompt_tokens": 1216,
+    "code": "is_prime = n => when n {\n  1 => false,\n  n if n < 2 => false,\n  _ => all(range(2, n), d => n % d != 0)\n}\nprimes = filter(range(1, 31), is_prime)\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": [
+      "no fenced code block in response"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t4_scan",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 5891,
+    "prompt_tokens": 1530,
+    "code": "files = glob(\"*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {\n  file: f,\n  lines: len(filter(lines(read_file(f)), l => trim(l) != \"\"))\n})\nverify(len(rows) == 2, \"expected 2 txt files\")\nverify(rows[0][\"lines\"] == 3, \"a.txt should have 3 non-empty lines\")\nverify(rows[1][\"lines\"] == 5, \"b.txt should have 5 non-empty lines\")\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nprint(json(rows))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 7 col 1: unexpected character: '.'\"}"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t5_glob",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 6675,
+    "prompt_tokens": 1292,
+    "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), line => trim(line) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row 5 lines\")\nprint(json(rows))",
+    "errors": [
+      "no fenced code block in response"
+    ]
+  }
+]
