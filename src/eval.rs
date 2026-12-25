@@ -11,14 +11,19 @@ pub struct AilError {
     pub code: &'static str,
     pub msg: String,
     pub node: Option<String>,
+    pub line: Option<usize>,
 }
 
 impl AilError {
     pub fn new(code: &'static str, msg: impl Into<String>) -> Self {
-        AilError { code, msg: msg.into(), node: None }
+        AilError { code, msg: msg.into(), node: None, line: None }
     }
     pub fn with_node(mut self, n: &str) -> Self {
         if self.node.is_none() { self.node = Some(n.to_string()); }
+        self
+    }
+    pub fn with_line(mut self, line: usize) -> Self {
+        if self.line.is_none() { self.line = Some(line); }
         self
     }
     pub fn exit_code(&self) -> i32 {
@@ -33,7 +38,8 @@ impl AilError {
             Some(n) => json_quote(n),
             None => "null".into(),
         };
-        format!("{{\"code\":{},\"node\":{},\"msg\":{}}}", json_quote(self.code), node, json_quote(&self.msg))
+        let line = match self.line { Some(l) => l.to_string(), None => "null".into() };
+        format!("{{\"code\":{},\"node\":{},\"line\":{},\"msg\":{}}}", json_quote(self.code), node, line, json_quote(&self.msg))
     }
 }
 
@@ -131,7 +137,7 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
     let mut names = HashSet::new();
     for n in &plan.nodes {
         if !names.insert(n.name.clone()) {
-            errors.push(AilError::new("E_STATIC", format!("duplicate node: {}", n.name)).with_node(&n.name));
+            errors.push(AilError::new("E_STATIC", format!("duplicate node: {}", n.name)).with_node(&n.name).with_line(n.line));
         }
     }
     for n in &plan.nodes {
@@ -139,7 +145,7 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         collect_refs(&n.expr, &mut Vec::new(), &mut refs);
         for r in refs {
             if !names.contains(&r) && !is_builtin(&r) {
-                errors.push(AilError::new("E_STATIC", format!("unbound name: {r}")).with_node(&n.name));
+                errors.push(AilError::new("E_STATIC", format!("unbound name: {r}")).with_node(&n.name).with_line(n.line));
             }
         }
     }
@@ -174,7 +180,7 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
                 errors.push(AilError::new(
                     "E_EFFECT",
                     format!("effect conflict: `{nb}` writes `{pb}` and is not ordered after `{na}`; add a data dependency"),
-                ).with_node(nb));
+                ).with_node(nb).with_line(plan.nodes.iter().find(|n| &n.name == nb).map(|n| n.line).unwrap_or(0)));
             }
         }
     }
@@ -270,14 +276,14 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
                 handles.push(scope.spawn(move || -> Result<(String, Value, u128, Option<bool>), AilError> {
                     let _ = deps_for_node;
                     let t0 = Instant::now();
-                    let v = eval_expr(&node.expr, &base, &[], &node.name, &holes)?;
+                    let v = eval_expr(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line))?;
                     let ms = t0.elapsed().as_millis();
                     let contract_ok = if let Some(c) = &node.contract {
                         if !c.matches(&v) {
                             return Err(AilError::new(
                                 "E_CONTRACT",
                                 format!("node `{}` violates contract {} (got {})", node.name, c.show(), v.display()),
-                            ).with_node(&node.name));
+                            ).with_node(&node.name).with_line(node.line));
                         }
                         Some(true)
                     } else { None };

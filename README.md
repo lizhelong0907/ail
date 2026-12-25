@@ -53,7 +53,7 @@ ok = verify(total == 3, "expected 3 lines")
 
 Effect conflicts (two nodes writing the same literal path without a data dependency between them) are rejected statically with `E_EFFECT` — add a data edge (e.g. feed the first `write_file` result into the second).
 
-All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","msg":"..."}`.
+All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","line":12,"msg":"..."}` (source line included).
 
 ## Builtins
 
@@ -69,7 +69,7 @@ cargo test --release   # 13 integration tests
 
 ## Measured (see `BENCH.md`)
 
-- File-IO task (200 txt files × 50 lines → JSON report): AIL-2 **2.7 ms**, Python 19.8 ms (7.4× slower), v0 AIL 74 ms (27× slower); identical output.
+- File-IO task (200 txt files × 50 lines → JSON report): AIL-2 **2.4 ms**, Python 20.5 ms (8.7× slower), v0 AIL 74.7 ms (32× slower); identical output.
 - Pure compute fold 1e6: AIL-2 0.06 s, Python loop 0.044 s, v0 2.51 s.
 - Generic lambda sum of squares 100k: AIL-2 bytecode VM 8 ms in-node, Python generator 2.8 ms.
 - Token count on 5 equivalent tasks (`experiment/RESULTS.md`): AIL-2 433 vs Python 567 (0.76×), v0 581 (1.02×).

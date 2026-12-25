@@ -27,9 +27,9 @@ interpreter. `fold` still specializes the single-binary-op case to a native Rust
 
 | runtime | median | relative |
 |---|---|---|
-| AIL-2 | **2.7 ms** | 1× |
-| Python 3 | 19.8 ms | 7.4× slower |
-| v0 AIL (Python tree-walk) | 74.0 ms | 27× slower |
+| AIL-2 | **2.4 ms** | 1× |
+| Python 3 | 20.5 ms | 8.7× slower |
+| v0 AIL (Python tree-walk) | 74.7 ms | 32× slower |
 
 Outputs compared equal (same JSON rows).
 

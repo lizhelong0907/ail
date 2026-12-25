@@ -429,3 +429,19 @@ verify(map([0, 1], classify) == ["zero", "other"], "when falls back to interpret
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 }
+
+#[test]
+fn errors_carry_line_numbers() {
+    let dir = tmp_dir("lines");
+    let bad = dir.join("contract.ail2");
+    fs::write(&bad, "a = 1\n\nb: number = \"nope\"\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 10);
+    assert!(err.contains("\"node\":\"b\"") && err.contains("\"line\":3"), "stderr: {err}");
+
+    let static_bad = dir.join("static.ail2");
+    fs::write(&static_bad, "ok = 1\nmissing = ghost + 1\n").unwrap();
+    let (code, out, _) = run(&["check", static_bad.to_str().unwrap()]);
+    assert_eq!(code, 15);
+    assert!(out.contains("\"line\":2"), "stdout: {out}");
+}

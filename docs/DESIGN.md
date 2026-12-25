@@ -12,7 +12,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 
 ## Execution model
 
-- Nodes: `name [: Contract] = expr`. A line that is just an expression becomes an anonymous sink node (`_1`, `_2`, ...) — used for `verify`, `print`, `write_file`. Duplicate names and unbound names are static errors (`E_STATIC`, exit 15).
+- Nodes: `name [: Contract] = expr`. A line that is just an expression becomes an anonymous sink node (`_1`, `_2`, ...) — used for `verify`, `print`, `write_file`. Duplicate names and unbound names are static errors (`E_STATIC`, exit 15). Every node carries its source line; error JSON includes `"line"`.
 - Edges: for each node, collect free identifiers; those that name other nodes become dependencies. No other ordering exists. A dependency cycle is `E_CYCLE` (exit 13).
 - Scheduler: Kahn layering. All nodes in the current layer are spawned on scoped threads against an immutable snapshot of completed values; results are merged after the layer joins. Errors surface as JSON with the node name.
 - Effects: builtins that touch the outside world (`read_file`, `write_file`, `glob`, `sh`, `exec`, `print`, ...) are not implicitly ordered. `write_file` returns the written path so downstream reads depend on it. This keeps independent effects parallel; sequencing is expressed by dataflow.

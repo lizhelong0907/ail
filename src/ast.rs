@@ -74,6 +74,7 @@ impl TypeExpr {
 #[derive(Debug, Clone)]
 pub struct Node {
     pub name: String,
+    pub line: usize,
     pub contract: Option<TypeExpr>,
     pub expr: Expr,
 }

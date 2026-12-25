@@ -3,28 +3,39 @@ use crate::lexer::Tok;
 
 pub struct Parser {
     toks: Vec<Tok>,
+    lines: Vec<usize>,
     pos: usize,
     anon: usize,
 }
 
-fn flatten_lines(toks: Vec<Tok>) -> Vec<Tok> {
-    // Drop newline tokens that occur inside brackets/parens; keep top-level newlines.
+fn flatten_lines(toks: Vec<Tok>) -> (Vec<Tok>, Vec<usize>) {
+    // Drop newline tokens that occur inside brackets/parens; keep top-level newlines and line numbers.
     let mut out = Vec::new();
+    let mut lines = Vec::new();
     let mut depth: i32 = 0;
+    let mut line: usize = 1;
     for t in toks {
         match &t {
-            Tok::LParen | Tok::LBracket | Tok::LBrace => { depth += 1; out.push(t); }
-            Tok::RParen | Tok::RBracket | Tok::RBrace => { depth -= 1; out.push(t); }
-            Tok::Newline => { if depth <= 0 { out.push(Tok::Newline); } }
-            _ => out.push(t),
+            Tok::LParen | Tok::LBracket | Tok::LBrace => { depth += 1; out.push(t); lines.push(line); }
+            Tok::RParen | Tok::RBracket | Tok::RBrace => { depth -= 1; out.push(t); lines.push(line); }
+            Tok::Newline => {
+                if depth <= 0 { out.push(Tok::Newline); lines.push(line); }
+                line += 1;
+            }
+            _ => { out.push(t); lines.push(line); }
         }
     }
-    out
+    (out, lines)
 }
 
 impl Parser {
     pub fn new(toks: Vec<Tok>) -> Self {
-        Parser { toks: flatten_lines(toks), pos: 0, anon: 0 }
+        let (toks, lines) = flatten_lines(toks);
+        Parser { toks, lines, pos: 0, anon: 0 }
+    }
+
+    fn line(&self) -> usize {
+        self.lines.get(self.pos).copied().unwrap_or(1)
     }
 
     fn peek(&self) -> &Tok {
@@ -58,12 +69,13 @@ impl Parser {
         loop {
             while matches!(self.peek(), Tok::Newline) { self.pos += 1; }
             if matches!(self.peek(), Tok::Eof) { break; }
+            let line = self.line();
             let node = if matches!(self.peek_at(1), Tok::Eq | Tok::Colon) {
-                self.parse_node()?
+                self.parse_node(line)?
             } else {
                 let expr = self.parse_expr()?;
                 self.anon += 1;
-                Node { name: format!("_{}", self.anon), contract: None, expr }
+                Node { name: format!("_{}", self.anon), line, contract: None, expr }
             };
             nodes.push(node);
             match self.peek() {
@@ -75,7 +87,7 @@ impl Parser {
         Ok(Plan { nodes })
     }
 
-    fn parse_node(&mut self) -> Result<Node, String> {
+    fn parse_node(&mut self, line: usize) -> Result<Node, String> {
         let name = self.ident()?;
         let contract = if matches!(self.peek(), Tok::Colon) {
             self.pos += 1;
@@ -83,7 +95,7 @@ impl Parser {
         } else { None };
         self.expect(&Tok::Eq)?;
         let expr = self.parse_expr()?;
-        Ok(Node { name, contract, expr })
+        Ok(Node { name, line, contract, expr })
     }
 
     // ---------- types ----------
