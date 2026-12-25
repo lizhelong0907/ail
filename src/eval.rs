@@ -1162,11 +1162,12 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "sum" => {
             need_args("sum", &args, 1, 1, node)?;
             let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("sum: list expected, got {}", other.type_name()), node)) };
-            if xs.iter().all(|x| matches!(x, Value::Int(_))) {
-                let mut total: i128 = 0;
-                for x in xs { if let Value::Int(i) = x { total += *i as i128; } }
-                return Ok(int_or_num(total));
+            let mut total: i128 = 0;
+            let mut all_int = true;
+            for x in xs {
+                if let Value::Int(i) = x { total += *i as i128; } else { all_int = false; break; }
             }
+            if all_int { return Ok(int_or_num(total)); }
             let mut total = 0.0;
             for x in xs { total += as_num(x, node)?; }
             Ok(Value::Num(total))
@@ -1766,6 +1767,7 @@ pub mod rt {
     use super::*;
 
     pub fn binary(op: &str, a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary(op, a, b, node) }
+    pub fn int_or_num_pub(i: i128) -> Value { int_or_num(i) }
 
     pub fn add(a: Value, b: Value, node: &str) -> Result<Value, AilError> {
         if let (Value::Int(x), Value::Int(y)) = (&a, &b) { return Ok(int_or_num(*x as i128 + *y as i128)); }

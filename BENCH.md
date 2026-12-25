@@ -43,15 +43,27 @@ Outputs compared equal (same JSON rows).
 
 ## AOT native build (`ail2 build plan.ail2 -o out`)
 
-| case | interpreter (`ail2 run`) | AOT native binary |
-|---|---|---|
-| `sum(range(1000000))` | 32.4 ms | 33.2 ms |
-| `fold(range(1000000), 0, (acc, x) => acc + x * x)` (generic lambda, exact) | 98.8 ms | **83.1 ms** |
-| two independent `sleep_ms(220)` nodes (parallel layer) | ~252 ms | 252 ms |
-| build time (`rustc -O --edition 2021`, generated Rust + embedded runtime, ~2.5k lines) | — | ~2.5 s |
-| startup | < 10 ms (needs `ail2`) | standalone binary, no parser/interpreter at runtime |
+Measured median of 5 runs, release build:
 
-Why the gain is modest: most compute time sits inside runtime builtins (`range`/`sum`/`fold` over `Value`), which both paths share; AOT compiles plan nodes, lambdas, `when`, contracts and control flow to native code (no bytecode VM for lambdas), and keeps parallel layers as scoped threads. Honest status: this is a working native backend, not a speed breakthrough.
+| case | interpreter (`ail2 run`) | AOT native binary | speedup |
+|---|---|---|---|
+| `sum(range(0, 1000000))` | 30.3 ms | **0.9 ms** (range+sum fused to an i128 formula) | ~33× |
+| `fold(range(0, 1000000), 0, (acc, x) => acc + x * x)` (exact) | 95.2 ms | **0.7 ms** (range+fold fused to an i128 loop) | ~136× |
+| `fold(range(...), ...)` with non-fusable body (closure call) | 98.8 ms | 51.5 ms (inline loop + Native closure, before fusion) | ~1.9× |
+| two independent `sleep_ms(220)` nodes (parallel layer) | ~252 ms | 252 ms | — |
+| build time (`rustc -O --edition 2021`, generated Rust + embedded runtime) | — | ~2.5 s | — |
+| startup | needs `ail2` + parse | standalone binary | — |
+
+AOT optimizations:
+- plan nodes / lambdas / `when` / contracts / parallel layers compiled to native Rust code; lambdas become `Value::Native` closures;
+- literal `map`/`filter`/`fold` callbacks are inlined into native loops (no closure call per element);
+- integer fast paths for inline `fold` lists (`i128` accumulation);
+- fusion: `sum(range(a,b))` → closed-form arithmetic series; `fold(range(a,b), init, (acc, x) => pure-int-body)` → direct range loop without allocating a list;
+- parallel layers become `std::thread::scope` blocks.
+
+Notes:
+- Fusion only kicks in when the range args are Int at runtime and the fold lambda body is pure `+ - *` over its two params and Int literals; anything else falls back to the generic list path.
+- Fused integer math uses `i128` intermediates; in extreme overflow cases (exceeding i64 mid-computation) results can differ from step-by-step i64→f64 fallback. Next step: detect overflow and fall back.
 
 ## Known performance limits
 

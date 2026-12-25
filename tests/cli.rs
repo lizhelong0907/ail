@@ -803,6 +803,16 @@ v4 = verify(flag(true, false) && !flag(true, true), "short circuit")
 v5 = verify(double(21) == 42, "imported node")
 ans: number = ?{number}
 v6 = verify(ans == 42, "baked hole")
+s1: number = sum(range(0, 1000000))
+v7 = verify(s1 == 499999500000, "fused sum(range)")
+s2: number = fold(range(0, 1000000), 0, (acc, x) => acc + x * x)
+v8 = verify(s2 == 333332833333500000, "fused fold(range) exact")
+s3: number = fold(range(5, 2), 7, (a, x) => a + x)
+v9 = verify(s3 == 7, "empty range fold")
+s4: number = fold([1, 2, 3], 0, (a, x) => a + x * 2)
+v10 = verify(s4 == 12, "list int fast path")
+s5: number = sum(range(0.5, 3))
+v11 = verify(s5 == 4.5, "float range fallback")
 "#).unwrap();
     let holes = dir.join("holes.json");
     fs::write(&holes, r#"{"ans": 42}"#).unwrap();
