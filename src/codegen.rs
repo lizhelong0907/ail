@@ -223,12 +223,24 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                     if name == "map" && args.len() == 2 {
                         if let Expr::Lambda { params, body } = &args[1] {
                             if params.len() == 1 {
-                                let xs = expr_code(g, &args[0], scope, node)?;
                                 let mut inner = scope.clone();
                                 let item = g.fresh("item");
                                 inner.insert(params[0].clone(), item.clone());
                                 let bodyc = expr_code(g, body, &inner, node)?;
                                 let nl = rust_str(node);
+                                if let Some(rargs) = range_call_args(&args[0]) {
+                                    let lambda_code = expr_code(g, &args[1].clone(), scope, node)?;
+                                    let rcode = if rargs.len() == 2 {
+                                        let a = expr_code(g, &rargs[0], scope, node)?;
+                                        let b = expr_code(g, &rargs[1], scope, node)?;
+                                        format!("let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__rs), Value::Int(__re)) => {{ let __cap = if __re > __rs {{ (*__re as i128 - *__rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out = Vec::with_capacity(__cap); if __rs < __re {{ for __k in *__rs..*__re {{ let {item} = Value::Int(__k); __out.push(({bodyc})?); }} }} Ok(Value::List(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                    } else {
+                                        let b = expr_code(g, &rargs[0], scope, node)?;
+                                        format!("let __re = ({b})?; match &__re {{ Value::Int(__re) => {{ let __cap = if *__re > 0 {{ (*__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out = Vec::with_capacity(__cap); if 0 < *__re {{ for __k in 0i64..*__re {{ let {item} = Value::Int(__k); __out.push(({bodyc})?); }} }} Ok(Value::List(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                    };
+                                    return Ok(format!("{{ {rcode} }}"));
+                                }
+                                let xs = expr_code(g, &args[0], scope, node)?;
                                 return Ok(format!(
                                     "{{ let __xs = ({xs})?; match __xs {{ Value::List(__items) => {{ let mut __out = Vec::with_capacity(__items.len()); for {item} in __items {{ __out.push(({bodyc})?); }} Ok(Value::List(__out)) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"map: expects map(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
                                 ));
@@ -238,15 +250,87 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                     if name == "filter" && args.len() == 2 {
                         if let Expr::Lambda { params, body } = &args[1] {
                             if params.len() == 1 {
-                                let xs = expr_code(g, &args[0], scope, node)?;
                                 let mut inner = scope.clone();
                                 let item = g.fresh("item");
                                 let param = g.fresh("p");
                                 inner.insert(params[0].clone(), param.clone());
                                 let bodyc = expr_code(g, body, &inner, node)?;
                                 let nl = rust_str(node);
+                                if let Some(rargs) = range_call_args(&args[0]) {
+                                    let lambda_code = expr_code(g, &args[1].clone(), scope, node)?;
+                                    let rcode = if rargs.len() == 2 {
+                                        let a = expr_code(g, &rargs[0], scope, node)?;
+                                        let b = expr_code(g, &rargs[1], scope, node)?;
+                                        format!("let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__rs), Value::Int(__re)) => {{ let mut __out = Vec::new(); if __rs < __re {{ for __k in *__rs..*__re {{ let {param} = Value::Int(__k); if (({bodyc})?).truthy() {{ __out.push({param}); }} }} }} Ok(Value::List(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                    } else {
+                                        let b = expr_code(g, &rargs[0], scope, node)?;
+                                        format!("let __re = ({b})?; match &__re {{ Value::Int(__re) => {{ let mut __out = Vec::new(); if 0 < *__re {{ for __k in 0i64..*__re {{ let {param} = Value::Int(__k); if (({bodyc})?).truthy() {{ __out.push({param}); }} }} }} Ok(Value::List(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"filter\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                    };
+                                    return Ok(format!("{{ {rcode} }}"));
+                                }
+                                let xs = expr_code(g, &args[0], scope, node)?;
                                 return Ok(format!(
                                     "{{ let __xs = ({xs})?; match __xs {{ Value::List(__items) => {{ let mut __out = Vec::new(); for __it in __items {{ let {param} = __it.clone(); if (({bodyc})?).truthy() {{ __out.push(__it); }} }} Ok(Value::List(__out)) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"filter: expects filter(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                ));
+                            }
+                        }
+                    }
+                    let ho_inline: &[(&str, &str, &str)] = &[
+                        ("all", "all: expects all(xs, fn)", "for {param} in __items {{ if !(({bodyc})?).truthy() {{ __res = Value::Bool(false); break; }} }}"),
+                        ("any", "any: expects any(xs, fn)", "for {param} in __items {{ if (({bodyc})?).truthy() {{ __res = Value::Bool(true); break; }} }}"),
+                    ];
+                    for (fname, sig, _tmpl) in ho_inline {
+                        if name == *fname && args.len() == 2 {
+                            if let Expr::Lambda { params, body } = &args[1] {
+                                if params.len() == 1 {
+                                    let xs = expr_code(g, &args[0], scope, node)?;
+                                    let mut inner = scope.clone();
+                                    let param = g.fresh("p");
+                                    inner.insert(params[0].clone(), param.clone());
+                                    let bodyc = expr_code(g, body, &inner, node)?;
+                                    let nl = rust_str(node);
+                                    let init = if *fname == "all" { "true" } else { "false" };
+                                    let hit = if *fname == "all" { "false" } else { "true" };
+                                    let cond = if *fname == "all" { "!" } else { "" };
+                                    return Ok(format!(
+                                        "{{ let __xs = ({xs})?; match __xs {{ Value::List(__items) => {{ let mut __res = Value::Bool({init}); for {param} in __items {{ if {cond}(({bodyc})?).truthy() {{ __res = Value::Bool({hit}); break; }} }} Ok(__res) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"{sig} \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if (name == "find" || name == "find_index") && args.len() == 2 {
+                        if let Expr::Lambda { params, body } = &args[1] {
+                            if params.len() == 1 {
+                                let xs = expr_code(g, &args[0], scope, node)?;
+                                let mut inner = scope.clone();
+                                let param = g.fresh("p");
+                                inner.insert(params[0].clone(), param.clone());
+                                let bodyc = expr_code(g, body, &inner, node)?;
+                                let nl = rust_str(node);
+                                if name == "find" {
+                                    return Ok(format!(
+                                        "{{ let __xs = ({xs})?; match __xs {{ Value::List(__items) => {{ let mut __found = Value::Nil; for {param} in __items {{ if (({bodyc})?).truthy() {{ __found = {param}; break; }} }} Ok(__found) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"find: expects find(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                    ));
+                                } else {
+                                    return Ok(format!(
+                                        "{{ let __xs = ({xs})?; match __xs {{ Value::List(__items) => {{ let mut __idx: i64 = -1; for (__i, {param}) in __items.into_iter().enumerate() {{ if (({bodyc})?).truthy() {{ __idx = __i as i64; break; }} }} Ok(Value::Int(__idx)) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"find_index: expects find_index(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if name == "flat_map" && args.len() == 2 {
+                        if let Expr::Lambda { params, body } = &args[1] {
+                            if params.len() == 1 {
+                                let xs = expr_code(g, &args[0], scope, node)?;
+                                let mut inner = scope.clone();
+                                let param = g.fresh("p");
+                                inner.insert(params[0].clone(), param.clone());
+                                let bodyc = expr_code(g, body, &inner, node)?;
+                                let nl = rust_str(node);
+                                return Ok(format!(
+                                    "{{ let __xs = ({xs})?; match __xs {{ Value::List(__items) => {{ let mut __out = Vec::new(); for {param} in __items {{ match ({bodyc})? {{ Value::List(__ys) => __out.extend(__ys), other => __out.push(other) }} }} Ok(Value::List(__out)) }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"flat_map: expects flat_map(xs, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
                                 ));
                             }
                         }
@@ -270,10 +354,10 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     let (rcode, rfallback) = if rargs.len() == 2 {
                                         let a = expr_code(g, &rargs[0], scope, node)?;
                                         let b = expr_code(g, &rargs[1], scope, node)?;
-                                        (format!("let __ra = ({a})?; let __rb = ({b})?; match (&__init, &__ra, &__rb) {{ (Value::Int(__i0), Value::Int(__rs), Value::Int(__re)) => {{ let mut __acc_i: i128 = *__i0 as i128; if __rs < __re {{ for __k in *__rs..*__re {{ let __acc_in = __acc_i; let __x_i = __k as i128; __acc_i = ({bodyc}); }} }} Ok(eval::rt::int_or_num_pub(__acc_i)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"fold\", vec![__list, __init, ({lambda_code})?], {nl}) }} }}"), String::new())
+                                        (format!("let __ra = ({a})?; let __rb = ({b})?; match (&__init, &__ra, &__rb) {{ (Value::Int(__i0), Value::Int(__rs), Value::Int(__re)) => {{ let mut __ok = true; let mut __acc_i: i128 = *__i0 as i128; if __rs < __re {{ for __k in *__rs..*__re {{ let __acc_in = __acc_i; let __x_i = __k as i128; let __nv = ({bodyc}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} }} if __ok {{ Ok(eval::rt::int_or_num_pub(__acc_i)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"fold\", vec![__list, Value::Int(*__i0), ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"fold\", vec![__list, __init, ({lambda_code})?], {nl}) }} }}"), String::new())
                                     } else {
                                         let b = expr_code(g, &rargs[0], scope, node)?;
-                                        (format!("let __re = ({b})?; match (&__init, &__re) {{ (Value::Int(__i0), Value::Int(__re)) => {{ let mut __acc_i: i128 = *__i0 as i128; if 0 < *__re {{ for __k in 0i64..*__re {{ let __acc_in = __acc_i; let __x_i = __k as i128; __acc_i = ({bodyc}); }} }} Ok(eval::rt::int_or_num_pub(__acc_i)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"fold\", vec![__list, __init, ({lambda_code})?], {nl}) }} }}"), String::new())
+                                        (format!("let __re = ({b})?; match (&__init, &__re) {{ (Value::Int(__i0), Value::Int(__re)) => {{ let mut __ok = true; let mut __acc_i: i128 = *__i0 as i128; if 0 < *__re {{ for __k in 0i64..*__re {{ let __acc_in = __acc_i; let __x_i = __k as i128; let __nv = ({bodyc}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} }} if __ok {{ Ok(eval::rt::int_or_num_pub(__acc_i)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"fold\", vec![__list, Value::Int(*__i0), ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"fold\", vec![__list, __init, ({lambda_code})?], {nl}) }} }}"), String::new())
                                     };
                                     let _ = rfallback;
                                     return Ok(format!("{{ let __init = ({init})?; {rcode} }}"));
@@ -288,7 +372,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 if let Some(int_body) = &int_body {
                                     let lambda_code = expr_code(g, &args[2].clone(), scope, node)?;
                                     let fast = format!(
-                                        "{{ let __xs = ({xs})?; let __init = ({init})?; match __xs {{ Value::List(__items) => {{ let __fast = match &__init {{ Value::Int(__i0) => {{ let mut __ok = true; let mut __acc_i: i128 = *__i0 as i128; for __it in __items.iter() {{ match __it {{ Value::Int(__x) => {{ let __acc_in = __acc_i; let __x_i = *__x as i128; __acc_i = ({int_body}); }} _ => {{ __ok = false; break; }} }} }} if __ok {{ Some(eval::rt::int_or_num_pub(__acc_i)) }} else {{ None }} }} _ => None }}; match __fast {{ Some(__v) => Ok(__v), None => {{ let mut __acc = __init; for {item} in __items {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} }} }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
+                                        "{{ let __xs = ({xs})?; let __init = ({init})?; match __xs {{ Value::List(__items) => {{ let __fast = match &__init {{ Value::Int(__i0) => {{ let mut __ok = true; let mut __acc_i: i128 = *__i0 as i128; for __it in __items.iter() {{ match __it {{ Value::Int(__x) => {{ let __acc_in = __acc_i; let __x_i = *__x as i128; let __nv = ({int_body}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} _ => {{ __ok = false; break; }} }} }} if __ok {{ Some(eval::rt::int_or_num_pub(__acc_i)) }} else {{ None }} }} _ => None }}; match __fast {{ Some(__v) => Ok(__v), None => {{ let mut __acc = __init; for {item} in __items {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} }} }} other => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", other.type_name())).with_node({nl})) }} }}"
                                     );
                                     let _ = lambda_code;
                                     return Ok(fast);
@@ -309,12 +393,12 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                             let a = expr_code(g, &rargs[0], scope, node)?;
                             let b = expr_code(g, &rargs[1], scope, node)?;
                             return Ok(format!(
-                                "{{ let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__s), Value::Int(__e)) => {{ let __n = if __e > __s {{ *__e as i128 - *__s as i128 }} else {{ 0 }}; let __sum = if __n == 0 {{ 0i128 }} else {{ (*__s as i128 * 2 + __n - 1) * __n / 2 }}; Ok(eval::rt::int_or_num_pub(__sum)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }}"
+                                "{{ let __ra = ({a})?; let __rb = ({b})?; match (&__ra, &__rb) {{ (Value::Int(__s), Value::Int(__e)) => {{ let __calc: Option<i128> = (|| {{ let __n = if *__e > *__s {{ (*__e as i128).checked_sub(*__s as i128)? }} else {{ 0 }}; if __n == 0 {{ return Some(0); }} let __a = (*__s as i128).checked_mul(2)?.checked_add(__n)?.checked_sub(1)?; __a.checked_mul(__n)?.checked_div(2) }})(); match __calc {{ Some(__sum) => Ok(eval::rt::int_or_num_pub(__sum)), None => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }}"
                             ));
                         } else {
                             let b = expr_code(g, &rargs[0], scope, node)?;
                             return Ok(format!(
-                                "{{ let __re = ({b})?; match &__re {{ Value::Int(__e) => {{ let __n = if *__e > 0 {{ *__e as i128 }} else {{ 0 }}; let __sum = if __n == 0 {{ 0i128 }} else {{ (__n - 1) * __n / 2 }}; Ok(eval::rt::int_or_num_pub(__sum)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }}"
+                                "{{ let __re = ({b})?; match &__re {{ Value::Int(__e) => {{ let __calc: Option<i128> = (|| {{ let __n = if *__e > 0 {{ *__e as i128 }} else {{ 0 }}; if __n == 0 {{ return Some(0); }} (__n - 1).checked_mul(__n)?.checked_div(2) }})(); match __calc {{ Some(__sum) => Ok(eval::rt::int_or_num_pub(__sum)), None => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"sum\", vec![__list], {nl}) }} }} }}"
                             ));
                         }
                     }

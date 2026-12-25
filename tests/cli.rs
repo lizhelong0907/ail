@@ -813,6 +813,16 @@ s4: number = fold([1, 2, 3], 0, (a, x) => a + x * 2)
 v10 = verify(s4 == 12, "list int fast path")
 s5: number = sum(range(0.5, 3))
 v11 = verify(s5 == 4.5, "float range fallback")
+v12 = verify(all([1, 2, 3], x => x > 0) && !all([1, -1], x => x > 0), "inline all")
+v13 = verify(any([1, 2, 3], x => x == 2) && !any([1, 2], x => x > 5), "inline any")
+v14 = verify(find([1, 2, 3], x => x > 1) == 2 && find([1], x => x > 5) == nil, "inline find")
+v15 = verify(find_index([1, 2, 3], x => x == 3) == 2 && find_index([1], x => x > 9) == -1, "inline find_index")
+v16 = verify(flat_map([1, 2], x => [x, x * 10]) == [1, 10, 2, 20], "inline flat_map")
+v17 = verify(map(range(0, 5), x => x * x) == [0, 1, 4, 9, 16], "fused map(range)")
+v18 = verify(filter(range(0, 10), x => x % 2 == 0) == [0, 2, 4, 6, 8], "fused filter(range)")
+v19 = verify(filter(range(0.5, 3), x => x > 1) == [1.5, 2.5], "float range fallback filter")
+ov = fold([9223372036854775807, 1], 0, (acc, x) => acc + x)
+v20 = verify(ov == 9223372036854775808.0, "overflow fallback equals interpreter")
 "#).unwrap();
     let holes = dir.join("holes.json");
     fs::write(&holes, r#"{"ans": 42}"#).unwrap();

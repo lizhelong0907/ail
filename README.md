@@ -63,7 +63,7 @@ All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","lin
 
 ## AOT native binaries
 
-`ail2 build plan.ail2 -o mytool` generates Rust (plan nodes, lambdas, `when`, contracts and parallel layers compiled to native code, runtime embedded; literal `map`/`filter`/`fold` callbacks inlined, `sum(range)` and pure-integer `fold(range)` fused) and compiles it with `rustc -O`. The result is a standalone executable: no `ail2`, no parser, no bytecode VM at runtime. `--holes holes.json` bakes resolved hole values in at build time. Exit codes and JSON errors are identical to `ail2 run`. Parallel layers stay parallel via scoped threads.
+`ail2 build plan.ail2 -o mytool` generates Rust (plan nodes, lambdas, `when`, contracts and parallel layers compiled to native code, runtime embedded; literal `map`/`filter`/`fold`/`all`/`any`/`find`/`find_index`/`flat_map` callbacks inlined, `sum(range)`, `fold(range)` and `map/filter(range)` fused with checked overflow fallback) and compiles it with `rustc -O`. The result is a standalone executable: no `ail2`, no parser, no bytecode VM at runtime. `--holes holes.json` bakes resolved hole values in at build time. Exit codes and JSON errors are identical to `ail2 run`. Parallel layers stay parallel via scoped threads.
 
 ## Asking a model to write AIL-2
 
@@ -83,7 +83,7 @@ cargo test --release   # 13 integration tests
 
 ## Measured (see `BENCH.md`)
 
-- File-IO task (200 txt files × 50 lines → JSON report): AIL-2 **2.4 ms**, Python 20.5 ms (8.7× slower), v0 AIL 74.7 ms (32× slower); identical output.
+- File-IO task (200 txt files × 50 lines → JSON report): AIL-2 interpreter 4.0 ms / AOT **2.7 ms**, Python 24.6 ms (9.1× slower than AOT), v0 AIL 88.3 ms (33× slower); identical output.
 - Pure compute: AIL-2 `sum(range(1e6))` 0.02 s (AOT fused: 0.9 ms), `fold` 0.07 s (AOT fused square-sum 0.7 ms), Python `sum` 0.009 s / loop 0.044 s, v0 2.51 s. Integers are exact i64.
 - Generic lambda sum of squares 1e6: AIL-2 bytecode VM 0.08 s, AOT fused 0.7 ms; Python generator 0.03 s.
 - Token count on 5 equivalent tasks (`experiment/RESULTS.md`): AIL-2 433 vs Python 567 (0.76×), v0 581 (1.02×).

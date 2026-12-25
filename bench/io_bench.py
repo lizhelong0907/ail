@@ -60,6 +60,11 @@ def main():
 
     t_ail2, _ = timeit([str(AIL2), "run", str(BASE / "plan.ail2")])
     t_py, _ = timeit(["python3", str(BASE / "task.py")])
+    aot_bin = BASE / "plan_bin"
+    r = subprocess.run([str(AIL2), "build", str(BASE / "plan.ail2"), "-o", str(aot_bin)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"AOT build failed: {r.stderr}")
+    t_aot, _ = timeit([str(aot_bin)])
     try:
         t_v0, _ = timeit(["python3", str(V0_DIR / "ail.py"), "run", str(BASE / "task.ail")])
         v0_line = f"| v0 AIL (Python tree-walk) | {t_v0*1000:.1f} ms | {t_v0/t_ail2:.2f}x |"
@@ -69,12 +74,14 @@ def main():
     rows_p = json.loads((BASE / "py.json").read_text())
     assert rows_a == rows_p, "outputs differ"
     print(f"ail2   {t_ail2*1000:.1f} ms")
+    print(f"aot    {t_aot*1000:.1f} ms  ({t_ail2/t_aot:.2f}x vs interp)")
     print(f"python {t_py*1000:.1f} ms  ({t_py/t_ail2:.2f}x ail2)")
     print(v0_line)
     with open(ROOT / "BENCH.md", "a") as fh:
         fh.write("\n## File-IO benchmark (200 txt files × 50 lines → JSON report)\n\n")
         fh.write("| runtime | median | relative |\n|---|---|---|\n")
-        fh.write(f"| AIL-2 | {t_ail2*1000:.1f} ms | 1× |\n")
+        fh.write(f"| AIL-2 interpreter | {t_ail2*1000:.1f} ms | 1× |\n")
+        fh.write(f"| AIL-2 AOT binary | {t_aot*1000:.1f} ms | {t_ail2/t_aot:.2f}x |\n")
         fh.write(f"| Python 3 | {t_py*1000:.1f} ms | {t_py/t_ail2:.2f}x |\n")
         if "FAILED" not in v0_line:
             fh.write(v0_line + "\n")
