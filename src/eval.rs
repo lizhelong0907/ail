@@ -226,7 +226,7 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
             } else if *ka == "write" && *kb == "write" {
                 format!("effect conflict: `{nb}` writes {} and is not ordered after `{na}`; add a data dependency", describe_path_key(pb))
             } else if *ka == "write" && *kb == "read" {
-                format!("effect conflict: `{nb}` reads {} and is not ordered after `{na}` writes it; use the path returned by `{na}` or add a data dependency", describe_path_key(pb))
+                format!("effect conflict: `{nb}` reads {} and is not ordered after `{na}` writes it; fix: bind the write to a named node (`w = write_file(...)`) and read from `w` instead of the original path", describe_path_key(pb))
             } else if *ka == "dir" && *kb == "read" {
                 format!("effect conflict: `{nb}` reads {} and is not ordered after `{na}` scans the directory; add a data dependency", describe_path_key(pb))
             } else {

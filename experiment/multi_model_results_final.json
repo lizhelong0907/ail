@@ -122,5 +122,381 @@
     "prompt_tokens": 135,
     "code": "import json\nfrom pathlib import Path\n\nDATA_DIR = Path(\"/tmp/ail-exp/data\")\nREPORT = Path(\"/tmp/ail-exp/report5.json\")\n\nfiles = sorted(DATA_DIR.glob(\"**/*.txt\"))\n\nrows = []\nfor path in files:\n    with path.open(\"r\", encoding=\"utf-8\", errors=\"replace\") as fh:\n        non_empty = sum(1 for line in fh if line.strip())\n    rows.append({\"file\": str(path), \"lines\": non_empty})\n\nREPORT.parent.mkdir(parents=True, exist_ok=True)\nwith REPORT.open(\"w\", encoding=\"utf-8\") as fh:\n    json.dump(rows, fh, indent=2)\n\nprint(json.dumps(rows, indent=2))\n\nassert len(rows) == 2, f\"Expected 2 files, found {len(rows)}: {rows}\"\nassert rows[1][\"lines\"] == 5, f\"Expected second row to have 5 lines, got {rows[1]['lines']}\"",
     "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t1_primes",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 6374,
+    "prompt_tokens": 1216,
+    "code": "is_prime = n => all(range(2, n), d => n % d != 0)\nprimes = filter(range(2, 31), is_prime)\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": [
+      "no fenced code block in response"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t1_primes",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 492,
+    "prompt_tokens": 150,
+    "code": "import json\n\ndef is_prime(n):\n    if n < 2:\n        return False\n    for i in range(2, int(n ** 0.5) + 1):\n        if n % i == 0:\n            return False\n    return True\n\nprimes = [n for n in range(1, 31) if is_prime(n)]\n\nassert len(primes) == 10, \"Expected 10 primes\"\nassert sum(primes) == 129, \"Expected sum 129\"\n\nprint(json.dumps(primes))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t2_file",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 286,
+    "prompt_tokens": 608,
+    "code": "dir = mkdir(\"/tmp/ail-exp\")\npath = write_file(join_path(dir, \"out.txt\"), \"sum=15\")\ncontent = read_file(path)\nverify(content == \"sum=15\", \"expected sum=15\")\nprint(\"written: sum=15\")",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t2_file",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 366,
+    "prompt_tokens": 158,
+    "code": "import os\n\npath = \"/tmp/ail-exp\"\nos.makedirs(path, exist_ok=True)\nfilepath = os.path.join(path, \"out.txt\")\ntext = \"sum=15\"\n\nwith open(filepath, \"w\") as f:\n    f.write(text)\n\nwith open(filepath, \"r\") as f:\n    read_text = f.read()\n\nassert read_text == text\n\nprint(f\"written: {text}\")",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t3_classify",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1354,
+    "prompt_tokens": 622,
+    "code": "classify = n => when n {\n  n if n < 0 => \"neg\",\n  0 => \"zero\",\n  n if n >= 10 => \"big\",\n  _ => \"small\"\n}\nlabels = map([-5, 0, 3, 12], classify)\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"expected labels\")\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t3_classify",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 451,
+    "prompt_tokens": 172,
+    "code": "def classify(n):\n    if n < 0:\n        return \"neg\"\n    if n == 0:\n        return \"zero\"\n    if n <= 9:\n        return \"small\"\n    return \"big\"\n\nif __name__ == \"__main__\":\n    labels = [classify(x) for x in [-5, 0, 3, 12]]\n    expected = [\"neg\", \"zero\", \"small\", \"big\"]\n    assert labels == expected\n    print(labels)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t4_scan",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 5939,
+    "prompt_tokens": 2853,
+    "code": "dir = \"/tmp/ail-exp/data\"\nfiles = glob(\"*.txt\", {root: dir})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), line => trim(line) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\na_rows = filter(rows, r => contains(r[\"file\"], \"a.txt\"))\nb_rows = filter(rows, r => contains(r[\"file\"], \"b.txt\"))\nverify(len(a_rows) == 1, \"expected a.txt\")\nverify(len(b_rows) == 1, \"expected b.txt\")\nverify(a_rows[0][\"lines\"] == 3, \"a.txt should have 3 non-empty lines\")\nverify(b_rows[0][\"lines\"] == 5, \"b.txt should have 5 non-empty lines\")\nprint(json(rows))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 13 col 1: unexpected character: '.'\"}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 4: map entries use `key: value`, found `=` after `content`\"}"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t4_scan",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1427,
+    "prompt_tokens": 193,
+    "code": "import json\nimport os\n\nDATA_DIR = \"/tmp/ail-exp/data\"\nREPORT_PATH = \"/tmp/ail-exp/report.json\"\n\nrows = []\nfor name in sorted(os.listdir(DATA_DIR)):\n    if name.endswith(\".txt\"):\n        path = os.path.join(DATA_DIR, name)\n        if os.path.isfile(path):\n            with open(path, \"r\", encoding=\"utf-8\") as f:\n                lines = sum(1 for line in f if line.strip())\n            rows.append({\"file\": path, \"lines\": lines})\n\nassert len(rows) == 2, f\"Expected 2 files, found {len(rows)}\"\nby_name = {os.path.basename(row[\"file\"]): row[\"lines\"] for row in rows}\nassert by_name.get(\"a.txt\") == 3, f\"a.txt line count mismatch: {by_name.get('a.txt')}\"\nassert by_name.get(\"b.txt\") == 5, f\"b.txt line count mismatch: {by_name.get('b.txt')}\"\n\nwith open(REPORT_PATH, \"w\", encoding=\"utf-8\") as f:\n    json.dump(rows, f, indent=2)\n\nprint(json.dumps(rows, indent=2))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t5_glob",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 5956,
+    "prompt_tokens": 1497,
+    "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), l => trim(l) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row to have 5 lines\")\nprint(json(rows))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 5 col 1: unexpected character: '.'\"}"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t5_glob",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 2277,
+    "prompt_tokens": 188,
+    "code": "import json\nfrom pathlib import Path\n\ndata_dir = Path('/tmp/ail-exp/data')\nreport_path = Path('/tmp/ail-exp/report5.json')\n\nreport_path.parent.mkdir(parents=True, exist_ok=True)\n\nfiles = sorted(\n    (p for p in data_dir.rglob('*.txt') if p.is_file()),\n    key=str,\n)\n\nrows = []\nfor file_path in files:\n    with file_path.open('r', encoding='utf-8') as f:\n        count = sum(1 for line in f if line.strip())\n    rows.append({\"file\": str(file_path), \"lines\": count})\n\nassert len(rows) == 2, f\"Expected 2 files, got {len(rows)}\"\nassert rows[1][\"lines\"] == 5, f\"Expected second row to have 5 lines, got {rows[1]['lines']}\"\n\nwith report_path.open('w', encoding='utf-8') as f:\n    json.dump(rows, f, indent=2)\n\nprint(json.dumps(rows, indent=2))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t1_primes",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 691,
+    "prompt_tokens": 504,
+    "code": "is_prime = n => n > 1 and all(range(2, n), d => n % d != 0)\nprimes = filter(range(1, 31), is_prime)\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t1_primes",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 275,
+    "prompt_tokens": 76,
+    "code": "import json\n\ndef is_prime(n):\n    if n < 2:\n        return False\n    if n in (2, 3):\n        return True\n    if n % 2 == 0:\n        return False\n    i = 3\n    while i * i <= n:\n        if n % i == 0:\n            return False\n        i += 2\n    return True\n\nprimes = [n for n in range(1, 31) if is_prime(n)]\n\nassert len(primes) == 10, f\"Expected 10 primes, got {len(primes)}\"\nassert sum(primes) == 129, f\"Expected sum 129, got {sum(primes)}\"\n\nprint(json.dumps(primes))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t2_file",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 495,
+    "prompt_tokens": 1220,
+    "code": "dir = mkdir(\"/tmp/ail-exp\")\npath = write_file(join_path(dir, \"out.txt\"), \"sum=15\")\ntext = read_file(path)\nverify(text == \"sum=15\", \"file contents do not match\")\nprint(\"written: \" + text)",
+    "errors": [
+      "exit code 15: {\"code\":\"E_EFFECT\",\"node\":\"text\",\"line\":4,\"msg\":\"effect conflict: `text` reads `path` and is not ordered after `_1` writes it; use the path returned by `_1` or add a data dependency\"}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t2_file",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 253,
+    "prompt_tokens": 83,
+    "code": "import os\n\nDIR = \"/tmp/ail-exp\"\nPATH = os.path.join(DIR, \"out.txt\")\nTEXT = \"sum=15\"\n\nos.makedirs(DIR, exist_ok=True)\n\nwith open(PATH, \"w\", encoding=\"utf-8\") as f:\n    f.write(TEXT)\n\nwith open(PATH, \"r\", encoding=\"utf-8\") as f:\n    content = f.read()\n\nif content != TEXT:\n    raise ValueError(f\"Verification failed: {content!r}\")\n\nprint(f\"written: {content}\")",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t3_classify",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 546,
+    "prompt_tokens": 528,
+    "code": "classify = n => when n {\n    n if n < 0 => \"neg\",\n    0 => \"zero\",\n    n if n < 10 => \"small\",\n    _ => \"big\"\n}\n\nnumbers = [-5, 0, 3, 12]\nlabels = map(numbers, classify)\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"unexpected labels\")\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t3_classify",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 338,
+    "prompt_tokens": 100,
+    "code": "def classify(n):\n    if n < 0:\n        return 'neg'\n    elif n == 0:\n        return 'zero'\n    elif 1 <= n <= 9:\n        return 'small'\n    else:\n        return 'big'\n\nnumbers = [-5, 0, 3, 12]\nlabels = [classify(n) for n in numbers]\nexpected = ['neg', 'zero', 'small', 'big']\n\nassert labels == expected, f\"Expected {expected}, got {labels}\"\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t4_scan",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 1408,
+    "prompt_tokens": 1372,
+    "code": "data_dir = \"/tmp/ail-exp/data\"\nfiles = glob(\"*.txt\", {root: data_dir})\nrows = map(files, f => {\n  file: f,\n  lines: len(filter(lines(read_file(f)), line => trim(line) != \"\"))\n})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\na_row = filter(rows, r => contains(get(r, \"file\"), \"a.txt\"))[0]\nb_row = filter(rows, r => contains(get(r, \"file\"), \"b.txt\"))[0]\nverify(get(a_row, \"lines\") == 3, \"expected a.txt to have 3 non-empty lines\")\nverify(get(b_row, \"lines\") == 5, \"expected b.txt to have 5 non-empty lines\")\nprint(json(rows))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 9 col 6: unexpected character: '.'\"}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t4_scan",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 809,
+    "prompt_tokens": 118,
+    "code": "import json\nimport os\nfrom pathlib import Path\n\nDATA_DIR = Path('/tmp/ail-exp/data')\nREPORT = Path('/tmp/ail-exp/report.json')\n\ndef count_non_empty_lines(path):\n    with open(path, 'r', encoding='utf-8') as f:\n        return sum(1 for line in f if line.strip())\n\nrows = []\nfor name in os.listdir(DATA_DIR):\n    if name.endswith('.txt'):\n        file_path = DATA_DIR / name\n        if file_path.is_file():\n            rows.append({\n                'file': str(file_path),\n                'lines': count_non_empty_lines(file_path)\n            })\n\nassert len(rows) == 2, f\"Expected 2 top-level .txt files, got {len(rows)}\"\n\ncounts = {Path(r['file']).name: r['lines'] for r in rows}\nassert counts.get('a.txt') == 3, f\"Expected a.txt to have 3 lines, got {counts.get('a.txt')}\"\nassert counts.get('b.txt') == 5, f\"Expected b.txt to have 5 lines, got {counts.get('b.txt')}\"\n\nREPORT.parent.mkdir(parents=True, exist_ok=True)\nwith open(REPORT, 'w', encoding='utf-8') as f:\n    json.dump(rows, f, indent=2)\n    f.write('\\n')\n\nprint(json.dumps(rows))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t5_glob",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 1508,
+    "prompt_tokens": 2338,
+    "code": "files = sort(glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"}))\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), l => trim(l) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(get(rows[1], \"lines\") == 5, \"expected second file to have 5 non-empty lines\")\nprint(json(rows))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 9 col 1: unexpected character: '.'\"}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 3: map entries use `key: value`, found `=` after `text`\"}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t5_glob",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1147,
+    "prompt_tokens": 112,
+    "code": "import json\nfrom pathlib import Path\n\nDATA_DIR = Path('/tmp/ail-exp/data')\nOUTPUT = Path('/tmp/ail-exp/report5.json')\n\nrows = []\nfor txt_file in sorted(DATA_DIR.rglob('*.txt'), key=lambda p: str(p.relative_to(DATA_DIR))):\n    with open(txt_file, 'r', encoding='utf-8', errors='replace') as f:\n        non_empty = sum(1 for line in f if line.strip())\n    rows.append({\n        'file': str(txt_file.relative_to(DATA_DIR)),\n        'lines': non_empty\n    })\n\nif not (len(rows) == 2 and rows[1]['lines'] == 5):\n    raise AssertionError(\n        f'Verification failed: expected 2 files and second row lines=5, got {rows!r}'\n    )\n\nwith open(OUTPUT, 'w', encoding='utf-8') as f:\n    json.dump(rows, f, indent=2)\n\nprint(json.dumps(rows, indent=2))",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t1_primes",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 579,
+    "prompt_tokens": 690,
+    "code": "primes = filter(range(2, 31), n => all(range(2, n), d => n % d != 0))\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected prime sum to be 129\")\nprint(json(primes))",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t1_primes",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 292,
+    "prompt_tokens": 260,
+    "code": "import json\n\n\ndef is_prime(n):\n    if n < 2:\n        return False\n    for divisor in range(2, int(n ** 0.5) + 1):\n        if n % divisor == 0:\n            return False\n    return True\n\n\nprimes = [number for number in range(1, 31) if is_prime(number)]\n\nassert len(primes) == 10\nassert sum(primes) == 129\n\nprint(json.dumps(primes))",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t2_file",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 401,
+    "prompt_tokens": 1596,
+    "code": "dir = mkdir(\"/tmp/ail-exp\")\npath = write_file(join_path(dir, \"out.txt\"), \"sum=15\")\ntext = read_file(path)\nverify(text == \"sum=15\", \"expected sum=15\")\nprint(\"written: sum=15\")",
+    "errors": [
+      "exit code 15: {\"code\":\"E_EFFECT\",\"node\":\"text\",\"line\":4,\"msg\":\"effect conflict: `text` reads `path` and is not ordered after `_1` writes it; use the path returned by `_1` or add a data dependency\"}"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t2_file",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 209,
+    "prompt_tokens": 268,
+    "code": "import os\n\ndirectory = \"/tmp/ail-exp\"\nos.makedirs(directory, exist_ok=True)\n\nfile_path = os.path.join(directory, \"out.txt\")\nwith open(file_path, \"w\", encoding=\"utf-8\") as file:\n    file.write(\"sum=15\")\n\nwith open(file_path, \"r\", encoding=\"utf-8\") as file:\n    content = file.read()\n\nassert content == \"sum=15\"\nprint(\"written: sum=15\")",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t3_classify",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 532,
+    "prompt_tokens": 714,
+    "code": "classify = n => when n {\n  n if n < 0 => \"neg\",\n  0 => \"zero\",\n  n if n < 10 => \"small\",\n  _ => \"big\"\n}\n\nnumbers = [-5, 0, 3, 12]\nlabels = map(numbers, classify)\n\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"labels do not match expected values\")\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t3_classify",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 188,
+    "prompt_tokens": 284,
+    "code": "def classify(number):\n    if number < 0:\n        return \"neg\"\n    if number == 0:\n        return \"zero\"\n    if number <= 9:\n        return \"small\"\n    return \"big\"\n\n\nnumbers = [-5, 0, 3, 12]\nlabels = [classify(number) for number in numbers]\nexpected = [\"neg\", \"zero\", \"small\", \"big\"]\n\nassert labels == expected\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t4_scan",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 3253,
+    "prompt_tokens": 733,
+    "code": "data_dir = \"/tmp/ail-exp/data\"\nfiles = glob(\"*.txt\", {root: data_dir})\nrows = map(files, file => ({file: file, lines: len(filter(lines(read_file(file)), line => trim(line) != \"\"))}))\n\nverify(len(files) == 2, \"expected 2 top-level .txt files\")\n\na_rows = filter(rows, row => contains(row[\"file\"], \"a.txt\"))\nb_rows = filter(rows, row => contains(row[\"file\"], \"b.txt\"))\n\nverify(len(a_rows) == 1, \"expected one a.txt file\")\nverify(len(b_rows) == 1, \"expected one b.txt file\")\nverify(a_rows[0][\"lines\"] == 3, \"expected a.txt to have 3 non-empty lines\")\nverify(b_rows[0][\"lines\"] == 5, \"expected b.txt to have 5 non-empty lines\")\n\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nprint(json(rows))",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t4_scan",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1003,
+    "prompt_tokens": 303,
+    "code": "import json\nfrom pathlib import Path\n\nDATA_DIR = Path(\"/tmp/ail-exp/data\")\nREPORT_PATH = Path(\"/tmp/ail-exp/report.json\")\n\nfiles = sorted(\n    (path for path in DATA_DIR.iterdir() if path.is_file() and path.suffix == \".txt\"),\n    key=lambda path: path.name,\n)\n\nassert len(files) == 2, f\"Expected 2 top-level .txt files, found {len(files)}\"\n\nrows = []\nfor path in files:\n    with path.open(\"r\", encoding=\"utf-8\") as file:\n        line_count = sum(1 for line in file if line.strip())\n    rows.append({\"file\": str(path), \"lines\": line_count})\n\ncounts = {Path(row[\"file\"]).name: row[\"lines\"] for row in rows}\nassert counts.get(\"a.txt\") == 3, f\"Expected a.txt to have 3 non-empty lines, found {counts.get('a.txt')}\"\nassert counts.get(\"b.txt\") == 5, f\"Expected b.txt to have 5 non-empty lines, found {counts.get('b.txt')}\"\n\npayload = json.dumps(rows, indent=2)\nREPORT_PATH.write_text(payload + \"\\n\", encoding=\"utf-8\")\nprint(payload)",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t5_glob",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 351,
+    "prompt_tokens": 727,
+    "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, file => {\n    file: file,\n    lines: len(filter(lines(read_file(file)), line => trim(line) != \"\"))\n})\nverify(len(rows) == 2, \"expected 2 files\")\nverify(rows[1][\"lines\"] == 5, \"expected the second file to have 5 non-empty lines\")\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nprint(json(rows))",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t5_glob",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 472,
+    "prompt_tokens": 297,
+    "code": "import json\nfrom pathlib import Path\n\nDATA_DIR = Path(\"/tmp/ail-exp/data\")\nREPORT_PATH = Path(\"/tmp/ail-exp/report5.json\")\n\nfiles = sorted(DATA_DIR.glob(\"**/*.txt\"), key=lambda path: str(path))\nrows = []\n\nfor path in files:\n    with path.open(\"r\", encoding=\"utf-8\") as file:\n        lines = sum(1 for line in file if line.strip())\n    rows.append({\"file\": str(path), \"lines\": lines})\n\nassert len(rows) == 2, f\"Expected 2 .txt files, found {len(rows)}\"\nassert rows[1][\"lines\"] == 5, f\"Expected second file to have 5 lines, found {rows[1]['lines']}\"\n\nREPORT_PATH.parent.mkdir(parents=True, exist_ok=True)\nwith REPORT_PATH.open(\"w\", encoding=\"utf-8\") as file:\n    json.dump(rows, file, indent=2)\n\nprint(json.dumps(rows, indent=2))",
+    "errors": []
   }
 ]

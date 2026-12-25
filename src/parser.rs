@@ -417,9 +417,10 @@ impl Parser {
                         other => return Err(format!("expected map key, got {:?}", other)),
                     };
                     if matches!(self.peek(), Tok::Eq) {
-                        return Err(format!("line {}: map entries use `key: value`, found `=` after `{key}`", self.line()));
+                        self.pos += 1;
+                    } else {
+                        self.expect(&Tok::Colon)?;
                     }
-                    self.expect(&Tok::Colon)?;
                     let val = self.parse_expr()?;
                     pairs.push((key, val));
                 }

@@ -8,7 +8,7 @@ Syntax cheat sheet:
 - A program is a list of line nodes: `name = expr` or `name: contract = expr`. A bare expression line like `verify(...)` or `print(...)` is allowed.
 - Lambdas: `x => expr` or `(a, b) => expr`.
 - Pattern dispatch (there is no if/else statement): `when x { 0 => "zero", n if n > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings, `x: number`, `[a, b]`, `{k: p}`.
-- Indexing: `xs[0]`, `m["key"]`. Lists `[1, 2]`, maps `{k: v}`. Double-quoted strings. Comments start with #.
+- Indexing: `xs[0]`, `m["key"]`. Lists `[1, 2]`, maps `{k: v}` (`=` also accepted). Double-quoted strings. Comments start with #.
 - Builtins: print, json, parse_json, len, str, int, type, range, sum, min, max, sort, map(xs, f), filter(xs, f), fold(xs, init, (acc, x) => ...), all(xs, f), any(xs, f), count_lines(text), lines(s), split(s, sep), join(sep, xs), contains(s, sub), trim, upper, lower, get(m, k), keys(m), has(m, k), read_file(p), write_file(p, text) returns the path, read_json(p), write_json(p, value) returns the path, mkdir(p) returns the path, join_path(a, b), glob(pattern, {root: dir}) returns sorted paths, verify(cond, "message") fails if cond is false, sh(cmd) returns {code, out, err}.
 - Example:
 ```

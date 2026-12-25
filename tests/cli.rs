@@ -617,7 +617,7 @@ fn read_after_literal_write_is_an_effect_conflict() {
     fs::write(&bad, "w = write_file(\"/tmp/ail2-rw.txt\", \"hi\")\nr = read_file(\"/tmp/ail2-rw.txt\")\nv = verify(r == \"hi\", \"read it\")\n").unwrap();
     let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out}");
-    assert!(out.contains("E_EFFECT") && out.contains("use the path returned"), "stdout: {out}");
+    assert!(out.contains("E_EFFECT") && out.contains("bind the write"), "stdout: {out}");
 
     let good = dir.join("good.ail2");
     fs::write(&good, "w = write_file(\"/tmp/ail2-rw.txt\", \"hi\")\nr = read_file(w)\nv = verify(r == \"hi\", \"read it\")\n").unwrap();
@@ -633,11 +633,10 @@ fn and_or_not_aliases_and_parse_error_lines() {
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 
-    let bad = dir.join("bad.ail2");
-    fs::write(&bad, "ok = 1\nw = {a = 1}\n").unwrap();
-    let (code, _, err) = run(&["check", bad.to_str().unwrap()]);
-    assert_eq!(code, 13, "stderr: {err}");
-    assert!(err.contains("line 2: map entries use"), "stderr: {err}");
+    let eqmap = dir.join("eqmap.ail2");
+    fs::write(&eqmap, "m = {a = 1, b = 2}\nv = verify(m[\"a\"] + m[\"b\"] == 3, \"eq map\")\n").unwrap();
+    let (code, _, err) = run(&["run", eqmap.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
 }
 
 #[test]
@@ -652,7 +651,7 @@ check = verify(read_file(p) == "hi", "read back")
 "#).unwrap();
     let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out}");
-    assert!(out.contains("E_EFFECT") && out.contains("use the path returned"), "stdout: {out}");
+    assert!(out.contains("E_EFFECT") && out.contains("bind the write"), "stdout: {out}");
 
     let good = dir.join("good.ail2");
     fs::write(&good, r#"
