@@ -61,3 +61,8 @@
 | MiniMax-M3.1-Flash | t4_scan | True | 1 | 714 |  |
 
 6/6 通过；其中 3 组第一轮就过，另 3 组在 `E_EFFECT`（提示用 write 返回值）或解析报错（带行号）后一次改对；v4-pro 的 t4_scan 一次截断（API 侧无代码块），第三次通过。
+
+## 紧凑 prompt 实验（deepseek-flash，5 个任务）
+
+把语法速查表从 456 token 压到 222 token（去掉内置函数签名）。结果：只完成 5 组，**3/5 通过**（完整版同一模型 5/5 一次通过）；失败集中在 t4_scan/t5_glob（模型按 Python 习惯猜成 `map(f, xs)`/`filter(f, xs)` 参数顺序）。
+结论：速查表不能只砍字，签名信息是可靠性的关键；保留完整版 `docs/AI_PROMPT.md`，同时给高阶内置函数的类型错误加了签名提示（`map: expects map(xs, fn) ...`），让模型即使猜错也能靠报错一次改对。

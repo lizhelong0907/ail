@@ -665,3 +665,12 @@ check = verify(read_file(w) == "hi", "read back")
     assert_eq!(code, 0, "stderr: {err}");
     let _ = fs::remove_dir_all("/tmp/ail2-effkeys");
 }
+
+#[test]
+fn wrong_argument_order_error_includes_signature() {
+    let dir = tmp_dir("sig");
+    let plan = write_plan(&dir, "xs = [1, 2]\nys = map(x => x * 2, xs)\n");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("map(xs, fn)"), "stderr: {err}");
+}

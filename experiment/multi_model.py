@@ -37,6 +37,14 @@ print(json(rows))
 ```
 Return ONLY the complete program inside one fenced code block. No explanation."""
 
+AIL2_COMPACT_SYSTEM = """You write AIL-2 (plan-graph language).
+Program: lines `name = expr`; bare calls allowed. Lambdas: `x => e` or `(a, b) => e`.
+No if: `when x { pat if guard => e, _ => e }`; patterns: literals, `_`, `x`, `x: number`, `[a,b]`, `{k:p}`.
+Index `xs[0]`, `m["k"]`; lists `[1,2]`, maps `{k: v}`; ops `+ - * / % == != < <= > >= && || !` (`and or not`).
+Builtins: len str int json parse_json range sum map filter fold all any sort min max read_file write_file read_json write_json mkdir join_path glob count_lines lines split join contains trim upper lower get keys has verify print sh.
+`verify(cond, msg)` fails if false; `write_file`/`write_json` return the path; use that return value for a later read.
+Return ONLY the full program in one fenced code block."""
+
 PY_SYSTEM = "You write Python 3 programs using only the standard library. Return ONLY the complete program inside one fenced code block. No explanation."
 
 TASKS = [
@@ -156,8 +164,8 @@ def run_program(task_id, lang, code, workdir):
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
 
-def run_case(model, task, lang, workdir):
-    system = AIL2_SYSTEM if lang == "ail2" else PY_SYSTEM
+def run_case(model, task, lang, workdir, compact_prompt=False):
+    system = (AIL2_COMPACT_SYSTEM if compact_prompt else AIL2_SYSTEM) if lang == "ail2" else PY_SYSTEM
     messages = [{"role": "system", "content": system}, {"role": "user", "content": task["prompt"]}]
     attempts = 0
     completion_tokens = 0
@@ -210,6 +218,7 @@ def main():
     models = MODELS
     if "--limit" in sys.argv:
         limit = int(sys.argv[sys.argv.index("--limit") + 1])
+    compact_prompt = "--prompt" in sys.argv and sys.argv[sys.argv.index("--prompt") + 1] == "compact"
     if "--lang" in sys.argv:
         langs = (sys.argv[sys.argv.index("--lang") + 1],)
     if "--out" in sys.argv:
@@ -229,7 +238,7 @@ def main():
         for task in tasks:
             for lang in langs:
                 done += 1
-                rec = run_case(model, task, lang, workdir)
+                rec = run_case(model, task, lang, workdir, compact_prompt)
                 results.append(rec)
                 log(f"{done}/{total_cases} {rec['model']:<24} {rec['task']:<12} {rec['lang']:<6} ok={rec['success']} attempts={rec['attempts']} ctok={rec['completion_tokens']}" + (f" fail={rec.get('failure','')[:80]}" if not rec["success"] else ""))
                 out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False))

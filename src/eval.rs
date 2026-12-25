@@ -1143,7 +1143,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         }
         "sort_by" => {
             need_args("sort_by", &args, 2, 2, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("sort_by: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("sort_by: expects sort_by(xs, keyfn) — list expected as first argument, got {}", other.type_name()), node)) };
             let f = &args[1];
             let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(xs.len());
             for x in xs.iter() { keyed.push((apply_fn(f, x.clone(), node, holes)?, x.clone())); }
@@ -1157,19 +1157,19 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         }
         "find" => {
             need_args("find", &args, 2, 2, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("find: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("find: expects find(xs, fn) — list expected as first argument, got {}", other.type_name()), node)) };
             for x in xs.iter() { if apply_fn(&args[1], x.clone(), node, holes)?.truthy() { return Ok(x.clone()); } }
             Ok(Value::Nil)
         }
         "find_index" => {
             need_args("find_index", &args, 2, 2, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("find_index: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("find_index: expects find_index(xs, fn) — list expected as first argument, got {}", other.type_name()), node)) };
             for (i, x) in xs.iter().enumerate() { if apply_fn(&args[1], x.clone(), node, holes)?.truthy() { return Ok(Value::Int(i as i64)); } }
             Ok(Value::Int(-1))
         }
         "flat_map" => {
             need_args("flat_map", &args, 2, 2, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("flat_map: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("flat_map: expects flat_map(xs, fn) — list expected as first argument, got {}", other.type_name()), node)) };
             let mut out = Vec::new();
             for x in xs.iter() {
                 match apply_fn(&args[1], x.clone(), node, holes)? {
@@ -1352,7 +1352,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         }
         "map" => {
             need_args("map", &args, 2, 2, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("map: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("map: expects map(xs, fn) — list expected as first argument, got {}", other.type_name()), node)) };
             let f = &args[1];
             if let Value::Lambda(l) = f {
                 if let Some(proto) = &l.proto {
@@ -1372,21 +1372,21 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         }
         "all" => {
             need_args("all", &args, 2, 2, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("all: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("all: expects all(xs, fn) — list expected as first argument, got {}", other.type_name()), node)) };
             let f = &args[1];
             for x in xs.iter() { if !apply_fn(f, x.clone(), node, holes)?.truthy() { return Ok(Value::Bool(false)); } }
             Ok(Value::Bool(true))
         }
         "any" => {
             need_args("any", &args, 2, 2, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("any: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("any: expects any(xs, fn) — list expected as first argument, got {}", other.type_name()), node)) };
             let f = &args[1];
             for x in xs.iter() { if apply_fn(f, x.clone(), node, holes)?.truthy() { return Ok(Value::Bool(true)); } }
             Ok(Value::Bool(false))
         }
         "filter" => {
             need_args("filter", &args, 2, 2, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("filter: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("filter: expects filter(xs, fn) — list expected as first argument, got {}", other.type_name()), node)) };
             let f = &args[1];
             if let Value::Lambda(l) = f {
                 if let Some(proto) = &l.proto {
@@ -1406,7 +1406,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         }
         "fold" => {
             need_args("fold", &args, 3, 3, node)?;
-            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("fold: list expected, got {}", other.type_name()), node)) };
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("fold: expects fold(xs, init, fn) — list expected as first argument, got {}", other.type_name()), node)) };
             let f = args[2].clone();
             let mut acc = args[1].clone();
             let mut fold_stack: Vec<Value> = Vec::with_capacity(16);

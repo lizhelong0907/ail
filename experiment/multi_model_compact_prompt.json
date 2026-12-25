@@ -1,0 +1,72 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "t1_primes",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1112,
+    "prompt_tokens": 306,
+    "code": "is_prime = n => n >= 2 && all(filter(range(n), d => d >= 2 && d < n), d => n % d != 0)\nprimes = filter(range(31), n => n >= 1 && n <= 30 && is_prime(n))\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t2_file",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 489,
+    "prompt_tokens": 314,
+    "code": "d = \"/tmp/ail-exp\"\nmkdir(d)\np = join_path(d, \"out.txt\")\nwritten = write_file(p, \"sum=15\")\ncontent = read_file(written)\nverify(content == \"sum=15\", \"content mismatch\")\nprint(\"written: \" + content)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t3_classify",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 97,
+    "prompt_tokens": 328,
+    "code": "classify = x => when x { n if n < 0 => \"neg\", 0 => \"zero\", n if n < 10 => \"small\", _ => \"big\" }\n\nlabels = map([-5, 0, 3, 12], classify)\n\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"labels should be [neg, zero, small, big]\")\n\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t4_scan",
+    "lang": "ail2",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 3867,
+    "prompt_tokens": 1895,
+    "code": "all = glob(\"/tmp/ail-exp/data/*.txt\")\nfiles = filter(f => len(split(f, \"/\")) == 5 && contains(f, \".txt\"), all)\n\nlast_part = n => split(n, \"/\")[len(split(n, \"/\")) - 1]\n\nrows = map(f => {\n    file: f,\n    lines: len(filter(l => len(trim(l)) > 0, lines(read_file(f))))\n}, files)\n\nverify(len(files) == 2, \"expected 2 top-level .txt files\")\nverify(any(r => last_part(r[\"file\"]) == \"a.txt\" && r[\"lines\"] == 3, rows), \"a.txt should have 3 non-empty lines\")\nverify(any(r => last_part(r[\"file\"]) == \"b.txt\" && r[\"lines\"] == 5, rows), \"b.txt should have 5 non-empty lines\")\n\nreport = write_json(\"/tmp/ail-exp/report.json\", rows)\nsaved = read_json(report)\nprint(json(saved))",
+    "failure": "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"files\",\"line\":2,\"msg\":\"filter: list expected, got fn\"}",
+    "errors": [
+      "exit code 10: {\"code\":\"E_VERIFY\",\"node\":\"_1\",\"line\":8,\"msg\":\"verification failed: expected 2 top-level .txt files\"}",
+      "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"names\",\"line\":2,\"msg\":\"trim: string expected, got map\"}",
+      "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"files\",\"line\":2,\"msg\":\"filter: list expected, got fn\"}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t5_glob",
+    "lang": "ail2",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 8799,
+    "prompt_tokens": 1484,
+    "code": "base = \"/tmp/ail-exp/data\"\ncand = glob(base + \"/*.txt\") + glob(base + \"/*/*.txt\") + glob(base + \"/*/*/*.txt\")\nfiles = sort(cand)\ncount_nonempty = p => len(filter(lines(read_file(p)), l => trim(l) != \"\"))\nrows = map(files, p => {file: p, lines: count_nonempty(p)})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 txt files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row to have 5 non-empty lines\")\nprint(json(rows))",
+    "failure": "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"cand\",\"line\":2,\"msg\":\"cannot add list and list\"}",
+    "errors": [
+      "exit code 10: {\"code\":\"E_VERIFY\",\"node\":\"_1\",\"line\":6,\"msg\":\"verification failed: expected 2 txt files\"}",
+      "no fenced code block in response",
+      "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"cand\",\"line\":2,\"msg\":\"cannot add list and list\"}"
+    ]
+  }
+]

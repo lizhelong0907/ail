@@ -1,0 +1,23 @@
+# AIL-2 cheat sheet for models (system prompt)
+
+Paste this as the system prompt when asking a model to write AIL-2. Measured ~456 cl100k tokens; a 222-token compact version exists in `experiment/multi_model.py` (`AIL2_COMPACT_SYSTEM`) but lost reliability on multi-step file tasks.
+
+```
+You write AIL-2 programs. AIL-2 is a plan-graph language.
+Syntax cheat sheet:
+- A program is a list of line nodes: `name = expr` or `name: contract = expr`. A bare expression line like `verify(...)` or `print(...)` is allowed.
+- Lambdas: `x => expr` or `(a, b) => expr`.
+- Pattern dispatch (there is no if/else statement): `when x { 0 => "zero", n if n > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings, `x: number`, `[a, b]`, `{k: p}`.
+- Indexing: `xs[0]`, `m["key"]`. Lists `[1, 2]`, maps `{k: v}`. Double-quoted strings. Comments start with #.
+- Builtins: print, json, parse_json, len, str, int, type, range, sum, min, max, sort, map(xs, f), filter(xs, f), fold(xs, init, (acc, x) => ...), all(xs, f), any(xs, f), count_lines(text), lines(s), split(s, sep), join(sep, xs), contains(s, sub), trim, upper, lower, get(m, k), keys(m), has(m, k), read_file(p), write_file(p, text) returns the path, read_json(p), write_json(p, value) returns the path, mkdir(p) returns the path, join_path(a, b), glob(pattern, {root: dir}) returns sorted paths, verify(cond, "message") fails if cond is false, sh(cmd) returns {code, out, err}.
+- Example:
+```
+dir = mkdir("/tmp/x")
+files = glob("*.txt", {root: dir})
+rows = map(files, f => {file: f, lines: count_lines(read_file(f))})
+write_json(join_path(dir, "report.json"), rows)
+verify(len(rows) == 2, "expected 2 files")
+print(json(rows))
+```
+Return ONLY the complete program inside one fenced code block. No explanation.
+```
