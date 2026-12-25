@@ -1,0 +1,67 @@
+# AIL-2
+
+A plan-graph language for AI: **no statements, no `if`/`while`, no type-annotation system** — just nodes, dataflow, executable contracts, holes, and provenance. Rust runtime, zero dependencies, parallel by default.
+
+> v0 (S-expression Python implementation, 64 tests) lives in `../ailang` and stays as the reference semantics + benchmark baseline.
+
+## Build & run
+
+```bash
+cargo build --release
+./target/release/ail2 check examples/scan_report.ail2
+./target/release/ail2 run examples/scan_report.ail2 --show
+./target/release/ail2 run examples/hole_plan.ail2 --holes examples/hole_values.json
+./target/release/ail2 run plan.ail2 --trace trace.jsonl
+```
+
+## The language in one plan
+
+```
+dir = "/tmp/demo"
+files: list<string> = glob("**/*.txt", {root: dir})
+rows = map(files, fn(f) => {file: f, lines: len(lines(read_file(f)))})
+report = write_file(join_path(dir, "report.json"), json(rows))
+back = parse_json(read_file(report))
+total: number = fold(map(back, fn(r) => r["lines"]), 0, fn(acc, x) => acc + x)
+ok = verify(total == 3, "expected 3 lines")
+```
+
+- One node per line: `name [: contract] = expr`. Order in the file does not matter.
+- **Dependencies are the names an expression mentions.** Nodes in the same ready layer run concurrently on OS threads (`sleep_ms` / `sh` / `read_file` overlap).
+- **Effects are ordered by dataflow only** — there is no implicit statement order. `write_file` returns the path it wrote, so `read_file(report)` is a real dependency. Use data edges to sequence effects.
+- **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`. Violations exit 10 with `E_CONTRACT`.
+- **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` (model/cache/operator) and are verified against the contract; missing hole = `E_HOLE` exit 13.
+- **Provenance**: `--trace trace.jsonl` writes one record per node (`node`, `deps`, `ms`, `contract`).
+
+## CLI & exit codes
+
+| command | description |
+|---|---|
+| `ail2 check FILE` | parse + static check (duplicate/unbound names); JSON on stdout |
+| `ail2 run FILE [--holes F] [--trace F] [--show]` | evaluate graph; `--show` prints final node values as JSON |
+| `ail2 --version` | version |
+
+| exit | meaning |
+|---|---|
+| 0 | ok |
+| 10 | `E_VERIFY` / `E_CONTRACT` violation |
+| 13 | parse / unbound / IO / hole / cycle / runtime error |
+| 15 | `E_STATIC` (from `check`, also blocks `run`) |
+
+All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","msg":"..."}`.
+
+## Builtins
+
+`len str int type json parse_json read_file write_file file_exists glob lines split join map filter fold range get keys has verify print join_path sh exec sleep_ms trim contains startswith endswith upper lower now`
+
+Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold(xs, init, fn(acc, x) => ...)`.
+
+## Tests
+
+```bash
+cargo test --release   # 13 integration tests
+```
+
+## Status
+
+Working prototype. Not done yet: guards/pattern dispatch, uncertainty values, LLM hole resolver, effect-conflict checks, AOT/native codegen, richer stdlib, multi-model token benchmark. See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.

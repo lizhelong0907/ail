@@ -1,0 +1,320 @@
+use crate::ast::{Expr, Node, Plan, TypeExpr};
+use crate::lexer::Tok;
+
+pub struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+fn flatten_lines(toks: Vec<Tok>) -> Vec<Tok> {
+    // Drop newline tokens that occur inside brackets/parens; keep top-level newlines.
+    let mut out = Vec::new();
+    let mut depth: i32 = 0;
+    for t in toks {
+        match &t {
+            Tok::LParen | Tok::LBracket | Tok::LBrace => { depth += 1; out.push(t); }
+            Tok::RParen | Tok::RBracket | Tok::RBrace => { depth -= 1; out.push(t); }
+            Tok::Newline => { if depth <= 0 { out.push(Tok::Newline); } }
+            _ => out.push(t),
+        }
+    }
+    out
+}
+
+impl Parser {
+    pub fn new(toks: Vec<Tok>) -> Self {
+        Parser { toks: flatten_lines(toks), pos: 0 }
+    }
+
+    fn peek(&self) -> &Tok {
+        self.toks.get(self.pos).unwrap_or(&Tok::Eof)
+    }
+
+    fn peek_at(&self, off: usize) -> &Tok {
+        self.toks.get(self.pos + off).unwrap_or(&Tok::Eof)
+    }
+
+    fn next(&mut self) -> Tok {
+        let t = self.peek().clone();
+        if self.pos < self.toks.len() { self.pos += 1; }
+        t
+    }
+
+    fn expect(&mut self, t: &Tok) -> Result<(), String> {
+        if self.peek() == t { self.pos += 1; Ok(()) }
+        else { Err(format!("expected {:?}, got {:?}", t, self.peek())) }
+    }
+
+    fn ident(&mut self) -> Result<String, String> {
+        match self.next() {
+            Tok::Ident(s) => Ok(s),
+            other => Err(format!("expected identifier, got {:?}", other)),
+        }
+    }
+
+    pub fn parse_plan(&mut self) -> Result<Plan, String> {
+        let mut nodes = Vec::new();
+        loop {
+            while matches!(self.peek(), Tok::Newline) { self.pos += 1; }
+            if matches!(self.peek(), Tok::Eof) { break; }
+            nodes.push(self.parse_node()?);
+            match self.peek() {
+                Tok::Newline => { self.pos += 1; }
+                Tok::Eof => break,
+                other => return Err(format!("expected end of line, got {:?}", other)),
+            }
+        }
+        Ok(Plan { nodes })
+    }
+
+    fn parse_node(&mut self) -> Result<Node, String> {
+        let name = self.ident()?;
+        let contract = if matches!(self.peek(), Tok::Colon) {
+            self.pos += 1;
+            Some(self.parse_type()?)
+        } else { None };
+        self.expect(&Tok::Eq)?;
+        let expr = self.parse_expr()?;
+        Ok(Node { name, contract, expr })
+    }
+
+    // ---------- types ----------
+    pub fn parse_type(&mut self) -> Result<TypeExpr, String> {
+        let first = self.parse_type_atom()?;
+        if !matches!(self.peek(), Tok::Pipe) { return Ok(first); }
+        let mut parts = vec![first];
+        while matches!(self.peek(), Tok::Pipe) {
+            self.pos += 1;
+            parts.push(self.parse_type_atom()?);
+        }
+        Ok(TypeExpr::Union(parts))
+    }
+
+    fn parse_type_atom(&mut self) -> Result<TypeExpr, String> {
+        let name = self.ident()?;
+        let mut ty = match name.as_str() {
+            "any" => TypeExpr::Any,
+            "number" => TypeExpr::Number,
+            "string" => TypeExpr::String,
+            "bool" => TypeExpr::Bool,
+            "nil" => TypeExpr::Nil,
+            "list" => {
+                if matches!(self.peek(), Tok::Lt) {
+                    self.pos += 1;
+                    let inner = self.parse_type()?;
+                    self.expect(&Tok::Gt)?;
+                    TypeExpr::List(Some(Box::new(inner)))
+                } else { TypeExpr::List(None) }
+            }
+            "map" => {
+                if matches!(self.peek(), Tok::Lt) {
+                    self.pos += 1;
+                    let k = self.parse_type()?;
+                    self.expect(&Tok::Comma)?;
+                    let v = self.parse_type()?;
+                    self.expect(&Tok::Gt)?;
+                    TypeExpr::Map(Some((Box::new(k), Box::new(v))))
+                } else { TypeExpr::Map(None) }
+            }
+            "record" => {
+                self.expect(&Tok::LBrace)?;
+                let mut fields = Vec::new();
+                while !matches!(self.peek(), Tok::RBrace) {
+                    let f = self.ident()?;
+                    self.expect(&Tok::Colon)?;
+                    let t = self.parse_type()?;
+                    fields.push((f, t));
+                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; }
+                }
+                self.expect(&Tok::RBrace)?;
+                TypeExpr::Record(fields)
+            }
+            other => return Err(format!("unknown type name: {other}")),
+        };
+        // optional suffix(es): T?
+        while matches!(self.peek(), Tok::Question) {
+            self.pos += 1;
+            ty = TypeExpr::Optional(Box::new(ty));
+        }
+        Ok(ty)
+    }
+
+    // ---------- expressions ----------
+    pub fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_and()?;
+        while matches!(self.peek(), Tok::OrOr) {
+            self.pos += 1;
+            let right = self.parse_and()?;
+            left = Expr::Binary("||".into(), Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_cmp()?;
+        while matches!(self.peek(), Tok::AndAnd) {
+            self.pos += 1;
+            let right = self.parse_cmp()?;
+            left = Expr::Binary("&&".into(), Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_add()?;
+        loop {
+            let op = match self.peek() {
+                Tok::EqEq => "==", Tok::NotEq => "!=", Tok::Lt => "<", Tok::Le => "<=",
+                Tok::Gt => ">", Tok::Ge => ">=",
+                _ => break,
+            };
+            self.pos += 1;
+            let right = self.parse_add()?;
+            left = Expr::Binary(op.into(), Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_mul()?;
+        loop {
+            let op = match self.peek() { Tok::Plus => "+", Tok::Minus => "-", _ => break };
+            self.pos += 1;
+            let right = self.parse_mul()?;
+            left = Expr::Binary(op.into(), Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek() { Tok::Star => "*", Tok::Slash => "/", Tok::Percent => "%", _ => break };
+            self.pos += 1;
+            let right = self.parse_unary()?;
+            left = Expr::Binary(op.into(), Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        match self.peek() {
+            Tok::Bang => { self.pos += 1; let e = self.parse_unary()?; Ok(Expr::Unary("!".into(), Box::new(e))) }
+            Tok::Minus => { self.pos += 1; let e = self.parse_unary()?; Ok(Expr::Unary("-".into(), Box::new(e))) }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            match self.peek() {
+                Tok::LParen => {
+                    self.pos += 1;
+                    let args = self.parse_args(&Tok::RParen)?;
+                    expr = Expr::Call(Box::new(expr), args);
+                }
+                Tok::LBracket => {
+                    self.pos += 1;
+                    let idx = self.parse_expr()?;
+                    self.expect(&Tok::RBracket)?;
+                    expr = Expr::Index(Box::new(expr), Box::new(idx));
+                }
+                _ => break,
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_args(&mut self, end: &Tok) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        while self.peek() != end {
+            if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+            args.push(self.parse_expr()?);
+        }
+        self.pos += 1; // consume end
+        Ok(args)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        match self.next() {
+            Tok::Num(n) => Ok(Expr::Num(n)),
+            Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::Ident(name) => match name.as_str() {
+                "nil" => Ok(Expr::Nil),
+                "true" => Ok(Expr::Bool(true)),
+                "false" => Ok(Expr::Bool(false)),
+                "fn" => {
+                    self.expect(&Tok::LParen)?;
+                    let mut params = Vec::new();
+                    while !matches!(self.peek(), Tok::RParen) {
+                        if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+                        params.push(self.ident()?);
+                    }
+                    self.expect(&Tok::RParen)?;
+                    self.expect(&Tok::Arrow)?;
+                    let body = self.parse_expr()?;
+                    Ok(Expr::Lambda { params, body: Box::new(body) })
+                }
+                _ => Ok(Expr::Ident(name)),
+            },
+            Tok::LParen => {
+                let e = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok(e)
+            }
+            Tok::LBracket => {
+                let items = self.parse_args(&Tok::RBracket)?;
+                Ok(Expr::List(items))
+            }
+            Tok::LBrace => {
+                let mut pairs = Vec::new();
+                while !matches!(self.peek(), Tok::RBrace) {
+                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+                    let key = match self.next() {
+                        Tok::Ident(k) => k,
+                        Tok::Str(k) => k,
+                        other => return Err(format!("expected map key, got {:?}", other)),
+                    };
+                    self.expect(&Tok::Colon)?;
+                    let val = self.parse_expr()?;
+                    pairs.push((key, val));
+                }
+                self.pos += 1;
+                Ok(Expr::Map(pairs))
+            }
+            Tok::Question => {
+                // hole: ?{contract}
+                self.expect(&Tok::LBrace)?;
+                let contract = self.parse_type()?;
+                self.expect(&Tok::RBrace)?;
+                Ok(Expr::Hole { contract })
+            }
+            other => Err(format!("unexpected token: {:?}", other)),
+        }
+    }
+}
+
+pub fn parse(src: &str) -> Result<Plan, String> {
+    let toks = crate::lexer::tokenize(src)?;
+    let mut p = Parser::new(toks);
+    p.parse_plan()
+}
+
+#[allow(dead_code)]
+pub fn parse_type_str(src: &str) -> Result<TypeExpr, String> {
+    let toks = crate::lexer::tokenize(src)?;
+    let mut p = Parser::new(toks);
+    let t = p.parse_type()?;
+    if !matches!(p.peek(), Tok::Eof) {
+        return Err(format!("trailing tokens in type: {:?}", p.peek()));
+    }
+    Ok(t)
+}
+
+#[allow(dead_code)]
+pub fn peek_is_eof(p: &Parser) -> bool { matches!(p.peek_at(0), Tok::Eof) }

@@ -1,0 +1,59 @@
+# AIL-2 Design Notes
+
+## Why throw away types / if / statements?
+
+v0 proved that an S-expression interpreter with a type checker is useful but still shaped like a human language: sequential statements imply order, `if/while` imply control flow, type annotations split "static" from "runtime", and statements make the execution order a single thread.
+
+AIL-2 starts from three things an AI-written program needs instead:
+
+1. **Intent as a graph**: a plan is a set of named nodes; the compiler derives the order from data dependencies and executes every ready node in parallel.
+2. **Constraints as executable contracts**: instead of asking the model to learn a type system, every value can carry a contract that is checked at the boundary. The contract language is tiny (primitives, `list<T>`, `map<K,V>`, `record{...}`, `T?`, `T | U`) and structural.
+3. **Completion as a language primitive**: a hole `?{T}` is an explicit "I don't know yet", resolved from a verified provider (currently a JSON map via `--holes`; the same slot is where an LLM resolver plugs in) and checked against `T` before any consumer runs.
+
+## Execution model
+
+- Nodes: `name [: Contract] = expr`. Duplicate names and unbound names are static errors (`E_STATIC`, exit 15).
+- Edges: for each node, collect free identifiers; those that name other nodes become dependencies. No other ordering exists. A dependency cycle is `E_CYCLE` (exit 13).
+- Scheduler: Kahn layering. All nodes in the current layer are spawned on scoped threads against an immutable snapshot of completed values; results are merged after the layer joins. Errors surface as JSON with the node name.
+- Effects: builtins that touch the outside world (`read_file`, `write_file`, `glob`, `sh`, `exec`, `print`, ...) are not implicitly ordered. `write_file` returns the written path so downstream reads depend on it. This keeps independent effects parallel; sequencing is expressed by dataflow.
+  - Known gap: two effects with no data edge (e.g. two writes to the same literal path) can race. Next step is an effect-conflict diagnostic on shared literal targets.
+- Trace (`--trace`): per node `{node, deps, ms, contract}` — enough to replay the dependency decisions and see which nodes ran in the same layer.
+
+## Expression language
+
+- Literals: numbers, strings, `nil`, `true`, `false`, lists `[...]`, maps `{k: v, ...}` (bare identifier or string keys).
+- Operators: `+ - * / %`, comparisons, `&& || !`, unary `-`; `+` concatenates strings.
+- Indexing: `xs[0]`, `m["key"]`; `get` returns `nil` for missing keys.
+- Lambdas: `fn(x) => expr`, `fn(acc, x) => expr`; closures capture node values at creation.
+- Calls: builtins or lambdas; wrong arity is `E_ARITY`.
+- Holes: `?{Type}`.
+
+## Contracts
+
+Checked immediately after a node's expression evaluates; failure reports `E_CONTRACT` with node name and the offending value. Contract matching is structural:
+- `list<T>` checks every element; `map<K, V>` checks every key/value; `record{...}` requires the listed fields with matching types (extra fields allowed).
+- `T?` accepts `nil` or `T`; `T | U` accepts either side.
+
+## Errors & exit codes
+
+| code | exit | when |
+|---|---|---|
+| `E_PARSE` | 13 | syntax error |
+| `E_STATIC` | 15 | duplicate node, unbound name (`check` prints JSON, `run` refuses) |
+| `E_UNBOUND` | 13 | runtime unbound identifier |
+| `E_TYPE` | 13 | runtime type/operator error |
+| `E_VERIFY` | 10 | `verify(cond, msg)` is false |
+| `E_CONTRACT` | 10 | node contract or hole contract violated |
+| `E_HOLE` | 13 | unresolved hole |
+| `E_IO` | 13 | filesystem / process failure |
+| `E_CYCLE` | 13 | dependency cycle |
+| `E_INDEX` / `E_ARITY` / `E_RUNTIME` | 13 | indexing / arity / misc |
+
+## Roadmap
+
+- Guards + pattern dispatch instead of `if` (lazy branch nodes).
+- Uncertainty values (provenance + confidence) and policy-driven retry/fallback.
+- LLM-backed hole resolver with caching keyed by (node, contract).
+- Effect-conflict static check; optional `seq(a, b)` ordering token.
+- AOT/bytecode backend + value pooling / zero-copy strings for large data.
+- Token-efficiency benchmark vs Python / v0 across multiple tasks.

@@ -1,0 +1,634 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::ast::{Expr, Node, Plan};
+use crate::value::{json_quote, parse_json, Value};
+
+#[derive(Debug, Clone)]
+pub struct AilError {
+    pub code: &'static str,
+    pub msg: String,
+    pub node: Option<String>,
+}
+
+impl AilError {
+    pub fn new(code: &'static str, msg: impl Into<String>) -> Self {
+        AilError { code, msg: msg.into(), node: None }
+    }
+    pub fn with_node(mut self, n: &str) -> Self {
+        if self.node.is_none() { self.node = Some(n.to_string()); }
+        self
+    }
+    pub fn exit_code(&self) -> i32 {
+        match self.code {
+            "E_VERIFY" | "E_CONTRACT" => 10,
+            "E_STATIC" => 15,
+            _ => 13,
+        }
+    }
+    pub fn to_json(&self) -> String {
+        let node = match &self.node {
+            Some(n) => json_quote(n),
+            None => "null".into(),
+        };
+        format!("{{\"code\":{},\"node\":{},\"msg\":{}}}", json_quote(self.code), node, json_quote(&self.msg))
+    }
+}
+
+pub const BUILTINS: &[&str] = &[
+    "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
+    "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
+    "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains",
+    "startswith", "endswith", "upper", "lower", "now",
+];
+
+fn is_builtin(name: &str) -> bool {
+    BUILTINS.contains(&name)
+}
+
+// ---------- static analysis ----------
+pub fn collect_refs(expr: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Ident(n) => {
+            if !bound.contains(n) { out.insert(n.clone()); }
+        }
+        Expr::List(xs) => for x in xs { collect_refs(x, bound, out); },
+        Expr::Map(ps) => for (_, v) in ps { collect_refs(v, bound, out); },
+        Expr::Call(f, args) => { collect_refs(f, bound, out); for a in args { collect_refs(a, bound, out); } }
+        Expr::Index(a, b) => { collect_refs(a, bound, out); collect_refs(b, bound, out); }
+        Expr::Unary(_, e) => collect_refs(e, bound, out),
+        Expr::Binary(_, a, b) => { collect_refs(a, bound, out); collect_refs(b, bound, out); }
+        Expr::Lambda { params, body } => {
+            let added: Vec<String> = params.iter().filter(|p| !bound.contains(p)).cloned().collect();
+            for p in &added { bound.push(p.clone()); }
+            collect_refs(body, bound, out);
+            for _ in &added { bound.pop(); }
+        }
+        Expr::Nil | Expr::Bool(_) | Expr::Num(_) | Expr::Str(_) | Expr::Hole { .. } => {}
+    }
+}
+
+pub fn static_check(plan: &Plan) -> Vec<AilError> {
+    let mut errors = Vec::new();
+    let mut names = HashSet::new();
+    for n in &plan.nodes {
+        if !names.insert(n.name.clone()) {
+            errors.push(AilError::new("E_STATIC", format!("duplicate node: {}", n.name)).with_node(&n.name));
+        }
+    }
+    for n in &plan.nodes {
+        let mut refs = BTreeSet::new();
+        collect_refs(&n.expr, &mut Vec::new(), &mut refs);
+        for r in refs {
+            if !names.contains(&r) && !is_builtin(&r) {
+                errors.push(AilError::new("E_STATIC", format!("unbound name: {r}")).with_node(&n.name));
+            }
+        }
+    }
+    errors
+}
+
+// ---------- runtime ----------
+pub struct RunOptions {
+    pub holes: HashMap<String, Value>,
+}
+
+pub struct TraceEntry {
+    pub node: String,
+    pub deps: Vec<String>,
+    pub ms: u128,
+    pub contract_ok: Option<bool>,
+}
+
+pub struct RunResult {
+    pub values: BTreeMap<String, Value>,
+    pub trace: Vec<TraceEntry>,
+}
+
+fn node_deps(plan: &Plan, names: &HashSet<String>) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for n in &plan.nodes {
+        let mut refs = BTreeSet::new();
+        collect_refs(&n.expr, &mut Vec::new(), &mut refs);
+        let deps: Vec<String> = refs.into_iter().filter(|r| names.contains(r)).collect();
+        out.insert(n.name.clone(), deps);
+    }
+    out
+}
+
+pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
+    let errors = static_check(plan);
+    if let Some(e) = errors.into_iter().next() { return Err(e); }
+
+    let by_name: HashMap<String, Node> = plan.nodes.iter().map(|n| (n.name.clone(), n.clone())).collect();
+    let names: HashSet<String> = by_name.keys().cloned().collect();
+    let deps = node_deps(plan, &names);
+    let holes = Arc::new(opts.holes.clone());
+
+    let mut remaining: BTreeSet<String> = names.iter().cloned().collect();
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    let mut values: BTreeMap<String, Value> = BTreeMap::new();
+    let mut trace: Vec<TraceEntry> = Vec::new();
+
+    while !remaining.is_empty() {
+        let layer: Vec<String> = remaining.iter()
+            .filter(|n| deps[n.as_str()].iter().all(|d| done.contains(d)))
+            .cloned().collect();
+        if layer.is_empty() {
+            return Err(AilError::new("E_CYCLE", "dependency cycle detected in plan"));
+        }
+        let base = Arc::new(values.clone());
+        let results: Vec<Result<(String, Value, u128, Option<bool>), AilError>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for name in &layer {
+                let node = by_name[name].clone();
+                let base = Arc::clone(&base);
+                let holes = Arc::clone(&holes);
+                let deps_for_node = deps[name].clone();
+                handles.push(scope.spawn(move || -> Result<(String, Value, u128, Option<bool>), AilError> {
+                    let _ = deps_for_node;
+                    let t0 = Instant::now();
+                    let v = eval_expr(&node.expr, &base, &node.name, &holes)?;
+                    let ms = t0.elapsed().as_millis();
+                    let contract_ok = if let Some(c) = &node.contract {
+                        if !c.matches(&v) {
+                            return Err(AilError::new(
+                                "E_CONTRACT",
+                                format!("node `{}` violates contract {} (got {})", node.name, c.show(), v.display()),
+                            ).with_node(&node.name));
+                        }
+                        Some(true)
+                    } else { None };
+                    Ok((node.name.clone(), v, ms, contract_ok))
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
+        });
+        for r in results {
+            match r {
+                Ok((name, v, ms, contract_ok)) => {
+                    trace.push(TraceEntry { node: name.clone(), deps: deps[&name].clone(), ms, contract_ok });
+                    values.insert(name.clone(), v);
+                    done.insert(name.clone());
+                    remaining.remove(&name);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(RunResult { values, trace })
+}
+
+// ---------- expression evaluation ----------
+fn err(code: &'static str, msg: impl Into<String>, node: &str) -> AilError {
+    AilError::new(code, msg).with_node(node)
+}
+
+pub fn eval_expr(expr: &Expr, env: &BTreeMap<String, Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    match expr {
+        Expr::Nil => Ok(Value::Nil),
+        Expr::Bool(b) => Ok(Value::Bool(*b)),
+        Expr::Num(n) => Ok(Value::Num(*n)),
+        Expr::Str(s) => Ok(Value::Str(s.clone())),
+        Expr::Ident(name) => {
+            if let Some(v) = env.get(name) { return Ok(v.clone()); }
+            if is_builtin(name) { return Ok(Value::Builtin(name.clone())); }
+            Err(err("E_UNBOUND", format!("unbound name: {name}"), node))
+        }
+        Expr::List(items) => {
+            let mut xs = Vec::with_capacity(items.len());
+            for it in items { xs.push(eval_expr(it, env, node, holes)?); }
+            Ok(Value::List(xs))
+        }
+        Expr::Map(pairs) => {
+            let mut m = BTreeMap::new();
+            for (k, v) in pairs { m.insert(k.clone(), eval_expr(v, env, node, holes)?); }
+            Ok(Value::Map(m))
+        }
+        Expr::Lambda { params, body } => Ok(Value::Lambda(Arc::new(crate::value::Lambda {
+            params: params.clone(),
+            body: (**body).clone(),
+            env: Arc::new(env.clone()),
+        }))),
+        Expr::Hole { contract } => match holes.get(node) {
+            Some(v) => {
+                if contract.matches(v) { Ok(v.clone()) }
+                else { Err(err("E_CONTRACT", format!("hole for `{node}` violates {} (got {})", contract.show(), v.display()), node)) }
+            }
+            None => Err(err("E_HOLE", format!("unresolved hole in node `{node}` (contract {})", contract.show()), node)),
+        },
+        Expr::Index(a, b) => {
+            let av = eval_expr(a, env, node, holes)?;
+            let bv = eval_expr(b, env, node, holes)?;
+            match (av, bv) {
+                (Value::List(xs), Value::Num(i)) => {
+                    let idx = i as isize;
+                    if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {i} out of range (len {})", xs.len()), node)) }
+                    else { Ok(xs[idx as usize].clone()) }
+                }
+                (Value::Map(m), Value::Str(k)) => m.get(&k).cloned().ok_or_else(|| err("E_INDEX", format!("key not found: {k}"), node)),
+                (v, _) => Err(err("E_INDEX", format!("cannot index {}", v.type_name()), node)),
+            }
+        }
+        Expr::Unary(op, e) => {
+            let v = eval_expr(e, env, node, holes)?;
+            match op.as_str() {
+                "!" => Ok(Value::Bool(!v.truthy())),
+                "-" => match v { Value::Num(n) => Ok(Value::Num(-n)), _ => Err(err("E_TYPE", "unary - expects number", node)) },
+                other => Err(err("E_RUNTIME", format!("unknown unary operator: {other}"), node)),
+            }
+        }
+        Expr::Binary(op, a, b) => {
+            if op == "&&" {
+                let l = eval_expr(a, env, node, holes)?;
+                if !l.truthy() { return Ok(Value::Bool(false)); }
+                return Ok(Value::Bool(eval_expr(b, env, node, holes)?.truthy()));
+            }
+            if op == "||" {
+                let l = eval_expr(a, env, node, holes)?;
+                if l.truthy() { return Ok(Value::Bool(true)); }
+                return Ok(Value::Bool(eval_expr(b, env, node, holes)?.truthy()));
+            }
+            let l = eval_expr(a, env, node, holes)?;
+            let r = eval_expr(b, env, node, holes)?;
+            eval_binary(op, l, r, node)
+        }
+        Expr::Call(callee, args) => {
+            let f = eval_expr(callee, env, node, holes)?;
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args { vals.push(eval_expr(a, env, node, holes)?); }
+            match f {
+                Value::Lambda(l) => {
+                    if vals.len() != l.params.len() {
+                        return Err(err("E_ARITY", format!("lambda expects {} args, got {}", l.params.len(), vals.len()), node));
+                    }
+                    let mut env2 = (*l.env).clone();
+                    for (p, v) in l.params.iter().zip(vals.into_iter()) { env2.insert(p.clone(), v); }
+                    eval_expr(&l.body, &env2, node, holes)
+                }
+                Value::Builtin(name) => call_builtin(&name, vals, node, holes),
+                other => Err(err("E_RUNTIME", format!("{} is not callable", other.display()), node)),
+            }
+        }
+    }
+}
+
+fn as_num(v: &Value, node: &str) -> Result<f64, AilError> {
+    match v {
+        Value::Num(n) => Ok(*n),
+        other => Err(err("E_TYPE", format!("number expected, got {}", other.type_name()), node)),
+    }
+}
+
+fn eval_binary(op: &str, l: Value, r: Value, node: &str) -> Result<Value, AilError> {
+    match op {
+        "+" => match (l, r) {
+            (Value::Num(a), Value::Num(b)) => Ok(Value::Num(a + b)),
+            (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
+            (a, b) => Err(err("E_TYPE", format!("cannot add {} and {}", a.type_name(), b.type_name()), node)),
+        },
+        "-" => Ok(Value::Num(as_num(&l, node)? - as_num(&r, node)?)),
+        "*" => Ok(Value::Num(as_num(&l, node)? * as_num(&r, node)?)),
+        "/" => {
+            let b = as_num(&r, node)?;
+            if b == 0.0 { return Err(err("E_TYPE", "division by zero", node)); }
+            Ok(Value::Num(as_num(&l, node)? / b))
+        }
+        "%" => {
+            let b = as_num(&r, node)?;
+            if b == 0.0 { return Err(err("E_TYPE", "division by zero", node)); }
+            Ok(Value::Num(as_num(&l, node)? % b))
+        }
+        "==" => Ok(Value::Bool(values_equal(&l, &r))),
+        "!=" => Ok(Value::Bool(!values_equal(&l, &r))),
+        "<" | "<=" | ">" | ">=" => {
+            let (a, b) = match (&l, &r) {
+                (Value::Num(a), Value::Num(b)) => (*a, *b),
+                (Value::Str(a), Value::Str(b)) => {
+                    let res = match op { "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b };
+                    return Ok(Value::Bool(res));
+                }
+                _ => return Err(err("E_TYPE", format!("cannot compare {} and {}", l.type_name(), r.type_name()), node)),
+            };
+            Ok(Value::Bool(match op { "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b }))
+        }
+        other => Err(err("E_RUNTIME", format!("unknown operator: {other}"), node)),
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Nil, Value::Nil) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::List(x), Value::List(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| values_equal(a, b)),
+        (Value::Map(x), Value::Map(y)) => x.len() == y.len() && x.iter().zip(y).all(|((k1, v1), (k2, v2))| k1 == k2 && values_equal(v1, v2)),
+        _ => false,
+    }
+}
+
+// ---------- builtins ----------
+fn apply_fn(f: &Value, arg: Value, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    match f {
+        Value::Lambda(l) => {
+            if l.params.len() != 1 {
+                return Err(err("E_ARITY", format!("lambda expects {} args, got 1", l.params.len()), node));
+            }
+            let mut env2 = (*l.env).clone();
+            env2.insert(l.params[0].clone(), arg);
+            eval_expr(&l.body, &env2, node, holes)
+        }
+        Value::Builtin(name) => call_builtin(name, vec![arg], node, holes),
+        other => Err(err("E_TYPE", format!("expected a function, got {}", other.type_name()), node)),
+    }
+}
+
+fn need_args(name: &str, args: &[Value], min: usize, max: usize, node: &str) -> Result<(), AilError> {
+    if args.len() < min || args.len() > max {
+        return Err(err("E_ARITY", format!("{name}: expects {min}..={max} args, got {}", args.len()), node));
+    }
+    Ok(())
+}
+
+fn as_str(v: &Value, what: &str, node: &str) -> Result<String, AilError> {
+    match v { Value::Str(s) => Ok(s.clone()), other => Err(err("E_TYPE", format!("{what}: string expected, got {}", other.type_name()), node)) }
+}
+
+fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    match name {
+        "verify" => {
+            need_args("verify", &args, 2, 2, node)?;
+            if args[0].truthy() { Ok(Value::Bool(true)) }
+            else { Err(err("E_VERIFY", format!("verification failed: {}", args[1].display()), node)) }
+        }
+        "len" => {
+            need_args("len", &args, 1, 1, node)?;
+            let n = match &args[0] {
+                Value::List(xs) => xs.len(),
+                Value::Map(m) => m.len(),
+                Value::Str(s) => s.chars().count(),
+                other => return Err(err("E_TYPE", format!("len: cannot take length of {}", other.type_name()), node)),
+            };
+            Ok(Value::Num(n as f64))
+        }
+        "str" => { need_args("str", &args, 1, 1, node)?; Ok(Value::Str(args[0].display())) }
+        "type" => { need_args("type", &args, 1, 1, node)?; Ok(Value::Str(args[0].type_name().into())) }
+        "int" => {
+            need_args("int", &args, 1, 1, node)?;
+            match &args[0] {
+                Value::Num(n) => Ok(Value::Num(n.trunc())),
+                Value::Str(s) => s.trim().parse::<f64>().map(Value::Num).map_err(|_| err("E_TYPE", format!("int: bad number: {s}"), node)),
+                other => Err(err("E_TYPE", format!("int: unexpected {}", other.type_name()), node)),
+            }
+        }
+        "read_file" => {
+            need_args("read_file", &args, 1, 1, node)?;
+            let p = as_str(&args[0], "read_file", node)?;
+            std::fs::read_to_string(&p).map(Value::Str).map_err(|e| err("E_IO", format!("read_file {p}: {e}"), node))
+        }
+        "write_file" => {
+            need_args("write_file", &args, 2, 2, node)?;
+            let p = as_str(&args[0], "write_file", node)?;
+            let text = match &args[1] {
+                Value::Str(s) => s.clone(),
+                v => v.to_json().map_err(|e| err("E_TYPE", e, node))?,
+            };
+            if let Some(parent) = std::path::Path::new(&p).parent() {
+                if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+            }
+            std::fs::write(&p, text).map_err(|e| err("E_IO", format!("write_file {p}: {e}"), node))?;
+            Ok(Value::Str(p))
+        }
+        "file_exists" => {
+            need_args("file_exists", &args, 1, 1, node)?;
+            Ok(Value::Bool(std::path::Path::new(&as_str(&args[0], "file_exists", node)?).exists()))
+        }
+        "glob" => {
+            need_args("glob", &args, 1, 2, node)?;
+            let pattern = as_str(&args[0], "glob", node)?;
+            let mut root = String::new();
+            if args.len() == 2 {
+                if let Value::Map(m) = &args[1] {
+                    if let Some(Value::Str(r)) = m.get("root") { root = r.clone(); }
+                }
+            }
+            let base = if root.is_empty() { ".".to_string() } else { root.clone() };
+            let mut entries = Vec::new();
+            collect_entries(std::path::Path::new(&base), "", &mut entries).map_err(|e| err("E_IO", format!("glob {base}: {e}"), node))?;
+            entries.sort();
+            let mut out = Vec::new();
+            for rel in entries {
+                if glob_match(&pattern, &rel) {
+                    let full = if root.is_empty() { rel.clone() } else { format!("{}/{}", root.trim_end_matches('/'), rel) };
+                    out.push(Value::Str(full));
+                }
+            }
+            Ok(Value::List(out))
+        }
+        "lines" => {
+            need_args("lines", &args, 1, 1, node)?;
+            let s = as_str(&args[0], "lines", node)?;
+            Ok(Value::List(s.lines().map(|l| Value::Str(l.to_string())).collect()))
+        }
+        "split" => {
+            need_args("split", &args, 2, 2, node)?;
+            let s = as_str(&args[0], "split", node)?;
+            let sep = as_str(&args[1], "split", node)?;
+            Ok(Value::List(s.split(&sep).map(|p| Value::Str(p.to_string())).collect()))
+        }
+        "join" => {
+            need_args("join", &args, 2, 2, node)?;
+            let sep = as_str(&args[0], "join", node)?;
+            match &args[1] {
+                Value::List(xs) => Ok(Value::Str(xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(&sep))),
+                other => Err(err("E_TYPE", format!("join: list expected, got {}", other.type_name()), node)),
+            }
+        }
+        "json" => { need_args("json", &args, 1, 1, node)?; Ok(Value::Str(args[0].to_json().map_err(|e| err("E_TYPE", e, node))?)) }
+        "parse_json" => {
+            need_args("parse_json", &args, 1, 1, node)?;
+            let s = as_str(&args[0], "parse_json", node)?;
+            parse_json(&s).map_err(|e| err("E_TYPE", format!("parse_json: {e}"), node))
+        }
+        "map" => {
+            need_args("map", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs.clone(), other => return Err(err("E_TYPE", format!("map: list expected, got {}", other.type_name()), node)) };
+            let mut out = Vec::with_capacity(xs.len());
+            for x in xs { out.push(apply_fn(&args[1], x, node, holes)?); }
+            Ok(Value::List(out))
+        }
+        "filter" => {
+            need_args("filter", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs.clone(), other => return Err(err("E_TYPE", format!("filter: list expected, got {}", other.type_name()), node)) };
+            let mut out = Vec::new();
+            for x in xs { if apply_fn(&args[1], x.clone(), node, holes)?.truthy() { out.push(x); } }
+            Ok(Value::List(out))
+        }
+        "fold" => {
+            need_args("fold", &args, 3, 3, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs.clone(), other => return Err(err("E_TYPE", format!("fold: list expected, got {}", other.type_name()), node)) };
+            let mut acc = args[1].clone();
+            for x in xs {
+                let f = args[2].clone();
+                match f {
+                    Value::Lambda(l) => {
+                        if l.params.len() != 2 {
+                            return Err(err("E_ARITY", format!("fold lambda expects 2 args (acc, item), got {}", l.params.len()), node));
+                        }
+                        let mut env2 = (*l.env).clone();
+                        env2.insert(l.params[0].clone(), acc);
+                        env2.insert(l.params[1].clone(), x);
+                        acc = eval_expr(&l.body, &env2, node, holes)?;
+                    }
+                    Value::Builtin(b) => acc = call_builtin(&b, vec![acc, x], node, holes)?,
+                    other => return Err(err("E_TYPE", format!("fold: expected a function, got {}", other.type_name()), node)),
+                }
+            }
+            Ok(acc)
+        }
+        "range" => {
+            need_args("range", &args, 1, 2, node)?;
+            let (start, end) = if args.len() == 1 { (0.0, as_num(&args[0], node)?) } else { (as_num(&args[0], node)?, as_num(&args[1], node)?) };
+            let mut out = Vec::new();
+            let mut i = start;
+            while i < end { out.push(Value::Num(i)); i += 1.0; }
+            Ok(Value::List(out))
+        }
+        "get" => {
+            need_args("get", &args, 2, 2, node)?;
+            match (&args[0], &args[1]) {
+                (Value::Map(m), Value::Str(k)) => Ok(m.get(k).cloned().unwrap_or(Value::Nil)),
+                (Value::List(xs), Value::Num(i)) => {
+                    let idx = *i as isize;
+                    if idx < 0 || idx as usize >= xs.len() { Ok(Value::Nil) } else { Ok(xs[idx as usize].clone()) }
+                }
+                (other, _) => Err(err("E_TYPE", format!("get: cannot index {}", other.type_name()), node)),
+            }
+        }
+        "keys" => {
+            need_args("keys", &args, 1, 1, node)?;
+            match &args[0] {
+                Value::Map(m) => Ok(Value::List(m.keys().map(|k| Value::Str(k.clone())).collect())),
+                other => Err(err("E_TYPE", format!("keys: map expected, got {}", other.type_name()), node)),
+            }
+        }
+        "has" => {
+            need_args("has", &args, 2, 2, node)?;
+            match (&args[0], &args[1]) {
+                (Value::Map(m), Value::Str(k)) => Ok(Value::Bool(m.contains_key(k))),
+                (Value::List(xs), Value::Num(i)) => Ok(Value::Bool(*i >= 0.0 && (*i as usize) < xs.len())),
+                (other, _) => Err(err("E_TYPE", format!("has: cannot test {}", other.type_name()), node)),
+            }
+        }
+        "print" => {
+            println!("{}", args.iter().map(|v| v.display()).collect::<Vec<_>>().join(""));
+            Ok(Value::Nil)
+        }
+        "join_path" => {
+            need_args("join_path", &args, 2, 2, node)?;
+            let a = as_str(&args[0], "join_path", node)?;
+            let b = as_str(&args[1], "join_path", node)?;
+            Ok(Value::Str(std::path::Path::new(&a).join(b).to_string_lossy().to_string()))
+        }
+        "sh" => {
+            need_args("sh", &args, 1, 1, node)?;
+            let cmd = as_str(&args[0], "sh", node)?;
+            let out = Command::new("/bin/sh").arg("-c").arg(&cmd).output().map_err(|e| err("E_IO", format!("sh: {e}"), node))?;
+            let mut m = BTreeMap::new();
+            m.insert("code".into(), Value::Num(out.status.code().unwrap_or(-1) as f64));
+            m.insert("out".into(), Value::Str(String::from_utf8_lossy(&out.stdout).to_string()));
+            m.insert("err".into(), Value::Str(String::from_utf8_lossy(&out.stderr).to_string()));
+            Ok(Value::Map(m))
+        }
+        "exec" => {
+            need_args("exec", &args, 1, 2, node)?;
+            let prog = as_str(&args[0], "exec", node)?;
+            let mut cmd = Command::new(&prog);
+            if args.len() == 2 {
+                if let Value::List(xs) = &args[1] {
+                    for x in xs { cmd.arg(x.display()); }
+                } else {
+                    return Err(err("E_TYPE", "exec: args must be a list", node));
+                }
+            }
+            let out = cmd.output().map_err(|e| err("E_IO", format!("exec {prog}: {e}"), node))?;
+            let mut m = BTreeMap::new();
+            m.insert("code".into(), Value::Num(out.status.code().unwrap_or(-1) as f64));
+            m.insert("out".into(), Value::Str(String::from_utf8_lossy(&out.stdout).to_string()));
+            m.insert("err".into(), Value::Str(String::from_utf8_lossy(&out.stderr).to_string()));
+            Ok(Value::Map(m))
+        }
+        "sleep_ms" => {
+            need_args("sleep_ms", &args, 1, 1, node)?;
+            let ms = as_num(&args[0], node)? as u64;
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            Ok(Value::Nil)
+        }
+        "trim" => { need_args("trim", &args, 1, 1, node)?; Ok(Value::Str(as_str(&args[0], "trim", node)?.trim().to_string())) }
+        "upper" => { need_args("upper", &args, 1, 1, node)?; Ok(Value::Str(as_str(&args[0], "upper", node)?.to_uppercase())) }
+        "lower" => { need_args("lower", &args, 1, 1, node)?; Ok(Value::Str(as_str(&args[0], "lower", node)?.to_lowercase())) }
+        "contains" => {
+            need_args("contains", &args, 2, 2, node)?;
+            let s = as_str(&args[0], "contains", node)?;
+            let sub = as_str(&args[1], "contains", node)?;
+            Ok(Value::Bool(s.contains(&sub)))
+        }
+        "startswith" => {
+            need_args("startswith", &args, 2, 2, node)?;
+            Ok(Value::Bool(as_str(&args[0], "startswith", node)?.starts_with(&as_str(&args[1], "startswith", node)?)))
+        }
+        "endswith" => {
+            need_args("endswith", &args, 2, 2, node)?;
+            Ok(Value::Bool(as_str(&args[0], "endswith", node)?.ends_with(&as_str(&args[1], "endswith", node)?)))
+        }
+        "now" => { need_args("now", &args, 0, 0, node)?; Ok(Value::Num(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0))) }
+        other => Err(err("E_RUNTIME", format!("unknown builtin: {other}"), node)),
+    }
+}
+
+// ---------- glob helpers ----------
+fn collect_entries(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) -> std::io::Result<()> {
+    if !dir.exists() { return Ok(()); }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        let path = entry.path();
+        if path.is_dir() {
+            out.push(rel.clone());
+            collect_entries(&path, &rel, out)?;
+        } else {
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+fn seg_match(pat: &str, s: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = s.chars().collect();
+    let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) { pi += 1; ti += 1; }
+        else if pi < p.len() && p[pi] == '*' { star = Some(pi); mark = ti; pi += 1; }
+        else if let Some(sp) = star { pi = sp + 1; mark += 1; ti = mark; }
+        else { return false; }
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1; }
+    pi == p.len()
+}
+
+fn glob_match(pattern: &str, path: &str) -> bool {
+    let p: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let s: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    fn rec(p: &[&str], s: &[&str]) -> bool {
+        if p.is_empty() { return s.is_empty(); }
+        if p[0] == "**" { return rec(&p[1..], s) || (!s.is_empty() && rec(p, &s[1..])); }
+        if s.is_empty() { return false; }
+        if seg_match(p[0], s[0]) { rec(&p[1..], &s[1..]) } else { false }
+    }
+    rec(&p, &s)
+}

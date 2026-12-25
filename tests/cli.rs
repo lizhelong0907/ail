@@ -1,0 +1,230 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn bin() -> &'static str { env!("CARGO_BIN_EXE_ail2") }
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let p = std::env::temp_dir().join(format!("ail2-test-{}-{}-{}", std::process::id(), tag, n));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn write_plan(dir: &Path, src: &str) -> PathBuf {
+    let p = dir.join("plan.ail2");
+    fs::write(&p, src).unwrap();
+    p
+}
+
+fn run(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(bin()).args(args).output().expect("spawn ail2");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+#[test]
+fn plan_graph_runs_independent_nodes_in_parallel() {
+    let dir = tmp_dir("parallel");
+    let plan = write_plan(&dir, r#"
+a = sleep_ms(250)
+b = sleep_ms(250)
+c = verify(true == true, "ok")
+"#);
+    let t0 = Instant::now();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    let ms = t0.elapsed().as_millis();
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(ms < 480, "two independent 250ms nodes should overlap, took {ms}ms");
+}
+
+#[test]
+fn contract_pass_fail_and_exit_code() {
+    let dir = tmp_dir("contract");
+    let good = write_plan(&dir, "x: number = 1 + 2\ny: list<number> = [1, 2, 3]\n");
+    let (code, _, err) = run(&["run", good.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, "x: number = \"nope\"\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 10);
+    assert!(err.contains("E_CONTRACT") && err.contains("\"node\":\"x\""), "stderr: {err}");
+}
+
+#[test]
+fn record_and_optional_contracts() {
+    let dir = tmp_dir("record");
+    let ok = write_plan(&dir, "p: record{x: number, y: string} = {x: 1, y: \"a\"}\nmaybe: number? = nil\n");
+    let (code, _, err) = run(&["run", ok.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, "p: record{x: number} = {x: \"s\"}\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 10, "stderr: {err}");
+}
+
+#[test]
+fn verify_failure_is_exit_10() {
+    let dir = tmp_dir("verify");
+    let plan = write_plan(&dir, "ok = verify(1 == 2, \"one is not two\")\n");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 10);
+    assert!(err.contains("E_VERIFY") && err.contains("one is not two"), "stderr: {err}");
+}
+
+#[test]
+fn hole_requires_resolution_and_checks_contract() {
+    let dir = tmp_dir("hole");
+    let plan = write_plan(&dir, "answer: number = ?{number}\nok = verify(answer == 42, \"answer is 42\")\n");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 13);
+    assert!(err.contains("E_HOLE"), "stderr: {err}");
+
+    let holes = dir.join("holes.json");
+    fs::write(&holes, r#"{"answer": 42}"#).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap(), "--holes", holes.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let wrong = dir.join("wrong.json");
+    fs::write(&wrong, r#"{"answer": "forty-two"}"#).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap(), "--holes", wrong.to_str().unwrap()]);
+    assert_eq!(code, 10, "stderr: {err}");
+    assert!(err.contains("E_CONTRACT"), "stderr: {err}");
+}
+
+#[test]
+fn check_reports_static_errors_as_json_exit_15() {
+    let dir = tmp_dir("static");
+    let good = write_plan(&dir, "a = 1\nb = a + 1\n");
+    let (code, out, _) = run(&["check", good.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert!(out.contains("\"ok\":true"), "stdout: {out}");
+
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, "a = unknown_thing + 1\n").unwrap();
+    let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
+    assert_eq!(code, 15);
+    assert!(out.contains("E_STATIC") && out.contains("unknown_thing"), "stdout: {out}");
+
+    let dup = dir.join("dup.ail2");
+    fs::write(&dup, "a = 1\na = 2\n").unwrap();
+    let (code, out, _) = run(&["check", dup.to_str().unwrap()]);
+    assert_eq!(code, 15);
+    assert!(out.contains("duplicate node"), "stdout: {out}");
+}
+
+#[test]
+fn glob_read_write_json_dataflow() {
+    let dir = tmp_dir("dataflow");
+    fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+    fs::write(dir.join("b.txt"), "three\n").unwrap();
+    fs::write(dir.join("c.md"), "ignore\n").unwrap();
+    let plan = write_plan(&dir, r#"
+root = dir
+files: list<string> = glob("**/*.txt", {root: root})
+rows = map(files, fn(f) => {file: f, n: len(lines(read_file(f)))})
+report = join_path(root, "report.json")
+written = write_file(report, json(rows))
+back = parse_json(read_file(written))
+total: number = fold(map(back, fn(r) => r["n"]), 0, fn(acc, x) => acc + x)
+v1 = verify(len(back) == 2, "two txt files")
+v2 = verify(total == 3, "three lines in total")
+"#);
+    let src = fs::read_to_string(&plan).unwrap().replace("root = dir", &format!("root = {:?}", dir.to_str().unwrap()));
+    fs::write(&plan, src).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let report = fs::read_to_string(dir.join("report.json")).unwrap();
+    assert!(report.contains("a.txt") && report.contains("b.txt") && !report.contains("c.md"), "report: {report}");
+}
+
+#[test]
+fn lambdas_filter_fold_indexing_and_parse_json() {
+    let dir = tmp_dir("lambdas");
+    let plan = write_plan(&dir, r#"
+xs = [1, 2, 3, 4, 5, 6]
+evens = filter(xs, fn(x) => x % 2 == 0)
+sq = map(evens, fn(x) => x * x)
+total: number = fold(sq, 0, fn(acc, x) => acc + x)
+v1 = verify(total == 56, "4+16+36 = 56")
+v2 = verify(xs[0] == 1, "indexing works")
+obj = parse_json("{\"a\": {\"b\": 7}}")
+v3 = verify(obj["a"]["b"] == 7, "nested json")
+m = {k: "v"}
+v4 = verify(get(m, "k") == "v" && get(m, "missing") == nil, "map get")
+v5 = verify(has(m, "k") && len(keys(m)) == 1, "keys/has")
+s = join(",", map(["a", "b"], fn(x) => upper(x)))
+v6 = verify(s == "A,B", "join/upper")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+}
+
+#[test]
+fn resolve_cycle_is_detected() {
+    let dir = tmp_dir("cycle");
+    let plan = write_plan(&dir, "a = b + 1\nb = a + 1\n");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("E_CYCLE"), "stderr: {err}");
+}
+
+#[test]
+fn trace_records_provenance() {
+    let dir = tmp_dir("trace");
+    let plan = write_plan(&dir, "a = 1\nb: number = a + 1\n");
+    let trace = dir.join("trace.jsonl");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap(), "--trace", trace.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let body = fs::read_to_string(&trace).unwrap();
+    assert!(body.contains("\"node\":\"a\"") && body.contains("\"node\":\"b\""));
+    assert!(body.contains("\"deps\":[\"a\"]") && body.contains("\"contract\":true"));
+}
+
+#[test]
+fn parse_and_runtime_errors_are_json() {
+    let dir = tmp_dir("errors");
+    let p = write_plan(&dir, "x = = 1\n");
+    let (code, _, err) = run(&["run", p.to_str().unwrap()]);
+    assert_eq!(code, 13);
+    assert!(err.contains("E_PARSE"), "stderr: {err}");
+}
+
+#[test]
+fn sh_builtin_captures_output() {
+    let dir = tmp_dir("sh");
+    let plan = write_plan(&dir, r#"
+r = sh("echo hello")
+v1 = verify(r["code"] == 0, "exit 0")
+v2 = verify(trim(r["out"]) == "hello", "captured stdout")
+v3 = verify(r["err"] == "", "empty stderr")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+}
+
+#[test]
+fn example_scan_report_and_hole_plan_run() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let scan = format!("{root}/examples/scan_report.ail2");
+    let (code, _, err) = run(&["run", &scan]);
+    assert_eq!(code, 0, "scan_report stderr: {err}");
+
+    let hole = format!("{root}/examples/hole_plan.ail2");
+    let values = format!("{root}/examples/hole_values.json");
+    let (code, _, err) = run(&["run", &hole, "--holes", &values]);
+    assert_eq!(code, 0, "hole_plan stderr: {err}");
+    let (code, _, err) = run(&["run", &hole]);
+    assert_eq!(code, 13, "hole without values stderr: {err}");
+    assert!(err.contains("E_HOLE"), "stderr: {err}");
+}

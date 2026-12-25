@@ -1,0 +1,15 @@
+[package]
+name = "ail2"
+version = "0.1.0"
+edition = "2021"
+description = "AIL-2: plan-graph language for AI (contracts, holes, provenance, parallel by default)"
+license = "MIT"
+
+[[bin]]
+name = "ail2"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
