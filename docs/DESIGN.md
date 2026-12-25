@@ -63,6 +63,15 @@ Checked immediately after a node's expression evaluates; failure reports `E_CONT
 | `E_CYCLE` | 13 | dependency cycle |
 | `E_MATCH` | 13 | no `when` arm matched |
 | `E_INDEX` / `E_ARITY` / `E_RUNTIME` | 13 | indexing / arity / misc |
+| `E_ARGS` / `E_REGEX` / `E_DATE` / `E_CSV` / `E_DB` / `E_HTTP` / `E_ZLIB` / `E_ENCODING` / `E_USER` | 13 | stdlib domain errors (all JSON, same `{code,node,line,msg}` shape) |
+
+## Standard library and modules (`src/stdlib.rs`)
+
+- Stdlib builtins live in `src/stdlib.rs`, dispatched from `call_builtin` before the core match, and are embedded verbatim into AOT output (`mod stdlib`) so interpreter and AOT share the same behavior and errors. No third-party crates: regex is a backtracking AST engine with a 2M-step budget; dates use civil-date arithmetic (UTC only); CSV is a hand-written state machine; HTML helpers are lightweight; SHA-256/HMAC/base64/hex/zlib are pure Rust or runtime dynamic `dlopen`/`LoadLibraryA` symbol loading (SQLite and zlib are loaded at runtime, not linked at build time).
+- Structured return values (`sqlite_query` rows as maps, `re_match` `{match,start,end,groups}`, `csv_parse` `{headers,rows}`, `cli` `{positional,flags}`, HTTP req/resp maps) keep AI-written code inspectable and JSON-serializable.
+- Side effects stay parallel-by-default: `seq([fn() => ...])` is the explicit ordering primitive (list of thunks, sequential, returns results list); `transaction` adds rollback; SQLite write/read calls participate in the static `E_EFFECT` check.
+- Imports (`use "path"`) resolve relative to the importing file then `AIL2_PATH` (extension `.ail2` optional); canonical paths are deduplicated across diamonds and cycles remain `E_IMPORT`. No central package registry by design; a plan plus its local modules is self-contained.
+- AOT binaries receive argv through `stdlib::set_script_args`; interpreter `ail2 run` forwards everything after `--` (or trailing non-option tokens) to `args()`/`cli()`.
 
 ## AOT backend (`ail2 build`)
 
@@ -85,7 +94,7 @@ Checked immediately after a node's expression evaluates; failure reports `E_CONT
 
 - Uncertainty values (provenance + confidence) and policy-driven retry/fallback.
 - LLM-backed hole resolver with caching keyed by (node, contract).
-- Effect-conflict static check; optional `seq(a, b)` ordering token.
-- AOT backend for the bytecode + compact value representation / zero-copy strings for large data.
-- HTTP bindings (`http_get`, `http_post`) currently shell out to curl; a native client is future work.
-- Token-efficiency benchmark vs Python / v0 across multiple tasks.
+- Native TLS HTTP client/server streaming (currently HTTP server is Content-Length only; HTTPS client uses curl).
+- Full XML parser / HTML DOM and a symmetric encryption suite (only hashing/HMAC/base64 today).
+- Uncertainty values and LLM hole resolver; token-efficiency benchmark vs Python / v0 across multiple tasks.
+- Further AOT specialization for arbitrary dynamic callbacks/strings.

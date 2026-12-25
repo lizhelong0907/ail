@@ -49,6 +49,16 @@ pub const BUILTINS: &[&str] = &[
     "has", "put", "merge", "entries", "values", "get_or", "update", "stop", "continue", "fold_while", "verify", "verify_eq", "validate", "gather", "transaction", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
     "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "parent", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
+    // stdlib (src/stdlib.rs)
+    "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit",
+    "append_file", "list_dir", "remove_file", "rename", "copy_file", "temp_dir", "file_size",
+    "b64_encode", "b64_decode", "hex_encode", "hex_decode", "sha256", "hmac_sha256",
+    "zlib_compress", "zlib_decompress", "html_escape", "html_unescape", "html_text", "html_links", "http_request",
+    "url_encode", "url_decode", "parse_query", "parse_url",
+    "now_ms", "date_parse", "date_format", "date_parts", "date_from_parts", "date_add", "date_diff",
+    "csv_parse", "csv_records", "csv_write",
+    "re_test", "re_find", "re_find_all", "re_match", "re_replace", "re_split",
+    "sqlite_query", "sqlite_exec", "sqlite_batch", "seq", "http_serve",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -274,6 +284,7 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         for j in (i + 1)..effects.len() {
             let (na, ka, pa) = &effects[i];
             let (nb, kb, pb) = &effects[j];
+            if na == nb { continue; }
             if *ka == "read" && *kb == "read" { continue; }
             let same = pa == pb;
             let dir_conflict = match (*ka, *kb) {
@@ -408,8 +419,8 @@ fn collect_file_effects(expr: &Expr, out: &mut Vec<(&'static str, PathKey)>) {
     if let Expr::Call(callee, args) = expr {
         if let Expr::Ident(name) = &**callee {
             let kind = match name.as_str() {
-                "write_file" | "write_json" => Some("write"),
-                "read_file" | "read_json" => Some("read"),
+                "write_file" | "write_json" | "append_file" | "remove_file" | "sqlite_exec" | "sqlite_batch" => Some("write"),
+                "read_file" | "read_json" | "sqlite_query" => Some("read"),
                 "glob" => Some("dir"),
                 _ => None,
             };
@@ -3071,6 +3082,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
     for a in args.iter_mut().skip(1) {
         if a.as_ints_ref().is_some() || a.as_strs_ref().is_some() || a.as_floats_ref().is_some() || a.as_recs_ref().is_some() || a.as_matrix_ref().is_some() { *a = a.materialize_ints(); }
     }
+    if let Some(res) = crate::stdlib::dispatch(name, &args, node, holes) { return res; }
     match name {
         "sum" => {
             need_args("sum", &args, 1, 1, node)?;
@@ -4327,6 +4339,13 @@ pub mod rt {
     pub fn ge(a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary(">=", a, b, node) }
     pub fn unary(op: &str, v: Value, node: &str) -> Result<Value, AilError> { unary_value(op, v, node) }
     pub fn index(a: Value, b: Value, node: &str) -> Result<Value, AilError> { index_value(a, b, node) }
+
+    pub fn apply_holes(f: &Value, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+        if let Some(nf) = f.as_native() { return nf.call(args); }
+        if let Some(l) = f.as_lambda() { return call_lambda(&l, args, node, holes); }
+        if let Some(name) = f.as_builtin() { return call_builtin(name.as_str(), args.to_vec(), node, holes); }
+        Err(AilError::new("E_TYPE", format!("expected a function, got {}", f.type_name())).with_node(node))
+    }
 
     pub fn apply(f: &Value, args: &[Value], node: &str) -> Result<Value, AilError> {
         {

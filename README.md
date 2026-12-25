@@ -22,6 +22,7 @@ cargo build --release --target x86_64-pc-windows-gnu   # -> target/x86_64-pc-win
 ./target/release/ail2 run examples/scan_report.ail2 --show
 ./target/release/ail2 run examples/hole_plan.ail2 --holes examples/hole_values.json
 ./target/release/ail2 run plan.ail2 --trace trace.jsonl
+./target/release/ail2 run plan.ail2 -- --port=8080 input.json   # script args
 ./target/release/ail2 run examples/windows_demo.ail2   # Windows build; sh() uses cmd /C
 ```
 
@@ -37,7 +38,7 @@ total: number = fold(map(back, fn(r) => r["lines"]), 0, fn(acc, x) => acc + x)
 ok = verify(total == 3, "expected 3 lines")
 ```
 
-- `use "lib.ail2"` merges another plan's nodes into this one (paths relative to the importing file; cycles are `E_IMPORT`).
+- `use "lib"` merges another plan's nodes into this one: relative to the importing file (`.ail2` added when no extension), then `AIL2_PATH` directories; diamond imports load once, cycles are `E_IMPORT`.
 - One node per line: `name [: contract] = expr`. Bare expressions (`verify(...)`, `print(...)`, `write_file(...)`) become anonymous sink nodes — no need to invent names.
 - Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; zero-arg thunks are `fn() => expr`. A lambda node may call itself recursively (`fact = n => when n { 0 => 1, _ => n * fact(n - 1) }`).
 - Order in the file does not matter.
@@ -56,7 +57,7 @@ ok = verify(total == 3, "expected 3 lines")
 |---|---|
 | `ail2 check FILE` | parse + static check (duplicate/unbound names); JSON on stdout |
 | `ail2 build FILE -o OUT [--holes holes.json]` | AOT: compile the plan to a standalone native executable (needs `rustc` at build time; uses `AIL2_RUSTC` to override) |
-| `ail2 run FILE [--holes F] [--resolve-cmd CMD] [--trace F] [--show]` | evaluate graph; `--show` prints final node values as JSON |
+| `ail2 run FILE [--holes F] [--resolve-cmd CMD] [--trace F] [--show] [-- script-args...]` | evaluate graph; `--show` prints final node values as JSON; arguments after `--` go to `args()`/`cli()` |
 | `ail2 --version` | version |
 
 | exit | meaning |
@@ -80,11 +81,15 @@ Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list)
 
 ## Builtins
 
-`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir parent glob lines split join replace map filter fold fold_while all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has put merge entries values get_or update stop continue verify verify_eq validate gather transaction attempt print join_path env cwd sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
+Core: `len str int type json parse_json read_file write_file read_json write_json append_file list_dir remove_file rename copy_file temp_dir file_size file_exists mkdir parent glob lines split join replace map filter fold fold_while all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has put merge entries values get_or update stop continue verify verify_eq validate gather transaction attempt print join_path env cwd sh exec sleep_ms trim contains startswith endswith upper lower now`
+
+Stdlib (full reference with signatures/errors in `docs/STDLIB.md`): `args cli arg read_stdin read_line eprint debug log fail exit seq` · `re_test re_find re_find_all re_match re_replace re_split` · `date_parse date_format date_parts date_from_parts date_add date_diff now_ms` · `csv_parse csv_records csv_write` · `sqlite_query sqlite_exec sqlite_batch` · `http_get http_post http_request http_serve` · `zlib_compress zlib_decompress sha256 hmac_sha256 b64_encode b64_decode hex_encode hex_decode` · `url_encode url_decode parse_query parse_url html_escape html_unescape html_text html_links`
 
 Local bindings: `let x = expr in body` works anywhere an expression is allowed (including inside lambdas).
 
 Map/list helpers: `put(m, k, v)` and `merge(m1, m2, ...)` return new maps (right side wins); `get_or(m, k, default)` reads with a default; `update(m, k, default, fn)` sets `k` to `fn(old_or_default)` and returns the new map; `entries(m)` returns `[[key, value], ...]` sorted by key; `values(m)` returns values in key order (and `values(list)` returns the list). `fold_while(xs, init, (acc, x) => next)` continues with `continue(new_acc)` and stops with `stop(value)` (returning `value`); returning `nil` still stops and keeps the previous accumulator; `fold_while(xs, init, (acc, x) => pred, (acc, x) => next)` checks `pred` before each step.
+
+Side effects run in parallel unless connected by dataflow; use `seq([fn() => a, fn() => b])` for explicit order (returns results in order), or `transaction([...], {rollback: fn})` for rollback-on-error semantics. `cli(spec?)` parses arguments into `{positional, flags}`; `http_serve(port, handler, {max_requests})` serves requests until stopped; SQLite is dynamically loaded (`sqlite_query`/`sqlite_exec`/`sqlite_batch`) and supports transactions/parameters/BLOB via base64.
 
 `verify_eq(actual, expected, opts?)` fails with `expected <json>, got <json>` (optional string or `{hint}`); `validate(value, schema)` checks type strings / `{type:"list", items:...}` / `{type:"map", values:...}` / record schemas and returns `{ok, errors}` with paths like `$[1].file`; `gather([fn() => ...], {on_error:"fail"|"collect"})` runs thunks in parallel (order preserved, collect returns `{ok, value}`/`{ok, error}`); `transaction([fn() => ...], {rollback: fn})` runs actions sequentially and calls rollback with the error map on failure.
 
@@ -93,7 +98,7 @@ Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold
 ## Tests
 
 ```bash
-cargo test --release   # 40 integration tests
+cargo test --release   # 51 integration tests
 ```
 
 ## Measured (see `BENCH.md`)
@@ -106,4 +111,4 @@ cargo test --release   # 40 integration tests
 
 ## Status
 
-Working prototype. Not done yet: guards/pattern dispatch, uncertainty values, LLM hole resolver, effect-conflict checks, AOT/native codegen, richer stdlib, multi-model token benchmark. See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.
+Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, and a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV, SQLite, HTTP client/server, zlib, hashing, HTML helpers, CLI/stdin/logging, local module search/dedup). Not done yet: full XML/HTML DOM and symmetric crypto, native TLS HTTP client (curl is used for HTTPS), package registry (intentionally: plans are single-file + local `use`), uncertainty values/LLM hole resolver. See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.

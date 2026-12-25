@@ -3,6 +3,7 @@ mod codegen;
 mod eval;
 mod lexer;
 mod parser;
+mod stdlib;
 mod value;
 
 use std::collections::HashMap;
@@ -17,31 +18,56 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> ! {
     eprintln!("usage: ail2 <command> [args]");
-    eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--trace trace.jsonl] [--show]");
+    eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--trace trace.jsonl] [--show] [-- script-args...]");
     eprintln!("  ail2 check <file.ail2>");
     eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json]   (AOT: generate Rust and compile with rustc)");
     eprintln!("  ail2 --version");
     exit(2);
 }
 
-fn load_plan(path: &Path, stack: &mut Vec<PathBuf>) -> Result<ast::Plan, AilError> {
+fn resolve_import(from: &Path, rel: &str) -> PathBuf {
+    let base = from.parent().unwrap_or_else(|| Path::new("."));
+    let try_path = |p: PathBuf| -> Option<PathBuf> {
+        if p.is_file() { return Some(p); }
+        if p.extension().is_none() {
+            let q = p.with_extension("ail2");
+            if q.is_file() { return Some(q); }
+        }
+        None
+    };
+    if let Some(p) = try_path(base.join(rel)) { return p; }
+    if let Ok(dirs) = std::env::var("AIL2_PATH") {
+        for d in std::env::split_paths(&dirs) {
+            if !d.as_os_str().is_empty() {
+                if let Some(p) = try_path(d.join(rel)) { return p; }
+            }
+        }
+    }
+    base.join(rel)
+}
+
+fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collections::HashSet<PathBuf>) -> Result<ast::Plan, AilError> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if stack.contains(&canon) {
         return Err(AilError::new("E_IMPORT", format!("use cycle at {}", path.display())));
+    }
+    if visited.contains(&canon) {
+        return Ok(ast::Plan { uses: Vec::new(), nodes: Vec::new() });
     }
     let src = std::fs::read_to_string(path)
         .map_err(|e| AilError::new("E_IO", format!("cannot read {}: {e}", path.display())))?;
     let plan = parser::parse(&src)
         .map_err(|msg| AilError::new("E_PARSE", format!("{}: {msg}", path.display())))?;
-    stack.push(canon);
+    stack.push(canon.clone());
     let mut nodes = Vec::new();
     for (rel, line) in &plan.uses {
-        let target = path.parent().unwrap_or_else(|| Path::new(".")).join(rel);
-        let sub = load_plan(&target, stack).map_err(|e| e.with_line(*line))?;
+        let target = resolve_import(path, rel);
+        let sub = load_plan(&target, stack, visited).map_err(|e| e.with_line(*line))?;
         nodes.extend(sub.nodes);
     }
     stack.pop();
     nodes.extend(plan.nodes);
+    visited.insert(canon);
     Ok(ast::Plan { uses: Vec::new(), nodes })
 }
 
@@ -57,7 +83,7 @@ fn main() {
         "--version" | "-V" => { println!("ail2 {VERSION}"); exit(0); }
         "check" => {
             if args.len() != 3 { usage(); }
-            let plan = match load_plan(Path::new(&args[2]), &mut Vec::new()) {
+            let plan = match load_plan(Path::new(&args[2]), &mut Vec::new(), &mut std::collections::HashSet::new()) {
                 Ok(p) => p,
                 Err(e) => fail(&e),
             };
@@ -86,7 +112,7 @@ fn main() {
                 i += 1;
             }
             let out_path = match out_path { Some(p) => p, None => usage() };
-            let plan = match load_plan(Path::new(&file), &mut Vec::new()) {
+            let plan = match load_plan(Path::new(&file), &mut Vec::new(), &mut std::collections::HashSet::new()) {
                 Ok(p) => p,
                 Err(e) => fail(&e),
             };
@@ -134,17 +160,21 @@ fn main() {
             let mut resolve_cmd: Option<String> = None;
             let mut show = false;
             let mut i = 3;
+            let mut script_args: Vec<String> = Vec::new();
             while i < args.len() {
                 match args[i].as_str() {
                     "--holes" => { i += 1; if i >= args.len() { usage(); } holes_path = Some(args[i].clone()); }
                     "--trace" => { i += 1; if i >= args.len() { usage(); } trace_path = Some(args[i].clone()); }
                     "--resolve-cmd" => { i += 1; if i >= args.len() { usage(); } resolve_cmd = Some(args[i].clone()); }
                     "--show" => show = true,
-                    other => { eprintln!("unknown option: {other}"); usage(); }
+                    "--" => { script_args = args[i + 1..].to_vec(); break; }
+                    other if other.starts_with('-') => { eprintln!("unknown option: {other}"); usage(); }
+                    _ => { script_args = args[i..].to_vec(); break; }
                 }
                 i += 1;
             }
-            let plan = match load_plan(Path::new(file), &mut Vec::new()) {
+            stdlib::set_script_args(script_args);
+            let plan = match load_plan(Path::new(file), &mut Vec::new(), &mut std::collections::HashSet::new()) {
                 Ok(p) => p,
                 Err(e) => fail(&e),
             };

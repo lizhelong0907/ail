@@ -1,0 +1,157 @@
+# AIL-2 standard library
+
+AIL-2 keeps the language small and puts practical tooling in structured builtins
+available in both the interpreter and AOT binaries (the runtime embeds
+`src/stdlib.rs`). Design rules:
+
+- **Structured results, explicit errors.** Functions return maps/lists (not
+  opaque objects) and fail with JSON errors and stable codes: `E_ARGS`,
+  `E_REGEX`, `E_DATE`, `E_CSV`, `E_DB`, `E_HTTP`, `E_ZLIB`, `E_ENCODING`,
+  `E_USER`, plus the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes.
+- **No hidden global state.** SQLite opens a connection per call or per batch;
+  HTTP is a request -> response function; regex/date/CSV are pure.
+- **Parallel by default, explicit sequencing.** Nodes without a data dependency
+  may run concurrently. Use `seq([fn() => ..., fn() => ...])` when side effects
+  must happen in order (or chain the return values, e.g. `write_file` returns
+  the path it wrote). `transaction([fn() => ...], {rollback: fn})` additionally
+  rolls back on failure. SQLite write/read calls are tracked by the effect
+  checker; either connect them with a data dependency or wrap them in `seq`.
+- **Modules are local files, not a registry.** `use "lib"` searches relative to
+  the importing file (adding `.ail2` when no extension), then directories in
+  `AIL2_PATH` (platform path separator). Diamond imports are loaded once;
+  cycles are `E_IMPORT`. Nodes are merged into the importing plan (flat
+  namespace), keeping plans single-file and dependency-free.
+
+## CLI, stdin, logging, debugging
+
+| builtin | behavior |
+|---|---|
+| `args()` | list of script arguments (`ail2 run plan.ail2 -- a b` or AOT binary argv) |
+| `cli(spec?)` | parse script args -> `{positional: [...], flags: {...}}`. Without spec: `--key=value` string, `--flag` `true`, `--` ends flags. With `spec = {flags: {name: "bool"\|"string"\|"int"\|"number"}, defaults: {...}}`: supports `--name value`, `--name=value`; booleans use `--name`/`--name=false`; unknown flags are `E_ARGS`. |
+| `arg(name, default?)` | simple lookup in flags (accepts `--name` or `name`), else default/`nil` |
+| `read_stdin()` | read all of stdin as string |
+| `read_line(prompt?)` | print optional prompt, read one line (strips newline); `nil` at EOF |
+| `eprint(x)` | print display form to stderr |
+| `log(level, msg, fields?)` | write one JSON line to stderr with `ts` (UTC ISO ms), `level`, `msg`, merged `fields` |
+| `debug(label, value)` | write `{"debug": label, "value": <json>}` to stderr; returns `value` unchanged |
+| `fail(msg [, kind])` | raise `E_USER` (or kind `io/type/args/db/http`) |
+| `exit(code)` | exit process with code |
+
+## Files
+
+Existing: `read_file`, `write_file` (returns path, creates parents), `read_json`,
+`write_json` (returns path), `file_exists`, `mkdir` (recursive, returns path),
+`parent`, `glob`, `cwd`, `env(name, default?)`.
+
+Added: `append_file(path, value)` (returns path), `list_dir(path)` (sorted names),
+`remove_file(path)`, `rename(old, new)` (returns new), `copy_file(src, dst)`
+(returns dst), `temp_dir()`, `file_size(path)`.
+
+## Text and regex (pure Rust engine, no external crate)
+
+`re_test(pattern, text) -> bool`, `re_find(pattern, text) -> string|nil`,
+`re_match(pattern, text) -> {match, start, end, groups}|nil` (byte offsets;
+`groups` is capture groups 1..N with `nil` for unmatched),
+`re_find_all(pattern, text) -> list<string>`,
+`re_replace(pattern, text, replacement) -> string` (all matches; `$0..$99`,
+`${N}`, `$$`), `re_split(pattern, text) -> list<string>`.
+
+Syntax: literals, `.`, character classes `[a-z]`, `[^...]`, `\d \D \w \W \s \S`,
+anchors `^ $`, word boundaries `\b \B`, groups `(...)`, non-capturing `(?:...)`,
+alternation `|`, quantifiers `* + ? {m} {m,} {m,n}` with lazy `*? +? ??`,
+escapes, backreferences `\1`..`\9`, and leading `(?i)` case-insensitive flag.
+Invalid patterns or runaway backtracking (2M step budget) return `E_REGEX`.
+Not supported: lookaround, named group references, Unicode property classes.
+
+## Dates and times (UTC)
+
+All timestamps are integer milliseconds since Unix epoch (Int).
+`now()` is still seconds (Num); `now_ms()` is milliseconds (Int).
+
+- `date_parse(iso) -> ms`: `YYYY-MM-DD`, optional `THH:MM[:SS[.fff]]`, optional
+  `Z` or `±HH:MM` / `±HHMM` timezone offset.
+- `date_format(ms [, fmt]) -> string`: default `%Y-%m-%dT%H:%M:%S%.3fZ`; supports
+  `%Y %m %d %H %M %S %.3f %s %j %u %w %z %:z %%`.
+- `date_parts(ms) -> {year, month, day, hour, minute, second, ms, weekday, yearday, epoch_ms}`
+  (`weekday` 1=Mon..7=Sun).
+- `date_from_parts({year, month, day, hour?, minute?, second?, ms?}) -> ms`.
+- `date_add(ms, amount, unit)` / `date_diff(a, b, unit?)`: units `ms s m h d w`;
+  `date_diff` returns `(b - a) / unit`.
+Errors: `E_DATE`. Everything is UTC (no timezone database).
+
+## CSV
+
+- `csv_parse(text, opts?) -> {headers: [...], rows: [[...]]}`; opts:
+  `{header: true|false, delimiter: ",", types: false, trim: false}`. Handles
+  quoted fields, doubled quotes, embedded delimiters/newlines, CRLF, UTF-8 BOM;
+  blank lines skipped; unclosed quotes / bad quoting are `E_CSV`. With
+  `types: true`, empty -> `nil`, integer/float/bool parsed, else string.
+- `csv_records(text, opts?) -> list<map>` (requires header; missing trailing
+  fields become `nil`, extra fields are `E_CSV`).
+- `csv_write(rows, opts?) -> string`: rows list of maps (keys form header,
+  sorted; `header: false` omits it) or list of lists (`header: [...]` adds a
+  header row); opts delimiter; quotes fields containing delimiter/quote/newline.
+  Non-string cells: `nil` -> empty, bool/int/num display, maps/lists JSON.
+
+## SQLite
+
+The runtime dynamically loads `libsqlite3.so.0` / `libsqlite3.dylib` /
+`sqlite3.dll` at first use (no build-time dependency). Errors are `E_DB`;
+missing library reports a clear message.
+
+- `sqlite_query(path, sql, params?) -> list<map>` (must return columns).
+  Column types: INTEGER->Int, FLOAT->Num, TEXT->string, BLOB->base64 string,
+  NULL->nil. Duplicate column names keep the last.
+- `sqlite_exec(path, sql, params?) -> {changes, last_id}` for DDL/DML; errors
+  if the statement returns columns.
+- `sqlite_batch(path, ops, opts?) -> [results...]`: one connection for all ops.
+  Each op is a SQL string or `{sql, params?}`. Query ops return `{rows: [...]}`;
+  other ops return `{changes, last_id}`. Default `transaction: true` wraps in
+  BEGIN/COMMIT and rolls back on any error (errors include the op index);
+  `{transaction: false}` disables it. `:memory:` works inside a batch.
+- `params`: list binds `?` positionally; map binds `:name`/`@name`/`$name`;
+  values: Int, Num, Bool (0/1), string -> TEXT, nil -> NULL, maps/lists -> JSON
+  TEXT, and `{blob_base64: "..."}` -> BLOB.
+- Use `seq([fn() => sqlite_exec(...), fn() => sqlite_query(...)])` or a data
+  dependency when operations across nodes touch the same DB path.
+
+## HTTP client and server
+
+- `http_get(url)` / `http_post(url, body)` -> `{status, body}` (curl-backed,
+  follows redirects, 30s timeout; present on Linux/macOS/Windows 10+).
+- `http_request(url, opts?) -> {status, body}`; opts
+  `{method: "GET", headers: {...}, body: ..., timeout_s: 30}` (body map/list is
+  JSON-serialized; header CR/LF rejected).
+- `http_serve(port, handler, opts?)` blocks accepting connections:
+  opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000}`.
+  Handler receives `req = {method, path, query, raw_path, headers: {...lowercase},
+  body}` and returns:
+  - map `{status?: 200, headers?: {...}, body?: ...}` — string body is sent raw
+    (default `text/plain`), map/list/number/bool body is JSON-encoded (default
+    `application/json`), `nil` body empty;
+  - string -> 200 `text/plain`; `nil` -> 404 `not found`.
+  Handler errors are caught and sent as HTTP 500 JSON error; malformed request
+  -> 400. One request per connection (`Connection: close`). Returns
+  `{port, served, host}` when `max_requests` is reached. Supports HTTP/1.1
+  Content-Length bodies (no chunked transfer encoding / TLS).
+
+## Compression, hashing, encodings, URLs, HTML
+
+- `zlib_compress(text) -> base64 string`, `zlib_decompress(base64) -> text`
+  (dynamically loads zlib; `E_ZLIB` if missing or invalid). UTF-8 text in/out.
+- `b64_encode(s)`, `b64_decode(s)`, `hex_encode(s)`, `hex_decode(s)`.
+- `sha256(s) -> hex`, `hmac_sha256(key, s) -> hex`.
+  (No symmetric encryption/AES builtin; use HTTPS/curl or external tools.)
+- `url_encode(s)`, `url_decode(s)` (form `+` -> space),
+  `parse_query(q) -> map`, `parse_url(url) -> {scheme, host, port, path, query, fragment}`.
+- `html_escape(s)`, `html_unescape(s)`, `html_text(html) -> normalized text`
+  (drops tags, script/style contents, decodes common/numeric entities),
+  `html_links(html) -> list<href>`. Lightweight, not a full DOM parser.
+
+## Testing
+
+AIL-2 plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`
+exit 10 on failure with the node/line; `validate(value, schema)` checks shapes;
+`attempt(fn() => expr, e => fallback)` captures structured error maps
+`{code, msg, node}`; `debug`/`log` inspect intermediate values without changing
+results. Run tests with `ail2 run tests.ail2 --trace trace.jsonl`.

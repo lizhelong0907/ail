@@ -1344,3 +1344,181 @@ v21 = verify(neg_inf == 0.0 - huge && type(neg_inf) == "number" && !(neg_inf == 
     let o = Command::new(&out_bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn stdlib_text_dates_csv_regex_sqlite_crypto_io_and_seq_work_in_interp_and_aot() {
+    let dir = tmp_dir("stdlib_core");
+    let db = dir.join("test.db");
+    let plan_src = r#"# CLI (simple and explicit spec share the same argv)
+c = cli()
+v1 = verify(len(c["positional"]) == 2 && c["positional"][0] == "alpha" && c["flags"]["port"] == "8123" && c["flags"]["verbose"] == true, "cli simple")
+cs = cli({flags: {port: "int", verbose: "bool", name: "string"}, defaults: {name: "def"}})
+v2 = verify(cs["flags"]["port"] == 8123 && cs["flags"]["verbose"] == true && cs["flags"]["name"] == "def", "cli spec")
+v3 = verify(args() == ["--port=8123", "--verbose", "alpha", "beta"], "args")
+v4 = verify(arg("port", 0) == "8123" && arg("missing", "d") == "d", "arg")
+# stdin / read_line
+line = read_line()
+rest = let _ = line in read_stdin()
+v5 = verify(line == "hello" && rest == "world\nmore", "stdin")
+# crypto / encoding
+v6 = verify(b64_encode("hello world") == "aGVsbG8gd29ybGQ=" && b64_decode("aGVsbG8gd29ybGQ=") == "hello world", "base64")
+v7 = verify(hex_encode("AB") == "4142" && hex_decode("4142") == "AB", "hex")
+v8 = verify(sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256")
+v9 = verify(hmac_sha256("key", "The quick brown fox jumps over the lazy dog") == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "hmac")
+z = zlib_compress("hello hello hello hello hello hello")
+v10 = verify(z != "" && zlib_decompress(z) == "hello hello hello hello hello hello", "zlib")
+# url
+v11 = verify(url_encode("a b&c/中") == "a%20b%26c%2F%E4%B8%AD" && url_decode("a%20b+c%2F") == "a b c/", "url codec")
+q = parse_query("a=1&b=hello+world&empty=")
+v12 = verify(q["a"] == "1" && q["b"] == "hello world" && q["empty"] == "", "parse_query")
+u = parse_url("https://example.com:8080/a/b?x=1#frag")
+v13 = verify(u["scheme"] == "https" && u["host"] == "example.com" && u["port"] == 8080 && u["path"] == "/a/b" && u["query"] == "x=1" && u["fragment"] == "frag", "parse_url")
+# dates
+d = date_parse("2024-02-29T12:34:56.789Z")
+v14 = verify(d == date_parse("2024-02-29T14:34:56.789+02:00"), "date tz")
+p = date_parts(d)
+v15 = verify(p["year"] == 2024 && p["month"] == 2 && p["day"] == 29 && p["hour"] == 12 && p["minute"] == 34 && p["second"] == 56 && p["ms"] == 789 && p["weekday"] == 4 && p["yearday"] == 60, "date parts")
+v16 = verify(date_format(d) == "2024-02-29T12:34:56.789Z" && date_format(d, "%Y/%m/%d %H:%M:%S") == "2024/02/29 12:34:56", "date format")
+v17 = verify(date_from_parts({year: 2024, month: 2, day: 29, hour: 12, minute: 34, second: 56, ms: 789}) == d, "date from parts")
+v18 = verify(date_add(d, 1, "d") == date_parse("2024-03-01T12:34:56.789Z") && date_diff(d, date_add(d, 90, "m"), "h") == 1, "date add/diff")
+# CSV
+csv = "name,age,note\n\"Alice, A.\",30,\"said \"\"hi\"\"\"\nBob,,\"line1\nline2\"\n"
+t = csv_parse(csv)
+v19 = verify(t["headers"] == ["name", "age", "note"] && len(t["rows"]) == 2 && t["rows"][0][0] == "Alice, A." && t["rows"][0][2] == "said \"hi\"" && t["rows"][1][2] == "line1\nline2", "csv parse")
+ta = csv_parse("a,b\n1,2.5\n3,true\n", {types: true})
+v20 = verify(ta["rows"][0] == [1, 2.5] && ta["rows"][1] == [3, true], "csv types")
+recs = csv_records("name,age\nAlice,30\nBob,25\n")
+v21 = verify(recs[0]["name"] == "Alice" && recs[1]["age"] == "25" && len(recs) == 2, "csv records")
+out = csv_write([{name: "A,B", age: 10}, {name: "C\"D", age: 20}])
+v22 = verify(out == "age,name\n10,\"A,B\"\n20,\"C\"\"D\"\n", "csv write")
+v23 = attempt(fn() => csv_parse("a,\"unclosed"), (e) => e["code"] == "E_CSV")
+# regex
+v24 = verify(re_test("^a.c$", "abc") && !re_test("^a.c$", "abcd") && re_test("(?i)HELLO", "hello"), "re test")
+v25 = verify(re_find("\\d+", "abc 123 def 456") == "123" && re_find("zzz", "abc") == nil, "re find")
+v26 = verify(re_find_all("\\d+", "abc 123 def 456") == ["123", "456"], "re find all")
+m = re_match("(\\w+)@(\\w+)\\.com", "mail: bob@example.com!")
+v27 = verify(m["match"] == "bob@example.com" && m["start"] == 6 && m["end"] == 21 && m["groups"] == ["bob", "example"], "re match")
+v28 = verify(re_replace("(\\w+)-(\\d+)", "a-1 b-22", "$2:$1") == "1:a 22:b" && re_replace("<.*?>", "<a><b>", "X") == "XX", "re replace")
+v29 = verify(re_split("[,;]\\s*", "a, b;c,d") == ["a", "b", "c", "d"], "re split")
+v30 = verify(re_test("[A-Z]{2,4}", "xx ABCD yy") && re_test("^[^0-9]+$", "abc") && re_test("(?:ab)+", "abab") && re_test("a|b|c", "xbx"), "re classes/alt")
+v31 = verify(re_replace("(a)(b)?", "ab a", "$1$2!") == "ab! a!", "re optional group")
+v32 = verify(attempt(fn() => re_test("(", "x"), (e) => e["code"] == "E_REGEX"), "re error")
+# HTML helpers
+h = "<html><head><style>x{}</style><script>alert(1)</script></head><body><h1>Hello &amp; welcome</h1><p>line &lt;two&gt;</p><a href=\"/a?x=1&amp;y=2\">A</a><a href='b.html'>B</a></body></html>"
+v33 = verify(html_text(h) == "Hello & welcome line <two> A B", "html text")
+v34 = verify(html_escape("<a & 'b'>") == "&lt;a &amp; &#39;b&#39;&gt;" && html_unescape("&lt;a &amp; &#39;b&#39;&gt;") == "<a & 'b'>", "html escape")
+v35 = verify(html_links(h) == ["/a?x=1&y=2", "b.html"], "html links")
+# sqlite (seq gives explicit side-effect ordering)
+db = "__DB__"
+dbres = seq([
+  fn() => sqlite_batch(db, [
+    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL, active BOOLEAN, data BLOB)",
+    {sql: "INSERT INTO users (name, score, active, data) VALUES (?, ?, ?, ?)", params: ["Alice", 9.5, true, {blob_base64: "aGk="}]},
+    {sql: "INSERT INTO users (name, score, active, data) VALUES (:name, :score, :active, :data)", params: {name: "Bob", score: 7, active: false, data: nil}}
+  ]),
+  fn() => sqlite_exec(db, "UPDATE users SET score = score + 1 WHERE name = ?", ["Alice"]),
+  fn() => sqlite_query(db, "SELECT name, score FROM users WHERE score >= ? ORDER BY name", [8.5]),
+  fn() => sqlite_query(db, "SELECT id, name, score, active, data FROM users ORDER BY id"),
+  fn() => sqlite_batch(":memory:", ["CREATE TABLE t (x INTEGER)", {sql: "INSERT INTO t VALUES (?)", params: [42]}, "SELECT x FROM t"]),
+  fn() => sqlite_batch(":memory:", ["CREATE TABLE j (v TEXT)", {sql: "INSERT INTO j VALUES (?)", params: [{a: 1}]}, "SELECT v FROM j"]),
+  fn() => attempt(fn() => sqlite_batch(db, ["INSERT INTO users (name) VALUES ('Rollback')", "INSERT INTO missing VALUES (1)"]), (e) => e),
+  fn() => sqlite_query(db, "SELECT * FROM users WHERE name = 'Rollback'")
+])
+r = dbres[0]
+v36 = verify(r[0]["changes"] == 0 && r[1]["changes"] == 1 && r[1]["last_id"] == 1 && r[2]["last_id"] == 2, "sqlite batch exec")
+upd = dbres[1]
+v37 = verify(upd["changes"] == 1 && dbres[2] == [{name: "Alice", score: 10.5}], "sqlite update/query")
+rows = dbres[3]
+v38 = verify(len(rows) == 2 && rows[0]["id"] == 1 && rows[0]["name"] == "Alice" && rows[0]["score"] == 10.5 && rows[0]["active"] == 1 && rows[0]["data"] == "aGk=" && rows[1]["name"] == "Bob" && rows[1]["score"] == 7 && rows[1]["active"] == 0 && rows[1]["data"] == nil, "sqlite rows types")
+v39 = verify(dbres[4][2]["rows"] == [{x: 42}], "sqlite memory")
+v40 = verify(dbres[6]["code"] == "E_DB" && dbres[7] == [], "sqlite rollback")
+v41 = verify(parse_json(dbres[5][2]["rows"][0]["v"])["a"] == 1, "sqlite json bind")
+# logging / debug / fail return values
+v42 = verify(debug("d", 42) == 42 && log("info", "hello", {k: 1}) == nil, "debug/log")
+v43 = verify(attempt(fn() => fail("boom"), (e) => e["code"] == "E_USER" && e["msg"] == "boom"), "fail")
+"#;
+    let src = plan_src.replace("__DB__", db.to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let mut child = Command::new(bin()).args(["run", plan.to_str().unwrap(), "--", "--port=8123", "--verbose", "alpha", "beta"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    use std::io::Write;
+    child.stdin.as_mut().unwrap().write_all(b"hello\nworld\nmore").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code().unwrap_or(-1), 0, "interp stderr: {stderr}");
+    assert!(stderr.contains("\"debug\":\"d\"") && stderr.contains("\"level\":\"info\""), "stderr: {stderr}");
+    let out_bin = dir.join("bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let _ = fs::remove_file(&db);
+    let mut child = Command::new(&out_bin).args(["--port=8123", "--verbose", "alpha", "beta"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"hello\nworld\nmore").unwrap();
+    let o = child.wait_with_output().unwrap();
+    let ae = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {ae}");
+}
+
+#[test]
+fn stdlib_http_server_client_import_dedup_and_search_path_work() {
+    let dir = tmp_dir("stdlib_http_imports");
+    // import dedup + extension-less import + diamond
+    fs::write(dir.join("lib.ail2"), "shared = 40 + 2\n").unwrap();
+    fs::write(dir.join("a.ail2"), "use \"lib\"\na = shared + 1\n").unwrap();
+    fs::write(dir.join("b.ail2"), "use \"lib\"\nb = shared + 2\n").unwrap();
+    let main = dir.join("main.ail2");
+    fs::write(&main, "use \"a\"\nuse \"b\"\nv = verify(a == 43 && b == 44, \"imports dedup\")\n").unwrap();
+    let (code, _, err) = run(&["run", main.to_str().unwrap()]);
+    assert_eq!(code, 0, "imports stderr: {err}");
+    // AIL2_PATH search path
+    let pathdir = tmp_dir("stdlib_path");
+    fs::write(pathdir.join("extlib.ail2"), "answer = 7 * 6\n").unwrap();
+    let usemain = dir.join("use_path.ail2");
+    fs::write(&usemain, "use \"extlib\"\nv = verify(answer == 42, \"search path\")\n").unwrap();
+    let o = Command::new(bin()).env("AIL2_PATH", &pathdir).args(["run", usemain.to_str().unwrap()]).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "path stderr: {}", String::from_utf8_lossy(&o.stderr));
+    // file utilities
+    let opsdir = dir.join("ops");
+    let fileplan = dir.join("files.ail2");
+    fs::write(&fileplan, r#"d = mkdir("__OPS__")
+f = join_path(d, "a.txt")
+w = write_file(f, "one")
+a = append_file(w, " two")
+s = file_size(a)
+c = copy_file(a, join_path(d, "b.txt"))
+r = rename(c, join_path(d, "c.txt"))
+names = list_dir(parent(r))
+v_file = verify(s == 7 && names == ["a.txt", "c.txt"] && read_file(r) == "one two", "file ops")
+cleanup = seq([fn() => v_file, fn() => remove_file(r), fn() => remove_file(a)])
+"#.replace("__OPS__", opsdir.to_str().unwrap())).unwrap();
+    let (code, _, err) = run(&["run", fileplan.to_str().unwrap()]);
+    assert_eq!(code, 0, "file ops stderr: {err}");
+    // HTTP server: GET, POST with headers, 404, handler error -> 500
+    let port: u16 = 20000 + (std::process::id() % 10000) as u16;
+    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], hdr: req["headers"]["x-test"]}}, "/boom" => fail("boom"), _ => nil }, {max_requests: 4, timeout_ms: 4000})
+client = seq([
+  fn() => let _ = sleep_ms(350) in http_request("http://127.0.0.1:__PORT__/hello"),
+  fn() => http_request("http://127.0.0.1:__PORT__/echo", {method: "POST", headers: {"X-Test": "yes"}, body: "abc"}),
+  fn() => http_get("http://127.0.0.1:__PORT__/missing"),
+  fn() => exec("curl", ["-sS", "http://127.0.0.1:__PORT__/boom"])
+])
+v1 = verify(client[0]["status"] == 200 && client[0]["body"] == "hi", "http hello")
+e = parse_json(client[1]["body"])
+v2 = verify(client[1]["status"] == 201 && e["method"] == "POST" && e["body"] == "abc" && e["hdr"] == "yes", "http echo")
+v3 = verify(client[2]["status"] == 404 && client[2]["body"] == "not found", "http 404")
+v4 = verify(parse_json(client[3]["out"])["code"] == "E_USER", "http 500")
+"#.replace("__PORT__", &port.to_string());
+    let plan = write_plan(&dir, &src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "http interp stderr: {err}");
+    let out_bin = dir.join("http_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "http build stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "http aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    // cli spec separate-value form in interpreter
+    let spec_plan = dir.join("cli_spec.ail2");
+    fs::write(&spec_plan, "cs = cli({flags: {port: \"int\", verbose: \"bool\", name: \"string\", ratio: \"number\"}, defaults: {port: 1, name: \"none\"}})\nv = verify(cs[\"flags\"][\"port\"] == 9000 && cs[\"flags\"][\"verbose\"] == true && cs[\"flags\"][\"name\"] == \"alice\" && cs[\"flags\"][\"ratio\"] == 0.5 && cs[\"positional\"] == [\"p1\", \"p2\"], \"cli spec\")\n").unwrap();
+    let (code, _, err) = run(&["run", spec_plan.to_str().unwrap(), "--", "--port", "9000", "--verbose", "--name", "alice", "--ratio", "0.5", "p1", "p2"]);
+    assert_eq!(code, 0, "cli spec stderr: {err}");
+}

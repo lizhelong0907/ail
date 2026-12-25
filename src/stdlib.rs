@@ -1,0 +1,2514 @@
+//! Standard library beyond the core runtime: text/regex, dates, CSV, sqlite,
+//! HTTP server, crypto helpers, CLI/logging. All functions are pure-ish builtins
+//! exposed in both interpreter and AOT (this file is embedded by codegen).
+#![allow(dead_code, unused_variables)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock};
+use crate::eval::AilError;
+use crate::value::Value;
+
+static SCRIPT_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+
+pub fn set_script_args(args: Vec<String>) {
+    let _ = SCRIPT_ARGS.set(args);
+}
+
+pub fn script_args() -> &'static [String] {
+    SCRIPT_ARGS.get().map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+fn err(code: &'static str, msg: impl Into<String>, node: &str) -> AilError {
+    AilError::new(code, msg).with_node(node)
+}
+
+fn need(name: &str, args: &[Value], min: usize, max: usize, node: &str) -> Result<(), AilError> {
+    if args.len() < min || args.len() > max {
+        return Err(err("E_ARITY", format!("{name}: expects {min}..={max} args, got {}", args.len()), node));
+    }
+    Ok(())
+}
+
+fn sarg<'a>(name: &str, args: &'a [Value], i: usize, node: &str) -> Result<&'a str, AilError> {
+    args.get(i).and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_TYPE", format!("{name}: argument {} must be a string", i + 1), node))
+}
+
+fn iarg(name: &str, args: &[Value], i: usize, node: &str) -> Result<i64, AilError> {
+    match args.get(i) {
+        Some(v) if v.as_int().is_some() => Ok(v.as_int().unwrap()),
+        Some(v) if v.as_num().is_some() => Ok(v.as_num().unwrap() as i64),
+        _ => Err(err("E_TYPE", format!("{name}: argument {} must be a number", i + 1), node)),
+    }
+}
+
+fn list_of(v: &Value) -> Option<Vec<Value>> {
+    if let Some(xs) = v.as_list_ref() { return Some(xs.to_vec()); }
+    if let Some(xs) = v.as_ints_ref() { return Some(xs.iter().map(|i| Value::Int(*i)).collect()); }
+    if let Some(xs) = v.as_strs_ref() { return Some(xs.iter().map(|s| Value::Str(s.clone())).collect()); }
+    if let Some(xs) = v.as_floats_ref() { return Some(xs.iter().map(|f| Value::Num(*f)).collect()); }
+    if let Some(r) = v.as_recs_ref() {
+        let n = r.ncols;
+        let mut out = Vec::with_capacity(r.nrows());
+        if n > 0 { for i in 0..r.nrows() { out.push(Value::recs_row_value(&r.keys, &r.flat[i*n..i*n+n])); } }
+        return Some(out);
+    }
+    if let Some(mx) = v.as_matrix_ref() {
+        let mut out = Vec::with_capacity(mx.nrows());
+        for i in 0..mx.nrows() { out.push(mx.row_value(i)); }
+        return Some(out);
+    }
+    None
+}
+
+fn str_list(xs: Vec<String>) -> Value {
+    Value::strs(xs.into_iter().map(Arc::new).collect())
+}
+
+fn map_of(entries: Vec<(&str, Value)>) -> Value {
+    let mut m = BTreeMap::new();
+    for (k, v) in entries { m.insert(k.to_string(), v); }
+    Value::map(m)
+}
+
+fn opt_map<'a>(args: &'a [Value], i: usize) -> Option<&'a Value> {
+    args.get(i).filter(|v| v.as_map_ref().is_some())
+}
+
+fn opt_bool(args: &[Value], i: usize, key: &str, default: bool) -> bool {
+    match args.get(i).and_then(|v| v.as_map_ref()).and_then(|m| m.get(key)) {
+        Some(v) => v.as_bool().unwrap_or(default),
+        None => default,
+    }
+}
+
+fn opt_str(args: &[Value], i: usize, key: &str, default: &str) -> String {
+    match args.get(i).and_then(|v| v.as_map_ref()).and_then(|m| m.get(key)) {
+        Some(v) => v.as_str_ref().unwrap_or(default).to_string(),
+        None => default.to_string(),
+    }
+}
+
+fn opt_int(args: &[Value], i: usize, key: &str, default: i64) -> i64 {
+    match args.get(i).and_then(|v| v.as_map_ref()).and_then(|m| m.get(key)) {
+        Some(v) => v.as_int().or_else(|| v.as_num().map(|n| n as i64)).unwrap_or(default),
+        None => default,
+    }
+}
+
+pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Option<Result<Value, AilError>> {
+    match name {
+        "args" => Some(b_args(args, node)),
+        "cli" => Some(b_cli(args, node)),
+        "arg" => Some(b_arg(args, node)),
+        "append_file" => Some(b_append_file(args, node)),
+        "list_dir" => Some(b_list_dir(args, node)),
+        "remove_file" => Some(b_remove_file(args, node)),
+        "rename" => Some(b_rename(args, node)),
+        "copy_file" => Some(b_copy_file(args, node)),
+        "temp_dir" => Some(b_temp_dir(args, node)),
+        "file_size" => Some(b_file_size(args, node)),
+        "read_stdin" => Some(b_read_stdin(args, node)),
+        "read_line" => Some(b_read_line(args, node)),
+        "eprint" => Some(b_eprint(args, node)),
+        "debug" => Some(b_debug(args, node)),
+        "log" => Some(b_log(args, node)),
+        "fail" => Some(b_fail(args, node)),
+        "exit" => Some(b_exit(args, node)),
+        "b64_encode" => Some(b_b64_encode(args, node)),
+        "b64_decode" => Some(b_b64_decode(args, node)),
+        "hex_encode" => Some(b_hex_encode(args, node)),
+        "hex_decode" => Some(b_hex_decode(args, node)),
+        "sha256" => Some(b_sha256(args, node)),
+        "hmac_sha256" => Some(b_hmac_sha256(args, node)),
+        "zlib_compress" => Some(b_zlib_compress(args, node)),
+        "zlib_decompress" => Some(b_zlib_decompress(args, node)),
+        "html_escape" => Some(b_html_escape(args, node)),
+        "html_unescape" => Some(b_html_unescape(args, node)),
+        "html_text" => Some(b_html_text(args, node)),
+        "html_links" => Some(b_html_links(args, node)),
+        "http_request" => Some(b_http_request(args, node)),
+        "url_encode" => Some(b_url_encode(args, node)),
+        "url_decode" => Some(b_url_decode(args, node)),
+        "parse_query" => Some(b_parse_query(args, node)),
+        "parse_url" => Some(b_parse_url(args, node)),
+        "now_ms" => Some(b_now_ms(args, node)),
+        "date_parse" => Some(b_date_parse(args, node)),
+        "date_format" => Some(b_date_format(args, node)),
+        "date_parts" => Some(b_date_parts(args, node)),
+        "date_from_parts" => Some(b_date_from_parts(args, node)),
+        "date_add" => Some(b_date_add(args, node)),
+        "date_diff" => Some(b_date_diff(args, node)),
+        "csv_parse" => Some(b_csv_parse(args, node)),
+        "csv_records" => Some(b_csv_records(args, node)),
+        "csv_write" => Some(b_csv_write(args, node)),
+        "re_test" => Some(b_re_test(args, node)),
+        "re_find" => Some(b_re_find(args, node)),
+        "re_find_all" => Some(b_re_find_all(args, node)),
+        "re_match" => Some(b_re_match(args, node)),
+        "re_replace" => Some(b_re_replace(args, node)),
+        "re_split" => Some(b_re_split(args, node)),
+        "sqlite_query" => Some(b_sqlite_query(args, node)),
+        "sqlite_exec" => Some(b_sqlite_exec(args, node)),
+        "sqlite_batch" => Some(b_sqlite_batch(args, node)),
+        "seq" => Some(b_seq(args, node, holes)),
+        "http_serve" => Some(b_http_serve(args, node, holes)),
+        _ => None,
+    }
+}
+
+// ---------------- CLI / IO / logging ----------------
+
+pub fn parse_cli_tokens(tokens: &[String], spec: Option<&Value>, node: &str) -> Result<Value, AilError> {
+    let mut positional: Vec<Value> = Vec::new();
+    let mut flags: BTreeMap<String, Value> = BTreeMap::new();
+    let mut stop = false;
+    let mut i = 0usize;
+    let flag_types: Option<&crate::value::MapData> = spec.and_then(|s| s.as_map_ref())
+        .and_then(|m| m.get("flags")).and_then(|v| v.as_map_ref());
+    if let Some(sp) = spec {
+        if let Some(sm) = sp.as_map_ref() {
+            if !sm.contains_key("flags") && !sm.is_empty() {
+                return Err(err("E_ARGS", "cli: spec must look like {flags: {name: \"bool\"|\"string\"|\"int\"|\"number\"}, defaults: {...}}", node));
+            }
+        } else { return Err(err("E_ARGS", "cli: spec must be a map", node)); }
+    }
+    let mut set_flag = |key: &str, raw: Option<&str>, flags: &mut BTreeMap<String, Value>| -> Result<(), AilError> {
+        if let Some(ft) = flag_types {
+            let ty = match ft.get(key).and_then(|v| v.as_str_ref()) {
+                Some(t) => t,
+                None => return Err(err("E_ARGS", format!("cli: unknown flag --{key}"), node)),
+            };
+            match ty {
+                "bool" => {
+                    let b = match raw {
+                        None => true,
+                        Some(r) if r.eq_ignore_ascii_case("true") || r == "1" => true,
+                        Some(r) if r.eq_ignore_ascii_case("false") || r == "0" => false,
+                        Some(_) => return Err(err("E_ARGS", format!("cli: --{key} expects a boolean"), node)),
+                    };
+                    flags.insert(key.to_string(), Value::Bool(b));
+                }
+                "string" | "str" => {
+                    let v = raw.ok_or_else(|| err("E_ARGS", format!("cli: --{key} expects a value"), node))?;
+                    flags.insert(key.to_string(), Value::str(v));
+                }
+                "int" => {
+                    let v = raw.ok_or_else(|| err("E_ARGS", format!("cli: --{key} expects an integer"), node))?;
+                    let n: i64 = v.parse().map_err(|_| err("E_ARGS", format!("cli: --{key} expects an integer, got {v:?}"), node))?;
+                    flags.insert(key.to_string(), Value::Int(n));
+                }
+                "number" | "float" => {
+                    let v = raw.ok_or_else(|| err("E_ARGS", format!("cli: --{key} expects a number"), node))?;
+                    let n: f64 = v.parse().map_err(|_| err("E_ARGS", format!("cli: --{key} expects a number, got {v:?}"), node))?;
+                    flags.insert(key.to_string(), Value::Num(n));
+                }
+                other => return Err(err("E_ARGS", format!("cli: unsupported flag type {other:?} for --{key} (use bool, string, int, number)"), node)),
+            }
+        } else {
+            match raw {
+                Some(r) => { flags.insert(key.to_string(), Value::str(r)); }
+                None => { flags.insert(key.to_string(), Value::Bool(true)); }
+            }
+        }
+        Ok(())
+    };
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if !stop && t == "--" { stop = true; i += 1; continue; }
+        if !stop && (t.starts_with("--") && t.len() > 2 || t.starts_with('-') && t.len() == 2 && !t[1..].chars().all(|c| c.is_ascii_digit())) {
+            let body = if t.starts_with("--") { &t[2..] } else { &t[1..] };
+            if let Some(eq) = body.find('=') {
+                let key = &body[..eq]; let val = &body[eq+1..];
+                set_flag(key, Some(val), &mut flags)?;
+                i += 1;
+            } else if let Some(ft) = flag_types {
+                let key = body;
+                let ty = match ft.get(key).and_then(|v| v.as_str_ref()) {
+                    Some(t) => t,
+                    None => return Err(err("E_ARGS", format!("cli: unknown flag --{key}"), node)),
+                };
+                if ty == "bool" {
+                    set_flag(key, None, &mut flags)?;
+                    i += 1;
+                } else {
+                    if i + 1 >= tokens.len() { return Err(err("E_ARGS", format!("cli: --{key} expects a value"), node)); }
+                    let val = &tokens[i + 1];
+                    set_flag(key, Some(val), &mut flags)?;
+                    i += 2;
+                }
+            } else {
+                flags.insert(body.to_string(), Value::Bool(true));
+                i += 1;
+            }
+        } else {
+            positional.push(Value::str(t.as_str()));
+            i += 1;
+        }
+    }
+    if let Some(spec) = spec {
+        if let Some(sm) = spec.as_map_ref() {
+            if let Some(defaults) = sm.get("defaults").and_then(|v| v.as_map_ref()) {
+                for (k, v) in defaults.iter() {
+                    if !flags.contains_key(k.as_str()) { flags.insert(k.clone().to_string(), v.clone()); }
+                }
+            }
+            if let Some(ft) = flag_types {
+                for (k, _) in ft.iter() {
+                    if let Some(v) = sm.get("defaults").and_then(|d| d.as_map_ref()).and_then(|d| d.get(k)) {
+                        if !flags.contains_key(k.as_str()) { flags.insert(k.clone().to_string(), v.clone()); }
+                    }
+                }
+            }
+        }
+    }
+    let pos = Value::list(positional);
+    let fv = Value::map(flags);
+    Ok(Value::record(vec![(Arc::new("positional".into()), pos), (Arc::new("flags".into()), fv)]))
+}
+
+fn b_args(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("args", args, 0, 0, node)?;
+    Ok(str_list(script_args().to_vec()))
+}
+
+fn b_cli(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("cli", args, 0, 1, node)?;
+    let spec = args.get(0);
+    let toks: Vec<String> = script_args().to_vec();
+    parse_cli_tokens(&toks, spec, node)
+}
+
+fn b_arg(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("arg", args, 1, 2, node)?;
+    let raw = sarg("arg", args, 0, node)?;
+    let key = raw.trim_start_matches('-');
+    if let Ok(parsed) = parse_cli_tokens(&script_args().to_vec(), None, node) {
+        if let Some(flags) = parsed.as_map_ref().and_then(|m| m.get("flags")).and_then(|v| v.as_map_ref()) {
+            if let Some(v) = flags.get(key) { return Ok(v.clone()); }
+        }
+    }
+    if let Some(d) = args.get(1) { Ok(d.clone()) } else { Ok(Value::Nil) }
+}
+
+fn b_read_stdin(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("read_stdin", args, 0, 0, node)?;
+    use std::io::Read;
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s).map_err(|e| err("E_IO", format!("read_stdin: {e}"), node))?;
+    Ok(Value::str(s))
+}
+
+fn b_read_line(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("read_line", args, 0, 1, node)?;
+    if let Some(p) = args.get(0) {
+        if let Some(ps) = p.as_str_ref() { print!("{ps}"); use std::io::Write; let _ = std::io::stdout().flush(); }
+    }
+    let mut s = String::new();
+    use std::io::BufRead;
+    let n = std::io::stdin().lock().read_line(&mut s).map_err(|e| err("E_IO", format!("read_line: {e}"), node))?;
+    if n == 0 { return Ok(Value::Nil); }
+    while s.ends_with('\n') || s.ends_with('\r') { s.pop(); }
+    Ok(Value::str(s))
+}
+
+fn b_append_file(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("append_file", args, 2, 2, node)?;
+    let p = sarg("append_file", args, 0, node)?;
+    let text = csv_cell_text(&args[1]);
+    use std::io::Write;
+    if let Some(parent) = std::path::Path::new(p).parent() {
+        if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).map_err(|e| err("E_IO", format!("append_file {p}: {e}"), node))?;
+    f.write_all(text.as_bytes()).map_err(|e| err("E_IO", format!("append_file {p}: {e}"), node))?;
+    Ok(Value::str(p))
+}
+
+fn b_list_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("list_dir", args, 1, 1, node)?;
+    let p = sarg("list_dir", args, 0, node)?;
+    let rd = std::fs::read_dir(p).map_err(|e| err("E_IO", format!("list_dir {p}: {e}"), node))?;
+    let mut names: Vec<String> = Vec::new();
+    for ent in rd {
+        let ent = ent.map_err(|e| err("E_IO", format!("list_dir {p}: {e}"), node))?;
+        names.push(ent.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(str_list(names))
+}
+
+fn b_remove_file(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("remove_file", args, 1, 1, node)?;
+    let p = sarg("remove_file", args, 0, node)?;
+    std::fs::remove_file(p).map_err(|e| err("E_IO", format!("remove_file {p}: {e}"), node))?;
+    Ok(Value::str(p))
+}
+
+fn b_rename(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("rename", args, 2, 2, node)?;
+    let old = sarg("rename", args, 0, node)?;
+    let new = sarg("rename", args, 1, node)?;
+    if let Some(parent) = std::path::Path::new(new).parent() {
+        if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+    }
+    std::fs::rename(old, new).map_err(|e| err("E_IO", format!("rename {old} -> {new}: {e}"), node))?;
+    Ok(Value::str(new))
+}
+
+fn b_copy_file(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("copy_file", args, 2, 2, node)?;
+    let src = sarg("copy_file", args, 0, node)?;
+    let dst = sarg("copy_file", args, 1, node)?;
+    if let Some(parent) = std::path::Path::new(dst).parent() {
+        if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+    }
+    std::fs::copy(src, dst).map_err(|e| err("E_IO", format!("copy_file {src} -> {dst}: {e}"), node))?;
+    Ok(Value::str(dst))
+}
+
+fn b_temp_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("temp_dir", args, 0, 0, node)?;
+    Ok(Value::str(std::env::temp_dir().to_string_lossy().into_owned()))
+}
+
+fn b_file_size(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("file_size", args, 1, 1, node)?;
+    let p = sarg("file_size", args, 0, node)?;
+    let md = std::fs::metadata(p).map_err(|e| err("E_IO", format!("file_size {p}: {e}"), node))?;
+    Ok(Value::Int(md.len() as i64))
+}
+
+fn b_eprint(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("eprint", args, 1, 1, node)?;
+    eprintln!("{}", args[0].display());
+    Ok(Value::Nil)
+}
+
+fn b_debug(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("debug", args, 1, 2, node)?;
+    let (label, val) = if args.len() == 2 { (args[0].display(), &args[1]) } else { ("debug".to_string(), &args[0]) };
+    let vjson = val.to_json().unwrap_or_else(|_| crate::value::json_quote(&val.display()));
+    eprintln!("{{\"debug\":{},\"value\":{}}}", crate::value::json_quote(&label), vjson);
+    if args.len() == 2 { Ok(args[1].clone()) } else { Ok(args[0].clone()) }
+}
+
+fn b_log(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("log", args, 2, 3, node)?;
+    let level = sarg("log", args, 0, node)?;
+    let msg = match args.get(1) {
+        Some(v) if v.as_str_ref().is_some() => Value::Str(Arc::new(v.as_str_ref().unwrap().to_string())),
+        Some(v) => v.clone(),
+        None => Value::Nil,
+    };
+    let mut m: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(fm) = args.get(2).and_then(|v| v.as_map_ref()) {
+        for (k, v) in fm.iter() { m.insert(k.to_string(), v.clone()); }
+    }
+    let ms = now_ms_i64();
+    m.insert("ts".into(), Value::str(format_iso(ms, "%Y-%m-%dT%H:%M:%S%.3fZ")));
+    m.insert("level".into(), Value::str(level));
+    m.insert("msg".into(), msg);
+    let line = Value::map(m).to_json().unwrap_or_else(|_| "{}".into());
+    eprintln!("{line}");
+    Ok(Value::Nil)
+}
+
+fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("fail", args, 1, 2, node)?;
+    let msg = match args.get(0) {
+        Some(v) if v.as_str_ref().is_some() => v.as_str_ref().unwrap().to_string(),
+        Some(v) => v.display(),
+        None => "failure".into(),
+    };
+    let code: &'static str = match args.get(1).and_then(|v| v.as_str_ref()) {
+        Some("io") => "E_IO", Some("type") => "E_TYPE", Some("user") | None => "E_USER",
+        Some("args") => "E_ARGS", Some("db") => "E_DB", Some("http") => "E_HTTP",
+        Some(_) => "E_USER",
+    };
+    Err(err(code, msg, node))
+}
+
+fn b_exit(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("exit", args, 1, 1, node)?;
+    let code = iarg("exit", args, 0, node)? as i32;
+    std::process::exit(code);
+}
+
+// ---------------- base64 / hex / hashes ----------------
+
+const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode_bytes(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_ALPHA[((n >> 18) & 63) as usize] as char);
+        out.push(B64_ALPHA[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 { out.push(B64_ALPHA[((n >> 6) & 63) as usize] as char); } else { out.push('='); }
+        if chunk.len() > 2 { out.push(B64_ALPHA[(n & 63) as usize] as char); } else { out.push('='); }
+    }
+    out
+}
+
+fn b64_decode_bytes(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for (idx, ch) in s.chars().enumerate() {
+        if ch.is_whitespace() { continue; }
+        if ch == '=' { break; }
+        let v = match ch {
+            'A'..='Z' => ch as u32 - 'A' as u32,
+            'a'..='z' => ch as u32 - 'a' as u32 + 26,
+            '0'..='9' => ch as u32 - '0' as u32 + 52,
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            _ => return Err(format!("invalid base64 character {ch:?} at {idx}")),
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn b_b64_encode(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("b64_encode", args, 1, 1, node)?;
+    let s = sarg("b64_encode", args, 0, node)?;
+    Ok(Value::str(b64_encode_bytes(s.as_bytes())))
+}
+
+fn b_b64_decode(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("b64_decode", args, 1, 1, node)?;
+    let s = sarg("b64_decode", args, 0, node)?;
+    let bytes = b64_decode_bytes(s).map_err(|e| err("E_ENCODING", format!("b64_decode: {e}"), node))?;
+    let text = String::from_utf8(bytes).map_err(|_| err("E_ENCODING", "b64_decode: decoded bytes are not valid UTF-8", node))?;
+    Ok(Value::str(text))
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes { s.push(H[(b >> 4) as usize] as char); s.push(H[(b & 15) as usize] as char); }
+    s
+}
+
+fn b_hex_encode(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("hex_encode", args, 1, 1, node)?;
+    let s = sarg("hex_encode", args, 0, node)?;
+    Ok(Value::str(hex_of(s.as_bytes())))
+}
+
+fn b_hex_decode(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("hex_decode", args, 1, 1, node)?;
+    let s = sarg("hex_decode", args, 0, node)?;
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 { return Err(err("E_ENCODING", "hex_decode: odd number of hex digits", node)); }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let hv = |c: u8| -> Option<u8> { match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None } };
+    for i in (0..b.len()).step_by(2) {
+        let hi = hv(b[i]).ok_or_else(|| err("E_ENCODING", "hex_decode: invalid hex digit", node))?;
+        let lo = hv(b[i + 1]).ok_or_else(|| err("E_ENCODING", "hex_decode: invalid hex digit", node))?;
+        out.push((hi << 4) | lo);
+    }
+    let text = String::from_utf8(out).map_err(|_| err("E_ENCODING", "hex_decode: bytes are not valid UTF-8", node))?;
+    Ok(Value::str(text))
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b); h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f); h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+
+fn b_sha256(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sha256", args, 1, 1, node)?;
+    let s = sarg("sha256", args, 0, node)?;
+    Ok(Value::str(hex_of(&sha256_bytes(s.as_bytes()))))
+}
+
+fn b_hmac_sha256(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("hmac_sha256", args, 2, 2, node)?;
+    let key = sarg("hmac_sha256", args, 0, node)?;
+    let msg = sarg("hmac_sha256", args, 1, node)?;
+    let mut k = [0u8; 64];
+    let kb = key.as_bytes();
+    if kb.len() > 64 { key_block_from(&sha256_bytes(kb), &mut k); } else { k[..kb.len()].copy_from_slice(kb); }
+    let mut inner = Vec::with_capacity(64 + msg.as_bytes().len());
+    for b in k { inner.push(b ^ 0x36); }
+    inner.extend_from_slice(msg.as_bytes());
+    let ih = sha256_bytes(&inner);
+    let mut outer = Vec::with_capacity(96);
+    for b in k { outer.push(b ^ 0x5c); }
+    outer.extend_from_slice(&ih);
+    Ok(Value::str(hex_of(&sha256_bytes(&outer))))
+}
+
+fn key_block_from(h: &[u8; 32], k: &mut [u8; 64]) { k[..32].copy_from_slice(h); }
+
+// ---------------- zlib compression (runtime dynamic loading) ----------------
+
+type CULong = std::ffi::c_ulong;
+type FnCompress2 = unsafe extern "C" fn(*mut u8, *mut CULong, *const u8, CULong, std::ffi::c_int) -> std::ffi::c_int;
+type FnCompressBound = unsafe extern "C" fn(CULong) -> CULong;
+type FnUncompress = unsafe extern "C" fn(*mut u8, *mut CULong, *const u8, CULong) -> std::ffi::c_int;
+
+struct ZlibApi { compress2: FnCompress2, compress_bound: FnCompressBound, uncompress: FnUncompress }
+static ZLIB_API: OnceLock<Option<ZlibApi>> = OnceLock::new();
+
+fn load_zlib_api() -> Option<ZlibApi> {
+    let h = if cfg!(target_os = "macos") {
+        dyn_open_names(&[b"libz.dylib\0", b"libz.1.dylib\0"])
+    } else if cfg!(windows) {
+        dyn_open_names(&[b"zlib1.dll\0", b"zlib.dll\0"])
+    } else {
+        dyn_open_names(&[b"libz.so.1\0", b"libz.so\0"])
+    }?;
+    unsafe fn get<T: Copy>(h: usize, name: &str) -> Option<T> {
+        let p = dyn_sym(h, name)? as *const ();
+        if std::mem::size_of::<T>() != std::mem::size_of::<*const ()>() { return None; }
+        Some(std::mem::transmute_copy::<*const (), T>(&p))
+    }
+    unsafe {
+        Some(ZlibApi {
+            compress2: get(h, "compress2")?,
+            compress_bound: get(h, "compressBound")?,
+            uncompress: get(h, "uncompress")?,
+        })
+    }
+}
+
+fn zlib_api(node: &str) -> Result<&'static ZlibApi, AilError> {
+    match ZLIB_API.get_or_init(load_zlib_api) {
+        Some(a) => Ok(a),
+        None => Err(err("E_ZLIB", "zlib shared library not found (install zlib / libz.so.1 / zlib1.dll)", node)),
+    }
+}
+
+fn b_zlib_compress(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("zlib_compress", args, 1, 1, node)?;
+    let text = sarg("zlib_compress", args, 0, node)?;
+    let api = zlib_api(node)?;
+    let src = text.as_bytes();
+    let bound = unsafe { (api.compress_bound)(src.len() as CULong) } as usize;
+    let mut out = vec![0u8; bound.max(16)];
+    let mut out_len = out.len() as CULong;
+    let rc = unsafe { (api.compress2)(out.as_mut_ptr(), &mut out_len, src.as_ptr(), src.len() as CULong, 6) };
+    if rc != 0 { return Err(err("E_ZLIB", format!("zlib_compress failed (rc {rc})"), node)); }
+    out.truncate(out_len as usize);
+    Ok(Value::str(b64_encode_bytes(&out)))
+}
+
+fn b_zlib_decompress(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("zlib_decompress", args, 1, 1, node)?;
+    let b64 = sarg("zlib_decompress", args, 0, node)?;
+    let src = b64_decode_bytes(b64).map_err(|e| err("E_ZLIB", format!("zlib_decompress: invalid base64: {e}"), node))?;
+    let api = zlib_api(node)?;
+    let mut cap = (src.len().saturating_mul(4)).max(256).min(64 * 1024 * 1024);
+    loop {
+        let mut out = vec![0u8; cap];
+        let mut out_len = cap as CULong;
+        let rc = unsafe { (api.uncompress)(out.as_mut_ptr(), &mut out_len, src.as_ptr(), src.len() as CULong) };
+        if rc == 0 {
+            out.truncate(out_len as usize);
+            let text = String::from_utf8(out).map_err(|_| err("E_ZLIB", "zlib_decompress: result is not valid UTF-8", node))?;
+            return Ok(Value::str(text));
+        }
+        if rc == -5 && cap < 256 * 1024 * 1024 {
+            cap = cap.saturating_mul(4);
+            continue;
+        }
+        return Err(err("E_ZLIB", format!("zlib_decompress failed (rc {rc})"), node));
+    }
+}
+
+// ---------------- HTML / XML helpers ----------------
+
+fn html_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] == '&' {
+            if let Some(rel) = cs[i..].iter().position(|c| *c == ';') {
+                if rel > 0 && rel <= 12 {
+                    let ent: String = cs[i + 1..i + rel].iter().collect();
+                    let repl: Option<String> = match ent.as_str() {
+                        "amp" => Some("&".into()), "lt" => Some("<".into()), "gt" => Some(">".into()),
+                        "quot" => Some("\"".into()), "apos" | "#39" => Some("'".into()),
+                        "nbsp" => Some(" ".into()), "ndash" => Some("–".into()), "mdash" => Some("—".into()),
+                        _ if ent.starts_with("#x") || ent.starts_with("#X") => u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32).map(|c| c.to_string()),
+                        _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string()),
+                        _ => None,
+                    };
+                    if let Some(r) = repl { out.push_str(&r); i += rel + 1; continue; }
+                }
+            }
+        }
+        out.push(cs[i]); i += 1;
+    }
+    out
+}
+
+fn b_html_escape(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("html_escape", args, 1, 1, node)?;
+    let s = sarg("html_escape", args, 0, node)?;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"), '\'' => out.push_str("&#39;"), _ => out.push(c),
+        }
+    }
+    Ok(Value::str(out))
+}
+
+fn b_html_unescape(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("html_unescape", args, 1, 1, node)?;
+    Ok(Value::str(html_entities(sarg("html_unescape", args, 0, node)?)))
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let cs: Vec<char> = html.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut skip_until: Option<&'static str> = None;
+    while i < cs.len() {
+        if let Some(endtag) = skip_until {
+            // find case-insensitive </script> or </style>
+            let rest: String = cs[i..].iter().collect::<String>().to_ascii_lowercase();
+            if let Some(pos) = rest.find(endtag) {
+                let skip_chars = rest[..pos].chars().count() + endtag.chars().count();
+                i += skip_chars;
+                skip_until = None;
+                continue;
+            } else { break; }
+        }
+        if cs[i] == '<' {
+            // detect script/style open
+            let rest: String = cs[i..].iter().take(16).collect::<String>().to_ascii_lowercase();
+            if rest.starts_with("<script") { skip_until = Some("</script>"); i += 1; continue; }
+            if rest.starts_with("<style") { skip_until = Some("</style>"); i += 1; continue; }
+            // skip comment <!-- ... -->
+            if rest.starts_with("<!--") {
+                let full: String = cs[i..].iter().collect();
+                if let Some(p) = full.find("-->") { i += full[..p + 3].chars().count(); continue; }
+                else { break; }
+            }
+            let mut j = i + 1;
+            let mut quote: Option<char> = None;
+            while j < cs.len() {
+                let c = cs[j];
+                if let Some(q) = quote { if c == q { quote = None; } }
+                else if c == '"' || c == '\'' { quote = Some(c); }
+                else if c == '>' { j += 1; break; }
+                j += 1;
+            }
+            out.push(' ');
+            i = j;
+        } else {
+            out.push(cs[i]); i += 1;
+        }
+    }
+    let decoded = html_entities(&out);
+    let mut norm = String::new();
+    let mut last_space = false;
+    for c in decoded.chars() {
+        if c.is_whitespace() { if !last_space { norm.push(' '); last_space = true; } }
+        else { norm.push(c); last_space = false; }
+    }
+    norm.trim().to_string()
+}
+
+fn b_html_text(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("html_text", args, 1, 1, node)?;
+    Ok(Value::str(strip_html_tags(sarg("html_text", args, 0, node)?)))
+}
+
+fn html_attr_values(html: &str, attr: &str) -> Vec<String> {
+    let lower: Vec<char> = html.to_ascii_lowercase().chars().collect();
+    let cs: Vec<char> = html.chars().collect();
+    let needle: Vec<char> = attr.to_ascii_lowercase().chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + needle.len() < cs.len() {
+        if lower[i..i + needle.len()] == needle[..] && (i == 0 || !(lower[i-1].is_alphanumeric() || lower[i-1] == '_' || lower[i-1] == '-')) {
+            let mut j = i + needle.len();
+            while j < cs.len() && cs[j].is_whitespace() { j += 1; }
+            if j < cs.len() && cs[j] == '=' {
+                j += 1;
+                while j < cs.len() && cs[j].is_whitespace() { j += 1; }
+                if j < cs.len() && (cs[j] == '"' || cs[j] == '\'') {
+                    let q = cs[j]; j += 1;
+                    let mut val = String::new();
+                    while j < cs.len() && cs[j] != q { val.push(cs[j]); j += 1; }
+                    out.push(html_entities(&val));
+                    i = j + 1;
+                    continue;
+                } else {
+                    let mut val = String::new();
+                    while j < cs.len() && !cs[j].is_whitespace() && cs[j] != '>' { val.push(cs[j]); j += 1; }
+                    out.push(html_entities(&val));
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn b_html_links(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("html_links", args, 1, 1, node)?;
+    let html = sarg("html_links", args, 0, node)?;
+    Ok(str_list(html_attr_values(html, "href")))
+}
+
+// ---------------- HTTP client with options ----------------
+
+fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("http_request", args, 1, 2, node)?;
+    let url = sarg("http_request", args, 0, node)?;
+    let method = opt_str(args, 1, "method", "GET");
+    let body = match args.get(1).and_then(|v| v.as_map_ref()).and_then(|m| m.get("body")) {
+        Some(v) if v.as_str_ref().is_some() => Some(v.as_str_ref().unwrap().to_string()),
+        Some(v) if !v.is_nil() => Some(v.to_json().unwrap_or_else(|_| v.display())),
+        _ => None,
+    };
+    let timeout = opt_int(args, 1, "timeout_s", 30).max(1);
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sS", "-L", "--max-time", &timeout.to_string(), "-X", &method, "-w", "\\n%{http_code}"]);
+    if let Some(hs) = args.get(1).and_then(|v| v.as_map_ref()).and_then(|m| m.get("headers")).and_then(|v| v.as_map_ref()) {
+        for (k, v) in hs.iter() {
+            let val = csv_cell_text(v);
+            if k.contains('\r') || k.contains('\n') || val.contains('\r') || val.contains('\n') {
+                return Err(err("E_HTTP", "http_request: header names/values must not contain CR/LF", node));
+            }
+            cmd.args(["-H", &format!("{k}: {val}")]);
+        }
+    }
+    if let Some(b) = &body { cmd.args(["-d", b]); }
+    cmd.arg(url);
+    let out = cmd.output().map_err(|e| err("E_IO", format!("curl not available: {e}"), node))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (resp_body, status) = match text.rfind('\n') {
+        Some(i) => (&text[..i], text[i + 1..].trim().parse::<i64>().unwrap_or(0)),
+        None => ("", 0),
+    };
+    if status == 0 && !out.status.success() {
+        return Err(err("E_IO", format!("{method} {url} failed: {}", String::from_utf8_lossy(&out.stderr).trim()), node));
+    }
+    Ok(map_of(vec![("status", Value::Int(status)), ("body", Value::str(resp_body.to_string()))]))
+}
+
+// ---------------- URL helpers ----------------
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') { out.push(*b as char); }
+        else { out.push('%'); out.push_str(&format!("{:02X}", b)); }
+    }
+    out
+}
+
+fn pct_decode(s: &str, plus_space: bool) -> Result<String, String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() { return Err("truncated percent escape".into()); }
+            let h = |c: u8| -> Option<u8> { match c { b'0'..=b'9' => Some(c-b'0'), b'a'..=b'f' => Some(c-b'a'+10), b'A'..=b'F' => Some(c-b'A'+10), _ => None } };
+            let hi = h(b[i+1]).ok_or("invalid percent escape")?;
+            let lo = h(b[i+2]).ok_or("invalid percent escape")?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(if plus_space && b[i] == b'+' { b' ' } else { b[i] });
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "decoded bytes are not UTF-8".into())
+}
+
+fn b_url_encode(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("url_encode", args, 1, 1, node)?;
+    Ok(Value::str(pct_encode(sarg("url_encode", args, 0, node)?)))
+}
+
+fn b_url_decode(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("url_decode", args, 1, 1, node)?;
+    pct_decode(sarg("url_decode", args, 0, node)?, true).map(Value::str).map_err(|e| err("E_ENCODING", format!("url_decode: {e}"), node))
+}
+
+fn b_parse_query(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("parse_query", args, 1, 1, node)?;
+    let q = sarg("parse_query", args, 0, node)?.trim_start_matches('?');
+    let mut m = BTreeMap::new();
+    if !q.is_empty() {
+        for part in q.split('&') {
+            if part.is_empty() { continue; }
+            let (k, v) = match part.find('=') { Some(i) => (&part[..i], &part[i+1..]), None => (part, "") };
+            let kd = pct_decode(k, true).map_err(|e| err("E_ENCODING", e, node))?;
+            let vd = pct_decode(v, true).map_err(|e| err("E_ENCODING", e, node))?;
+            m.insert(kd, Value::str(vd));
+        }
+    }
+    Ok(Value::map(m))
+}
+
+fn b_parse_url(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("parse_url", args, 1, 1, node)?;
+    let raw = sarg("parse_url", args, 0, node)?;
+    let (scheme, rest) = if let Some(i) = raw.find("://") { (&raw[..i], &raw[i+3..]) } else { ("", raw) };
+    let (no_frag, fragment) = match rest.find('#') { Some(i) => (&rest[..i], Some(&rest[i+1..])), None => (rest, None) };
+    let (main, query) = match no_frag.find('?') { Some(i) => (&no_frag[..i], Some(&no_frag[i+1..])), None => (no_frag, None) };
+    let (authority, path) = match main.find('/') { Some(i) => (&main[..i], &main[i..]), None => (main, "") };
+    let (host, port) = if scheme.is_empty() && !raw.starts_with("//") {
+        ("", Value::Nil)
+    } else {
+        match authority.rfind(':') {
+            Some(i) if authority[i+1..].chars().all(|c| c.is_ascii_digit()) && i + 1 < authority.len() => {
+                (&authority[..i], authority[i+1..].parse::<i64>().map(Value::Int).unwrap_or(Value::Nil))
+            }
+            _ => (authority, Value::Nil),
+        }
+    };
+    let path_s = if path.is_empty() && !scheme.is_empty() { "/".to_string() } else { path.to_string() };
+    let mut m = BTreeMap::new();
+    m.insert("scheme".into(), Value::str(scheme));
+    m.insert("host".into(), Value::str(host));
+    m.insert("port".into(), port);
+    m.insert("path".into(), Value::str(path_s));
+    m.insert("query".into(), match query { Some(q) => Value::str(q), None => Value::Nil });
+    m.insert("fragment".into(), match fragment { Some(f) => Value::str(f), None => Value::Nil });
+    Ok(Value::map(m))
+}
+
+// ---------------- date / time (UTC) ----------------
+
+fn now_ms_i64() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn b_now_ms(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("now_ms", args, 0, 0, node)?;
+    Ok(Value::Int(now_ms_i64()))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn is_leap(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m { 1|3|5|7|8|10|12 => 31, 4|6|9|11 => 30, 2 => if is_leap(y) { 29 } else { 28 }, _ => 0 }
+}
+
+fn parse_iso_ms(s: &str) -> Result<i64, String> {
+    let t = s.trim();
+    if t.len() < 10 { return Err(format!("expected ISO date YYYY-MM-DD..., got {s:?}")); }
+    let b = t.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' { return Err(format!("expected YYYY-MM-DD, got {s:?}")); }
+    let y: i64 = t[0..4].parse().map_err(|_| "invalid year".to_string())?;
+    let mo: i64 = t[5..7].parse().map_err(|_| "invalid month".to_string())?;
+    let d: i64 = t[8..10].parse().map_err(|_| "invalid day".to_string())?;
+    if !(1..=12).contains(&mo) { return Err(format!("month out of range: {mo}")); }
+    if d < 1 || d > days_in_month(y, mo) { return Err(format!("day out of range: {d}")); }
+    let mut hour = 0i64; let mut min = 0i64; let mut sec = 0i64; let mut ms = 0i64; let mut offset_min = 0i64;
+    if t.len() > 10 {
+        if b[10] != b'T' && b[10] != b' ' { return Err(format!("expected T between date and time in {s:?}")); }
+        let rest = &t[11..];
+        let (time_part, off_part) = if let Some(stripped) = rest.strip_suffix('Z') { (stripped, "Z") }
+            else if let Some(i) = rest.rfind(|c| c == '+' || c == '-') { (&rest[..i], &rest[i..]) }
+            else { (rest, "") };
+        let mut tp = time_part;
+        if let Some(dot) = tp.find('.') {
+            let frac = &tp[dot+1..];
+            tp = &tp[..dot];
+            let mut f = frac.chars().take(3).collect::<String>();
+            while f.len() < 3 { f.push('0'); }
+            ms = f.parse().map_err(|_| "invalid milliseconds".to_string())?;
+        }
+        let pieces: Vec<&str> = tp.split(':').collect();
+        if pieces.len() < 2 || pieces.len() > 3 { return Err(format!("invalid time {time_part:?}")); }
+        hour = pieces[0].parse().map_err(|_| "invalid hour".to_string())?;
+        min = pieces[1].parse().map_err(|_| "invalid minute".to_string())?;
+        sec = if pieces.len() == 3 { pieces[2].parse().map_err(|_| "invalid second".to_string())? } else { 0 };
+        if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) { return Err("time out of range".into()); }
+        if off_part != "" && off_part != "Z" {
+            let sign = if off_part.starts_with('-') { -1 } else { 1 };
+            let op = &off_part[1..];
+            let (oh, om) = if let Some(i) = op.find(':') { (&op[..i], &op[i+1..]) }
+                else if op.len() == 4 { (&op[..2], &op[2..]) } else { return Err(format!("invalid timezone offset {off_part:?}")); };
+            let oh: i64 = oh.parse().map_err(|_| "invalid timezone hour".to_string())?;
+            let om: i64 = om.parse().map_err(|_| "invalid timezone minute".to_string())?;
+            if oh > 23 || om > 59 { return Err("timezone offset out of range".into()); }
+            offset_min = sign * (oh * 60 + om);
+        }
+    }
+    let days = days_from_civil(y, mo, d);
+    Ok(((days * 86400 + hour * 3600 + min * 60 + sec - offset_min * 60) * 1000) + ms)
+}
+
+fn date_comps(ms: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64, i64) {
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let (y, mo, d) = civil_from_days(days);
+    let hour = rem / 3_600_000;
+    let min = (rem % 3_600_000) / 60_000;
+    let sec = (rem % 60_000) / 1000;
+    let milli = rem % 1000;
+    let wd = (days + 4).rem_euclid(7); // 0=Sunday
+    let doy = days - days_from_civil(y, 1, 1) + 1;
+    (y, mo, d, hour, min, sec, milli, wd, doy)
+}
+
+fn format_iso(ms: i64, fmt: &str) -> String {
+    let (y, mo, d, hour, min, sec, milli, wd, doy) = date_comps(ms);
+    let mut out = String::new();
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 1 < chars.len() {
+            i += 1;
+            match chars[i] {
+                'Y' => out.push_str(&format!("{:04}", y)),
+                'm' => out.push_str(&format!("{:02}", mo)),
+                'd' => out.push_str(&format!("{:02}", d)),
+                'H' => out.push_str(&format!("{:02}", hour)),
+                'M' => out.push_str(&format!("{:02}", min)),
+                'S' => out.push_str(&format!("{:02}", sec)),
+                'f' => out.push_str(&format!("{:03}", milli)),
+                's' => out.push_str(&format!("{}", ms.div_euclid(1000))),
+                'j' => out.push_str(&format!("{:03}", doy)),
+                'u' => { let u = if wd == 0 { 7 } else { wd }; out.push_str(&format!("{}", u)); }
+                'w' => out.push_str(&format!("{}", wd)),
+                'z' => out.push_str("+0000"),
+                ':' => { if i + 1 < chars.len() && chars[i+1] == 'z' { out.push_str("+00:00"); i += 1; } else { out.push(':') } }
+                '.' => {
+                    if i + 2 < chars.len() && chars[i + 1] == '3' && chars[i + 2] == 'f' {
+                        out.push('.'); out.push_str(&format!("{:03}", milli)); i += 2;
+                    } else { out.push('.'); }
+                }
+                '%' => out.push('%'),
+                c => { out.push('%'); out.push(c); }
+            }
+        } else { out.push(chars[i]); }
+        i += 1;
+    }
+    out
+}
+
+fn b_date_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("date_parse", args, 1, 1, node)?;
+    parse_iso_ms(sarg("date_parse", args, 0, node)?).map(Value::Int).map_err(|e| err("E_DATE", format!("date_parse: {e}"), node))
+}
+
+fn b_date_format(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("date_format", args, 1, 2, node)?;
+    let ms = iarg("date_format", args, 0, node)?;
+    let fmt = if args.len() == 2 { sarg("date_format", args, 1, node)? } else { "%Y-%m-%dT%H:%M:%S%.3fZ" };
+    Ok(Value::str(format_iso(ms, fmt)))
+}
+
+fn b_date_parts(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("date_parts", args, 1, 1, node)?;
+    let ms = iarg("date_parts", args, 0, node)?;
+    let (y, mo, d, hour, min, sec, milli, wd, doy) = date_comps(ms);
+    Ok(map_of(vec![
+        ("year", Value::Int(y)), ("month", Value::Int(mo)), ("day", Value::Int(d)),
+        ("hour", Value::Int(hour)), ("minute", Value::Int(min)), ("second", Value::Int(sec)),
+        ("ms", Value::Int(milli)), ("weekday", Value::Int(if wd == 0 { 7 } else { wd })),
+        ("yearday", Value::Int(doy)), ("epoch_ms", Value::Int(ms)),
+    ]))
+}
+
+fn b_date_from_parts(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("date_from_parts", args, 1, 1, node)?;
+    let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "date_from_parts: expects a map {year,month,day,...}", node))?;
+    let geti = |k: &str| -> Result<i64, AilError> {
+        m.get(k).and_then(|v| v.as_int().or_else(|| v.as_num().map(|n| n as i64)))
+            .ok_or_else(|| err("E_DATE", format!("date_from_parts: missing integer field `{k}`"), node))
+    };
+    let y = geti("year")?; let mo = geti("month")?; let d = geti("day")?;
+    let hour = m.get("hour").and_then(|v| v.as_int()).unwrap_or(0);
+    let min = m.get("minute").and_then(|v| v.as_int()).unwrap_or(0);
+    let sec = m.get("second").and_then(|v| v.as_int()).unwrap_or(0);
+    let milli = m.get("ms").and_then(|v| v.as_int()).unwrap_or(0);
+    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) { return Err(err("E_DATE", "date_from_parts: month/day out of range", node)); }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) { return Err(err("E_DATE", "date_from_parts: time out of range", node)); }
+    Ok(Value::Int((days_from_civil(y, mo, d) * 86400 + hour * 3600 + min * 60 + sec) * 1000 + milli))
+}
+
+fn unit_ms(unit: &str, node: &str) -> Result<i64, AilError> {
+    match unit {
+        "ms" => Ok(1), "s" => Ok(1000), "m" => Ok(60_000), "h" => Ok(3_600_000),
+        "d" => Ok(86_400_000), "w" => Ok(7 * 86_400_000),
+        other => Err(err("E_DATE", format!("unknown time unit {other:?} (use ms, s, m, h, d, w)"), node)),
+    }
+}
+
+fn b_date_add(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("date_add", args, 3, 3, node)?;
+    let ms = iarg("date_add", args, 0, node)?;
+    let amount = iarg("date_add", args, 1, node)?;
+    let unit = sarg("date_add", args, 2, node)?;
+    let factor = unit_ms(unit, node)?;
+    Ok(Value::Int(ms + amount.checked_mul(factor).ok_or_else(|| err("E_DATE", "date_add: overflow", node))?))
+}
+
+fn b_date_diff(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("date_diff", args, 2, 3, node)?;
+    let a = iarg("date_diff", args, 0, node)?;
+    let b = iarg("date_diff", args, 1, node)?;
+    let unit = if args.len() == 3 { sarg("date_diff", args, 2, node)? } else { "ms" };
+    let factor = unit_ms(unit, node)?;
+    Ok(Value::Int((b - a) / factor))
+}
+
+// placeholder: csv/regex/sqlite/http implemented below
+
+// temporary stubs (replaced below)
+
+fn parse_csv_raw(text: &str, delim: char) -> Result<Vec<Vec<String>>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let chars: Vec<char> = text.chars().collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut after_quote = false;
+    let mut i = 0usize;
+    let end_field = |field: &mut String, row: &mut Vec<String>| { row.push(std::mem::take(field)); };
+    while i < chars.len() {
+        let c = chars[i];
+        if in_quotes {
+            if c == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' { field.push('"'); i += 2; }
+                else { in_quotes = false; after_quote = true; i += 1; }
+            } else { field.push(c); i += 1; }
+            continue;
+        }
+        if after_quote {
+            if c == delim {
+                end_field(&mut field, &mut row); after_quote = false; i += 1;
+            } else if c == '\r' || c == '\n' {
+                end_field(&mut field, &mut row); after_quote = false;
+                if c == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' { i += 1; }
+                i += 1;
+                if !(row.len() == 1 && row[0].is_empty()) { rows.push(std::mem::take(&mut row)); } else { row.clear(); }
+            } else if c == ' ' || c == '\t' {
+                i += 1;
+            } else {
+                return Err(format!("unexpected character {c:?} after closing quote at byte {}", i));
+            }
+            continue;
+        }
+        if c == '"' {
+            if field.is_empty() { in_quotes = true; i += 1; }
+            else { return Err(format!("unexpected quote in unquoted field at char {i}")); }
+        } else if c == delim {
+            end_field(&mut field, &mut row); i += 1;
+        } else if c == '\r' || c == '\n' {
+            end_field(&mut field, &mut row);
+            if c == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' { i += 1; }
+            i += 1;
+            if !(row.len() == 1 && row[0].is_empty()) { rows.push(std::mem::take(&mut row)); } else { row.clear(); }
+        } else {
+            field.push(c); i += 1;
+        }
+    }
+    if in_quotes { return Err("unclosed quoted field".into()); }
+    if after_quote || !field.is_empty() || !row.is_empty() {
+        end_field(&mut field, &mut row);
+        if !(row.len() == 1 && row[0].is_empty()) { rows.push(row); }
+    }
+    Ok(rows)
+}
+
+fn csv_delim(args: &[Value], i: usize, node: &str) -> Result<char, AilError> {
+    let d = opt_str(args, i, "delimiter", ",");
+    let mut cs = d.chars();
+    let c = cs.next().ok_or_else(|| err("E_CSV", "csv: delimiter must be a single character", node))?;
+    if cs.next().is_some() || c == '"' || c == '\r' || c == '\n' {
+        return Err(err("E_CSV", "csv: delimiter must be one non-quote, non-newline character", node));
+    }
+    Ok(c)
+}
+
+fn csv_typed_cell(s: String) -> Value {
+    if s.is_empty() { return Value::Nil; }
+    if s == "true" { return Value::Bool(true); }
+    if s == "false" { return Value::Bool(false); }
+    if let Ok(n) = s.parse::<i64>() { return Value::Int(n); }
+    if (s.contains('.') || s.contains('e') || s.contains('E')) && !s.contains(' ') {
+        if let Ok(f) = s.parse::<f64>() { if f.is_finite() { return Value::Num(f); } }
+    }
+    Value::str(s)
+}
+
+fn csv_table(args: &[Value], node: &str) -> Result<(Vec<String>, Vec<Vec<Value>>), AilError> {
+    let text = sarg("csv", args, 0, node)?;
+    let delim = csv_delim(args, 1, node)?;
+    let header = opt_bool(args, 1, "header", true);
+    let types = opt_bool(args, 1, "types", false);
+    let trim = opt_bool(args, 1, "trim", false);
+    let raw = parse_csv_raw(text, delim).map_err(|e| err("E_CSV", format!("csv: {e}"), node))?;
+    let conv = |s: String| -> Value {
+        let s = if trim { s.trim().to_string() } else { s };
+        if types { csv_typed_cell(s) } else { Value::str(s) }
+    };
+    if raw.is_empty() { return Ok((Vec::new(), Vec::new())); }
+    if header {
+        let headers: Vec<String> = raw[0].iter().map(|s| if trim { s.trim().to_string() } else { s.clone() }).collect();
+        let mut data = Vec::new();
+        for r in raw.into_iter().skip(1) { data.push(r.into_iter().map(conv).collect()); }
+        Ok((headers, data))
+    } else {
+        let data: Vec<Vec<Value>> = raw.into_iter().map(|r| r.into_iter().map(conv).collect()).collect();
+        Ok((Vec::new(), data))
+    }
+}
+
+fn b_csv_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("csv_parse", args, 1, 2, node)?;
+    let types = opt_bool(args, 1, "types", false);
+    let (headers, data) = csv_table(args, node)?;
+    let row_vals: Vec<Value> = data.into_iter().map(|r| {
+        if !types && r.iter().all(|v| v.as_str_ref().is_some()) {
+            Value::strs(r.into_iter().map(|v| v.str_arc().unwrap()).collect())
+        } else { Value::list(r) }
+    }).collect();
+    Ok(map_of(vec![
+        ("headers", str_list(headers)),
+        ("rows", Value::list(row_vals)),
+    ]))
+}
+
+fn b_csv_records(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("csv_records", args, 1, 2, node)?;
+    if !opt_bool(args, 1, "header", true) {
+        return Err(err("E_CSV", "csv_records: requires a header row (use csv_parse for headerless CSV)", node));
+    }
+    let (headers, data) = csv_table(args, node)?;
+    let mut out = Vec::with_capacity(data.len());
+    for (ri, row) in data.into_iter().enumerate() {
+        if row.len() > headers.len() {
+            return Err(err("E_CSV", format!("csv_records: row {} has {} fields, header has {}", ri + 2, row.len(), headers.len()), node));
+        }
+        let mut m = BTreeMap::new();
+        for (ci, h) in headers.iter().enumerate() {
+            m.insert(h.clone(), row.get(ci).cloned().unwrap_or(Value::Nil));
+        }
+        out.push(Value::map(m));
+    }
+    Ok(Value::list(out))
+}
+
+fn csv_cell_text(v: &Value) -> String {
+    match v {
+        // display special-cases strings with quotes for AIL syntax; use raw string ref for CSV.
+        _ if v.as_str_ref().is_some() => v.as_str_ref().unwrap().to_string(),
+        _ if v.is_nil() => String::new(),
+        _ if v.as_bool().is_some() => if v.as_bool().unwrap() { "true".into() } else { "false".into() },
+        _ if v.as_int().is_some() => v.as_int().unwrap().to_string(),
+        _ if v.as_num().is_some() => v.as_num().unwrap().to_string(),
+        _ => v.to_json().unwrap_or_else(|_| v.display()),
+    }
+}
+
+fn csv_quote_cell(s: &str, delim: char) -> String {
+    if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() { if c == '"' { out.push('"'); } out.push(c); }
+        out.push('"');
+        out
+    } else { s.to_string() }
+}
+
+fn b_csv_write(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("csv_write", args, 1, 2, node)?;
+    let delim = csv_delim(args, 1, node)?;
+    let rows = list_of(&args[0]).ok_or_else(|| err("E_TYPE", "csv_write: first argument must be a list", node))?;
+    if rows.is_empty() { return Ok(Value::str(String::new())); }
+    let mut out = String::new();
+    let is_maps = rows.iter().all(|r| r.as_map_ref().is_some());
+    let header_opt = args.get(1).and_then(|o| o.as_map_ref()).and_then(|m| m.get("header")).cloned();
+    if is_maps {
+        let headers: Vec<String> = match &header_opt {
+            Some(v) => match list_of(v) {
+                Some(xs) => xs.iter().map(|x| x.as_str_ref().unwrap_or("").to_string()).collect(),
+                None if matches!(v.as_bool(), Some(false)) => Vec::new(),
+                _ => rows[0].as_map_ref().unwrap().iter().map(|(k, _)| k.to_string()).collect(),
+            },
+            None => rows[0].as_map_ref().unwrap().iter().map(|(k, _)| k.to_string()).collect(),
+        };
+        let write_header = !matches!(header_opt, Some(v) if matches!(v.as_bool(), Some(false)));
+        if write_header && !headers.is_empty() {
+            let cells: Vec<String> = headers.iter().map(|h| csv_quote_cell(h, delim)).collect();
+            out.push_str(&cells.join(&delim.to_string())); out.push('\n');
+        }
+        for r in rows.iter() {
+            let m = r.as_map_ref().unwrap();
+            let cells: Vec<String> = headers.iter().map(|h| csv_quote_cell(&csv_cell_text(m.get(h).unwrap_or(&Value::Nil)), delim)).collect();
+            out.push_str(&cells.join(&delim.to_string())); out.push('\n');
+        }
+    } else {
+        if let Some(h) = &header_opt {
+            if let Some(hs) = list_of(h) {
+                let cells: Vec<String> = hs.iter().map(|x| csv_quote_cell(x.as_str_ref().unwrap_or(""), delim)).collect();
+                out.push_str(&cells.join(&delim.to_string())); out.push('\n');
+            }
+        }
+        for row in rows.iter() {
+            let cells: Vec<String> = list_of(row).unwrap_or_default().iter().map(|x| csv_quote_cell(&csv_cell_text(x), delim)).collect();
+            out.push_str(&cells.join(&delim.to_string())); out.push('\n');
+        }
+    }
+    Ok(Value::str(out))
+}
+
+
+// ---------------- regex (pure Rust backtracking engine) ----------------
+
+#[derive(Clone, Debug)]
+enum ClassItem { Ch(char), Range(char, char) }
+
+#[derive(Clone, Debug)]
+struct ClassSet {
+    neg: bool,
+    items: Vec<ClassItem>,
+    digits: bool, ndigits: bool, word: bool, nword: bool, space: bool, nspace: bool,
+}
+
+impl ClassSet {
+    fn new() -> ClassSet {
+        ClassSet { neg: false, items: Vec::new(), digits: false, ndigits: false, word: false, nword: false, space: false, nspace: false }
+    }
+    fn matches(&self, c: char, ci: bool) -> bool {
+        let mut hit = false;
+        for it in &self.items {
+            match *it {
+                ClassItem::Ch(x) => if ch_eq(c, x, ci) { hit = true; break; },
+                ClassItem::Range(a, b) => {
+                    if c >= a && c <= b { hit = true; break; }
+                    if ci {
+                        let lo = c.to_ascii_lowercase();
+                        let up = c.to_ascii_uppercase();
+                        if (lo >= a && lo <= b) || (up >= a && up <= b) { hit = true; break; }
+                    }
+                }
+            }
+        }
+        if !hit {
+            let isd = c.is_ascii_digit();
+            let isw = c.is_alphanumeric() || c == '_';
+            let iss = c.is_whitespace();
+            if (self.digits && isd) || (self.word && isw) || (self.space && iss) { hit = true; }
+        }
+        // negated shorthand classes inside a positive class ([\D]) are approximated below
+        if !self.ndigits && !self.nword && !self.nspace {
+            return if self.neg { !hit } else { hit };
+        }
+        let excl = (self.ndigits && !c.is_ascii_digit()) || (self.nword && !(c.is_alphanumeric() || c == '_')) || (self.nspace && !c.is_whitespace());
+        if excl { hit = true; }
+        if self.neg { !hit } else { hit }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RNode {
+    Empty, Char(char), Any, Class(ClassSet), Start, End, WordB(bool),
+    Seq(Vec<RNode>), Alt(Vec<RNode>),
+    Rep { n: Box<RNode>, min: usize, max: Option<usize>, lazy: bool },
+    Group(usize, Box<RNode>),
+    Backref(usize),
+}
+
+struct Regex { root: RNode, ngroups: usize, ci: bool }
+
+struct RParser { cs: Vec<char>, pos: usize, groups: usize, ci: bool }
+
+impl RParser {
+    fn peek(&self) -> Option<char> { self.cs.get(self.pos).copied() }
+    fn next(&mut self) -> Option<char> { let c = self.peek(); if c.is_some() { self.pos += 1; } c }
+    fn parse_alt(&mut self) -> Result<RNode, String> {
+        let mut alts = vec![self.parse_seq()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            alts.push(self.parse_seq()?);
+        }
+        if alts.len() == 1 { Ok(alts.pop().unwrap()) } else { Ok(RNode::Alt(alts)) }
+    }
+    fn parse_seq(&mut self) -> Result<RNode, String> {
+        let mut items = Vec::new();
+        loop {
+            match self.peek() {
+                None | Some('|') | Some(')') => break,
+                _ => items.push(self.parse_repeat()?),
+            }
+        }
+        if items.is_empty() { Ok(RNode::Empty) }
+        else if items.len() == 1 { Ok(items.pop().unwrap()) }
+        else { Ok(RNode::Seq(items)) }
+    }
+    fn parse_repeat(&mut self) -> Result<RNode, String> {
+        let atom = self.parse_atom()?;
+        let (min, max, has_q) = match self.peek() {
+            Some('*') => { self.pos += 1; (0, None, true) }
+            Some('+') => { self.pos += 1; (1, None, true) }
+            Some('?') => { self.pos += 1; (0, Some(1), true) }
+            Some('{') => {
+                let save = self.pos;
+                self.pos += 1;
+                let mut n1 = String::new();
+                while let Some(c) = self.peek() { if c.is_ascii_digit() { n1.push(c); self.pos += 1; } else { break; } }
+                if n1.is_empty() { self.pos = save; (0, None, false) }
+                else {
+                    let min: usize = n1.parse().map_err(|_| "quantifier count too large".to_string())?;
+                    let max = if self.peek() == Some(',') {
+                        self.pos += 1;
+                        let mut n2 = String::new();
+                        while let Some(c) = self.peek() { if c.is_ascii_digit() { n2.push(c); self.pos += 1; } else { break; } }
+                        if n2.is_empty() { None } else { Some(n2.parse().map_err(|_| "quantifier count too large".to_string())?) }
+                    } else { Some(min) };
+                    if self.peek() != Some('}') { return Err("unterminated {m,n} quantifier".into()); }
+                    self.pos += 1;
+                    if let Some(mx) = max { if mx < min { return Err(format!("quantifier {{{min},{mx}}} has max < min")); } }
+                    if min > 100000 || max.map_or(false, |m| m > 100000) { return Err("quantifier count too large (max 100000)".into()); }
+                    (min, max, true)
+                }
+            }
+            _ => (0, None, false),
+        };
+        if !has_q { return Ok(atom); }
+        let lazy = if self.peek() == Some('?') { self.pos += 1; true } else { false };
+        Ok(RNode::Rep { n: Box::new(atom), min, max, lazy })
+    }
+    fn parse_atom(&mut self) -> Result<RNode, String> {
+        let c = self.next().ok_or_else(|| "unexpected end of pattern".to_string())?;
+        match c {
+            '(' => {
+                let capture = if self.peek() == Some('?') {
+                    self.pos += 1;
+                    match self.next() {
+                        Some(':') => false,
+                        Some('P') if self.peek() == Some('<') => {
+                            // named group (?P<name>...) treated as capturing
+                            self.pos += 1;
+                            let mut nm = String::new();
+                            while let Some(ch) = self.peek() { if ch == '>' { break; } nm.push(ch); self.pos += 1; }
+                            if self.peek() != Some('>') || nm.is_empty() { return Err("invalid named group syntax".into()); }
+                            self.pos += 1;
+                            true
+                        }
+                        Some('=') | Some('!') => return Err("lookahead groups are not supported".into()),
+                        Some('i') => {
+                            // inline (?i) flag at start of group? treat as global flag for the rest
+                            if self.peek() == Some(')') { self.pos += 1; return Ok(RNode::Empty); }
+                            self.ci = true;
+                            false
+                        }
+                        Some(x) => return Err(format!("unsupported group syntax (?{x}...")),
+                        None => return Err("unterminated group".into()),
+                    }
+                } else { true };
+                let id = if capture { self.groups += 1; self.groups } else { 0 };
+                let inner = self.parse_alt()?;
+                if self.next() != Some(')') { return Err("unterminated group (missing `)`) ".into()); }
+                if capture { Ok(RNode::Group(id, Box::new(inner))) } else { Ok(inner) }
+            }
+            '[' => self.parse_class(),
+            '.' => Ok(RNode::Any),
+            '^' => Ok(RNode::Start),
+            '$' => Ok(RNode::End),
+            '\\' => self.parse_escape(),
+            ')' | '|' => Err(format!("unexpected `{c}`")),
+            '*' | '+' | '?' => Err(format!("quantifier `{c}` has nothing to repeat")),
+            _ => Ok(RNode::Char(c)),
+        }
+    }
+    fn parse_escape(&mut self) -> Result<RNode, String> {
+        let c = self.next().ok_or_else(|| "trailing backslash in pattern".to_string())?;
+        let mut cs = ClassSet::new();
+        match c {
+            'd' => { cs.digits = true; Ok(RNode::Class(cs)) }
+            'D' => { cs.ndigits = true; Ok(RNode::Class(cs)) }
+            'w' => { cs.word = true; Ok(RNode::Class(cs)) }
+            'W' => { cs.nword = true; Ok(RNode::Class(cs)) }
+            's' => { cs.space = true; Ok(RNode::Class(cs)) }
+            'S' => { cs.nspace = true; Ok(RNode::Class(cs)) }
+            'b' => Ok(RNode::WordB(false)),
+            'B' => Ok(RNode::WordB(true)),
+            '1'..='9' => Ok(RNode::Backref((c as u8 - b'0') as usize)),
+            'n' => Ok(RNode::Char('\n')),
+            't' => Ok(RNode::Char('\t')),
+            'r' => Ok(RNode::Char('\r')),
+            other => Ok(RNode::Char(other)),
+        }
+    }
+    fn parse_class(&mut self) -> Result<RNode, String> {
+        let mut cs = ClassSet::new();
+        if self.peek() == Some('^') { cs.neg = true; self.pos += 1; }
+        let mut first = true;
+        loop {
+            let c = self.next().ok_or_else(|| "unterminated character class (missing `]`)".to_string())?;
+            if c == ']' && !first { break; }
+            first = false;
+            if c == '\\' {
+                let e = self.next().ok_or_else(|| "trailing backslash in character class".to_string())?;
+                match e {
+                    'd' => { cs.digits = true; continue; }
+                    'D' => { cs.ndigits = true; continue; }
+                    'w' => { cs.word = true; continue; }
+                    'W' => { cs.nword = true; continue; }
+                    's' => { cs.space = true; continue; }
+                    'S' => { cs.nspace = true; continue; }
+                    'n' => cs.items.push(ClassItem::Ch('\n')),
+                    't' => cs.items.push(ClassItem::Ch('\t')),
+                    'r' => cs.items.push(ClassItem::Ch('\r')),
+                    other => cs.items.push(ClassItem::Ch(other)),
+                }
+                continue;
+            }
+            if self.peek() == Some('-') && self.cs.get(self.pos + 1).copied() != Some(']') && self.cs.get(self.pos + 1).is_some() {
+                self.pos += 1;
+                let endc = self.next().ok_or_else(|| "unterminated range in character class".to_string())?;
+                let endc = if endc == '\\' {
+                    let e = self.next().ok_or_else(|| "trailing backslash in range".to_string())?;
+                    match e { 'n' => '\n', 't' => '\t', 'r' => '\r', x => x }
+                } else { endc };
+                if c > endc { return Err(format!("invalid character range {c}-{endc}")); }
+                cs.items.push(ClassItem::Range(c, endc));
+            } else {
+                cs.items.push(ClassItem::Ch(c));
+            }
+        }
+        Ok(RNode::Class(cs))
+    }
+}
+
+fn ch_eq(a: char, b: char, ci: bool) -> bool {
+    if a == b { return true; }
+    if !ci { return false; }
+    if a.is_ascii() && b.is_ascii() { return a.eq_ignore_ascii_case(&b); }
+    a.to_lowercase().eq(b.to_lowercase())
+}
+
+fn parse_regex(pat: &str) -> Result<Regex, String> {
+    let mut chars: Vec<char> = pat.chars().collect();
+    let mut ci = false;
+    if chars.len() >= 4 && chars[0] == '(' && chars[1] == '?' && chars[3] == ')' {
+        let flags: String = chars[2..3].iter().collect();
+        if flags.contains('i') && flags.chars().all(|c| c == 'i' || c == 's' || c == 'm') {
+            ci = flags.contains('i');
+            chars = chars[4..].to_vec();
+        }
+    }
+    let mut p = RParser { cs: chars, pos: 0, groups: 0, ci };
+    let root = p.parse_alt()?;
+    if p.pos < p.cs.len() {
+        return Err(format!("unexpected `{}` in pattern", p.cs[p.pos]));
+    }
+    Ok(Regex { root, ngroups: p.groups, ci: p.ci })
+}
+
+#[derive(Clone)]
+struct ReMatch {
+    start_char: usize, end_char: usize,
+    start_byte: usize, end_byte: usize,
+    groups: Vec<Option<(usize, usize)>>,
+    ngroups: usize,
+}
+
+struct MatchCtx<'a> {
+    text: &'a [char],
+    ci: bool,
+    budget: std::cell::Cell<usize>,
+    exhausted: std::cell::Cell<bool>,
+}
+
+impl<'a> MatchCtx<'a> {
+    fn tick(&self) -> bool {
+        let b = self.budget.get();
+        if b == 0 { self.exhausted.set(true); return false; }
+        self.budget.set(b - 1);
+        true
+    }
+    fn is_word(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+    fn mnode(&self, node: &RNode, pos: usize, caps: &mut Vec<Option<(usize, usize)>>, cont: &mut dyn FnMut(usize, &mut Vec<Option<(usize, usize)>>) -> bool) -> bool {
+        if !self.tick() { return false; }
+        match node {
+            RNode::Empty => cont(pos, caps),
+            RNode::Char(c) => {
+                if pos < self.text.len() && ch_eq(self.text[pos], *c, self.ci) { cont(pos + 1, caps) } else { false }
+            }
+            RNode::Any => {
+                if pos < self.text.len() && self.text[pos] != '\n' { cont(pos + 1, caps) } else { false }
+            }
+            RNode::Class(cs) => {
+                if pos < self.text.len() && cs.matches(self.text[pos], self.ci) { cont(pos + 1, caps) } else { false }
+            }
+            RNode::Start => if pos == 0 { cont(pos, caps) } else { false },
+            RNode::End => if pos == self.text.len() { cont(pos, caps) } else { false },
+            RNode::WordB(non) => {
+                let before = pos > 0 && Self::is_word(self.text[pos - 1]);
+                let after = pos < self.text.len() && Self::is_word(self.text[pos]);
+                let is_boundary = before != after;
+                if is_boundary != *non { cont(pos, caps) } else { false }
+            }
+            RNode::Seq(items) => self.mseq(items, pos, caps, cont),
+            RNode::Alt(alts) => {
+                for alt in alts {
+                    let saved = caps.clone();
+                    if self.mnode(alt, pos, caps, cont) { return true; }
+                    *caps = saved;
+                    if self.exhausted.get() { return false; }
+                }
+                false
+            }
+            RNode::Group(id, inner) => {
+                let saved = caps.clone();
+                let start = pos;
+                let ok = self.mnode(inner, pos, caps, &mut |p, c| {
+                    let prev = c.get(*id).cloned().flatten();
+                    if *id < c.len() { c[*id] = Some((start, p)); }
+                    if cont(p, c) { true } else { if *id < c.len() { c[*id] = prev; } false }
+                });
+                if !ok { *caps = saved; }
+                ok
+            }
+            RNode::Rep { n, min, max, lazy } => self.mrep(n, *min, *max, *lazy, pos, caps, 0, cont),
+            RNode::Backref(k) => {
+                if let Some(Some((s, e))) = caps.get(*k).cloned() {
+                    let len = e - s;
+                    if pos + len <= self.text.len() {
+                        let mut ok = true;
+                        for i in 0..len {
+                            if !ch_eq(self.text[pos + i], self.text[s + i], self.ci) { ok = false; break; }
+                        }
+                        if ok { return cont(pos + len, caps); }
+                    }
+                    false
+                } else { false }
+            }
+        }
+    }
+    fn mseq(&self, seq: &[RNode], pos: usize, caps: &mut Vec<Option<(usize, usize)>>, cont: &mut dyn FnMut(usize, &mut Vec<Option<(usize, usize)>>) -> bool) -> bool {
+        if seq.is_empty() { return cont(pos, caps); }
+        let first = &seq[0];
+        let rest = &seq[1..];
+        self.mnode(first, pos, caps, &mut |p, c| self.mseq(rest, p, c, cont))
+    }
+    fn mrep(&self, node: &RNode, min: usize, max: Option<usize>, lazy: bool, pos: usize, caps: &mut Vec<Option<(usize, usize)>>, count: usize, cont: &mut dyn FnMut(usize, &mut Vec<Option<(usize, usize)>>) -> bool) -> bool {
+        if !self.tick() { return false; }
+        if count < min {
+            return self.mnode(node, pos, caps, &mut |p, c| self.mrep(node, min, max, lazy, p, c, count + 1, cont));
+        }
+        let can_more = max.map_or(true, |m| count < m);
+        if lazy {
+            if cont(pos, caps) { return true; }
+            if can_more && !self.exhausted.get() {
+                let saved = caps.clone();
+                let ok = self.mnode(node, pos, caps, &mut |p, c| {
+                    if p == pos { return cont(p, c); }
+                    self.mrep(node, min, max, lazy, p, c, count + 1, cont)
+                });
+                if ok { return true; }
+                *caps = saved;
+            }
+            false
+        } else {
+            if can_more && !self.exhausted.get() {
+                let saved = caps.clone();
+                let ok = self.mnode(node, pos, caps, &mut |p, c| {
+                    if p == pos { return cont(p, c); }
+                    self.mrep(node, min, max, lazy, p, c, count + 1, cont)
+                });
+                if ok { return true; }
+                *caps = saved;
+            }
+            if self.exhausted.get() { return false; }
+            cont(pos, caps)
+        }
+    }
+}
+
+fn regex_find_from(re: &Regex, chars: &[char], byte_at: &[usize], from_char: usize) -> Result<Option<ReMatch>, String> {
+    if from_char > chars.len() { return Ok(None); }
+    for start in from_char..=chars.len() {
+        let ctx = MatchCtx { text: chars, ci: re.ci, budget: std::cell::Cell::new(2_000_000), exhausted: std::cell::Cell::new(false) };
+        let mut caps: Vec<Option<(usize, usize)>> = vec![None; re.ngroups + 1];
+        let mut end_pos: Option<usize> = None;
+        let mut out_caps: Option<Vec<Option<(usize, usize)>>> = None;
+        let matched = ctx.mnode(&re.root, start, &mut caps, &mut |p, c| {
+            end_pos = Some(p);
+            out_caps = Some(c.clone());
+            true
+        });
+        if matched {
+            let e = end_pos.unwrap();
+            let gc = out_caps.unwrap_or(caps);
+            let groups = (1..=re.ngroups).map(|i| gc.get(i).cloned().flatten()).collect();
+            return Ok(Some(ReMatch {
+                start_char: start, end_char: e,
+                start_byte: byte_at[start], end_byte: byte_at[e],
+                groups, ngroups: re.ngroups,
+            }));
+        }
+        if ctx.exhausted.get() || ctx.budget.get() == 0 {
+            return Err("pattern too complex (backtracking limit exceeded)".into());
+        }
+    }
+    Ok(None)
+}
+
+fn prep_regex(pattern: &str, text: &str, node: &str) -> Result<(Regex, Vec<char>, Vec<usize>), AilError> {
+    let re = parse_regex(pattern).map_err(|e| err("E_REGEX", format!("invalid regex {pattern:?}: {e}"), node))?;
+    let chars: Vec<char> = text.chars().collect();
+    let mut byte_at: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    byte_at.push(text.len());
+    Ok((re, chars, byte_at))
+}
+
+fn re_group_text<'a>(text: &'a str, byte_at: &[usize], m: &ReMatch, idx: usize) -> Option<&'a str> {
+    if idx == 0 { return Some(&text[m.start_byte..m.end_byte]); }
+    m.groups.get(idx - 1).and_then(|g| *g).map(|(s, e)| &text[byte_at[s]..byte_at[e]])
+}
+
+fn b_re_test(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("re_test", args, 2, 2, node)?;
+    let pat = sarg("re_test", args, 0, node)?;
+    let text = sarg("re_test", args, 1, node)?;
+    let (re, chars, byte_at) = prep_regex(pat, text, node)?;
+    let m = regex_find_from(&re, &chars, &byte_at, 0).map_err(|e| err("E_REGEX", e, node))?;
+    Ok(Value::Bool(m.is_some()))
+}
+
+fn b_re_find(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("re_find", args, 2, 2, node)?;
+    let pat = sarg("re_find", args, 0, node)?;
+    let text = sarg("re_find", args, 1, node)?;
+    let (re, chars, byte_at) = prep_regex(pat, text, node)?;
+    let m = regex_find_from(&re, &chars, &byte_at, 0).map_err(|e| err("E_REGEX", e, node))?;
+    Ok(match m { Some(m) => Value::str(&text[m.start_byte..m.end_byte]), None => Value::Nil })
+}
+
+fn b_re_find_all(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("re_find_all", args, 2, 2, node)?;
+    let pat = sarg("re_find_all", args, 0, node)?;
+    let text = sarg("re_find_all", args, 1, node)?;
+    let (re, chars, byte_at) = prep_regex(pat, text, node)?;
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    loop {
+        let m = regex_find_from(&re, &chars, &byte_at, from).map_err(|e| err("E_REGEX", e, node))?;
+        match m {
+            Some(m) => {
+                out.push(text[m.start_byte..m.end_byte].to_string());
+                if m.end_char > m.start_char { from = m.end_char; }
+                else {
+                    if m.start_char >= chars.len() { break; }
+                    from = m.start_char + 1;
+                }
+                if from > chars.len() { break; }
+            }
+            None => break,
+        }
+    }
+    Ok(str_list(out))
+}
+
+fn b_re_match(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("re_match", args, 2, 2, node)?;
+    let pat = sarg("re_match", args, 0, node)?;
+    let text = sarg("re_match", args, 1, node)?;
+    let (re, chars, byte_at) = prep_regex(pat, text, node)?;
+    let m = regex_find_from(&re, &chars, &byte_at, 0).map_err(|e| err("E_REGEX", e, node))?;
+    match m {
+        None => Ok(Value::Nil),
+        Some(m) => {
+            let groups: Vec<Value> = (1..=m.ngroups).map(|i| match re_group_text(text, &byte_at, &m, i) {
+                Some(s) => Value::str(s), None => Value::Nil,
+            }).collect();
+            Ok(map_of(vec![
+                ("match", Value::str(&text[m.start_byte..m.end_byte])),
+                ("start", Value::Int(m.start_byte as i64)),
+                ("end", Value::Int(m.end_byte as i64)),
+                ("groups", Value::list(groups)),
+            ]))
+        }
+    }
+}
+
+fn expand_replacement(repl: &str, text: &str, byte_at: &[usize], m: &ReMatch, node: &str) -> Result<String, AilError> {
+    let cs: Vec<char> = repl.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < cs.len() {
+        if cs[i] == '$' && i + 1 < cs.len() {
+            let nxt = cs[i + 1];
+            if nxt == '$' { out.push('$'); i += 2; continue; }
+            if nxt == '{' {
+                let mut j = i + 2;
+                let mut name = String::new();
+                while j < cs.len() && cs[j] != '}' { name.push(cs[j]); j += 1; }
+                if j >= cs.len() { return Err(err("E_REGEX", "re_replace: unterminated ${...} in replacement", node)); }
+                if let Ok(idx) = name.parse::<usize>() {
+                    if idx > m.ngroups { return Err(err("E_REGEX", format!("re_replace: replacement references unknown group {idx}"), node)); }
+                    if let Some(s) = re_group_text(text, byte_at, m, idx) { out.push_str(s); }
+                } else {
+                    return Err(err("E_REGEX", format!("re_replace: named group ${{{name}}} is not supported"), node));
+                }
+                i = j + 1;
+                continue;
+            }
+            if nxt.is_ascii_digit() {
+                let mut j = i + 1;
+                let mut num = String::new();
+                while j < cs.len() && cs[j].is_ascii_digit() && num.len() < 2 { num.push(cs[j]); j += 1; }
+                let idx: usize = num.parse().unwrap_or(0);
+                if idx > m.ngroups { return Err(err("E_REGEX", format!("re_replace: replacement references unknown group {idx}"), node)); }
+                if let Some(s) = re_group_text(text, byte_at, m, idx) { out.push_str(s); }
+                i = j;
+                continue;
+            }
+        }
+        out.push(cs[i]); i += 1;
+    }
+    Ok(out)
+}
+
+fn b_re_replace(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("re_replace", args, 3, 3, node)?;
+    let pat = sarg("re_replace", args, 0, node)?;
+    let text = sarg("re_replace", args, 1, node)?;
+    let repl = sarg("re_replace", args, 2, node)?;
+    let (re, chars, byte_at) = prep_regex(pat, text, node)?;
+    let mut out = String::new();
+    let mut cursor_byte = 0usize;
+    let mut from_char = 0usize;
+    loop {
+        let m = regex_find_from(&re, &chars, &byte_at, from_char).map_err(|e| err("E_REGEX", e, node))?;
+        match m {
+            None => { out.push_str(&text[cursor_byte..]); break; }
+            Some(m) => {
+                out.push_str(&text[cursor_byte..m.start_byte]);
+                out.push_str(&expand_replacement(repl, text, &byte_at, &m, node)?);
+                cursor_byte = m.end_byte;
+                if m.end_char > m.start_char { from_char = m.end_char; }
+                else {
+                    if m.start_char >= chars.len() { break; }
+                    // preserve one char and continue after it
+                    let nb = byte_at[m.start_char + 1];
+                    out.push_str(&text[cursor_byte..nb]);
+                    cursor_byte = nb;
+                    from_char = m.start_char + 1;
+                }
+                if from_char > chars.len() { break; }
+            }
+        }
+    }
+    Ok(Value::str(out))
+}
+
+fn b_re_split(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("re_split", args, 2, 2, node)?;
+    let pat = sarg("re_split", args, 0, node)?;
+    let text = sarg("re_split", args, 1, node)?;
+    let (re, chars, byte_at) = prep_regex(pat, text, node)?;
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor_byte = 0usize;
+    let mut from_char = 0usize;
+    while from_char <= chars.len() {
+        let m = regex_find_from(&re, &chars, &byte_at, from_char).map_err(|e| err("E_REGEX", e, node))?;
+        match m {
+            None => break,
+            Some(m) => {
+                out.push(text[cursor_byte..m.start_byte].to_string());
+                if m.end_char > m.start_char {
+                    cursor_byte = m.end_byte;
+                    from_char = m.end_char;
+                } else {
+                    if m.start_char >= chars.len() {
+                        // zero-width match at end: emit trailing empty part and finish
+                        out.push(String::new());
+                        cursor_byte = text.len();
+                        from_char = chars.len() + 1;
+                        continue;
+                    }
+                    let nb = byte_at[m.start_char + 1];
+                    cursor_byte = nb;
+                    from_char = m.start_char + 1;
+                }
+            }
+        }
+    }
+    out.push(text[cursor_byte..].to_string());
+    Ok(str_list(out))
+}
+
+
+// ---------------- sqlite3 via runtime dynamic loading (no build-time deps) ----------------
+
+#[cfg(all(unix, target_os = "linux"))]
+#[link(name = "dl")]
+extern "C" {
+    fn dlopen(filename: *const std::ffi::c_char, flag: std::ffi::c_int) -> *mut std::ffi::c_void;
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+#[cfg(all(unix, not(target_os = "linux")))]
+extern "C" {
+    fn dlopen(filename: *const std::ffi::c_char, flag: std::ffi::c_int) -> *mut std::ffi::c_void;
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn GetProcAddress(handle: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+
+fn dyn_open_names(names: &[&[u8]]) -> Option<usize> {
+    unsafe {
+        #[cfg(unix)]
+        {
+            for n in names {
+                let h = dlopen(n.as_ptr() as *const std::ffi::c_char, 1);
+                if !h.is_null() { return Some(h as usize); }
+            }
+            None
+        }
+        #[cfg(windows)]
+        {
+            for n in names {
+                let h = LoadLibraryA(n.as_ptr() as *const std::ffi::c_char);
+                if !h.is_null() { return Some(h as usize); }
+            }
+            None
+        }
+        #[cfg(not(any(unix, windows)))]
+        { let _ = names; None }
+    }
+}
+
+fn dyn_open() -> Option<usize> {
+    if cfg!(target_os = "macos") {
+        dyn_open_names(&[b"libsqlite3.dylib\0", b"libsqlite3.0.dylib\0"])
+    } else if cfg!(windows) {
+        dyn_open_names(&[b"sqlite3.dll\0"])
+    } else {
+        dyn_open_names(&[b"libsqlite3.so.0\0", b"libsqlite3.so\0"])
+    }
+}
+
+fn dyn_sym(handle: usize, name: &str) -> Option<usize> {
+    use std::ffi::CString;
+    unsafe {
+        let c = CString::new(name).ok()?;
+        #[cfg(unix)]
+        {
+            let p = dlsym(handle as *mut std::ffi::c_void, c.as_ptr());
+            if p.is_null() { None } else { Some(p as usize) }
+        }
+        #[cfg(windows)]
+        {
+            let p = GetProcAddress(handle as *mut std::ffi::c_void, c.as_ptr());
+            if p.is_null() { None } else { Some(p as usize) }
+        }
+        #[cfg(not(any(unix, windows)))]
+        { let _ = (handle, c); None }
+    }
+}
+
+type FnOpen = unsafe extern "C" fn(*const std::ffi::c_char, *mut *mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_char) -> std::ffi::c_int;
+type FnClose = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+type FnErrmsg = unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_char;
+type FnPrepare = unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, std::ffi::c_int, *mut *mut std::ffi::c_void, *mut *const std::ffi::c_char) -> std::ffi::c_int;
+type FnParamCount = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+type FnParamIndex = unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> std::ffi::c_int;
+type FnBindInt64 = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, i64) -> std::ffi::c_int;
+type FnBindDouble = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, f64) -> std::ffi::c_int;
+type FnBindText = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_char, std::ffi::c_int, *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnBindNull = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int;
+type FnBindBlob = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_void, std::ffi::c_int, *mut std::ffi::c_void) -> std::ffi::c_int;
+type FnStep = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+type FnColCount = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+type FnColName = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> *const std::ffi::c_char;
+type FnColType = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int;
+type FnColInt64 = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> i64;
+type FnColDouble = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> f64;
+type FnColText = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> *const u8;
+type FnColBytes = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int;
+type FnFinalize = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+type FnChanges = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+type FnLastId = unsafe extern "C" fn(*mut std::ffi::c_void) -> i64;
+
+struct SqliteApi {
+    open: FnOpen, close: FnClose, errmsg: FnErrmsg, prepare: FnPrepare,
+    bind_param_count: FnParamCount, bind_param_index: FnParamIndex,
+    bind_int64: FnBindInt64, bind_double: FnBindDouble, bind_text: FnBindText, bind_null: FnBindNull, bind_blob: FnBindBlob,
+    step: FnStep, col_count: FnColCount, col_name: FnColName, col_type: FnColType,
+    col_int64: FnColInt64, col_double: FnColDouble, col_text: FnColText, col_bytes: FnColBytes,
+    finalize: FnFinalize, changes: FnChanges, last_id: FnLastId,
+}
+
+static SQLITE_API: OnceLock<Option<SqliteApi>> = OnceLock::new();
+
+fn load_sqlite_api() -> Option<SqliteApi> {
+    let h = dyn_open()?;
+    unsafe fn get<T: Copy>(h: usize, name: &str) -> Option<T> {
+        let p = dyn_sym(h, name)?;
+        let p = p as *const ();
+        if std::mem::size_of::<T>() != std::mem::size_of::<*const ()>() { return None; }
+        Some(std::mem::transmute_copy::<*const (), T>(&p))
+    }
+    unsafe {
+        Some(SqliteApi {
+            open: get(h, "sqlite3_open_v2")?,
+            close: get(h, "sqlite3_close")?,
+            errmsg: get(h, "sqlite3_errmsg")?,
+            prepare: get(h, "sqlite3_prepare_v2")?,
+            bind_param_count: get(h, "sqlite3_bind_parameter_count")?,
+            bind_param_index: get(h, "sqlite3_bind_parameter_index")?,
+            bind_int64: get(h, "sqlite3_bind_int64")?,
+            bind_double: get(h, "sqlite3_bind_double")?,
+            bind_text: get(h, "sqlite3_bind_text")?,
+            bind_null: get(h, "sqlite3_bind_null")?,
+            bind_blob: get(h, "sqlite3_bind_blob")?,
+            step: get(h, "sqlite3_step")?,
+            col_count: get(h, "sqlite3_column_count")?,
+            col_name: get(h, "sqlite3_column_name")?,
+            col_type: get(h, "sqlite3_column_type")?,
+            col_int64: get(h, "sqlite3_column_int64")?,
+            col_double: get(h, "sqlite3_column_double")?,
+            col_text: get(h, "sqlite3_column_text")?,
+            col_bytes: get(h, "sqlite3_column_bytes")?,
+            finalize: get(h, "sqlite3_finalize")?,
+            changes: get(h, "sqlite3_changes")?,
+            last_id: get(h, "sqlite3_last_insert_rowid")?,
+        })
+    }
+}
+
+fn sqlite_api(node: &str) -> Result<&'static SqliteApi, AilError> {
+    let opt = SQLITE_API.get_or_init(load_sqlite_api);
+    match opt {
+        Some(a) => Ok(a),
+        None => Err(err("E_DB", "sqlite3 shared library not found (install libsqlite3 / libsqlite3.so.0 / sqlite3.dll)", node)),
+    }
+}
+
+struct SqliteDb { api: &'static SqliteApi, ptr: *mut std::ffi::c_void }
+impl Drop for SqliteDb {
+    fn drop(&mut self) { unsafe { (self.api.close)(self.ptr); } }
+}
+impl SqliteDb {
+    fn errmsg(&self) -> String {
+        unsafe {
+            let p = (self.api.errmsg)(self.ptr);
+            if p.is_null() { "unknown sqlite error".into() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+        }
+    }
+}
+
+struct SqliteStmt { api: &'static SqliteApi, ptr: *mut std::ffi::c_void }
+impl Drop for SqliteStmt {
+    fn drop(&mut self) { unsafe { (self.api.finalize)(self.ptr); } }
+}
+
+fn sqlite_open(api: &'static SqliteApi, path: &str, node: &str) -> Result<SqliteDb, AilError> {
+    let c = std::ffi::CString::new(path).map_err(|_| err("E_DB", "sqlite: path contains NUL", node))?;
+    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe { (api.open)(c.as_ptr(), &mut ptr, 2 | 4, std::ptr::null()) };
+    if rc != 0 {
+        let msg = if ptr.is_null() { format!("open failed (rc {rc})") } else {
+            let db = SqliteDb { api, ptr };
+            db.errmsg()
+        };
+        return Err(err("E_DB", format!("sqlite open {path}: {msg}"), node));
+    }
+    if ptr.is_null() { return Err(err("E_DB", "sqlite open returned null connection", node)); }
+    Ok(SqliteDb { api, ptr })
+}
+
+fn sqlite_prepare(db: &SqliteDb, sql: &str, node: &str) -> Result<SqliteStmt, AilError> {
+    let c = std::ffi::CString::new(sql).map_err(|_| err("E_DB", "sqlite: SQL contains NUL", node))?;
+    let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut tail: *const std::ffi::c_char = std::ptr::null();
+    let rc = unsafe { (db.api.prepare)(db.ptr, c.as_ptr(), -1, &mut stmt, &mut tail) };
+    if rc != 0 || stmt.is_null() {
+        return Err(err("E_DB", format!("sqlite: {}", db.errmsg()), node));
+    }
+    Ok(SqliteStmt { api: db.api, ptr: stmt })
+}
+
+fn sqlite_bind_value(api: &'static SqliteApi, stmt: *mut std::ffi::c_void, idx: std::ffi::c_int, v: &Value, node: &str) -> Result<(), AilError> {
+    if let Some(m) = v.as_map_ref() {
+        if let Some(s) = m.get("blob_base64").and_then(|x| x.as_str_ref()) {
+            let bytes = b64_decode_bytes(s).map_err(|e| err("E_DB", format!("sqlite: invalid blob_base64: {e}"), node))?;
+            let rc = unsafe { (api.bind_blob)(stmt, idx, bytes.as_ptr() as *const std::ffi::c_void, bytes.len() as std::ffi::c_int, (-1isize) as *mut std::ffi::c_void) };
+            if rc != 0 { return Err(err("E_DB", format!("sqlite bind blob failed (rc {rc})"), node)); }
+            return Ok(());
+        }
+    }
+    let rc = unsafe {
+        if let Some(i) = v.as_int() { (api.bind_int64)(stmt, idx, i) }
+        else if let Some(n) = v.as_num() { (api.bind_double)(stmt, idx, n) }
+        else if let Some(b) = v.as_bool() { (api.bind_int64)(stmt, idx, if b { 1 } else { 0 }) }
+        else if v.is_nil() { (api.bind_null)(stmt, idx) }
+        else if let Some(s) = v.as_str_ref() {
+            (api.bind_text)(stmt, idx, s.as_ptr() as *const std::ffi::c_char, s.len() as std::ffi::c_int, (-1isize) as *mut std::ffi::c_void)
+        } else {
+            let js = v.to_json().unwrap_or_else(|_| v.display());
+            (api.bind_text)(stmt, idx, js.as_ptr() as *const std::ffi::c_char, js.len() as std::ffi::c_int, (-1isize) as *mut std::ffi::c_void)
+        }
+    };
+    if rc != 0 { return Err(err("E_DB", format!("sqlite bind failed (rc {rc})"), node)); }
+    Ok(())
+}
+
+fn sqlite_bind_params(api: &'static SqliteApi, db: &SqliteDb, stmt: &SqliteStmt, params: Option<&Value>, node: &str) -> Result<(), AilError> {
+    let p = match params { Some(v) if !v.is_nil() => v, _ => return Ok(()) };
+    if let Some(xs) = list_of(p) {
+        let count = unsafe { (api.bind_param_count)(stmt.ptr) };
+        if xs.len() > count as usize {
+            return Err(err("E_DB", format!("sqlite: {} parameters supplied but statement has {count} placeholders", xs.len()), node));
+        }
+        for (i, v) in xs.iter().enumerate() {
+            sqlite_bind_value(api, stmt.ptr, (i + 1) as std::ffi::c_int, v, node)?;
+        }
+        return Ok(());
+    }
+    if let Some(m) = p.as_map_ref() {
+        for (k, v) in m.iter() {
+            let key = if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') { k.to_string() } else { format!(":{k}") };
+            let ck = std::ffi::CString::new(key.as_str()).map_err(|_| err("E_DB", "sqlite: parameter name contains NUL", node))?;
+            let idx = unsafe { (api.bind_param_index)(stmt.ptr, ck.as_ptr()) };
+            if idx == 0 {
+                return Err(err("E_DB", format!("sqlite: unknown named parameter {key}"), node));
+            }
+            sqlite_bind_value(api, stmt.ptr, idx, v, node)?;
+        }
+        return Ok(());
+    }
+    Err(err("E_TYPE", "sqlite: params must be a list, a map, or nil", node))
+}
+
+fn sqlite_column_value(api: &'static SqliteApi, stmt: &SqliteStmt, i: std::ffi::c_int) -> Value {
+    let ty = unsafe { (api.col_type)(stmt.ptr, i) };
+    match ty {
+        1 => Value::Int(unsafe { (api.col_int64)(stmt.ptr, i) }),
+        2 => Value::Num(unsafe { (api.col_double)(stmt.ptr, i) }),
+        3 | 4 => unsafe {
+            let p = (api.col_text)(stmt.ptr, i);
+            let n = (api.col_bytes)(stmt.ptr, i);
+            if p.is_null() || n <= 0 { return if ty == 4 { Value::str("") } else { Value::str("") }; }
+            let bytes = std::slice::from_raw_parts(p, n as usize);
+            if ty == 4 {
+                Value::str(b64_encode_bytes(bytes))
+            } else {
+                Value::str(String::from_utf8_lossy(bytes).into_owned())
+            }
+        },
+        _ => Value::Nil,
+    }
+}
+
+fn sqlite_collect_rows(api: &'static SqliteApi, db: &SqliteDb, stmt: &SqliteStmt, node: &str) -> Result<Vec<Value>, AilError> {
+    let ncols = unsafe { (api.col_count)(stmt.ptr) };
+    let names: Vec<String> = (0..ncols).map(|i| unsafe {
+        let p = (api.col_name)(stmt.ptr, i);
+        if p.is_null() { format!("column_{i}") } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+    }).collect();
+    let mut rows = Vec::new();
+    loop {
+        let rc = unsafe { (api.step)(stmt.ptr) };
+        match rc {
+            100 => {
+                let mut m = BTreeMap::new();
+                for i in 0..ncols {
+                    let v = sqlite_column_value(api, stmt, i);
+                    m.insert(names[i as usize].clone(), v);
+                }
+                rows.push(Value::map(m));
+            }
+            101 => break,
+            _ => return Err(err("E_DB", format!("sqlite: {}", db.errmsg()), node)),
+        }
+    }
+    Ok(rows)
+}
+
+fn sqlite_exec_stmt(api: &'static SqliteApi, db: &SqliteDb, stmt: &SqliteStmt, node: &str) -> Result<Value, AilError> {
+    loop {
+        let rc = unsafe { (api.step)(stmt.ptr) };
+        match rc {
+            100 => continue,
+            101 => break,
+            _ => return Err(err("E_DB", format!("sqlite: {}", db.errmsg()), node)),
+        }
+    }
+    let changes = unsafe { (api.changes)(db.ptr) } as i64;
+    let last_id = unsafe { (api.last_id)(db.ptr) };
+    Ok(map_of(vec![("changes", Value::Int(changes)), ("last_id", Value::Int(last_id))]))
+}
+
+fn sqlite_simple_exec(db: &SqliteDb, sql: &str, node: &str) -> Result<(), AilError> {
+    let stmt = sqlite_prepare(db, sql, node)?;
+    let _ = sqlite_exec_stmt(db.api, db, &stmt, node)?;
+    Ok(())
+}
+
+fn b_sqlite_query(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sqlite_query", args, 2, 3, node)?;
+    let path = sarg("sqlite_query", args, 0, node)?;
+    let sql = sarg("sqlite_query", args, 1, node)?;
+    let api = sqlite_api(node)?;
+    let db = sqlite_open(api, path, node)?;
+    let stmt = sqlite_prepare(&db, sql, node)?;
+    let ncols = unsafe { (api.col_count)(stmt.ptr) };
+    if ncols <= 0 {
+        return Err(err("E_DB", "sqlite_query: statement returns no columns (use sqlite_exec for DDL/DML)", node));
+    }
+    sqlite_bind_params(api, &db, &stmt, args.get(2), node)?;
+    let rows = sqlite_collect_rows(api, &db, &stmt, node)?;
+    Ok(Value::list(rows))
+}
+
+fn b_sqlite_exec(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sqlite_exec", args, 2, 3, node)?;
+    let path = sarg("sqlite_exec", args, 0, node)?;
+    let sql = sarg("sqlite_exec", args, 1, node)?;
+    let api = sqlite_api(node)?;
+    let db = sqlite_open(api, path, node)?;
+    let stmt = sqlite_prepare(&db, sql, node)?;
+    let ncols = unsafe { (api.col_count)(stmt.ptr) };
+    if ncols > 0 {
+        return Err(err("E_DB", "sqlite_exec: statement returns rows (use sqlite_query instead)", node));
+    }
+    sqlite_bind_params(api, &db, &stmt, args.get(2), node)?;
+    sqlite_exec_stmt(api, &db, &stmt, node)
+}
+
+fn b_sqlite_batch(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sqlite_batch", args, 2, 3, node)?;
+    let path = sarg("sqlite_batch", args, 0, node)?;
+    let ops = list_of(&args[1]).ok_or_else(|| err("E_TYPE", "sqlite_batch: ops must be a list of SQL strings or {sql, params}", node))?;
+    let tx = opt_bool(args, 2, "transaction", true);
+    let api = sqlite_api(node)?;
+    let db = sqlite_open(api, path, node)?;
+    if tx { sqlite_simple_exec(&db, "BEGIN", node)?; }
+    let mut results = Vec::with_capacity(ops.len());
+    for (i, op) in ops.iter().enumerate() {
+        let (sql, params): (String, Option<Value>) = if let Some(s) = op.as_str_ref() {
+            (s.to_string(), None)
+        } else if let Some(m) = op.as_map_ref() {
+            let sql = match m.get("sql").and_then(|v| v.as_str_ref()) {
+                Some(s) => s.to_string(),
+                None => {
+                    if tx { let _ = sqlite_simple_exec(&db, "ROLLBACK", node); }
+                    return Err(err("E_DB", format!("sqlite_batch: op {i} is missing string field `sql`"), node));
+                }
+            };
+            let params = m.get("params").cloned();
+            (sql, params)
+        } else {
+            if tx { let _ = sqlite_simple_exec(&db, "ROLLBACK", node); }
+            return Err(err("E_TYPE", format!("sqlite_batch: op {i} must be a string or a map {{sql, params}}"), node));
+        };
+        let res = (|| -> Result<Value, AilError> {
+            let stmt = sqlite_prepare(&db, &sql, node)?;
+            let ncols = unsafe { (api.col_count)(stmt.ptr) };
+            sqlite_bind_params(api, &db, &stmt, params.as_ref(), node)?;
+            if ncols > 0 {
+                let rows = sqlite_collect_rows(api, &db, &stmt, node)?;
+                Ok(map_of(vec![("rows", Value::list(rows))]))
+            } else {
+                sqlite_exec_stmt(api, &db, &stmt, node)
+            }
+        })();
+        match res {
+            Ok(v) => results.push(v),
+            Err(e) => {
+                if tx { let _ = sqlite_simple_exec(&db, "ROLLBACK", node); }
+                return Err(err("E_DB", format!("sqlite_batch: op {i}: {}", e.msg), node));
+            }
+        }
+    }
+    if tx {
+        if let Err(e) = sqlite_simple_exec(&db, "COMMIT", node) {
+            let _ = sqlite_simple_exec(&db, "ROLLBACK", node);
+            return Err(e);
+        }
+    }
+    Ok(Value::list(results))
+}
+
+
+// ---------------- explicit sequential evaluation ----------------
+
+fn b_seq(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("seq", args, 1, 1, node)?;
+    let thunks = list_of(&args[0]).ok_or_else(|| err("E_TYPE", "seq: expects a list of zero-arg functions", node))?;
+    let mut out = Vec::with_capacity(thunks.len());
+    for (i, t) in thunks.iter().enumerate() {
+        match crate::eval::rt::apply_holes(t, &[], node, holes) {
+            Ok(v) => out.push(v),
+            Err(e) => return Err(err(e.code, format!("seq[{i}]: {}", e.msg), node)),
+        }
+    }
+    Ok(Value::list(out))
+}
+
+// ---------------- HTTP server ----------------
+
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content",
+        301 => "Moved Permanently", 302 => "Found", 304 => "Not Modified",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict", 413 => "Payload Too Large",
+        422 => "Unprocessable Entity", 429 => "Too Many Requests",
+        500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+fn http_find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() { return None; }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn http_read_request(stream: &mut std::net::TcpStream) -> Result<Option<Value>, String> {
+    use std::io::Read;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        if buf.len() > 65536 { return Err("request headers too large".into()); }
+        let n = stream.read(&mut tmp).map_err(|e| format!("read request: {e}"))?;
+        if n == 0 {
+            if buf.is_empty() { return Ok(None); }
+            return Err("unexpected EOF while reading headers".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = http_find_bytes(&buf, b"\r\n\r\n") { header_end = pos; break; }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let reqline = lines.next().unwrap_or("");
+    let mut parts = reqline.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let raw_path = parts.next().unwrap_or("/").to_string();
+    if method.is_empty() { return Err("missing request method".into()); }
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() { continue; }
+        if let Some(i) = line.find(':') {
+            let k = line[..i].trim().to_ascii_lowercase();
+            let v = line[i+1..].trim().to_string();
+            headers.insert(k, Value::str(v));
+        }
+    }
+    let clen = headers.get("content-length").and_then(|v| v.as_str_ref()).and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+    if clen > 16 * 1024 * 1024 { return Err("request body too large (max 16 MB)".into()); }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < clen {
+        let n = stream.read(&mut tmp).map_err(|e| format!("read body: {e}"))?;
+        if n == 0 { break; }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    if body.len() > clen { body.truncate(clen); }
+    let (path, query): (String, String) = match raw_path.find('?') {
+        Some(i) => (raw_path[..i].to_string(), raw_path[i+1..].to_string()),
+        None => (raw_path.clone(), String::new()),
+    };
+    let mut req = BTreeMap::new();
+    req.insert("method".to_string(), Value::str(method));
+    req.insert("path".to_string(), Value::str(path));
+    req.insert("raw_path".to_string(), Value::str(raw_path));
+    req.insert("query".to_string(), Value::str(query));
+    req.insert("headers".to_string(), Value::map(headers));
+    req.insert("body".to_string(), Value::str(String::from_utf8_lossy(&body).into_owned()));
+    Ok(Some(Value::map(req)))
+}
+
+fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut status: u16 = 200;
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut has_ct = false;
+    let mut body_bytes: Vec<u8>;
+    if let Some(m) = res.as_map_ref() {
+        if let Some(s) = m.get("status").and_then(|v| v.as_int().or_else(|| v.as_num().map(|n| n as i64))) {
+            if s >= 100 && s <= 999 { status = s as u16; }
+        }
+        if let Some(hs) = m.get("headers").and_then(|v| v.as_map_ref()) {
+            for (k, v) in hs.iter() {
+                let lk = k.to_ascii_lowercase();
+                if lk == "content-length" || lk == "connection" { continue; }
+                if lk == "content-type" { has_ct = true; }
+                headers.push((k.to_string(), csv_cell_text(v)));
+            }
+        }
+        let nilv = Value::Nil;
+        let bv = m.get("body").unwrap_or(&nilv);
+        if bv.is_nil() {
+            body_bytes = Vec::new();
+        } else if bv.as_str_ref().is_some() {
+            body_bytes = bv.as_str_ref().unwrap().as_bytes().to_vec();
+        } else {
+            body_bytes = bv.to_json().unwrap_or_else(|_| crate::value::json_quote(&bv.display())).into_bytes();
+            if !has_ct {
+                headers.push(("Content-Type".into(), "application/json; charset=utf-8".into()));
+                has_ct = true;
+            }
+        }
+    } else if let Some(s) = res.as_str_ref() {
+        body_bytes = s.as_bytes().to_vec();
+    } else if res.is_nil() {
+        status = 404;
+        body_bytes = b"not found".to_vec();
+    } else {
+        body_bytes = res.to_json().unwrap_or_else(|_| crate::value::json_quote(&res.display())).into_bytes();
+        headers.push(("Content-Type".into(), "application/json; charset=utf-8".into()));
+        has_ct = true;
+    }
+    if !has_ct && !body_bytes.is_empty() {
+        headers.push(("Content-Type".into(), "text/plain; charset=utf-8".into()));
+    }
+    (status, headers, body_bytes)
+}
+
+fn http_write_response(stream: &mut std::net::TcpStream, status: u16, headers: &[(String, String)], body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", http_reason(status));
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("http_serve", args, 2, 3, node)?;
+    let port = iarg("http_serve", args, 0, node)?;
+    if !(0..=65535).contains(&port) {
+        return Err(err("E_HTTP", format!("http_serve: port out of range: {port}"), node));
+    }
+    let handler = &args[1];
+    let host = opt_str(args, 2, "host", "127.0.0.1");
+    let max_requests = opt_int(args, 2, "max_requests", 0);
+    let timeout_ms = opt_int(args, 2, "timeout_ms", 15_000);
+    if max_requests < 0 { return Err(err("E_HTTP", "http_serve: max_requests must be >= 0", node)); }
+    let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
+        .map_err(|e| err("E_HTTP", format!("http_serve: bind {host}:{port}: {e}"), node))?;
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
+    let mut served: i64 = 0;
+    loop {
+        if max_requests > 0 && served >= max_requests { break; }
+        let (mut stream, _peer) = listener.accept().map_err(|e| err("E_HTTP", format!("http_serve: accept: {e}"), node))?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(1) as u64)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(1) as u64)));
+        match http_read_request(&mut stream) {
+            Ok(None) => { continue; }
+            Err(msg) => {
+                let body = format!("{{\"error\":{}}}", crate::value::json_quote(&msg));
+                let headers = vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())];
+                let _ = http_write_response(&mut stream, 400, &headers, body.as_bytes());
+                served += 1;
+                continue;
+            }
+            Ok(Some(req)) => {
+                let result = crate::eval::rt::apply_holes(handler, &[req], node, holes);
+                let (status, headers, body) = match result {
+                    Ok(v) => {
+                        let (st, hs, b) = http_build_response(&v);
+                        (st, hs, b)
+                    }
+                    Err(e) => {
+                        let body = e.to_json().into_bytes();
+                        (500u16, vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())], body)
+                    }
+                };
+                let _ = http_write_response(&mut stream, status, &headers, &body);
+                served += 1;
+            }
+        }
+    }
+    Ok(map_of(vec![
+        ("port", Value::Int(actual_port as i64)),
+        ("served", Value::Int(served)),
+        ("host", Value::str(host.as_str())),
+    ]))
+}

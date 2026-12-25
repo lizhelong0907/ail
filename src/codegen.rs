@@ -11,6 +11,7 @@ use crate::value::Value;
 const RUNTIME_AST: &str = include_str!("ast.rs");
 const RUNTIME_VALUE: &str = include_str!("value.rs");
 const RUNTIME_EVAL: &str = include_str!("eval.rs");
+const RUNTIME_STDLIB: &str = include_str!("stdlib.rs");
 
 fn rust_str(s: &str) -> String {
     let mut out = String::from("\"");
@@ -982,10 +983,11 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
     out.push_str(&format!("mod ast {{\n{RUNTIME_AST}\n}}\n"));
     out.push_str(&format!("mod value {{\n{RUNTIME_VALUE}\n}}\n"));
     out.push_str(&format!("mod eval {{\n{RUNTIME_EVAL}\n}}\n"));
+    out.push_str(&format!("mod stdlib {{\n{RUNTIME_STDLIB}\n}}\n"));
     out.push_str("use value::Value;\n\n");
     out.push_str(&format!(
         "fn run() -> Result<(), eval::AilError> {{\n    let holes = {holes_init};\n{body_code}    Ok(())\n}}\n\n"
     ));
-    out.push_str("fn main() {\n    match run() {\n        Ok(()) => std::process::exit(0),\n        Err(e) => { eprintln!(\"{}\", e.to_json()); std::process::exit(e.exit_code()); }\n    }\n}\n");
+    out.push_str("fn main() {\n    stdlib::set_script_args(std::env::args().skip(1).collect());\n    match run() {\n        Ok(()) => std::process::exit(0),\n        Err(e) => { eprintln!(\"{}\", e.to_json()); std::process::exit(e.exit_code()); }\n    }\n}\n");
     Ok(out)
 }
