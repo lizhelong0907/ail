@@ -29,6 +29,7 @@ ok = verify(total == 3, "expected 3 lines")
 - One node per line: `name [: contract] = expr`. Order in the file does not matter.
 - **Dependencies are the names an expression mentions.** Nodes in the same ready layer run concurrently on OS threads (`sleep_ms` / `sh` / `read_file` overlap).
 - **Effects are ordered by dataflow only** — there is no implicit statement order. `write_file` returns the path it wrote, so `read_file(report)` is a real dependency. Use data edges to sequence effects.
+- **No `if`**: `when` is pattern dispatch with guards — `when n { 0 => "zero", x: number if x > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings with optional `: contract`, `[...]`, `{k: p, ...}`; unmatched = `E_MATCH` (exit 13).
 - **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`. Violations exit 10 with `E_CONTRACT`.
 - **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` (model/cache/operator) and are verified against the contract; missing hole = `E_HOLE` exit 13.
 - **Provenance**: `--trace trace.jsonl` writes one record per node (`node`, `deps`, `ms`, `contract`).

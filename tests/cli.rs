@@ -228,3 +228,54 @@ fn example_scan_report_and_hole_plan_run() {
     assert_eq!(code, 13, "hole without values stderr: {err}");
     assert!(err.contains("E_HOLE"), "stderr: {err}");
 }
+
+#[test]
+fn when_pattern_dispatch_guards_and_typed_bindings() {
+    let dir = tmp_dir("when");
+    let plan = write_plan(&dir, r#"
+classify = fn(n) => when n {
+  0 => "zero",
+  x: number if x > 0 => "pos",
+  x => "neg"
+}
+a = classify(0)
+b = classify(5)
+c = classify(-3)
+ok1 = verify(a == "zero" && b == "pos" && c == "neg", "classify")
+
+sum = when [10, 20] {
+  [] => 0,
+  [x] => x,
+  [x, y] => x + y,
+  _ => -1
+}
+ok2 = verify(sum == 30, "list destructure")
+
+labeled = when {name: "ail", n: 2} {
+  {name: n, extra: _} => "bad",
+  {name: n, n: k} => n + str(k)
+}
+ok3 = verify(labeled == "ail2", "map pattern: " + labeled)
+
+nested = when [1, [2, 3]] {
+  [x, [y, z]] => x + y + z
+  _ => 0
+}
+ok4 = verify(nested == 6, "nested patterns")
+
+fallthrough = when "x" {
+  n: number => n,
+  s: string => "str:" + s,
+  _ => "other"
+}
+ok5 = verify(fallthrough == "str:x", "typed binding fallthrough")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let bad = dir.join("nomatch.ail2");
+    fs::write(&bad, "x = when 7 { 0 => 1 }\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("E_MATCH"), "stderr: {err}");
+}

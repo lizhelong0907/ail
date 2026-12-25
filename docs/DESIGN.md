@@ -27,6 +27,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 - Lambdas: `fn(x) => expr`, `fn(acc, x) => expr`; closures capture node values at creation.
 - Calls: builtins or lambdas; wrong arity is `E_ARITY`.
 - Holes: `?{Type}`.
+- Pattern dispatch: `when subject { pattern [if guard] => expr, ... }`. Patterns: `_`, literal, binding (optionally typed `x: number`), list `[p, ...]`, map `{k: p, ...}`. Arms are tried in order; a guard that is false falls through to the next arm. No match is `E_MATCH` (exit 13). Guards are lazy; there is no `if` special form.
 
 ## Contracts
 
@@ -47,11 +48,11 @@ Checked immediately after a node's expression evaluates; failure reports `E_CONT
 | `E_HOLE` | 13 | unresolved hole |
 | `E_IO` | 13 | filesystem / process failure |
 | `E_CYCLE` | 13 | dependency cycle |
+| `E_MATCH` | 13 | no `when` arm matched |
 | `E_INDEX` / `E_ARITY` / `E_RUNTIME` | 13 | indexing / arity / misc |
 
 ## Roadmap
 
-- Guards + pattern dispatch instead of `if` (lazy branch nodes).
 - Uncertainty values (provenance + confidence) and policy-driven retry/fallback.
 - LLM-backed hole resolver with caching keyed by (node, contract).
 - Effect-conflict static check; optional `seq(a, b)` ordering token.

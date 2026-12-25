@@ -1,4 +1,4 @@
-use crate::ast::{Expr, Node, Plan, TypeExpr};
+use crate::ast::{Arm, Expr, Node, Pattern, Plan, TypeExpr};
 use crate::lexer::Tok;
 
 pub struct Parser {
@@ -230,6 +230,54 @@ impl Parser {
         Ok(expr)
     }
 
+    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        let mut pat = match self.next() {
+            Tok::Ident(name) if name == "_" => Pattern::Wild,
+            Tok::Ident(name) if name == "true" => Pattern::Bool(true),
+            Tok::Ident(name) if name == "false" => Pattern::Bool(false),
+            Tok::Ident(name) if name == "nil" => Pattern::Nil,
+            Tok::Ident(name) => Pattern::Bind(name, None),
+            Tok::Num(n) => Pattern::Num(n),
+            Tok::Str(s) => Pattern::Str(s),
+            Tok::LBracket => {
+                let mut items = Vec::new();
+                while !matches!(self.peek(), Tok::RBracket) {
+                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+                    items.push(self.parse_pattern()?);
+                }
+                self.pos += 1;
+                Pattern::List(items)
+            }
+            Tok::LBrace => {
+                let mut fields = Vec::new();
+                while !matches!(self.peek(), Tok::RBrace) {
+                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+                    let key = match self.next() {
+                        Tok::Ident(k) => k,
+                        Tok::Str(k) => k,
+                        other => return Err(format!("expected pattern key, got {:?}", other)),
+                    };
+                    self.expect(&Tok::Colon)?;
+                    let p = self.parse_pattern()?;
+                    fields.push((key, p));
+                }
+                self.pos += 1;
+                Pattern::Map(fields)
+            }
+            other => return Err(format!("unexpected token in pattern: {:?}", other)),
+        };
+        if matches!(self.peek(), Tok::Colon) {
+            self.pos += 1;
+            let t = self.parse_type()?;
+            pat = match pat {
+                Pattern::Bind(n, _) => Pattern::Bind(n, Some(t)),
+                Pattern::Wild => Pattern::Wild,
+                _ => return Err("type annotation only allowed on binding patterns".into()),
+            };
+        }
+        Ok(pat)
+    }
+
     fn parse_args(&mut self, end: &Tok) -> Result<Vec<Expr>, String> {
         let mut args = Vec::new();
         while self.peek() != end {
@@ -248,6 +296,24 @@ impl Parser {
                 "nil" => Ok(Expr::Nil),
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
+                "when" => {
+                    let subject = self.parse_expr()?;
+                    self.expect(&Tok::LBrace)?;
+                    let mut arms: Vec<Arm> = Vec::new();
+                    loop {
+                        while matches!(self.peek(), Tok::Comma) { self.pos += 1; }
+                        if matches!(self.peek(), Tok::RBrace) { self.pos += 1; break; }
+                        let pattern = self.parse_pattern()?;
+                        let guard = if matches!(self.peek(), Tok::Ident(k) if k == "if") {
+                            self.pos += 1;
+                            Some(self.parse_expr()?)
+                        } else { None };
+                        self.expect(&Tok::Arrow)?;
+                        let body = self.parse_expr()?;
+                        arms.push(Arm { pattern, guard, body });
+                    }
+                    Ok(Expr::When { subject: Box::new(subject), arms })
+                }
                 "fn" => {
                     self.expect(&Tok::LParen)?;
                     let mut params = Vec::new();

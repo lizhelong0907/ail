@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::ast::{Expr, Node, Plan};
+use crate::ast::{Expr, Node, Pattern, Plan, TypeExpr};
 use crate::value::{json_quote, parse_json, Value};
 
 #[derive(Debug, Clone)]
@@ -66,9 +66,64 @@ pub fn collect_refs(expr: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<Str
             collect_refs(body, bound, out);
             for _ in &added { bound.pop(); }
         }
+        Expr::When { subject, arms } => {
+            collect_refs(subject, bound, out);
+            for arm in arms {
+                let before = bound.len();
+                pattern_binds(&arm.pattern, bound);
+                if let Some(g) = &arm.guard { collect_refs(g, bound, out); }
+                collect_refs(&arm.body, bound, out);
+                bound.truncate(before);
+            }
+        }
         Expr::Nil | Expr::Bool(_) | Expr::Num(_) | Expr::Str(_) | Expr::Hole { .. } => {}
     }
 }
+
+fn pattern_binds(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Bind(n, _) => { if !out.contains(n) { out.push(n.clone()); } }
+        Pattern::List(xs) => for x in xs { pattern_binds(x, out); },
+        Pattern::Map(fs) => for (_, x) in fs { pattern_binds(x, out); },
+        _ => {}
+    }
+}
+
+fn try_match(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> {
+    let mut binds = BTreeMap::new();
+    match p {
+        Pattern::Wild => {}
+        Pattern::Bind(name, ty) => {
+            if let Some(t) = ty { if !t.matches(v) { return None; } }
+            binds.insert(name.clone(), v.clone());
+        }
+        Pattern::Num(n) => { if !matches!(v, Value::Num(x) if x == n) { return None; } }
+        Pattern::Str(s) => { if !matches!(v, Value::Str(x) if x == s) { return None; } }
+        Pattern::Bool(b) => { if !matches!(v, Value::Bool(x) if x == b) { return None; } }
+        Pattern::Nil => { if !matches!(v, Value::Nil) { return None; } }
+        Pattern::List(ps) => match v {
+            Value::List(xs) if xs.len() == ps.len() => {
+                for (p, x) in ps.iter().zip(xs.iter()) {
+                    for (k, val) in try_match(p, x)? { binds.insert(k, val); }
+                }
+            }
+            _ => return None,
+        },
+        Pattern::Map(fs) => match v {
+            Value::Map(m) => {
+                for (k, p) in fs {
+                    let val = m.get(k)?;
+                    for (bk, bv) in try_match(p, val)? { binds.insert(bk, bv); }
+                }
+            }
+            _ => return None,
+        },
+    }
+    Some(binds)
+}
+
+#[allow(dead_code)]
+fn _type_check(v: &Value, t: &TypeExpr) -> bool { t.matches(v) }
 
 pub fn static_check(plan: &Plan) -> Vec<AilError> {
     let mut errors = Vec::new();
@@ -254,6 +309,20 @@ pub fn eval_expr(expr: &Expr, env: &BTreeMap<String, Value>, node: &str, holes: 
             let l = eval_expr(a, env, node, holes)?;
             let r = eval_expr(b, env, node, holes)?;
             eval_binary(op, l, r, node)
+        }
+        Expr::When { subject, arms } => {
+            let sv = eval_expr(subject, env, node, holes)?;
+            for arm in arms {
+                if let Some(binds) = try_match(&arm.pattern, &sv) {
+                    let mut env2 = env.clone();
+                    for (k, v) in binds { env2.insert(k, v); }
+                    if let Some(g) = &arm.guard {
+                        if !eval_expr(g, &env2, node, holes)?.truthy() { continue; }
+                    }
+                    return eval_expr(&arm.body, &env2, node, holes);
+                }
+            }
+            Err(err("E_MATCH", format!("no pattern arm matched value {}", sv.display()), node))
         }
         Expr::Call(callee, args) => {
             let f = eval_expr(callee, env, node, holes)?;

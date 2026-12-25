@@ -13,6 +13,26 @@ pub enum Expr {
     Binary(String, Box<Expr>, Box<Expr>),
     Lambda { params: Vec<String>, body: Box<Expr> },
     Hole { contract: TypeExpr },
+    When { subject: Box<Expr>, arms: Vec<Arm> },
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wild,
+    Bind(String, Option<TypeExpr>),
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Nil,
+    List(Vec<Pattern>),
+    Map(Vec<(String, Pattern)>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Arm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
