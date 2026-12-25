@@ -51,7 +51,7 @@ pub const BUILTINS: &[&str] = &[
     "startswith", "endswith", "upper", "lower", "now",
 ];
 
-fn is_builtin(name: &str) -> bool {
+pub fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
 }
 
@@ -613,6 +613,7 @@ pub fn eval_expr<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals
             for a in args { vals.push(eval_expr(a, globals, locals, node, holes)?); }
             match f {
                 Value::Lambda(l) => call_lambda(&l, &vals, node, holes),
+                Value::Native(f) => f(&vals),
                 Value::Builtin(name) => call_builtin(&name, vals, node, holes),
                 other => Err(err("E_RUNTIME", format!("{} is not callable", other.display()), node)),
             }
@@ -1104,6 +1105,7 @@ fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stac
                 match callee {
                     Value::Builtin(name) => stack.push(call_builtin(&name, args, node, holes)?),
                     Value::Lambda(inner) => stack.push(call_lambda(&inner, &args, node, holes)?),
+                    Value::Native(f) => stack.push(f(&args)?),
                     other => return Err(err("E_RUNTIME", format!("{} is not callable", other.display()), node)),
                 }
             }
@@ -1117,6 +1119,7 @@ fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stac
 fn apply_fn(f: &Value, arg: Value, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     match f {
         Value::Lambda(l) => call_lambda(l, &[arg], node, holes),
+        Value::Native(f) => f(&[arg]),
         Value::Builtin(name) => call_builtin(name, vec![arg], node, holes),
         other => Err(err("E_TYPE", format!("expected a function, got {}", other.type_name()), node)),
     }
@@ -1544,6 +1547,10 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                             acc = call_lambda(l, &[a, x.clone()], node, holes)?;
                         }
                     }
+                    Value::Native(f) => {
+                        let a = std::mem::replace(&mut acc, Value::Nil);
+                        acc = f(&[a, x.clone()])?;
+                    }
                     Value::Builtin(b) => acc = call_builtin(b, vec![acc, x.clone()], node, holes)?,
                     other => return Err(err("E_TYPE", format!("fold: expected a function, got {}", other.type_name()), node)),
                 }
@@ -1752,4 +1759,86 @@ fn glob_match(pattern: &str, path: &str) -> bool {
         if seg_match(p[0], s[0]) { rec(&p[1..], &s[1..]) } else { false }
     }
     rec(&p, &s)
+}
+
+/// Public runtime facade used by AOT-generated code.
+pub mod rt {
+    use super::*;
+
+    pub fn binary(op: &str, a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary(op, a, b, node) }
+
+    pub fn add(a: Value, b: Value, node: &str) -> Result<Value, AilError> {
+        if let (Value::Int(x), Value::Int(y)) = (&a, &b) { return Ok(int_or_num(*x as i128 + *y as i128)); }
+        if let (Value::Num(x), Value::Num(y)) = (&a, &b) { return Ok(Value::Num(x + y)); }
+        eval_binary("+", a, b, node)
+    }
+    pub fn sub(a: Value, b: Value, node: &str) -> Result<Value, AilError> {
+        if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+            return Ok(x.checked_sub(*y).map(Value::Int).unwrap_or(Value::Num(*x as f64 - *y as f64)));
+        }
+        if let (Value::Num(x), Value::Num(y)) = (&a, &b) { return Ok(Value::Num(x - y)); }
+        eval_binary("-", a, b, node)
+    }
+    pub fn mul(a: Value, b: Value, node: &str) -> Result<Value, AilError> {
+        if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+            return Ok(x.checked_mul(*y).map(Value::Int).unwrap_or(Value::Num(*x as f64 * *y as f64)));
+        }
+        if let (Value::Num(x), Value::Num(y)) = (&a, &b) { return Ok(Value::Num(x * y)); }
+        eval_binary("*", a, b, node)
+    }
+    pub fn div(a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary("/", a, b, node) }
+    pub fn rem(a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary("%", a, b, node) }
+    pub fn eq(a: Value, b: Value, _node: &str) -> Result<Value, AilError> { Ok(Value::Bool(values_equal(&a, &b))) }
+    pub fn ne(a: Value, b: Value, _node: &str) -> Result<Value, AilError> { Ok(Value::Bool(!values_equal(&a, &b))) }
+    pub fn lt(a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary("<", a, b, node) }
+    pub fn le(a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary("<=", a, b, node) }
+    pub fn gt(a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary(">", a, b, node) }
+    pub fn ge(a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary(">=", a, b, node) }
+    pub fn unary(op: &str, v: Value, node: &str) -> Result<Value, AilError> { unary_value(op, v, node) }
+    pub fn index(a: Value, b: Value, node: &str) -> Result<Value, AilError> { index_value(a, b, node) }
+
+    pub fn apply(f: &Value, args: &[Value], node: &str) -> Result<Value, AilError> {
+        match f {
+            Value::Native(nf) => nf(args),
+            Value::Lambda(l) => call_lambda(l, args, node, &HashMap::new()),
+            Value::Builtin(name) => call_builtin(name, args.to_vec(), node, &HashMap::new()),
+            other => Err(AilError::new("E_RUNTIME", format!("{} is not callable", other.display())).with_node(node)),
+        }
+    }
+
+    pub fn call(f: Value, args: Vec<Value>, node: &str) -> Result<Value, AilError> {
+        match f {
+            Value::Native(nf) => nf(&args),
+            Value::Lambda(l) => call_lambda(&l, &args, node, &HashMap::new()),
+            Value::Builtin(name) => call_builtin(&name, args, node, &HashMap::new()),
+            other => Err(AilError::new("E_RUNTIME", format!("{} is not callable", other.display())).with_node(node)),
+        }
+    }
+
+    pub fn builtin(name: &str, args: Vec<Value>, node: &str) -> Result<Value, AilError> {
+        call_builtin(name, args, node, &HashMap::new())
+    }
+
+    pub fn match_pattern(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> { try_match(p, v) }
+
+    pub fn no_match(v: &Value) -> AilError {
+        AilError::new("E_MATCH", format!("no pattern arm matched value {}", v.display()))
+    }
+
+    pub fn check_contract(v: &Value, c: &TypeExpr, node: &str) -> Result<(), AilError> {
+        if c.matches(v) { Ok(()) }
+        else {
+            Err(AilError::new("E_CONTRACT", format!("node `{node}` violates contract {} (got {})", c.show(), v.display())).with_node(node))
+        }
+    }
+
+    pub fn hole(node: &str, contract: &TypeExpr, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+        match holes.get(node) {
+            Some(v) => {
+                if contract.matches(v) { Ok(v.clone()) }
+                else { Err(AilError::new("E_CONTRACT", format!("hole for `{node}` violates {} (got {})", contract.show(), v.display())).with_node(node)) }
+            }
+            None => Err(AilError::new("E_HOLE", format!("unresolved hole in node `{node}` (contract {})", contract.show())).with_node(node)),
+        }
+    }
 }

@@ -55,6 +55,16 @@ Checked immediately after a node's expression evaluates; failure reports `E_CONT
 | `E_MATCH` | 13 | no `when` arm matched |
 | `E_INDEX` / `E_ARITY` / `E_RUNTIME` | 13 | indexing / arity / misc |
 
+## AOT backend (`ail2 build`)
+
+- `src/codegen.rs` walks the dependency layers of a plan and emits a single Rust source file: `mod ast/value/eval` runtime embedded verbatim (via `include_str!`), plus `fn run()` with one `let v_i: Value = ...;` per node.
+- Expressions compile to direct calls into `eval::rt` (specialized `add/sub/mul/...` with Int fast paths, `builtin`, `call`, `match_pattern`, `check_contract`, `hole`); `&&`/`||` become native short-circuit branches; `when` compiles to `if let Some(binds) = match_pattern(...)` chains with guard jumps.
+- Lambdas compile to Rust closures stored as `Value::Native(Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>)`; captured names are cloned into the closure environment before the `move` closure. Builtins like `map/filter/fold` call `Native` closures directly (no VM).
+- Parallelism is preserved: each dependency layer with 2+ nodes becomes a `std::thread::scope` block spawning one thread per node; single-node layers are plain statements.
+- Holes: `--holes` values are embedded as Rust `Value` constructors; unresolved holes fail at runtime with `E_HOLE` (exit 13).
+- Compilation invokes `rustc -O --edition 2021` on a temp file and deletes it afterwards; `AIL2_RUSTC` overrides the binary. Front-end (lexer/parser/static checks/graph scheduling/codegen) is ours; rustc/LLVM is used only as the codegen/linking backend (decision: hand-written x86-64/C backend judged not worth it yet — see docs/AIL2.md discussion in the v0 repo).
+- Exit codes/errors are identical to the interpreter (`E_STATIC` 15 at build time, `E_VERIFY`/`E_CONTRACT` 10, others 13).
+
 ## Platforms
 
 - Linux/macOS: built directly with `cargo build --release`.

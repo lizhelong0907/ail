@@ -1,4 +1,5 @@
 mod ast;
+mod codegen;
 mod eval;
 mod lexer;
 mod parser;
@@ -7,7 +8,7 @@ mod value;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{exit, Stdio};
+use std::process::{exit, Command, Stdio};
 
 use eval::{run_plan, static_check, AilError, RunOptions};
 use value::{parse_json, Value};
@@ -18,6 +19,7 @@ fn usage() -> ! {
     eprintln!("usage: ail2 <command> [args]");
     eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--trace trace.jsonl] [--show]");
     eprintln!("  ail2 check <file.ail2>");
+    eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json]   (AOT: generate Rust and compile with rustc)");
     eprintln!("  ail2 --version");
     exit(2);
 }
@@ -68,6 +70,59 @@ fn main() {
                 println!("{{\"ok\":false,\"diagnostics\":[{}]}}", items.join(","));
                 exit(15);
             }
+        }
+        "build" => {
+            if args.len() < 4 { usage(); }
+            let file = args[2].clone();
+            let mut out_path: Option<String> = None;
+            let mut holes_path: Option<String> = None;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" => { i += 1; if i >= args.len() { usage(); } out_path = Some(args[i].clone()); }
+                    "--holes" => { i += 1; if i >= args.len() { usage(); } holes_path = Some(args[i].clone()); }
+                    other => { eprintln!("unknown option: {other}"); usage(); }
+                }
+                i += 1;
+            }
+            let out_path = match out_path { Some(p) => p, None => usage() };
+            let plan = match load_plan(Path::new(&file), &mut Vec::new()) {
+                Ok(p) => p,
+                Err(e) => fail(&e),
+            };
+            let errors = static_check(&plan);
+            if let Some(e) = errors.into_iter().next() { fail(&e); }
+            let mut holes: HashMap<String, Value> = HashMap::new();
+            if let Some(hp) = &holes_path {
+                let raw = match std::fs::read_to_string(hp) {
+                    Ok(s) => s, Err(e) => fail(&AilError::new("E_IO", format!("cannot read holes {hp}: {e}"))),
+                };
+                match parse_json(&raw) {
+                    Ok(Value::Map(m)) => { for (k, v) in m { holes.insert(k, v); } }
+                    Ok(_) => fail(&AilError::new("E_HOLE", "holes file must be a JSON object")),
+                    Err(e) => fail(&AilError::new("E_HOLE", format!("holes json: {e}"))),
+                }
+            }
+            let src = match codegen::generate(&plan, &holes) {
+                Ok(s) => s,
+                Err(e) => fail(&e),
+            };
+            let mut tmp = std::env::temp_dir();
+            tmp.push(format!("ail2_aot_{}_{}.rs", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+            if let Err(e) = std::fs::write(&tmp, &src) { fail(&AilError::new("E_AOT", format!("cannot write temp source: {e}"))); }
+            let rustc = std::env::var("AIL2_RUSTC").unwrap_or_else(|_| "rustc".to_string());
+            let output = match Command::new(&rustc)
+                .arg("-O").arg("--edition").arg("2021").arg(&tmp).arg("-o").arg(&out_path)
+                .output()
+            {
+                Ok(o) => o,
+                Err(e) => fail(&AilError::new("E_AOT", format!("cannot run {rustc}: {e}"))),
+            };
+            let _ = std::fs::remove_file(&tmp);
+            if !output.status.success() {
+                fail(&AilError::new("E_AOT", format!("rustc failed: {}", String::from_utf8_lossy(&output.stderr).chars().take(2000).collect::<String>())));
+            }
+            exit(0);
         }
         "run" => {
             if args.len() < 3 { usage(); }

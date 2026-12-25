@@ -41,6 +41,18 @@ Outputs compared equal (same JSON rows).
 - Parallelism: two independent `sleep_ms(250)` nodes finish in ~250 ms wall time (test `plan_graph_runs_independent_nodes_in_parallel`).
 - Token count (5 equivalent tasks, tiktoken, `experiment/RESULTS.md`): AIL-2 433 vs Python 567 (0.76×), v0 581.
 
+## AOT native build (`ail2 build plan.ail2 -o out`)
+
+| case | interpreter (`ail2 run`) | AOT native binary |
+|---|---|---|
+| `sum(range(1000000))` | 32.4 ms | 33.2 ms |
+| `fold(range(1000000), 0, (acc, x) => acc + x * x)` (generic lambda, exact) | 98.8 ms | **83.1 ms** |
+| two independent `sleep_ms(220)` nodes (parallel layer) | ~252 ms | 252 ms |
+| build time (`rustc -O --edition 2021`, generated Rust + embedded runtime, ~2.5k lines) | — | ~2.5 s |
+| startup | < 10 ms (needs `ail2`) | standalone binary, no parser/interpreter at runtime |
+
+Why the gain is modest: most compute time sits inside runtime builtins (`range`/`sum`/`fold` over `Value`), which both paths share; AOT compiles plan nodes, lambdas, `when`, contracts and control flow to native code (no bytecode VM for lambdas), and keeps parallel layers as scoped threads. Honest status: this is a working native backend, not a speed breakthrough.
+
 ## Known performance limits
 
 - Integer overflow and non-exact division fall back to f64 silently (like JS number), exactness is guaranteed for i64-range integer arithmetic.

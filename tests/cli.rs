@@ -700,3 +700,162 @@ v = verify(len(found) == 1 && found[0] == f, "one file")
     assert_eq!(code, 0, "stderr: {err}");
     let _ = fs::remove_dir_all("/tmp/ail2-globconf");
 }
+
+fn build_aot(dir: &Path, plan_src: &str, extra: &[&str]) -> (i32, PathBuf, String) {
+    let plan = dir.join("plan.ail2");
+    fs::write(&plan, plan_src).unwrap();
+    let out = dir.join("plan_bin");
+    let mut args = vec!["build".to_string(), plan.to_str().unwrap().to_string(), "-o".to_string(), out.to_str().unwrap().to_string()];
+    for e in extra { args.push(e.to_string()); }
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (code, _, err) = run(&arg_refs);
+    (code, out, err)
+}
+
+#[test]
+fn aot_build_produces_working_native_binary() {
+    let dir = tmp_dir("aot");
+    let src = r#"
+sq = x => x * x
+total: number = fold(range(0, 10), 0, (acc, x) => acc + sq(x))
+v1 = verify(total == 285, "sum of squares 0..9")
+cls = n => when n {
+  0 => "zero",
+  x if x < 0 => "neg",
+  x: number if x < 10 => "small",
+  _ => "big"
+}
+v2 = verify(map([-2, 0, 3, 42], cls) == ["neg", "zero", "small", "big"], "when")
+flag = (a, b) => a and not b or false
+v3 = verify(flag(true, false) && !flag(true, true), "short-circuit aliases")
+val = when {kind: "x", n: 5} { {kind: "x", n: n} => n * 2, _ => -1 }
+v4 = verify(val == 10, "map pattern")
+big = 1000000000 * 1000000000
+v5 = verify(big == 1000000000000000000, "exact int")
+"#;
+    let (code, bin, err) = build_aot(&dir, src, &[]);
+    assert_eq!(code, 0, "build failed: {err}");
+    let out = Command::new(&bin).output().expect("run built binary");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn aot_build_handles_holes_and_error_exit_codes() {
+    let dir = tmp_dir("aot_holes");
+    // unresolved hole at runtime -> exit 13
+    let (code, bin, err) = build_aot(&dir, "answer: number = ?{number}\nok = verify(answer == 42, \"hole\")\n", &[]);
+    assert_eq!(code, 0, "build failed: {err}");
+    let out = Command::new(&bin).output().unwrap();
+    assert_eq!(out.status.code(), Some(13), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // hole baked at build time -> exit 0
+    let holes = dir.join("holes.json");
+    fs::write(&holes, r#"{"answer": 42}"#).unwrap();
+    let (code, bin, err) = build_aot(&dir, "answer: number = ?{number}\nok = verify(answer == 42, \"hole\")\n", &["--holes", holes.to_str().unwrap()]);
+    assert_eq!(code, 0, "build failed: {err}");
+    let out = Command::new(&bin).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    // verify failure -> exit 10
+    let (code, bin, err) = build_aot(&dir, "v = verify(false, \"boom\")\n", &[]);
+    assert_eq!(code, 0, "build failed: {err}");
+    let out = Command::new(&bin).output().unwrap();
+    assert_eq!(out.status.code(), Some(10));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("E_VERIFY"));
+
+    // static contract error is rejected at build time with exit 15
+    let (code, _, err) = build_aot(&dir, "x: number = \"nope\"\n", &[]);
+    assert_eq!(code, 15, "stderr: {err}");
+    assert!(err.contains("E_STATIC"), "stderr: {err}");
+}
+
+fn build_aot_file(dir: &Path, plan: &Path, out: &Path, extra: &[&str]) -> (i32, String, String) {
+    let mut args: Vec<String> = vec!["build".into(), plan.to_str().unwrap().into(), "-o".into(), out.to_str().unwrap().into()];
+    for e in extra { args.push(e.to_string()); }
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run(&arg_refs)
+}
+
+#[test]
+fn aot_build_produces_standalone_binary_handling_language_features() {
+    let dir = tmp_dir("aot");
+    fs::write(dir.join("lib.ail2"), "double = x => x * 2\n").unwrap();
+    let plan = dir.join("main.ail2");
+    fs::write(&plan, r#"
+use "lib.ail2"
+sq = x => x * x
+total: number = fold(range(0, 10), 0, (acc, x) => acc + sq(x))
+v1 = verify(total == 285, "sum of squares via imported lib")
+cls = n => when n {
+  0 => "zero",
+  x if x < 0 => "neg",
+  x: number if x < 10 => "small",
+  _ => "big"
+}
+v2 = verify(map([-2, 0, 3, 42], cls) == ["neg", "zero", "small", "big"], "when")
+rec = when {kind: "x", n: 5} {
+  {kind: "x", n: n} => n * 2,
+  _ => -1
+}
+v3 = verify(rec == 10, "map pattern")
+flag = (a, b) => a and not b or false
+v4 = verify(flag(true, false) && !flag(true, true), "short circuit")
+v5 = verify(double(21) == 42, "imported node")
+ans: number = ?{number}
+v6 = verify(ans == 42, "baked hole")
+"#).unwrap();
+    let holes = dir.join("holes.json");
+    fs::write(&holes, r#"{"ans": 42}"#).unwrap();
+    let out = dir.join("native_bin");
+    let (code, _, err) = build_aot_file(&dir, &plan, &out, &["--holes", holes.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    assert!(out.exists(), "binary not produced");
+    // Run in an empty environment from / to prove it is standalone.
+    let r = Command::new(&out).env_clear().current_dir("/").output().unwrap();
+    assert_eq!(r.status.code(), Some(0), "run stderr: {}", String::from_utf8_lossy(&r.stderr));
+}
+
+#[test]
+fn aot_parallel_layers_and_error_exit_codes() {
+    let dir = tmp_dir("aot_more");
+
+    // Parallel layer preserved in native binary.
+    let par = dir.join("par.ail2");
+    fs::write(&par, "a = sleep_ms(220)\nb = sleep_ms(220)\nc = verify(a == nil && b == nil, \"parallel done\")\n").unwrap();
+    let par_bin = dir.join("par_bin");
+    let (code, _, err) = build_aot_file(&dir, &par, &par_bin, &[]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let t0 = Instant::now();
+    let r = Command::new(&par_bin).output().unwrap();
+    let ms = t0.elapsed().as_millis();
+    assert_eq!(r.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&r.stderr));
+    assert!(ms < 400, "native parallel layer should overlap, took {ms}ms");
+
+    // verify failure -> exit 10 with JSON error.
+    let vf = dir.join("vf.ail2");
+    fs::write(&vf, "v = verify(1 == 2, \"boom\")\n").unwrap();
+    let vf_bin = dir.join("vf_bin");
+    let (code, _, err) = build_aot_file(&dir, &vf, &vf_bin, &[]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let r = Command::new(&vf_bin).output().unwrap();
+    assert_eq!(r.status.code(), Some(10));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("E_VERIFY"));
+
+    // unresolved hole -> exit 13 E_HOLE.
+    let hole = dir.join("hole.ail2");
+    fs::write(&hole, "x: number = ?{number}\n").unwrap();
+    let hole_bin = dir.join("hole_bin");
+    let (code, _, err) = build_aot_file(&dir, &hole, &hole_bin, &[]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let r = Command::new(&hole_bin).output().unwrap();
+    assert_eq!(r.status.code(), Some(13));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("E_HOLE"));
+
+    // static contract error fails at build time with exit 15.
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, "x: number = \"nope\"\n").unwrap();
+    let bad_bin = dir.join("bad_bin");
+    let (code, _, err) = build_aot_file(&dir, &bad, &bad_bin, &[]);
+    assert_eq!(code, 15, "stderr: {err}");
+    assert!(err.contains("E_STATIC"));
+}

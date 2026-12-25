@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::ast::{Expr, Pattern, TypeExpr};
+use crate::eval::AilError;
 
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -57,6 +58,7 @@ pub enum Value {
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
     Lambda(Arc<Lambda>),
+    Native(Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>),
     Builtin(String),
 }
 
@@ -77,7 +79,7 @@ impl Value {
             Value::Str(_) => "string",
             Value::List(_) => "list",
             Value::Map(_) => "map",
-            Value::Lambda(_) | Value::Builtin(_) => "fn",
+            Value::Lambda(_) | Value::Native(_) | Value::Builtin(_) => "fn",
         }
     }
 
@@ -92,7 +94,7 @@ impl Value {
             Value::Str(s) => s.clone(),
             Value::List(xs) => format!("[{}]", xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(", ")),
             Value::Map(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.display())).collect::<Vec<_>>().join(", ")),
-            Value::Lambda(_) => "<fn>".into(),
+            Value::Lambda(_) | Value::Native(_) => "<fn>".into(),
             Value::Builtin(n) => format!("<builtin {n}>"),
         }
     }
@@ -117,7 +119,7 @@ impl Value {
                 for (k, v) in m { parts.push(format!("{}:{}", json_quote(k), v.to_json()?)); }
                 Ok(format!("{{{}}}", parts.join(",")))
             }
-            Value::Lambda(_) | Value::Builtin(_) => Err("cannot json-encode a function".into()),
+            Value::Lambda(_) | Value::Native(_) | Value::Builtin(_) => Err("cannot json-encode a function".into()),
         }
     }
 }

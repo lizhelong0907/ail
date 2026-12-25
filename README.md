@@ -46,6 +46,7 @@ ok = verify(total == 3, "expected 3 lines")
 | command | description |
 |---|---|
 | `ail2 check FILE` | parse + static check (duplicate/unbound names); JSON on stdout |
+| `ail2 build FILE -o OUT [--holes holes.json]` | AOT: compile the plan to a standalone native executable (needs `rustc` at build time; uses `AIL2_RUSTC` to override) |
 | `ail2 run FILE [--holes F] [--resolve-cmd CMD] [--trace F] [--show]` | evaluate graph; `--show` prints final node values as JSON |
 | `ail2 --version` | version |
 
@@ -59,6 +60,10 @@ ok = verify(total == 3, "expected 3 lines")
 Static checks include: duplicate/unbound names (with `did you mean` suggestions), effect conflicts (`E_EFFECT` for two `write_file` nodes with the same literal path and no data edge between them), and conservative contract-vs-literal kind mismatches (e.g. `x: number = "s"` fails at `check` time with exit 15).
 
 All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","line":12,"msg":"..."}` (source line included; lexer errors add `line L col C`).
+
+## AOT native binaries
+
+`ail2 build plan.ail2 -o mytool` generates Rust (plan nodes, lambdas, `when`, contracts and parallel layers compiled to native code, runtime embedded) and compiles it with `rustc -O`. The result is a standalone executable: no `ail2`, no parser, no bytecode VM at runtime. `--holes holes.json` bakes resolved hole values in at build time. Exit codes and JSON errors are identical to `ail2 run`. Parallel layers stay parallel via scoped threads.
 
 ## Asking a model to write AIL-2
 
