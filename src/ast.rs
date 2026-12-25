@@ -1,3 +1,4 @@
+use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub enum Expr {
     Nil,
@@ -7,7 +8,7 @@ pub enum Expr {
     Str(String),
     Ident(String),
     List(Vec<Expr>),
-    Map(Vec<(String, Expr)>),
+    Map(Vec<(Arc<String>, Expr)>),
     Call(Box<Expr>, Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Unary(String, Box<Expr>),

@@ -107,6 +107,10 @@ fn value_code(v: &Value) -> Result<String, AilError> {
         let parts: Vec<String> = xs.iter().map(|s| format!("Value::str({:?})", s.as_str())).collect();
         return Ok(format!("Value::list(vec![{}])", parts.join(", ")));
     }
+    if let Some(xs) = v.as_floats_ref() {
+        let parts: Vec<String> = xs.iter().map(|f| format!("Value::Num({})", float_lit(*f))).collect();
+        return Ok(format!("Value::floats(vec![{}])", parts.join(", ")));
+    }
     if let Some(m) = v.as_map_ref() {
         let mut parts = Vec::new();
         for (k, x) in m.iter() { parts.push(format!("({}.to_string(), {})", rust_str(k), value_code(x)?)); }
@@ -136,6 +140,13 @@ fn compile_int_expr(expr: &Expr, p0: &str, p1: &str, v0: &str, v1: &str) -> Opti
             let av = compile_int_expr(a, p0, p1, v0, v1)?;
             let bv = compile_int_expr(b, p0, p1, v0, v1)?;
             Some(format!("(({av}) {op} ({bv}))"))
+        }
+        Expr::Binary(op, a, b) if op == "%" => {
+            if let Expr::Int(n) = &**b {
+                if *n == 0 { return None; }
+                let av = compile_int_expr(a, p0, p1, v0, v1)?;
+                Some(format!("(({av}) % ({n}i128))"))
+            } else { None }
         }
         Expr::Unary(op, e) if op == "-" => {
             let ev = compile_int_expr(e, p0, p1, v0, v1)?;
@@ -178,6 +189,70 @@ fn compile_bool2(e: &Expr, params: &[String], vars: &[&str]) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum FType { Int, Float }
+
+fn ft_has_float(e: &Expr, params: &[String], types: &[FType]) -> bool {
+    match e {
+        Expr::Num(_) => true,
+        Expr::Ident(n) => params.iter().position(|p| p == n).map(|i| types[i] == FType::Float).unwrap_or(false),
+        Expr::Unary(_, x) => ft_has_float(x, params, types),
+        Expr::Binary(_, a, b) => ft_has_float(a, params, types) || ft_has_float(b, params, types),
+        _ => false,
+    }
+}
+
+fn ft_is_int_expr(e: &Expr, params: &[String], types: &[FType]) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Ident(n) => params.iter().position(|p| p == n).map(|i| types[i] == FType::Int).unwrap_or(false),
+        Expr::Unary(op, x) if op == "-" => ft_is_int_expr(x, params, types),
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "%") =>
+            ft_is_int_expr(a, params, types) && ft_is_int_expr(b, params, types),
+        _ => false,
+    }
+}
+
+fn ft_is_int_leaf(e: &Expr, params: &[String], types: &[FType]) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Ident(n) => params.iter().position(|p| p == n).map(|i| types[i] == FType::Int).unwrap_or(false),
+        Expr::Unary(op, x) if op == "-" => ft_is_int_leaf(x, params, types),
+        _ => false,
+    }
+}
+
+fn compile_f64_inner(e: &Expr, params: &[String], vars: &[&str], types: &[FType], nl: &str) -> Option<String> {
+    match e {
+        Expr::Int(i) => Some(format!("({i} as f64)")),
+        Expr::Num(n) => Some(format!("({})", float_lit(*n))),
+        Expr::Ident(n) => {
+            let idx = params.iter().position(|p| p == n)?;
+            if types[idx] == FType::Float { Some(format!("({})", vars[idx])) } else { Some(format!("(({}) as f64)", vars[idx])) }
+        }
+        Expr::Unary(op, x) if op == "-" => Some(format!("(-({}))", compile_f64_inner(x, params, vars, types, nl)?)),
+        Expr::Binary(op, a, b) => {
+            if ft_is_int_expr(a, params, types) && !ft_is_int_leaf(a, params, types) { return None; }
+            if ft_is_int_expr(b, params, types) && !ft_is_int_leaf(b, params, types) { return None; }
+            let av = compile_f64_inner(a, params, vars, types, nl)?;
+            let bv = compile_f64_inner(b, params, vars, types, nl)?;
+            match op.as_str() {
+                "+" | "-" | "*" => Some(format!("(({av}) {op} ({bv}))")),
+                "/" => Some(format!("eval::rt::fdiv(({av}), ({bv}), {nl})?")),
+                "%" => Some(format!("eval::rt::frem(({av}), ({bv}), {nl})?")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn compile_f64_expr(e: &Expr, params: &[String], vars: &[&str], types: &[FType], nl: &str) -> Option<String> {
+    if !ft_has_float(e, params, types) { return None; }
+    if ft_is_int_expr(e, params, types) { return None; }
+    compile_f64_inner(e, params, vars, types, nl)
+}
+
 fn range_call_args<'a>(e: &'a Expr) -> Option<&'a [Expr]> {
     if let Expr::Call(callee, args) = e {
         if let Expr::Ident(name) = &**callee {
@@ -195,7 +270,11 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
         Expr::Bool(b) => format!("Ok(Value::Bool({b}))"),
         Expr::Int(i) => format!("Ok(Value::Int({i}))"),
         Expr::Num(n) => format!("Ok(Value::Num({}))", float_lit(*n)),
-        Expr::Str(s) => format!("Ok(Value::str({}))", rust_str(s)),
+        Expr::Str(s) => {
+            let kn = format!("__AILS_{}", g.counter);
+            g.counter += 1;
+            format!("{{ static {kn}: std::sync::OnceLock<std::sync::Arc<String>> = std::sync::OnceLock::new(); Ok(Value::str(eval::rt::key_get(&{kn}, {}))) }}", rust_str(s))
+        }
         Expr::Ident(name) => {
             if let Some(var) = scope.get(name) {
                 format!("Ok(({}).clone())", var)
@@ -208,17 +287,35 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
         Expr::List(xs) => {
             let mut parts = Vec::new();
             for x in xs { parts.push(format!("({})?", expr_code(g, x, scope, node)?)); }
-            format!("Ok(Value::list(vec![{}]))", parts.join(", "))
+            if (1..=4).contains(&parts.len()) {
+                format!("Ok(Value::list{}({}))", parts.len(), parts.join(", "))
+            } else {
+                format!("Ok(Value::list(vec![{}]))", parts.join(", "))
+            }
         }
         Expr::Map(ps) => {
+            let mut stats = Vec::new();
             let mut parts = Vec::new();
-            for (k, v) in ps {
-                parts.push(format!("({}.to_string(), ({})?)", rust_str(k), expr_code(g, v, scope, node)?));
+            for (idx, (k, v)) in ps.iter().enumerate() {
+                let kn = format!("__AILK_{}_{}", g.counter, idx);
+                stats.push(format!("static {kn}: std::sync::OnceLock<std::sync::Arc<String>> = std::sync::OnceLock::new();"));
+                parts.push(format!("(eval::rt::key_get(&{kn}, {}), ({})?)", rust_str(k), expr_code(g, v, scope, node)?));
             }
-            format!("Ok(Value::map([{}].into_iter().collect()))", parts.join(", "))
+            g.counter += 1;
+            let call = match ps.len() {
+                1 | 2 | 3 | 4 => format!("Value::record{}({})", ps.len(), parts.join(", ")),
+                _ => format!("Value::record(vec![{}])", parts.join(", ")),
+            };
+            format!("{{ {} Ok({call}) }}", stats.join(" "))
         }
         Expr::Index(a, b) => {
             let av = expr_code(g, a, scope, node)?;
+            if let Expr::Str(k) = &**b {
+                return Ok(format!("eval::rt::index_str(({av})?, {}, {})", rust_str(k), rust_str(node)));
+            }
+            if let Expr::Int(i) = &**b {
+                return Ok(format!("eval::rt::index_int(({av})?, {i}, {})", rust_str(node)));
+            }
             let bv = expr_code(g, b, scope, node)?;
             format!("eval::rt::index(({av})?, ({bv})?, {})", rust_str(node))
         }
@@ -308,17 +405,22 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 if let Some(rargs) = range_call_args(&args[0]) {
                                     let lambda_code = expr_code(g, &args[1].clone(), scope, node)?;
                                     let ne = compile_num2(body, &params, &["__p"]);
+                                    let fexpr = compile_f64_expr(body, &params, &["__k"], &[FType::Int], &nl);
                                     let rcode = if rargs.len() == 2 {
                                         let a = expr_code(g, &rargs[0], scope, node)?;
                                         let b = expr_code(g, &rargs[1], scope, node)?;
-                                        if let Some(ne) = &ne {
+                                        if let Some(fe) = &fexpr {
+                                            format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<f64> = Vec::with_capacity(__cap); if __rs < __re {{ for __k in __rs..__re {{ __out.push({fe}); }} }} Ok(Value::floats(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                        } else if let Some(ne) = &ne {
                                             format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if __rs < __re {{ for __k in __rs..__re {{ let __p = __k as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(__rs), Value::Int(__re)], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         } else {
                                             format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out = Vec::with_capacity(__cap); if __rs < __re {{ for __k in __rs..__re {{ let {item} = Value::Int(__k); __out.push(({bodyc})?); }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         }
                                     } else {
                                         let b = expr_code(g, &rargs[0], scope, node)?;
-                                        if let Some(ne) = &ne {
+                                        if let Some(fe) = &fexpr {
+                                            format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<f64> = Vec::with_capacity(__cap); if 0 < __re {{ for __k in 0i64..__re {{ __out.push({fe}); }} }} Ok(Value::floats(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+                                        } else if let Some(ne) = &ne {
                                             format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if 0 < __re {{ for __k in 0i64..__re {{ let __p = __k as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         } else {
                                             format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out = Vec::with_capacity(__cap); if 0 < __re {{ for __k in 0i64..__re {{ let {item} = Value::Int(__k); __out.push(({bodyc})?); }} }} Ok(Value::list(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
@@ -448,6 +550,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 let init = expr_code(g, &args[1], scope, node)?;
                                 let nl = rust_str(node);
                                 let int_body = compile_int_expr(body, &params[0], &params[1], "__acc_in", "__x_i");
+                                let fexpr = compile_f64_expr(body, &params, &["__acc_in", "__x_i"], &[FType::Float, FType::Float], &nl);
                                 // Fusion: fold(range(...), init, numeric_lambda) runs without building a list.
                                 if let (Some(bodyc), Some(rargs)) = (&int_body, range_call_args(&args[0])) {
                                     let mut inner = scope.clone();
@@ -478,15 +581,26 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 let bodyc = expr_code(g, body, &inner, node)?;
                                 if let Some(int_body) = &int_body {
                                     let lambda_code = expr_code(g, &args[2].clone(), scope, node)?;
-                                    let fast = format!(
-                                        "{{ let __xs = eval::rt::ensure_list(({xs})?); let __init = ({init})?; match __xs.as_list() {{ Some(__items) => {{ let __fast = match __init.as_int() {{ Some(__i0) => {{ let mut __ok = true; let mut __acc_i: i128 = __i0 as i128; for __it in __items.iter() {{ match __it.as_int() {{ Some(__x) => {{ let __acc_in = __acc_i; let __x_i = __x as i128; let __nv = ({int_body}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} _ => {{ __ok = false; break; }} }} }} if __ok {{ Some(eval::rt::int_or_num_pub(__acc_i)) }} else {{ None }} }} _ => None }}; match __fast {{ Some(__v) => Ok(__v), None => {{ let mut __acc = __init; for {item} in __items.iter().cloned() {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} }} }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
+                                    let core = format!(
+                                        "let __xs = eval::rt::ensure_list(__xs0); match __xs.as_list() {{ Some(__items) => {{ let __fast = match __init.as_int() {{ Some(__i0) => {{ let mut __ok = true; let mut __acc_i: i128 = __i0 as i128; for __it in __items.iter() {{ match __it.as_int() {{ Some(__x) => {{ let __acc_in = __acc_i; let __x_i = __x as i128; let __nv = ({int_body}); if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __ok = false; break; }} __acc_i = __nv; }} _ => {{ __ok = false; break; }} }} }} if __ok {{ Some(eval::rt::int_or_num_pub(__acc_i)) }} else {{ None }} }} _ => None }}; match __fast {{ Some(__v) => Ok(__v), None => {{ let mut __acc = __init; for {item} in __items.iter().cloned() {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} }} }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }}"
                                     );
                                     let _ = lambda_code;
+                                    let fast = if let Some(fe) = &fexpr {
+                                        format!("{{ let __xs0 = ({xs})?; let __init = ({init})?; if let Some(__fv) = eval::rt::fold_floats(&__xs0, &__init, |__acc_in: f64, __x_i: f64| -> Result<f64, eval::AilError> {{ Ok({fe}) }})? {{ Ok(__fv) }} else {{ {core} }} }}")
+                                    } else {
+                                        format!("{{ let __xs0 = ({xs})?; let __init = ({init})?; {core} }}")
+                                    };
                                     return Ok(fast);
                                 }
-                                return Ok(format!(
-                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __acc = ({init})?; for {item} in __items.iter().cloned() {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
-                                ));
+                                let core = format!(
+                                    "let __xs = eval::rt::ensure_list(__xs0); match __xs.as_list() {{ Some(__items) => {{ let mut __acc = __init.clone(); for {item} in __items.iter().cloned() {{ let {acc} = __acc; __acc = ({bodyc})?; }} Ok(__acc) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"fold: expects fold(xs, init, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }}"
+                                );
+                                let fast = if let Some(fe) = &fexpr {
+                                    format!("{{ let __xs0 = ({xs})?; let __init = ({init})?; if let Some(__fv) = eval::rt::fold_floats(&__xs0, &__init, |__acc_in: f64, __x_i: f64| -> Result<f64, eval::AilError> {{ Ok({fe}) }})? {{ Ok(__fv) }} else {{ {core} }} }}")
+                                } else {
+                                    format!("{{ let __xs0 = ({xs})?; let __init = ({init})?; {core} }}")
+                                };
+                                return Ok(fast);
                             }
                         }
                     }
@@ -710,7 +824,7 @@ fn topo_layers(plan: &Plan) -> Result<Vec<Vec<usize>>, AilError> {
 }
 
 pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, AilError> {
-    let effective_plan = crate::eval::inline_literal_ranges(plan);
+    let effective_plan = crate::eval::optimize_plan(plan);
     let plan = &effective_plan;
     let layers = topo_layers(plan)?;
     let mut g = Gen { counter: 0 };

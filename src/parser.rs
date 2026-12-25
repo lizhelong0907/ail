@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use crate::ast::{Arm, Expr, Node, Pattern, Plan, TypeExpr};
 use crate::lexer::Tok;
 
@@ -433,7 +434,7 @@ impl Parser {
                         self.expect(&Tok::Colon)?;
                     }
                     let val = self.parse_expr()?;
-                    pairs.push((key, val));
+                    pairs.push((Arc::new(key), val));
                 }
                 self.pos += 1;
                 Ok(Expr::Map(pairs))

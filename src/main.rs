@@ -99,7 +99,7 @@ fn main() {
                 };
                 match parse_json(&raw) {
                     Ok(v) => {
-                        if let Some(m) = v.as_map_ref() { for (k, v) in m.iter() { holes.insert(k.clone(), v.clone()); } }
+                        if let Some(m) = v.as_map_ref() { for (k, v) in m.iter() { holes.insert(k.as_str().to_string(), v.clone()); } }
                         else { fail(&AilError::new("E_HOLE", "holes file must be a JSON object")); }
                     }
                     Err(e) => fail(&AilError::new("E_HOLE", format!("holes json: {e}"))),
@@ -160,7 +160,7 @@ fn main() {
                 };
                 match parse_json(&raw) {
                     Ok(v) => {
-                        if let Some(m) = v.as_map_ref() { for (k, v) in m.iter() { holes.insert(k.clone(), v.clone()); } }
+                        if let Some(m) = v.as_map_ref() { for (k, v) in m.iter() { holes.insert(k.as_str().to_string(), v.clone()); } }
                         else { fail(&AilError::new("E_HOLE", "holes file must be a JSON object")); }
                     }
                     Err(e) => fail(&AilError::new("E_HOLE", format!("holes json: {e}"))),

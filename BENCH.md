@@ -33,26 +33,30 @@ What this shows:
 - AOT compiles pure numeric/boolean lambda bodies to raw `i128` expressions with checked range fallback, and fuses `map(filter(range/list,...),...)`.
 - All fast paths fall back to the generic path on overflow / non-int / divide-by-zero, verified by `numeric_fast_paths_preserve_interpreter_semantics_and_fall_back` and the unboxed-list parity tests (45 tests total).
 
-## Generic (boxed) workloads: 8-byte compact Value
+## Generic workloads: compact Value + inline small containers + map/fold fusion
 
-`Value` is now an 8-byte NaN-boxed word (see `src/value.rs`, compile-time `size_of == 8` assert): f64 bits inline, 48-bit signed ints inline (larger ints boxed as `Arc<i64>`), heap values tagged 48-bit `Arc` pointers (`Str/List/Ints/Strs/Map/Lambda/Native/Builtin`), `Nil/Bool` as immediate tags, NaN canonicalised. Boxed generic lists therefore drop from 16 to 8 bytes/element and inline elements need no per-element tag match on drop; pattern matching goes through `as_int/as_str/as_list/...` accessors (owned `Arc` clones for heap values, borrowed refs internally).
+`Value` is an 8-byte NaN-boxed word (`size_of == 8` assert): f64 bits inline, 48-bit signed ints inline (bigger boxed), heap values as tagged 48-bit `Arc` pointers, `Nil/Bool` immediate tags, NaN canonicalised. Generic containers: `Value::List` uses `ListData` (small lists ≤4 stored inline in the `Arc`, no separate `Vec` allocation); `Value::Map` uses `MapData` (≤4 fields inline, keys are `Arc<String>` interned once per plan literal / AOT `OnceLock` static, no per-record `String`/`BTreeMap` allocation); `Value::Floats(Arc<Vec<f64>>)` is an unboxed float list. VM `Op::Map/Op::List` construct these directly without intermediate `BTreeMap`/`Vec`; AOT caches string literals and constant-key indexing.
 
-Median of 5 runs, same plans, old commit `0325822` vs new (process-inclusive ms):
+Plan optimizer now also inlines single-use pure `map` nodes, fuses `fold(map(src, f), init, g)` into `fold(src, init, (acc,x) => g[p := f(x)])`, and simplifies constant projections (`[a,b][0] → a`, `{k:v}["k"] → v`). For map→fold pipelines the intermediate list is never built.
 
-| workload | interp old → new | AOT old → new | C -O2 reference (specialised structs/flat arrays) |
+Median of 5–7 runs, process-inclusive ms (C -O2 reference builds flat arrays/structs and folds):
+
+| workload | interp old → new | AOT old → new | C -O2 reference |
 |---|---|---|---|
-| 100k rows `map(range, i => {id,score})` + `fold` field sum | 57.48 → **43.73** (1.31×) | 45.40 → **37.50** (1.21×) | 0.99 (struct array) |
-| 200k floats `map(range, i => i/2.0)` + `fold` sum | 11.93 → **7.51** (1.59×) | 8.37 → **3.34** (2.51×) | 1.12 (Vec<f64>) |
-| 100k nested `map(range, i => [i,i+1])` + `fold p[0]` | 23.44 → **15.12** (1.55×) | 13.70 → **10.95** (1.25×) | 1.01 (flat pair array) |
-| 100k `map(range, i => str(i))` + len/index | 14.89 → **13.18** (1.13×) | 10.91 → 11.52 (0.95×, noise) | — |
+| 100k rows `map(range, i => {id,score})` + `fold` field sum | 57.48 → **2.38** | 45.40 → **0.67** | 0.99 (struct array) |
+| 200k floats `map(range, i => i/2.0)` + `fold` sum | 11.93 → **1.74** | 8.37 → **1.30** | 1.12 (Vec<f64>) |
+| 100k nested `map(range, i => [i,i+1])` + `fold p[0]` | 23.44 → **0.92** | 13.70 → **0.59** | 1.01 (flat pair array) |
+| 100k `map(range, i => str(i))` + len/index | 14.89 → **13.19** | 10.91 → **11.01** | — (dynamic string formatting/alloc) |
+| build only 100k records (no fusion) | 34.98 → **18.02** | 29.87 → **9.71** | 0.99 |
+| build only 100k nested pairs (no fusion) | 10.18 → **11.45** | 7.92 → **6.73** | 1.01 |
 
-These workloads still pay for dynamic record maps (`BTreeMap` per row) and per-value `Arc` allocations; compact `Value` halves generic list memory and speeds them 1.2–2.5×, but C can lay the same data out in flat structs. Non-arithmetic callbacks remain dynamically typed `Value` operations in AOT (no LLVM type specialisation for arbitrary field/string expressions).
+Map→fold rows/nested/floats now match or beat the C flat-array reference because fusion eliminates the intermediate list and projection simplification reduces field/index access to arithmetic. Unfused builds still allocate one `Arc` object per record/list and are ~7–10× C's flat array; `map(str)` pays per-string formatting + `Arc` allocation. Compact `Value` alone (before the fusion pass) already sped these workloads 1.2–2.5×.
 
 ## Known limits
 
 - Integer overflow and non-exact division fall back to f64 silently (like JS number); exactness is guaranteed for i64-range integer arithmetic.
-- Generic `Value::List` is now 8 bytes/element (compact NaN-boxed `Value`), but heap elements (records/maps/strings/nested lists) still require an `Arc` allocation each; records are dynamic `BTreeMap`s. Int-heavy and string-list paths additionally use unboxed `Ints`/`Strs` representations (8 bytes, no per-element `Arc`).
-- Non-arithmetic generic callbacks (field access, arbitrary string expressions) run inlined AOT loops / stack VM over dynamically typed `Value`s; no LLVM-level type specialisation of record/string shapes yet. Numeric shapes outside the recognized set (degree >2 polynomials, non-affine predicates) still use the stack VM.
+- Generic list elements are now 8 bytes (compact NaN-boxed `Value`), and small lists/records stay inline in their `Arc` (no `Vec`/`BTreeMap` heap object). Large maps use a sorted `Vec` entries fallback; unfused list/record construction still allocates one `Arc` per value. Int/string/float hot paths additionally use unboxed `Ints`/`Strs`/`Floats` (8 bytes/element, no per-element `Arc`).
+- Non-arithmetic generic callbacks outside fused map→fold shapes (arbitrary field/string expressions over materialised lists) run inlined AOT loops / stack VM over dynamic `Value`s; no LLVM-level type specialisation of record/string shapes yet. Numeric shapes outside the recognised set (degree >2 polynomials, non-affine predicates) still use the stack VM.
 
 ## File-IO benchmark (200 txt files × 50 lines → JSON report)
 

@@ -1238,3 +1238,66 @@ v12 = verify(validate([big, 1.5, "s"], {type: "list", items: "any"})["ok"] == tr
     let o = Command::new(&out_bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+
+#[test]
+fn unboxed_float_lists_and_float_fast_paths() {
+    let dir = tmp_dir("unboxed_float_lists_and_float_fast_paths");
+    let plan = write_plan(&dir, r#"xs = map(range(0, 4), i => i / 2.0)
+v1 = verify(len(xs) == 4 && xs[1] == 0.5 && get(xs, 3) == 1.5 && get(xs, 9) == nil && has(xs, 2), "floats len/index")
+v2 = verify(json(xs) == "[0,0.5,1,1.5]" && str(xs) == "[0, 0.5, 1, 1.5]" && type(xs) == "list", "floats json/str/type")
+v3 = verify(xs == [0, 0.5, 1, 1.5] && [0, 0.5] == map(range(0, 2), i => i / 2.0), "floats equality")
+v4 = verify(sum(xs) == 3 && min(xs) == 0 && max(xs) == 1.5, "floats sum/min/max")
+v5 = verify(fold(xs, 0.0, (acc, x) => acc + x) == 3 && fold(xs, 0, (acc, x) => acc + x) == 3, "floats fold num/int init")
+v6 = verify(map(xs, x => x * 2.0 + 1.0) == [1, 2, 3, 4], "floats map")
+v7 = when xs { [a, b, c, d] => verify(a == 0 && b == 0.5 && c == 1 && d == 1.5, "floats pattern"), _ => false }
+v8 = verify(validate(xs, {type: "list", items: "number"})["ok"] == true && validate(xs, {type: "list", items: "string"})["ok"] == false, "floats validate")
+ys: list<number> = xs
+v9 = verify(len(ys) == 4, "floats contract")
+v10 = verify(values(xs) == xs && rev(xs) == [1.5, 1, 0.5, 0], "floats values/rev")
+v11 = verify(map(range(0, 3), i => i / 2.0) == [0, 0.5, 1], "floats map range")
+z = map(range(1, 4), i => 1.0 / i)
+v12 = verify(z[0] == 1 && z[1] == 0.5 && z[2] > 0.33 && z[2] < 0.34, "floats reciprocal")
+v13 = verify((1 / 2.0) + (3 / 2.0) == 2 && 5 % 2.0 == 1, "float ops")
+v14 = verify((2 * 3) / 2.0 == 3, "int compound semantics")
+e1 = attempt(fn() => map([0.0], x => 1.0 / x), (e) => e["code"] == "E_TYPE")
+v15 = verify(e1, "float divide by zero error")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {err}");
+    let out_bin = dir.join("bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+
+#[test]
+fn plan_optimizer_fuses_map_fold_and_simplifies_projections() {
+    let dir = tmp_dir("plan_optimizer_fuses_map_fold_and_simplifies_projections");
+    let plan = write_plan(&dir, r#"xs = map(range(0, 100), i => {id: i, score: i % 17})
+total = fold(xs, 0, (acc, r) => acc + r["score"])
+ys = map(range(0, 10), i => [i, i + 1])
+s2 = fold(ys, 0, (acc, p) => acc + p[0])
+v2 = verify(s2 == 45, "nested fusion")
+z = map(range(0, 4), i => i + 1)
+v3 = verify(fold(z, 0, (acc, p) => acc + p * p) == 30, "p used twice")
+w = map(range(0, 3), i => [i, i + 1])
+v4 = verify(fold(w, 0, (acc, p) => acc + p[1]) == 6, "projection index 1")
+m = map(range(0, 3), i => i * 2)
+v5 = verify(len(m) == 3 && fold(m, 0, (acc, x) => acc + x) == 6 && m[2] == 4, "multi-use map")
+v6 = verify(xs[5]["score"] == 5 && xs[5]["id"] == 5 && len(xs) == 100, "inlined map value")
+acc = 100
+c = map(range(0, 3), i => i + acc)
+v7 = verify(fold(c, 0, (acc, p) => p + acc) == 303, "capture names")
+v8 = verify(fold(map(range(0, 5), i => [i, i]), 0, (a, q) => a + q[1]) == 10, "direct fusion")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {err}");
+    let out_bin = dir.join("bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

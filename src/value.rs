@@ -56,6 +56,121 @@ impl NativeFn {
     pub fn call(&self, args: &[Value]) -> Result<Value, AilError> { (self.0)(args) }
 }
 
+pub const SMALL_LIST_CAP: usize = 4;
+pub enum ListData {
+    Small { len: u8, items: [Value; SMALL_LIST_CAP] },
+    Big(Vec<Value>),
+}
+impl ListData {
+    fn from_vec(xs: Vec<Value>) -> ListData {
+        let len = xs.len();
+        if len <= SMALL_LIST_CAP {
+            let mut items: [Value; SMALL_LIST_CAP] = std::array::from_fn(|_| Value::Nil);
+            for (i, v) in xs.into_iter().enumerate() { items[i] = v; }
+            ListData::Small { len: len as u8, items }
+        } else {
+            ListData::Big(xs)
+        }
+    }
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[Value] {
+        match self {
+            ListData::Small { len, items } => &items[..*len as usize],
+            ListData::Big(xs) => xs.as_slice(),
+        }
+    }
+    pub fn to_vec(&self) -> Vec<Value> { self.as_slice().to_vec() }
+    pub fn len(&self) -> usize { self.as_slice().len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
+impl std::ops::Deref for ListData {
+    type Target = [Value];
+    #[inline(always)]
+    fn deref(&self) -> &[Value] { self.as_slice() }
+}
+
+pub enum MapData {
+    Small1([(Arc<String>, Value); 1]),
+    Small2([(Arc<String>, Value); 2]),
+    Small3([(Arc<String>, Value); 3]),
+    Small4([(Arc<String>, Value); 4]),
+    Big(Vec<(Arc<String>, Value)>),
+}
+impl MapData {
+    #[inline(always)]
+    pub fn entries(&self) -> &[(Arc<String>, Value)] {
+        match self {
+            MapData::Small1(a) => a,
+            MapData::Small2(a) => a,
+            MapData::Small3(a) => a,
+            MapData::Small4(a) => a,
+            MapData::Big(v) => v.as_slice(),
+        }
+    }
+    pub fn len(&self) -> usize { self.entries().len() }
+    pub fn is_empty(&self) -> bool { self.entries().is_empty() }
+    #[inline]
+    pub fn get(&self, k: &str) -> Option<&Value> {
+        match self {
+            MapData::Small1(a) => if a[0].0.as_str() == k { Some(&a[0].1) } else { None },
+            MapData::Small2(a) => {
+                if a[0].0.as_str() == k { Some(&a[0].1) }
+                else if a[1].0.as_str() == k { Some(&a[1].1) }
+                else { None }
+            }
+            MapData::Small3(a) => {
+                if a[0].0.as_str() == k { Some(&a[0].1) }
+                else if a[1].0.as_str() == k { Some(&a[1].1) }
+                else if a[2].0.as_str() == k { Some(&a[2].1) }
+                else { None }
+            }
+            MapData::Small4(a) => {
+                if a[0].0.as_str() == k { Some(&a[0].1) }
+                else if a[1].0.as_str() == k { Some(&a[1].1) }
+                else if a[2].0.as_str() == k { Some(&a[2].1) }
+                else if a[3].0.as_str() == k { Some(&a[3].1) }
+                else { None }
+            }
+            MapData::Big(v) => {
+                v.binary_search_by(|(key, _)| key.as_str().cmp(k)).ok().map(|i| &v[i].1)
+            }
+        }
+    }
+    #[inline(always)]
+    pub fn contains_key(&self, k: &str) -> bool { self.get(k).is_some() }
+    pub fn iter(&self) -> std::slice::Iter<'_, (Arc<String>, Value)> { self.entries().iter() }
+    pub fn to_btreemap(&self) -> BTreeMap<String, Value> {
+        self.entries().iter().map(|(k, v)| (k.as_str().to_string(), v.clone())).collect()
+    }
+    fn from_sorted(entries: Vec<(Arc<String>, Value)>) -> MapData {
+        match entries.len() {
+            0 => MapData::Big(Vec::new()),
+            1 => MapData::Small1([entries.into_iter().next().unwrap()]),
+            2 => { let mut it = entries.into_iter(); MapData::Small2([it.next().unwrap(), it.next().unwrap()]) }
+            3 => { let mut it = entries.into_iter(); MapData::Small3([it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]) }
+            4 => { let mut it = entries.into_iter(); MapData::Small4([it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]) }
+            _ => MapData::Big(entries),
+        }
+    }
+    fn from_unsorted(mut entries: Vec<(Arc<String>, Value)>) -> MapData {
+        entries.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        let mut out: Vec<(Arc<String>, Value)> = Vec::with_capacity(entries.len());
+        for e in entries {
+            if let Some(last) = out.last_mut() {
+                if last.0.as_str() == e.0.as_str() { *last = e; continue; }
+            }
+            out.push(e);
+        }
+        MapData::from_sorted(out)
+    }
+}
+impl std::ops::Index<&str> for MapData {
+    type Output = Value;
+    fn index(&self, k: &str) -> &Value {
+        self.get(k).expect("key not found")
+    }
+}
+
 #[repr(transparent)]
 pub struct Value(u64);
 
@@ -81,12 +196,13 @@ const T_BIGINT: u16 = 0xFFFA;
 const T_NIL: u16 = 0xFFFB;
 const T_FALSE: u16 = 0xFFFC;
 const T_TRUE: u16 = 0xFFFD;
+const T_FLOATS: u16 = 0xFFFE;
 
 #[inline(always)]
 fn tag_of(bits: u64) -> u16 { (bits >> 48) as u16 }
 
 #[inline(always)]
-fn is_ptr_tag(t: u16) -> bool { (T_STR..=T_BIGINT).contains(&t) }
+fn is_ptr_tag(t: u16) -> bool { (T_STR..=T_BIGINT).contains(&t) || t == T_FLOATS }
 
 #[inline(always)]
 fn from_arc<T>(tag: u16, arc: Arc<T>) -> Value {
@@ -127,13 +243,14 @@ impl Clone for Value {
         if is_ptr_tag(t) {
             match t {
                 T_STR | T_BUILTIN => inc_arc::<String>(bits),
-                T_LIST => inc_arc::<Vec<Value>>(bits),
+                T_LIST => inc_arc::<ListData>(bits),
                 T_INTS => inc_arc::<Vec<i64>>(bits),
                 T_STRS => inc_arc::<Vec<Arc<String>>>(bits),
-                T_MAP => inc_arc::<BTreeMap<String, Value>>(bits),
+                T_MAP => inc_arc::<MapData>(bits),
                 T_LAMBDA => inc_arc::<Lambda>(bits),
                 T_NATIVE => inc_arc::<NativeFn>(bits),
                 T_BIGINT => inc_arc::<i64>(bits),
+                T_FLOATS => inc_arc::<Vec<f64>>(bits),
                 _ => {}
             }
         }
@@ -149,13 +266,14 @@ impl Drop for Value {
         if is_ptr_tag(t) {
             match t {
                 T_STR | T_BUILTIN => dec_arc::<String>(bits),
-                T_LIST => dec_arc::<Vec<Value>>(bits),
+                T_LIST => dec_arc::<ListData>(bits),
                 T_INTS => dec_arc::<Vec<i64>>(bits),
                 T_STRS => dec_arc::<Vec<Arc<String>>>(bits),
-                T_MAP => dec_arc::<BTreeMap<String, Value>>(bits),
+                T_MAP => dec_arc::<MapData>(bits),
                 T_LAMBDA => dec_arc::<Lambda>(bits),
                 T_NATIVE => dec_arc::<NativeFn>(bits),
                 T_BIGINT => dec_arc::<i64>(bits),
+                T_FLOATS => dec_arc::<Vec<f64>>(bits),
                 _ => {}
             }
         }
@@ -180,10 +298,11 @@ impl Value {
         if n.is_nan() { Value(CANON_NAN) } else { Value(n.to_bits()) }
     }
     pub fn Str(s: Arc<String>) -> Value { from_arc(T_STR, s) }
-    pub fn List(xs: Arc<Vec<Value>>) -> Value { from_arc(T_LIST, xs) }
+    pub fn List(xs: Arc<ListData>) -> Value { from_arc(T_LIST, xs) }
     pub fn Ints(xs: Arc<Vec<i64>>) -> Value { from_arc(T_INTS, xs) }
     pub fn Strs(xs: Arc<Vec<Arc<String>>>) -> Value { from_arc(T_STRS, xs) }
-    pub fn Map(m: Arc<BTreeMap<String, Value>>) -> Value { from_arc(T_MAP, m) }
+    pub fn Floats(xs: Arc<Vec<f64>>) -> Value { from_arc(T_FLOATS, xs) }
+    pub fn Map(m: Arc<MapData>) -> Value { from_arc(T_MAP, m) }
     pub fn Lambda(l: Arc<Lambda>) -> Value { from_arc(T_LAMBDA, l) }
     pub fn Native(n: Arc<NativeFn>) -> Value { from_arc(T_NATIVE, n) }
     pub fn Builtin(s: Arc<String>) -> Value { from_arc(T_BUILTIN, s) }
@@ -193,16 +312,75 @@ impl Value {
     pub fn native<F>(f: F) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
         Value::Native(Arc::new(NativeFn(Arc::new(f))))
     }
-    pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(xs)) }
+    pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(ListData::from_vec(xs))) }
+    pub fn small_list(len: usize, items: [Value; SMALL_LIST_CAP]) -> Value {
+        Value::List(Arc::new(ListData::Small { len: len as u8, items }))
+    }
+    pub fn list1(a: Value) -> Value {
+        let mut items: [Value; SMALL_LIST_CAP] = std::array::from_fn(|_| Value::Nil);
+        items[0] = a;
+        Value::small_list(1, items)
+    }
+    pub fn list2(a: Value, b: Value) -> Value {
+        let mut items: [Value; SMALL_LIST_CAP] = std::array::from_fn(|_| Value::Nil);
+        items[0] = a; items[1] = b;
+        Value::small_list(2, items)
+    }
+    pub fn list3(a: Value, b: Value, c: Value) -> Value {
+        let mut items: [Value; SMALL_LIST_CAP] = std::array::from_fn(|_| Value::Nil);
+        items[0] = a; items[1] = b; items[2] = c;
+        Value::small_list(3, items)
+    }
+    pub fn list4(a: Value, b: Value, c: Value, d: Value) -> Value {
+        let mut items: [Value; SMALL_LIST_CAP] = std::array::from_fn(|_| Value::Nil);
+        items[0] = a; items[1] = b; items[2] = c; items[3] = d;
+        Value::small_list(4, items)
+    }
     pub fn ints(xs: Vec<i64>) -> Value { Value::Ints(Arc::new(xs)) }
     pub fn strs(xs: Vec<Arc<String>>) -> Value { Value::Strs(Arc::new(xs)) }
-    pub fn map(m: BTreeMap<String, Value>) -> Value { Value::Map(Arc::new(m)) }
+    pub fn floats(xs: Vec<f64>) -> Value { Value::Floats(Arc::new(xs)) }
+    pub fn map(m: BTreeMap<String, Value>) -> Value {
+        let entries: Vec<(Arc<String>, Value)> = m.into_iter().map(|(k, v)| (Arc::new(k), v)).collect();
+        Value::Map(Arc::new(MapData::from_sorted(entries)))
+    }
+    pub fn record(entries: Vec<(Arc<String>, Value)>) -> Value {
+        Value::Map(Arc::new(MapData::from_unsorted(entries)))
+    }
+    pub fn record1(a: (Arc<String>, Value)) -> Value {
+        Value::Map(Arc::new(MapData::Small1([a])))
+    }
+    pub fn record2(a: (Arc<String>, Value), b: (Arc<String>, Value)) -> Value {
+        let mut arr = [a, b];
+        arr.sort_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
+        if arr[0].0.as_str() == arr[1].0.as_str() {
+            return Value::record(arr.into_iter().collect());
+        }
+        Value::Map(Arc::new(MapData::Small2(arr)))
+    }
+    pub fn record3(a: (Arc<String>, Value), b: (Arc<String>, Value), c: (Arc<String>, Value)) -> Value {
+        let mut arr = [a, b, c];
+        arr.sort_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
+        if arr[0].0.as_str() == arr[1].0.as_str() || arr[1].0.as_str() == arr[2].0.as_str() {
+            return Value::record(arr.into_iter().collect());
+        }
+        Value::Map(Arc::new(MapData::Small3(arr)))
+    }
+    pub fn record4(a: (Arc<String>, Value), b: (Arc<String>, Value), c: (Arc<String>, Value), d: (Arc<String>, Value)) -> Value {
+        let mut arr = [a, b, c, d];
+        arr.sort_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
+        if arr.windows(2).any(|w| w[0].0.as_str() == w[1].0.as_str()) {
+            return Value::record(arr.into_iter().collect());
+        }
+        Value::Map(Arc::new(MapData::Small4(arr)))
+    }
 
     pub fn materialize_ints(&self) -> Value {
         if let Some(xs) = self.as_ints_ref() {
             Value::list(xs.iter().map(|i| Value::Int(*i)).collect())
         } else if let Some(xs) = self.as_strs_ref() {
             Value::list(xs.iter().map(|s| Value::Str(s.clone())).collect())
+        } else if let Some(xs) = self.as_floats_ref() {
+            Value::list(xs.iter().map(|f| Value::Num(*f)).collect())
         } else {
             self.clone()
         }
@@ -239,13 +417,16 @@ impl Value {
     pub fn as_str(&self) -> Option<Arc<String>> {
         if tag_of(self.0) == T_STR { Some(clone_arc::<String>(self.0)) } else { None }
     }
-    #[inline(always)]
-    pub fn as_list_ref(&self) -> Option<&Vec<Value>> {
-        if tag_of(self.0) == T_LIST { Some(arc_raw::<Vec<Value>>(self.0)) } else { None }
+    pub fn str_arc(&self) -> Option<Arc<String>> {
+        if tag_of(self.0) == T_STR { Some(clone_arc::<String>(self.0)) } else { None }
     }
     #[inline(always)]
-    pub fn as_list(&self) -> Option<Arc<Vec<Value>>> {
-        if tag_of(self.0) == T_LIST { Some(clone_arc::<Vec<Value>>(self.0)) } else { None }
+    pub fn as_list_ref(&self) -> Option<&ListData> {
+        if tag_of(self.0) == T_LIST { Some(arc_raw::<ListData>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_list(&self) -> Option<Arc<ListData>> {
+        if tag_of(self.0) == T_LIST { Some(clone_arc::<ListData>(self.0)) } else { None }
     }
     #[inline(always)]
     pub fn as_ints_ref(&self) -> Option<&Vec<i64>> {
@@ -264,12 +445,20 @@ impl Value {
         if tag_of(self.0) == T_STRS { Some(clone_arc::<Vec<Arc<String>>>(self.0)) } else { None }
     }
     #[inline(always)]
-    pub fn as_map_ref(&self) -> Option<&BTreeMap<String, Value>> {
-        if tag_of(self.0) == T_MAP { Some(arc_raw::<BTreeMap<String, Value>>(self.0)) } else { None }
+    pub fn as_floats_ref(&self) -> Option<&Vec<f64>> {
+        if tag_of(self.0) == T_FLOATS { Some(arc_raw::<Vec<f64>>(self.0)) } else { None }
     }
     #[inline(always)]
-    pub fn as_map(&self) -> Option<Arc<BTreeMap<String, Value>>> {
-        if tag_of(self.0) == T_MAP { Some(clone_arc::<BTreeMap<String, Value>>(self.0)) } else { None }
+    pub fn as_floats(&self) -> Option<Arc<Vec<f64>>> {
+        if tag_of(self.0) == T_FLOATS { Some(clone_arc::<Vec<f64>>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_map_ref(&self) -> Option<&MapData> {
+        if tag_of(self.0) == T_MAP { Some(arc_raw::<MapData>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_map(&self) -> Option<Arc<MapData>> {
+        if tag_of(self.0) == T_MAP { Some(clone_arc::<MapData>(self.0)) } else { None }
     }
     #[inline(always)]
     pub fn as_lambda_ref(&self) -> Option<&Lambda> {
@@ -298,7 +487,7 @@ impl Value {
     pub fn is_lambda(&self) -> bool { tag_of(self.0) == T_LAMBDA }
     pub fn is_native(&self) -> bool { tag_of(self.0) == T_NATIVE }
     pub fn is_builtin(&self) -> bool { tag_of(self.0) == T_BUILTIN }
-    pub fn is_list(&self) -> bool { matches!(tag_of(self.0), T_LIST | T_INTS | T_STRS) }
+    pub fn is_list(&self) -> bool { matches!(tag_of(self.0), T_LIST | T_INTS | T_STRS | T_FLOATS) }
 
     pub fn truthy(&self) -> bool {
         !(self.is_nil() || self.as_bool() == Some(false))
@@ -314,7 +503,7 @@ impl Value {
             T_TRUE | T_FALSE => "bool",
             T_INT48 | T_BIGINT | 0..=0xFFF0 if self.as_int().is_some() || self.as_num().is_some() => "number",
             T_STR => "string",
-            T_LIST | T_INTS | T_STRS => "list",
+            T_LIST | T_INTS | T_STRS | T_FLOATS => "list",
             T_MAP => "map",
             T_LAMBDA | T_NATIVE | T_BUILTIN => "fn",
             _ => "number",
@@ -337,6 +526,9 @@ impl Value {
         }
         if let Some(xs) = self.as_strs_ref() {
             return format!("[{}]", xs.iter().map(|s| format!("\"{}\"", s)).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(xs) = self.as_floats_ref() {
+            return format!("[{}]", xs.iter().map(|n| if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { format!("{n}") }).collect::<Vec<_>>().join(", "));
         }
         if let Some(m) = self.as_map_ref() {
             return format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.display())).collect::<Vec<_>>().join(", "));
@@ -368,6 +560,14 @@ impl Value {
         if let Some(xs) = self.as_strs_ref() {
             let mut parts = Vec::new();
             for x in xs.iter() { parts.push(json_quote(x)); }
+            return Ok(format!("[{}]", parts.join(",")));
+        }
+        if let Some(xs) = self.as_floats_ref() {
+            let mut parts = Vec::new();
+            for n in xs.iter() {
+                if !n.is_finite() { return Err("non-finite number in json".into()); }
+                parts.push(if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { format!("{n}") });
+            }
             return Ok(format!("[{}]", parts.join(",")));
         }
         if let Some(m) = self.as_map_ref() {
@@ -518,6 +718,7 @@ impl TypeExpr {
                 if let Some(xs) = v.as_list_ref() { xs.iter().all(|x| t.matches(x)) }
                 else if let Some(xs) = v.as_ints_ref() { xs.iter().all(|i| t.matches(&Value::Int(*i))) }
                 else if let Some(xs) = v.as_strs_ref() { xs.iter().all(|s| t.matches(&Value::Str(s.clone()))) }
+                else if let Some(xs) = v.as_floats_ref() { xs.iter().all(|f| t.matches(&Value::Num(*f))) }
                 else { false }
             }
             TypeExpr::Map(None) => v.as_map_ref().is_some(),
