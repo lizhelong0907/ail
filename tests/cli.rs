@@ -55,9 +55,17 @@ fn contract_pass_fail_and_exit_code() {
 
     let bad = dir.join("bad.ail2");
     fs::write(&bad, "x: number = \"nope\"\n").unwrap();
+    // Literal mismatches are caught statically now.
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
-    assert_eq!(code, 10);
-    assert!(err.contains("E_CONTRACT") && err.contains("\"node\":\"x\""), "stderr: {err}");
+    assert_eq!(code, 15, "stderr: {err}");
+    assert!(err.contains("E_STATIC") && err.contains("\"node\":\"x\""), "stderr: {err}");
+
+    // A value whose kind cannot be inferred is caught at runtime with E_CONTRACT.
+    let runtime_bad = dir.join("runtime_bad.ail2");
+    fs::write(&runtime_bad, "m = {k: \"s\"}\nx: number = get(m, \"k\")\n").unwrap();
+    let (code, _, err) = run(&["run", runtime_bad.to_str().unwrap()]);
+    assert_eq!(code, 10, "stderr: {err}");
+    assert!(err.contains("E_CONTRACT"), "stderr: {err}");
 }
 
 #[test]
@@ -436,7 +444,7 @@ fn errors_carry_line_numbers() {
     let bad = dir.join("contract.ail2");
     fs::write(&bad, "a = 1\n\nb: number = \"nope\"\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
-    assert_eq!(code, 10);
+    assert_eq!(code, 15);
     assert!(err.contains("\"node\":\"b\"") && err.contains("\"line\":3"), "stderr: {err}");
 
     let static_bad = dir.join("static.ail2");
@@ -482,4 +490,26 @@ v9 = verify(sorted_big[0] == 0 && sorted_big[4999] == 4999, "sort 5000 items")
 "#);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
+}
+
+#[test]
+fn static_contract_kind_check_and_unbound_suggestion() {
+    let dir = tmp_dir("static_kind");
+    let bad = dir.join("kind.ail2");
+    fs::write(&bad, "count: string = 42\n").unwrap();
+    let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out}");
+    assert!(out.contains("contract string wants string, expression is number"), "stdout: {out}");
+
+    let hole_bad = dir.join("hole.ail2");
+    fs::write(&hole_bad, "x: number = ?{string}\n").unwrap();
+    let (code, out, _) = run(&["check", hole_bad.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out}");
+    assert!(out.contains("E_STATIC"), "stdout: {out}");
+
+    let typo = dir.join("typo.ail2");
+    fs::write(&typo, "counter = 1\ntotal = countr + 1\n").unwrap();
+    let (code, out, _) = run(&["check", typo.to_str().unwrap()]);
+    assert_eq!(code, 15);
+    assert!(out.contains("did you mean `counter`?"), "stdout: {out}");
 }

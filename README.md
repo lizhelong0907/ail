@@ -51,7 +51,7 @@ ok = verify(total == 3, "expected 3 lines")
 | 13 | parse / unbound / IO / hole / cycle / runtime error |
 | 15 | `E_STATIC` / `E_EFFECT` (from `check`, also blocks `run`) |
 
-Effect conflicts (two nodes writing the same literal path without a data dependency between them) are rejected statically with `E_EFFECT` — add a data edge (e.g. feed the first `write_file` result into the second).
+Static checks include: duplicate/unbound names (with `did you mean` suggestions), effect conflicts (`E_EFFECT` for two `write_file` nodes with the same literal path and no data edge between them), and conservative contract-vs-literal kind mismatches (e.g. `x: number = "s"` fails at `check` time with exit 15).
 
 All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","line":12,"msg":"..."}` (source line included).
 

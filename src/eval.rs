@@ -145,7 +145,24 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         collect_refs(&n.expr, &mut Vec::new(), &mut refs);
         for r in refs {
             if !names.contains(&r) && !is_builtin(&r) {
-                errors.push(AilError::new("E_STATIC", format!("unbound name: {r}")).with_node(&n.name).with_line(n.line));
+                let hint = suggest_name(&r, names.iter().map(|s| s.as_str()).chain(BUILTINS.iter().copied()))
+                    .map(|s| format!(" (did you mean `{s}`?)"))
+                    .unwrap_or_default();
+                errors.push(AilError::new("E_STATIC", format!("unbound name: {r}{hint}")).with_node(&n.name).with_line(n.line));
+            }
+        }
+    }
+    // Conservative static contract check for primitive kinds.
+    let contract_map: BTreeMap<String, Option<TypeExpr>> = plan.nodes.iter().map(|n| (n.name.clone(), n.contract.clone())).collect();
+    for n in &plan.nodes {
+        if let Some(ct) = &n.contract {
+            if let (Some(want), Some(got)) = (simple_kind(ct), infer_kind(&n.expr, &contract_map)) {
+                if want != got {
+                    errors.push(AilError::new(
+                        "E_STATIC",
+                        format!("node `{}`: contract {} wants {want}, expression is {got}", n.name, ct.show()),
+                    ).with_node(&n.name).with_line(n.line));
+                }
             }
         }
     }
@@ -185,6 +202,61 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         }
     }
     errors
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn suggest_name<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let max_d = (name.chars().count() / 3).max(2);
+    candidates
+        .map(|c| (levenshtein(name, c), c))
+        .filter(|(d, c)| *d <= max_d && *d < name.chars().count().max(c.chars().count()))
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+}
+
+fn simple_kind(t: &TypeExpr) -> Option<&'static str> {
+    match t {
+        TypeExpr::Number => Some("number"),
+        TypeExpr::String => Some("string"),
+        TypeExpr::Bool => Some("bool"),
+        TypeExpr::Nil => Some("nil"),
+        TypeExpr::List(_) => Some("list"),
+        TypeExpr::Map(_) | TypeExpr::Record(_) => Some("map"),
+        _ => None,
+    }
+}
+
+fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<&'static str> {
+    match expr {
+        Expr::Str(_) => Some("string"),
+        Expr::Int(_) | Expr::Num(_) => Some("number"),
+        Expr::Bool(_) => Some("bool"),
+        Expr::Nil => Some("nil"),
+        Expr::List(_) => Some("list"),
+        Expr::Map(_) => Some("map"),
+        Expr::Lambda { .. } => Some("fn"),
+        Expr::Hole { contract } => simple_kind(contract),
+        Expr::Unary(op, _) if op == "!" => Some("bool"),
+        Expr::Unary(op, _) if op == "-" => Some("number"),
+        Expr::Binary(op, _, _) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") => Some("bool"),
+        Expr::Ident(name) => contracts.get(name).and_then(|c| c.as_ref()).and_then(simple_kind),
+        _ => None,
+    }
 }
 
 fn literal_write_target(expr: &Expr) -> Option<String> {
