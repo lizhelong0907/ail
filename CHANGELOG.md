@@ -12,6 +12,11 @@
 - Direct recursion in lambda nodes (`fact = n => ... fact(n-1)`); `attempt(thunk, handler)` error recovery with `{code, msg, node}` maps.
 - `and/or/not` aliases; structured JSON errors with line/column and did-you-mean; `E_EFFECT` static checks for write/write, read/write and glob-directory conflicts.
 
+### Performance
+- `Value::List` / `Value::Map` are `Arc`-shared (node handoff and identifier reads are pointer clones; range-node plan 51 → 18 ms, fold over list node 72 → 20 ms).
+- Interpreter fast paths for pure numeric/boolean lambdas in `map/filter/fold/all/any/find/find_index`, plus closed-form `sum(range)` and direct range loops for `map/filter/fold/all/any/find/find_index(range(...))` without building the range list; safe fallback on non-int/overflow/`% 0`.
+- AOT compiles pure numeric/boolean lambda bodies to raw `i128` expressions with checked fallback and fuses `map(filter(...))`; C/Rust baseline harness in `bench/native/`.
+
 ### Runtime & stdlib
 - AI-proposed features: `verify_eq(actual, expected, opts?)` with expected/got JSON in errors; `validate(value, schema)` returning `{ok, errors}` with JSON-ish paths; parallel `gather([fn() => ...], {on_error: "fail"|"collect"})`; sequential `transaction([fn() => ...], {rollback: fn})`; hole annotations `?{T, hint: "...", must: expr}` (hint via `AIL2_HINT`, must checked at runtime/AOT/resolution).
 - Collection builtins: `put(m, k, v)`, `merge(m1, m2, ...)`, `entries(m)` (sorted `[k, v]` pairs), `values(m)` (values in key order, also accepts lists), `get_or(m, k, default)`, `update(m, k, default, fn)`, `stop(value)` / `continue(value)` markers for `fold_while` (bare `nil` still stops keeping previous acc), and 4-arg predicate form `fold_while(xs, init, pred, fn)`.

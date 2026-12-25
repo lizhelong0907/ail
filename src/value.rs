@@ -57,14 +57,16 @@ pub enum Value {
     Int(i64),
     Num(f64),
     Str(String),
-    List(Vec<Value>),
-    Map(BTreeMap<String, Value>),
+    List(Arc<Vec<Value>>),
+    Map(Arc<BTreeMap<String, Value>>),
     Lambda(Arc<Lambda>),
     Native(Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>),
     Builtin(String),
 }
 
 impl Value {
+    pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(xs)) }
+    pub fn map(m: BTreeMap<String, Value>) -> Value { Value::Map(Arc::new(m)) }
     pub fn truthy(&self) -> bool {
         !matches!(self, Value::Nil | Value::Bool(false))
     }
@@ -113,12 +115,12 @@ impl Value {
             Value::Str(s) => Ok(json_quote(s)),
             Value::List(xs) => {
                 let mut parts = Vec::new();
-                for x in xs { parts.push(x.to_json()?); }
+                for x in xs.iter() { parts.push(x.to_json()?); }
                 Ok(format!("[{}]", parts.join(",")))
             }
             Value::Map(m) => {
                 let mut parts = Vec::new();
-                for (k, v) in m { parts.push(format!("{}:{}", json_quote(k), v.to_json()?)); }
+                for (k, v) in m.iter() { parts.push(format!("{}:{}", json_quote(k), v.to_json()?)); }
                 Ok(format!("{{{}}}", parts.join(",")))
             }
             Value::Lambda(_) | Value::Native(_) | Value::Builtin(_) => Err("cannot json-encode a function".into()),
@@ -166,7 +168,7 @@ fn parse_json_value(c: &[char], i: &mut usize) -> Result<Value, String> {
             *i += 1;
             let mut xs = Vec::new();
             skip_ws(c, i);
-            if *i < c.len() && c[*i] == ']' { *i += 1; return Ok(Value::List(xs)); }
+            if *i < c.len() && c[*i] == ']' { *i += 1; return Ok(Value::list(xs)); }
             loop {
                 xs.push(parse_json_value(c, i)?);
                 skip_ws(c, i);
@@ -174,13 +176,13 @@ fn parse_json_value(c: &[char], i: &mut usize) -> Result<Value, String> {
                 if *i < c.len() && c[*i] == ']' { *i += 1; break; }
                 return Err("bad json array".into());
             }
-            Ok(Value::List(xs))
+            Ok(Value::list(xs))
         }
         '{' => {
             *i += 1;
             let mut m = BTreeMap::new();
             skip_ws(c, i);
-            if *i < c.len() && c[*i] == '}' { *i += 1; return Ok(Value::Map(m)); }
+            if *i < c.len() && c[*i] == '}' { *i += 1; return Ok(Value::map(m)); }
             loop {
                 skip_ws(c, i);
                 if *i >= c.len() || c[*i] != '"' { return Err("json object key must be a string".into()); }
@@ -195,7 +197,7 @@ fn parse_json_value(c: &[char], i: &mut usize) -> Result<Value, String> {
                 if *i < c.len() && c[*i] == '}' { *i += 1; break; }
                 return Err("bad json object".into());
             }
-            Ok(Value::Map(m))
+            Ok(Value::map(m))
         }
         't' if c[*i..].starts_with(&['t', 'r', 'u', 'e']) => { *i += 4; Ok(Value::Bool(true)) }
         'f' if c[*i..].starts_with(&['f', 'a', 'l', 's', 'e']) => { *i += 5; Ok(Value::Bool(false)) }

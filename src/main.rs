@@ -98,7 +98,7 @@ fn main() {
                     Ok(s) => s, Err(e) => fail(&AilError::new("E_IO", format!("cannot read holes {hp}: {e}"))),
                 };
                 match parse_json(&raw) {
-                    Ok(Value::Map(m)) => { for (k, v) in m { holes.insert(k, v); } }
+                    Ok(Value::Map(m)) => { for (k, v) in m.iter() { holes.insert(k.clone(), v.clone()); } }
                     Ok(_) => fail(&AilError::new("E_HOLE", "holes file must be a JSON object")),
                     Err(e) => fail(&AilError::new("E_HOLE", format!("holes json: {e}"))),
                 }
@@ -157,7 +157,7 @@ fn main() {
                     Err(e) => fail(&AilError::new("E_IO", format!("cannot read holes {hp}: {e}"))),
                 };
                 match parse_json(&raw) {
-                    Ok(Value::Map(m)) => { for (k, v) in m { holes.insert(k, v); } }
+                    Ok(Value::Map(m)) => { for (k, v) in m.iter() { holes.insert(k.clone(), v.clone()); } }
                     Ok(_) => fail(&AilError::new("E_HOLE", "holes file must be a JSON object")),
                     Err(e) => fail(&AilError::new("E_HOLE", format!("holes json: {e}"))),
                 }
@@ -227,7 +227,7 @@ fn main() {
                     if let Some(hp) = &holes_path {
                         let mut m = std::collections::BTreeMap::new();
                         for (k, v) in &holes { m.insert(k.clone(), v.clone()); }
-                        if let Ok(text) = Value::Map(m).to_json() { let _ = std::fs::write(hp, text); }
+                        if let Ok(text) = Value::map(m).to_json() { let _ = std::fs::write(hp, text); }
                     }
                 }
             }
@@ -254,7 +254,7 @@ fn main() {
                     if show {
                         let mut m = std::collections::BTreeMap::new();
                         for (k, v) in &res.values { m.insert(k.clone(), v.clone()); }
-                        println!("{}", Value::Map(m).to_json().unwrap_or_else(|_| "{}".into()));
+                        println!("{}", Value::map(m).to_json().unwrap_or_else(|_| "{}".into()));
                     }
                     let _ = started.elapsed();
                     exit(0);

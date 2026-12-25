@@ -1103,3 +1103,37 @@ v10 = verify(r1 == "E_VERIFY" && read_file(marker) == "E_VERIFY", "transaction r
         assert!(out.contains("hello-hint"), "stdout: {out}");
     }
 }
+
+
+#[test]
+fn numeric_fast_paths_preserve_interpreter_semantics_and_fall_back() {
+    let dir = tmp_dir("fastpaths");
+    let plan = write_plan(&dir, r#"
+v1 = verify(sum(range(0, 5)) == 10, "sum range")
+v2 = verify(sum(range(1, 4)) == 6, "sum range 1")
+v3 = verify(sum(range(0.5, 3)) == 4.5, "sum float range")
+v4 = verify(fold(range(0, 5), 0, (acc, x) => acc + x * x) == 30, "fold range fast")
+v5 = verify(map(range(0, 4), x => x * x) == [0, 1, 4, 9], "map range fast")
+v6 = verify(filter(range(0, 6), x => x % 2 == 0) == [0, 2, 4], "filter range fast")
+v7 = verify(map(filter(range(0, 6), x => x % 2 == 0), x => x * 10 + 1) == [1, 21, 41], "fused chain")
+v8 = verify(map([1, 2, 3], x => x + 1) == [2, 3, 4], "map list fast")
+v9 = verify(filter([1, 2, 3, 4], x => x > 2) == [3, 4], "filter list fast")
+v10 = verify(all([2, 4, 6], x => x % 2 == 0) && any([1, 3, 4], x => x % 2 == 0), "all any fast")
+v11 = verify(find([5, 9, 12], x => x > 9) == 12 && find_index([5, 9, 12], x => x > 9) == 2, "find fast")
+ov = map([9223372036854775807], x => x + 1)
+v12 = verify(ov == [9223372036854775807 + 1], "map overflow fallback")
+ov2 = fold(range(0, 3), 9223372036854775807, (acc, x) => acc + x)
+v13 = verify(ov2 == 9223372036854775807 + 1 + 2, "fold range overflow fallback")
+e1 = attempt(fn() => filter([1, 0, 2], x => 10 % x == 0), err => err["code"])
+v14 = verify(e1 == "E_TYPE", "rem zero fallback error")
+e2 = attempt(fn() => map([1, "a"], x => x * 2), err => err["code"])
+v15 = verify(e2 == "E_TYPE", "non-int map fallback error")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {err}");
+    let out_bin = dir.join("fp_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

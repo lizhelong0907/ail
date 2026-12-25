@@ -98,7 +98,8 @@ cargo test --release   # 40 integration tests
 
 ## Measured (see `BENCH.md`)
 
-- File-IO task (200 txt files × 50 lines → JSON report): AIL-2 interpreter 4.0 ms / AOT **2.7 ms**, Python 24.6 ms (9.1× slower than AOT), v0 AIL 88.3 ms (33× slower); identical output.
+- File-IO task (200 txt files × 50 lines → JSON report): AIL-2 interpreter 2.5 ms / AOT **2.0 ms**, Python 20.1 ms, v0 AIL 74.2 ms; identical output.
+- Native comparison (`BENCH.md`): AOT fused loops are within ~1.5–2.5× of C/Rust (`sum(range 1e6)` 0.55 ms vs Rust 0.58 / C 0.70; squares 1.17 ms vs 0.54/0.78; fused map+filter 1.75 ms vs 0.69/0.87). Interpreter now beats CPython on lambda loops (fold-squares 16.2 vs 41.9 ms, map+filter 7.3 vs 19.2 ms) and matches/beats it on startup and IO.
 - Pure compute: AIL-2 `sum(range(1e6))` 0.02 s (AOT fused: 0.9 ms), `fold` 0.07 s (AOT fused square-sum 0.7 ms), Python `sum` 0.009 s / loop 0.044 s, v0 2.51 s. Integers are exact i64.
 - Generic lambda sum of squares 1e6: AIL-2 bytecode VM 0.08 s, AOT fused 0.7 ms; Python generator 0.03 s.
 - Token count on 5 equivalent tasks (`experiment/RESULTS.md`): AIL-2 433 vs Python 567 (0.76×), v0 581 (1.02×).
