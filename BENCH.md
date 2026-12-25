@@ -8,19 +8,20 @@ All numbers: median of 5 runs unless noted; scripts in `bench/` and `experiment/
 |---|---|---|---|
 | `sum(range(0, 1000000))` | 28–32 ms | 9 ms (`sum`), 44 ms (`for`) | 2.51 s (fold) |
 | `fold(range(1e6), 0, (acc, x) => acc + x * x)` (exact) | 95–99 ms | 29 ms (generator) | — |
-| empty plan startup | < 10 ms | ~10 ms | — |
+| empty plan startup (`--version`) | 0.6 ms | ~10 ms | — |
 | two independent `sleep_ms(250)` nodes | ~252 ms | — | — |
 
 ## AOT native build (`ail2 build plan.ail2 -o out`)
 
 | case | interpreter (`ail2 run`) | AOT native binary | speedup |
 |---|---|---|---|
-| `sum(range(0, 1000000))` | 30.3 ms | **0.9 ms** (fused closed-form series) | ~33× |
-| `fold(range(1e6), 0, (acc, x) => acc + x * x)` | 95.2 ms | **0.7 ms** (fused i128 loop) | ~136× |
-| `map`/`filter`/`fold` with literal lambda over a list (generic inline loop) | 98.8 ms | 51.5 ms | ~1.9× |
-| File-IO: 200 txt files × 50 lines → JSON report | 4.0 ms | **2.7 ms** | 1.5× |
+| `sum(range(0, 1000000))` | 21.2 ms | **0.66 ms** (fused closed-form series) | ~32× |
+| `fold(range(1e6), 0, (acc, x) => acc + x * x)` | 86.4 ms | **1.19 ms** (fused i128 loop) | ~72× |
+| `map`/`filter`/`fold` with literal lambda over a list (generic inline loop) | 72.5 ms | 34.0 ms | ~2.1× |
+| `map(filter(range(0,200000), x % 3 == 0), x * 2 + 1)` | 35.3 ms | 19.7 ms | ~1.8× |
+| File-IO: 200 txt files × 50 lines → JSON report | 2.5 ms | **2.0 ms** | 1.27× |
 | two independent `sleep_ms(220)` nodes | ~252 ms | 252 ms | — |
-| build time (`rustc -O --edition 2021`, generated Rust + embedded runtime) | — | ~2.5 s | — |
+| build time (`rustc -O --edition 2021`, generated Rust + embedded runtime) | — | ~2.2 s | — |
 
 AOT optimizations:
 - plan nodes / lambdas / `when` / contracts / parallel layers compiled to native Rust code; lambdas become `Value::Native` closures;
@@ -37,10 +38,10 @@ Notes:
 
 | runtime | median | relative |
 |---|---|---|
-| AIL-2 AOT binary | 2.7 ms | 1× |
-| AIL-2 interpreter | 4.0 ms | 1.5× slower |
-| Python 3 | 24.6 ms | 9.1× slower |
-| v0 AIL (Python tree-walk) | 88.3 ms | 33× slower |
+| AIL-2 AOT binary | 2.0 ms | 1× |
+| AIL-2 interpreter | 2.5 ms | 1.25× slower |
+| Python 3 | 20.1 ms | 10× slower |
+| v0 AIL (Python tree-walk) | 74.2 ms | 37× slower |
 
 Outputs compared equal (same JSON rows).
 
@@ -49,3 +50,14 @@ Outputs compared equal (same JSON rows).
 - Integer overflow and non-exact division fall back to f64 silently (like JS number); exactness is guaranteed for i64-range integer arithmetic.
 - Value enum is 32 bytes; strings/lists are cloned on read paths. Next: compact values / `Arc<str>` / zero-copy.
 - Non-fused generic callbacks run inlined loops but still box values per operation; no LLVM-level type specialization yet.
+
+## File-IO benchmark (200 txt files × 50 lines → JSON report)
+
+| runtime | median | relative |
+|---|---|---|
+| AIL-2 interpreter | 2.5 ms | 1× |
+| AIL-2 AOT binary | 2.0 ms | 1.27x |
+| Python 3 | 20.1 ms | 8.01x |
+| v0 AIL (Python tree-walk) | 74.2 ms | 29.61x |
+
+Outputs compared equal (same JSON rows).
