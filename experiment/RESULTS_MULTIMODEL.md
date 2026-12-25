@@ -138,14 +138,14 @@
 
 | 模型 | 语言 | 通过 | 一次通过 | 尝试次数 | completion tokens | 最终代码 token |
 |---|---|---|---|---|---|---|
-| deepseek-flash | AIL-2 | 5/5 | 4/5 | 6 | 4315 | 561 |
-| deepseek-flash | Python | 5/5 | 5/5 | 5 | 1907 | 849 |
-| deepseek-v4-pro | AIL-2 | 5/5 | 4/5 | 6 | 20568 | 474 |
-| deepseek-v4-pro | Python | 5/5 | 5/5 | 5 | 5377 | 824 |
-| kimi-k2.7-code | AIL-2 | 5/5 | 3/5 | 7 | 8474 | 502 |
-| kimi-k2.7-code | Python | 5/5 | 5/5 | 5 | 2399 | 919 |
-| MiniMax-M3.1-Flash | AIL-2 | 5/5 | 4/5 | 6 | 8018 | 502 |
-| MiniMax-M3.1-Flash | Python | 5/5 | 5/5 | 5 | 2320 | 751 |
+| deepseek-flash | AIL-2 | 5/5 | 4/5 | 6 | 4318 | 487 |
+| deepseek-flash | Python | 5/5 | 5/5 | 5 | 2250 | 1049 |
+| deepseek-v4-pro | AIL-2 | 5/5 | 4/5 | 6 | 20568 | 516 |
+| deepseek-v4-pro | Python | 5/5 | 5/5 | 5 | 4677 | 698 |
+| kimi-k2.7-code | AIL-2 | 5/5 | 3/5 | 7 | 8474 | 509 |
+| kimi-k2.7-code | Python | 5/5 | 5/5 | 5 | 2661 | 845 |
+| MiniMax-M3.1-Flash | AIL-2 | 5/5 | 4/5 | 6 | 8015 | 527 |
+| MiniMax-M3.1-Flash | Python | 5/5 | 5/5 | 5 | 2415 | 751 |
 | **合计** | AIL-2 | 20/20 | **15/20** | **25** | **41375** | **2039** |
 | **合计** | Python | 20/20 | 20/20 | 20 | 12003 | 3343 |
 
