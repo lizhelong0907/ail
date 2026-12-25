@@ -93,3 +93,9 @@
 [22:23:46] 18/20 MiniMax-M3.1-Flash       t3_classify  python ok=True attempts=1 ctok=227
 [22:23:52] 19/20 MiniMax-M3.1-Flash       t4_scan      python ok=True attempts=1 ctok=733
 [22:23:58] 20/20 MiniMax-M3.1-Flash       t5_glob      python ok=True attempts=1 ctok=754
+[22:34:35] 1/2 deepseek-flash           t6_map_counts ail2   ok=True attempts=1 ctok=502
+[22:34:41] 2/2 deepseek-flash           t7_early_stop ail2   ok=True attempts=1 ctok=1392
+[22:34:46] 1/2 deepseek-flash           t6_map_counts ail2   ok=True attempts=1 ctok=1213
+[22:34:53] 2/2 deepseek-flash           t7_early_stop ail2   ok=True attempts=2 ctok=1462
+[22:34:54] 1/2 deepseek-flash           t6_map_counts python ok=True attempts=1 ctok=171
+[22:34:55] 2/2 deepseek-flash           t7_early_stop python ok=True attempts=1 ctok=178

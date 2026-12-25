@@ -153,3 +153,14 @@
 - 一次通过：AIL-2 **15/20** vs Python 20/20（修复前 11/20）；尝试 25 vs 20（修复前 31 vs 20）。
 - completion tokens（含推理/返工）：AIL-2 41375 vs Python 12003 = 3.45×（受 v4-pro 单次推理 9815 tokens 与 5 次重试波动影响，未达目标）。
 - 剩余 5 次重试：3 次模型输出里出现 `.` 字符（词法错，重试即过）、1 次 `{{` 嵌套 map 键（`expected map key, got LBrace`）、1 次 v4-pro 又返回无代码块。均属模型生成噪声/推理长度，非语言语义缺口。
+
+## 新增内置定向验证（只用 deepseek-flash，快）
+
+任务加进 `TASKS`：`t6_map_counts`（词频统计，需要 map 更新）、`t7_early_stop`（累加超过 100 立刻停）。分别用新 prompt（含 `put/merge/entries/values/fold_while`）和 `--prompt oldbuiltins`（旧 prompt，不含这几个内置）跑 AIL-2，再跑 Python 对照。原始数据：`flash_new_ail2.json`、`flash_old_ail2.json`、`flash_new_py.json`。
+
+| 任务 | AIL-2 旧 prompt | AIL-2 新内置 | Python |
+|---|---|---|---|
+| t6_map_counts | 1 次过，1213 tokens（用 3 个 `filter` 硬算每个词） | **1 次过，502 tokens**（`fold + put + has/get` 自然写法，-59%） | 1 次过，171 tokens |
+| t7_early_stop | 2 次过，1462 tokens（首次输出里混了 `.` 词法错） | **1 次过，1392 tokens**（`fold_while` + `nil` 提前停） | 1 次过，178 tokens |
+
+结论：在这两个真正用得上 map 增改/提前停的任务上，新内置有实测收益（t6 token 降 59%，t7 返工 1→0）；但 AIL-2 总输出 token 仍明显高于 Python（502 vs 171、1392 vs 178），因为缺省没有命令式循环/字典原语，模型要写较长的 `fold`/状态 map。

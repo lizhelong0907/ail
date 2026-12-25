@@ -1,0 +1,26 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "t6_map_counts",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 171,
+    "prompt_tokens": 130,
+    "code": "import json\n\nwords = [\"apple\", \"banana\", \"apple\", \"cherry\", \"banana\", \"apple\"]\n\ncounts = {}\nfor word in words:\n    counts[word] = counts.get(word, 0) + 1\n\nassert len(counts) == 3\nassert counts[\"apple\"] == 3\nassert counts[\"banana\"] == 2\nassert counts[\"cherry\"] == 1\n\nprint(json.dumps(counts, sort_keys=True))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t7_early_stop",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 178,
+    "prompt_tokens": 124,
+    "code": "values = [10, 20, 30, 40, 50, 60]\ntotal = 0\n\nfor value in values:\n    total += value\n    if total > 100:\n        break\n\nassert total == 150\nprint(total)",
+    "errors": []
+  }
+]

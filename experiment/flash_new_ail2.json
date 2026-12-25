@@ -1,0 +1,26 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "t6_map_counts",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 502,
+    "prompt_tokens": 689,
+    "code": "words = [\"apple\", \"banana\", \"apple\", \"cherry\", \"banana\", \"apple\"]\ncounts = fold(words, {}, (acc, w) => when has(acc, w) { true => put(acc, w, get(acc, w) + 1), _ => put(acc, w, 1) })\nverify(len(counts) == 3, \"expected 3 distinct words\")\nverify(get(counts, \"apple\") == 3, \"expected apple count 3\")\nverify(get(counts, \"banana\") == 2, \"expected banana count 2\")\nverify(get(counts, \"cherry\") == 1, \"expected cherry count 1\")\nsorted_counts = fold(sort(keys(counts)), {}, (acc, k) => put(acc, k, get(counts, k)))\nprint(json(sorted_counts))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t7_early_stop",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1392,
+    "prompt_tokens": 683,
+    "code": "res = fold_while(\n  [10, 20, 30, 40, 50, 60],\n  {stop: false, sum: 0},\n  (acc, x) => when acc {\n    {stop: true, sum: _} => nil,\n    {stop: false, sum: s} => when s + x > 100 {\n      true => {stop: true, sum: s + x},\n      _ => {stop: false, sum: s + x}\n    }\n  }\n)\ntotal = res[\"sum\"]\nverify(total == 150, \"expected stopped sum 150\")\nprint(total)",
+    "errors": []
+  }
+]

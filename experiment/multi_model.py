@@ -46,6 +46,9 @@ Builtins: len str int json parse_json range sum map filter fold all any sort min
 `verify(cond, msg)` fails if false. Dataflow orders effects: after `w = write_file(p, t)` read `w`, never the original `p` (else `E_EFFECT`).
 Return ONLY the full program in one fenced code block."""
 
+AIL2_SYSTEM_OLD = AIL2_SYSTEM.replace("put(m, k, v), merge(m1, m2, ...), entries(m), values(m), fold_while(xs, init, (acc, x) => ...) (return nil to stop, keeps previous acc), ", "")
+AIL2_COMPACT_SYSTEM_OLD = AIL2_COMPACT_SYSTEM.replace(" put merge entries values fold_while", "")
+
 PY_SYSTEM = "You write Python 3 programs using only the standard library. Return ONLY the complete program inside one fenced code block. No explanation."
 
 TASKS = [
@@ -53,6 +56,8 @@ TASKS = [
     {"id": "t2_file", "prompt": "Write a program that creates directory /tmp/ail-exp, writes the text sum=15 to /tmp/ail-exp/out.txt, reads it back, verifies it equals sum=15, and prints written: sum=15."},
     {"id": "t3_classify", "prompt": "Write a program with a function classifying numbers: negative -> neg, zero -> zero, 1..9 -> small, >=10 -> big. Apply it to [-5, 0, 3, 12], verify the labels equal [neg, zero, small, big], and print the labels."},
     {"id": "t4_scan", "prompt": "Write a program that lists top-level .txt files in /tmp/ail-exp/data (there are 2). For each file count non-empty lines as lines. Write JSON rows [{\"file\": path, \"lines\": n}] to /tmp/ail-exp/report.json. Verify there are 2 files, a.txt has 3 lines and b.txt has 5 lines. Print the JSON rows."},
+    {"id": "t6_map_counts", "prompt": "Write a program that counts word occurrences in the list [\"apple\", \"banana\", \"apple\", \"cherry\", \"banana\", \"apple\"] using a map word -> count. Verify there are 3 distinct words, apple has 3, banana has 2 and cherry has 1. Print the counts map as a JSON object with sorted keys."},
+    {"id": "t7_early_stop", "prompt": "Write a program that iterates over [10, 20, 30, 40, 50, 60] in order, accumulating a running sum, and stops as soon as the sum exceeds 100. Verify the stopped sum is 150 (the full sum would be 210), and print the number 150."},
     {"id": "t5_glob", "prompt": "Write a program that recursively finds all .txt files under /tmp/ail-exp/data (pattern **/*.txt, sorted). Count non-empty lines per file and write JSON rows [{\"file\": path, \"lines\": n}] to /tmp/ail-exp/report5.json. Verify there are 2 files and the second row has 5 lines. Print the JSON rows."},
 ]
 
@@ -146,6 +151,21 @@ def validate(task_id, code, lang, exit_code, stdout, stderr):
         if by_name.get("a.txt") != 3 or by_name.get("b.txt") != 5:
             return False, f"wrong line counts: {by_name}"
         return True, ""
+    if task_id == "t6_map_counts":
+        m = re.search(r"\{[^{}]*\}", stdout)
+        if not m:
+            return False, "no JSON object in stdout"
+        try:
+            vals = json.loads(m.group(0))
+        except Exception:
+            return False, "stdout object is not valid JSON"
+        if vals != {"apple": 3, "banana": 2, "cherry": 1}:
+            return False, f"wrong counts: {vals}"
+        return True, ""
+    if task_id == "t7_early_stop":
+        if "150" not in stdout or "210" in stdout:
+            return False, f"expected 150 (stopped sum) in stdout, got: {stdout.strip()[:120]}"
+        return True, ""
     return False, "unknown task"
 
 def run_program(task_id, lang, code, workdir):
@@ -165,8 +185,8 @@ def run_program(task_id, lang, code, workdir):
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
 
-def run_case(model, task, lang, workdir, compact_prompt=False):
-    system = (AIL2_COMPACT_SYSTEM if compact_prompt else AIL2_SYSTEM) if lang == "ail2" else PY_SYSTEM
+def run_case(model, task, lang, workdir, compact_prompt=False, old_builtins=False):
+    system = ((AIL2_COMPACT_SYSTEM_OLD if old_builtins else AIL2_COMPACT_SYSTEM) if compact_prompt else (AIL2_SYSTEM_OLD if old_builtins else AIL2_SYSTEM)) if lang == "ail2" else PY_SYSTEM
     messages = [{"role": "system", "content": system}, {"role": "user", "content": task["prompt"]}]
     attempts = 0
     completion_tokens = 0
@@ -219,7 +239,8 @@ def main():
     models = MODELS
     if "--limit" in sys.argv:
         limit = int(sys.argv[sys.argv.index("--limit") + 1])
-    compact_prompt = "--prompt" in sys.argv and sys.argv[sys.argv.index("--prompt") + 1] == "compact"
+    prompt_mode = sys.argv[sys.argv.index("--prompt") + 1] if "--prompt" in sys.argv else "full"
+    compact_prompt = prompt_mode == "compact"
     if "--lang" in sys.argv:
         langs = (sys.argv[sys.argv.index("--lang") + 1],)
     if "--out" in sys.argv:
@@ -239,7 +260,7 @@ def main():
         for task in tasks:
             for lang in langs:
                 done += 1
-                rec = run_case(model, task, lang, workdir, compact_prompt)
+                rec = run_case(model, task, lang, workdir, compact_prompt, prompt_mode == "oldbuiltins")
                 results.append(rec)
                 log(f"{done}/{total_cases} {rec['model']:<24} {rec['task']:<12} {rec['lang']:<6} ok={rec['success']} attempts={rec['attempts']} ctok={rec['completion_tokens']}" + (f" fail={rec.get('failure','')[:80]}" if not rec["success"] else ""))
                 out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False))
