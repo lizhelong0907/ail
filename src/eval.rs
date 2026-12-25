@@ -735,10 +735,11 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             if let Value::Lambda(l) = &f {
                 if l.params.len() == 2 && l.locals.is_empty() {
                     if let Some(op) = simple_binop(&l.body, &l.params[0], &l.params[1]) {
-                        if let (Value::Num(start), true) = (&acc, xs.iter().all(|x| matches!(x, Value::Num(_)))) {
+                        if let Value::Num(start) = &acc {
                             let mut a = *start;
+                            let mut all_num = true;
                             for x in xs.iter() {
-                                let b = match x { Value::Num(n) => *n, _ => unreachable!() };
+                                let b = match x { Value::Num(n) => *n, _ => { all_num = false; break; } };
                                 a = match op {
                                     "+" => a + b, "-" => a - b, "*" => a * b,
                                     "/" => { if b == 0.0 { return Err(err("E_TYPE", "division by zero", node)); } a / b }
@@ -746,7 +747,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                                     _ => a + b,
                                 };
                             }
-                            return Ok(Value::Num(a));
+                            if all_num { return Ok(Value::Num(a)); }
                         }
                     }
                 }
@@ -777,7 +778,8 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "range" => {
             need_args("range", &args, 1, 2, node)?;
             let (start, end) = if args.len() == 1 { (0.0, as_num(&args[0], node)?) } else { (as_num(&args[0], node)?, as_num(&args[1], node)?) };
-            let mut out = Vec::new();
+            let cap = if end > start { ((end - start).ceil() as usize).min(50_000_000) } else { 0 };
+            let mut out = Vec::with_capacity(cap);
             let mut i = start;
             while i < end { out.push(Value::Num(i)); i += 1.0; }
             Ok(Value::List(out))
