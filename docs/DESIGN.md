@@ -25,9 +25,9 @@ AIL-2 starts from three things an AI-written program needs instead:
 - Literals: numbers, strings, `nil`, `true`, `false`, lists `[...]`, maps `{k: v, ...}` (bare identifier or string keys).
 - Operators: `+ - * / %`, comparisons, `&& || !`, unary `-`; `+` concatenates strings.
 - Indexing: `xs[0]`, `m["key"]`; `get` returns `nil` for missing keys.
-- Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; closures capture node values at creation.
+- Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; closures capture node values at creation. Lambda sugar has the lowest precedence so `when` arms/guards still own `=>`.
 - Numeric model: integers are exact `i64` literals/ops (`Value::Int`); `+ - *` use checked i64 and fall back to f64 on overflow; `/` stays Int only when exact; `%` is Int for Int operands. Larger results degrade to f64. `range`, `len`, `count`, `sum` return Int when possible. JSON integers serialize without `.0`.
-- Execution: lambda bodies compile to a small stack bytecode (locals, captured locals, globals, builtins, list/map construction, indexing, operators with short-circuit jumps, calls); unsupported forms (`when`, holes, nested lambda literals) fall back to the AST interpreter. `map`/`filter`/`fold` reuse one VM stack buffer across iterations, and `fold` specializes a single binary op over two params into a native loop.
+- Execution: lambda bodies compile to a small stack bytecode (locals, captured locals, globals, builtins, list/map construction, indexing, operators with short-circuit jumps, calls); `when` is compiled too (subject register, per-arm pattern match op, guard jumps, binding slots, `WhenNoMatch` → `E_MATCH`), as are holes; only nested lambda literals inside a compiled lambda fall back to the AST interpreter. `map`/`filter`/`fold` reuse one VM stack buffer across iterations, and `fold` specializes a single binary op over two params into a native loop.
 - Calls: builtins or lambdas; wrong arity is `E_ARITY`.
 - Holes: `?{Type}`.
 - Pattern dispatch: `when subject { pattern [if guard] => expr, ... }`. Patterns: `_`, literal, binding (optionally typed `x: number`), list `[p, ...]`, map `{k: p, ...}`. Arms are tried in order; a guard that is false falls through to the next arm. No match is `E_MATCH` (exit 13). Guards are lazy; there is no `if` special form.
