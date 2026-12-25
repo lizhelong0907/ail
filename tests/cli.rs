@@ -318,3 +318,46 @@ print("sugar ok")
     assert_eq!(code, 0, "stderr: {err}");
     let _ = fs::remove_dir_all("/tmp/ail2-sugar-test");
 }
+
+#[test]
+fn effect_conflict_detected_and_resolved_by_data_dependency() {
+    let dir = tmp_dir("effects");
+    let conflict = write_plan(&dir, r#"
+a = write_file("/tmp/ail2-conflict.txt", "1")
+b = write_file("/tmp/ail2-conflict.txt", "2")
+"#);
+    let (code, out, _) = run(&["check", conflict.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out}");
+    assert!(out.contains("E_EFFECT") && out.contains("writes"), "stdout: {out}");
+
+    let ordered = dir.join("ordered.ail2");
+    fs::write(&ordered, r#"
+a = write_file("/tmp/ail2-conflict.txt", "1")
+b = write_file("/tmp/ail2-conflict.txt", read_file(a))
+v = verify(read_file(b) == "1", "second write depends on the first")
+"#).unwrap();
+    let (code, _, err) = run(&["run", ordered.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let _ = fs::remove_file("/tmp/ail2-conflict.txt");
+}
+
+#[test]
+fn resolve_cmd_fills_hole_verifies_and_caches() {
+    let dir = tmp_dir("resolver");
+    let plan = write_plan(&dir, "answer: number = ?{number}\nok = verify(answer == 42, \"resolved\")\n");
+    let cache = dir.join("cache.json");
+    let resolver = format!("sh {}/examples/hole_resolver.sh", env!("CARGO_MANIFEST_DIR"));
+    let (code, _, err) = run(&["run", plan.to_str().unwrap(), "--holes", cache.to_str().unwrap(), "--resolve-cmd", &resolver]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let saved = fs::read_to_string(&cache).unwrap();
+    assert!(saved.contains("\"answer\":42"), "cache: {saved}");
+
+    // Second run uses the cache only.
+    let (code, _, err) = run(&["run", plan.to_str().unwrap(), "--holes", cache.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    // Resolver returning a value that violates the contract is rejected.
+    let (code, _, err) = run(&["run", plan.to_str().unwrap(), "--resolve-cmd", "echo '\"nope\"'"]);
+    assert_eq!(code, 10, "stderr: {err}");
+    assert!(err.contains("E_CONTRACT"), "stderr: {err}");
+}

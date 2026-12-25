@@ -24,7 +24,7 @@ impl AilError {
     pub fn exit_code(&self) -> i32 {
         match self.code {
             "E_VERIFY" | "E_CONTRACT" => 10,
-            "E_STATIC" => 15,
+            "E_STATIC" | "E_EFFECT" => 15,
             _ => 13,
         }
     }
@@ -143,7 +143,71 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
             }
         }
     }
+    // Effect-conflict check: two nodes writing the same literal path with no ordering path between them.
+    let mut deps_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for n in &plan.nodes {
+        let mut refs = BTreeSet::new();
+        collect_refs(&n.expr, &mut Vec::new(), &mut refs);
+        deps_map.insert(n.name.clone(), refs.into_iter().filter(|r| names.contains(r)).collect());
+    }
+    let reaches = |from: &str, to: &str| -> bool {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack = vec![from];
+        while let Some(cur) = stack.pop() {
+            if let Some(ds) = deps_map.get(cur) {
+                for d in ds {
+                    if d == to { return true; }
+                    if seen.insert(d.as_str()) { stack.push(d.as_str()); }
+                }
+            }
+        }
+        false
+    };
+    let writes: Vec<(String, String)> = plan.nodes.iter()
+        .filter_map(|n| literal_write_target(&n.expr).map(|p| (n.name.clone(), p)))
+        .collect();
+    for i in 0..writes.len() {
+        for j in (i + 1)..writes.len() {
+            let (na, pa) = &writes[i];
+            let (nb, pb) = &writes[j];
+            if pa == pb && !reaches(nb, na) && !reaches(na, nb) {
+                errors.push(AilError::new(
+                    "E_EFFECT",
+                    format!("effect conflict: `{nb}` writes `{pb}` and is not ordered after `{na}`; add a data dependency"),
+                ).with_node(nb));
+            }
+        }
+    }
     errors
+}
+
+fn literal_write_target(expr: &Expr) -> Option<String> {
+    if let Expr::Call(callee, args) = expr {
+        if let Expr::Ident(name) = &**callee {
+            if name == "write_file" {
+                if let Some(Expr::Str(p)) = args.first() {
+                    return Some(p.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Find the contract of the first hole in an expression (used by resolver integration).
+pub fn first_hole_contract(expr: &Expr) -> Option<&TypeExpr> {
+    match expr {
+        Expr::Hole { contract } => Some(contract),
+        Expr::List(xs) => xs.iter().find_map(first_hole_contract),
+        Expr::Map(ps) => ps.iter().find_map(|(_, v)| first_hole_contract(v)),
+        Expr::Call(f, args) => first_hole_contract(f).or_else(|| args.iter().find_map(first_hole_contract)),
+        Expr::Index(a, b) => first_hole_contract(a).or_else(|| first_hole_contract(b)),
+        Expr::Unary(_, e) => first_hole_contract(e),
+        Expr::Binary(_, a, b) => first_hole_contract(a).or_else(|| first_hole_contract(b)),
+        Expr::Lambda { body, .. } => first_hole_contract(body),
+        Expr::When { subject, arms } => first_hole_contract(subject).or_else(|| arms.iter().find_map(|a| first_hole_contract(&a.body))),
+        _ => None,
+    }
 }
 
 // ---------- runtime ----------

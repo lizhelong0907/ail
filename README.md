@@ -33,7 +33,7 @@ ok = verify(total == 3, "expected 3 lines")
 - **Effects are ordered by dataflow only** — there is no implicit statement order. `write_file` returns the path it wrote, so `read_file(report)` is a real dependency. Use data edges to sequence effects.
 - **No `if`**: `when` is pattern dispatch with guards — `when n { 0 => "zero", x: number if x > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings with optional `: contract`, `[...]`, `{k: p, ...}`; unmatched = `E_MATCH` (exit 13).
 - **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`. Violations exit 10 with `E_CONTRACT`.
-- **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` (model/cache/operator) and are verified against the contract; missing hole = `E_HOLE` exit 13.
+- **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` or `--resolve-cmd CMD` (a model/script is invoked with `AIL2_NODE`/`AIL2_CONTRACT` env vars and JSON on stdin; it must print a JSON value). Every resolved value is verified against the contract before use and written back to `--holes` as a cache. Missing hole = `E_HOLE` exit 13; wrong contract = `E_CONTRACT` exit 10.
 - **Provenance**: `--trace trace.jsonl` writes one record per node (`node`, `deps`, `ms`, `contract`).
 
 ## CLI & exit codes
@@ -41,7 +41,7 @@ ok = verify(total == 3, "expected 3 lines")
 | command | description |
 |---|---|
 | `ail2 check FILE` | parse + static check (duplicate/unbound names); JSON on stdout |
-| `ail2 run FILE [--holes F] [--trace F] [--show]` | evaluate graph; `--show` prints final node values as JSON |
+| `ail2 run FILE [--holes F] [--resolve-cmd CMD] [--trace F] [--show]` | evaluate graph; `--show` prints final node values as JSON |
 | `ail2 --version` | version |
 
 | exit | meaning |
@@ -49,7 +49,9 @@ ok = verify(total == 3, "expected 3 lines")
 | 0 | ok |
 | 10 | `E_VERIFY` / `E_CONTRACT` violation |
 | 13 | parse / unbound / IO / hole / cycle / runtime error |
-| 15 | `E_STATIC` (from `check`, also blocks `run`) |
+| 15 | `E_STATIC` / `E_EFFECT` (from `check`, also blocks `run`) |
+
+Effect conflicts (two nodes writing the same literal path without a data dependency between them) are rejected statically with `E_EFFECT` — add a data edge (e.g. feed the first `write_file` result into the second).
 
 All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","msg":"..."}`.
 

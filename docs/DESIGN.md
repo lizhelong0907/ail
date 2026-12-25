@@ -8,7 +8,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 
 1. **Intent as a graph**: a plan is a set of named nodes; the compiler derives the order from data dependencies and executes every ready node in parallel.
 2. **Constraints as executable contracts**: instead of asking the model to learn a type system, every value can carry a contract that is checked at the boundary. The contract language is tiny (primitives, `list<T>`, `map<K,V>`, `record{...}`, `T?`, `T | U`) and structural.
-3. **Completion as a language primitive**: a hole `?{T}` is an explicit "I don't know yet", resolved from a verified provider (currently a JSON map via `--holes`; the same slot is where an LLM resolver plugs in) and checked against `T` before any consumer runs.
+3. **Completion as a language primitive**: a hole `?{T}` is an explicit "I don't know yet", resolved from a verified provider and checked against `T` before any consumer runs. Providers: a JSON map via `--holes`, or `--resolve-cmd CMD` (the command receives `AIL2_NODE`/`AIL2_CONTRACT` and JSON on stdin, prints a JSON value; resolved values are contract-checked and cached back to `--holes`). An LLM resolver is just such a command.
 
 ## Execution model
 
@@ -16,7 +16,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 - Edges: for each node, collect free identifiers; those that name other nodes become dependencies. No other ordering exists. A dependency cycle is `E_CYCLE` (exit 13).
 - Scheduler: Kahn layering. All nodes in the current layer are spawned on scoped threads against an immutable snapshot of completed values; results are merged after the layer joins. Errors surface as JSON with the node name.
 - Effects: builtins that touch the outside world (`read_file`, `write_file`, `glob`, `sh`, `exec`, `print`, ...) are not implicitly ordered. `write_file` returns the written path so downstream reads depend on it. This keeps independent effects parallel; sequencing is expressed by dataflow.
-  - Known gap: two effects with no data edge (e.g. two writes to the same literal path) can race. Next step is an effect-conflict diagnostic on shared literal targets.
+  - Effect-conflict check: two `write_file` nodes with the same literal path and no dependency path between them are rejected with `E_EFFECT` (exit 15). Non-literal paths are not yet tracked; sequencing them needs an explicit data edge.
 - Trace (`--trace`): per node `{node, deps, ms, contract}` — enough to replay the dependency decisions and see which nodes ran in the same layer.
 
 ## Expression language
@@ -41,6 +41,7 @@ Checked immediately after a node's expression evaluates; failure reports `E_CONT
 |---|---|---|
 | `E_PARSE` | 13 | syntax error |
 | `E_STATIC` | 15 | duplicate node, unbound name (`check` prints JSON, `run` refuses) |
+| `E_EFFECT` | 15 | unordered writes to the same literal path |
 | `E_UNBOUND` | 13 | runtime unbound identifier |
 | `E_TYPE` | 13 | runtime type/operator error |
 | `E_VERIFY` | 10 | `verify(cond, msg)` is false |
