@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
     Ident(String),
+    Int(i64),
     Num(f64),
     Str(String),
     // punctuation / operators
@@ -43,6 +44,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 let st = i;
                 while i < b.len() && (b[i].is_ascii_digit() || b[i] == '.') { i += 1; }
                 let t: String = b[st..i].iter().collect();
+                if !t.contains('.') {
+                    if let Ok(v) = t.parse::<i64>() { out.push(Tok::Int(v)); continue; }
+                }
                 out.push(Tok::Num(t.parse::<f64>().map_err(|_| format!("bad number: {t}"))?));
             }
             'a'..='z' | 'A'..='Z' | '_' => {

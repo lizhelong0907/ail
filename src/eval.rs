@@ -83,7 +83,7 @@ pub fn collect_refs(expr: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<Str
                 bound.truncate(before);
             }
         }
-        Expr::Nil | Expr::Bool(_) | Expr::Num(_) | Expr::Str(_) | Expr::Hole { .. } => {}
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Num(_) | Expr::Str(_) | Expr::Hole { .. } => {}
     }
 }
 
@@ -104,7 +104,7 @@ fn try_match(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> {
             if let Some(t) = ty { if !t.matches(v) { return None; } }
             binds.insert(name.clone(), v.clone());
         }
-        Pattern::Num(n) => { if !matches!(v, Value::Num(x) if x == n) { return None; } }
+        Pattern::Num(n) => { let ok = match v { Value::Int(i) => (*i as f64) == *n, Value::Num(x) => x == n, _ => false }; if !ok { return None; } }
         Pattern::Str(s) => { if !matches!(v, Value::Str(x) if x == s) { return None; } }
         Pattern::Bool(b) => { if !matches!(v, Value::Bool(x) if x == b) { return None; } }
         Pattern::Nil => { if !matches!(v, Value::Nil) { return None; } }
@@ -337,6 +337,7 @@ pub fn eval_expr<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals
     match expr {
         Expr::Nil => Ok(Value::Nil),
         Expr::Bool(b) => Ok(Value::Bool(*b)),
+        Expr::Int(i) => Ok(Value::Int(*i)),
         Expr::Num(n) => Ok(Value::Num(*n)),
         Expr::Str(s) => Ok(Value::Str(s.clone())),
         Expr::Ident(name) => {
@@ -424,39 +425,75 @@ pub fn eval_expr<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals
 
 fn as_num(v: &Value, node: &str) -> Result<f64, AilError> {
     match v {
+        Value::Int(i) => Ok(*i as f64),
         Value::Num(n) => Ok(*n),
         other => Err(err("E_TYPE", format!("number expected, got {}", other.type_name()), node)),
     }
 }
 
+fn as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        Value::Num(n) if n.fract() == 0.0 && n.is_finite() && *n >= -9.22e18 && *n <= 9.22e18 => Some(*n as i64),
+        _ => None,
+    }
+}
+
+fn int_or_num(i: i128) -> Value {
+    if i >= i64::MIN as i128 && i <= i64::MAX as i128 { Value::Int(i as i64) } else { Value::Num(i as f64) }
+}
+
 fn eval_binary(op: &str, l: Value, r: Value, node: &str) -> Result<Value, AilError> {
     match op {
         "+" => match (l, r) {
-            (Value::Num(a), Value::Num(b)) => Ok(Value::Num(a + b)),
+            (Value::Int(a), Value::Int(b)) => Ok(int_or_num(a as i128 + b as i128)),
             (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
-            (a, b) => Err(err("E_TYPE", format!("cannot add {} and {}", a.type_name(), b.type_name()), node)),
+            (a, b) => match (&a, &b) {
+                (Value::Int(_) | Value::Num(_), Value::Int(_) | Value::Num(_)) => Ok(Value::Num(as_num(&a, node)? + as_num(&b, node)?)),
+                _ => Err(err("E_TYPE", format!("cannot add {} and {}", a.type_name(), b.type_name()), node)),
+            },
         },
-        "-" => Ok(Value::Num(as_num(&l, node)? - as_num(&r, node)?)),
-        "*" => Ok(Value::Num(as_num(&l, node)? * as_num(&r, node)?)),
-        "/" => {
-            let b = as_num(&r, node)?;
-            if b == 0.0 { return Err(err("E_TYPE", "division by zero", node)); }
-            Ok(Value::Num(as_num(&l, node)? / b))
-        }
-        "%" => {
-            let b = as_num(&r, node)?;
-            if b == 0.0 { return Err(err("E_TYPE", "division by zero", node)); }
-            Ok(Value::Num(as_num(&l, node)? % b))
-        }
+        "-" | "*" => match (l, r) {
+            (Value::Int(a), Value::Int(b)) => {
+                let v = if op == "-" { a.checked_sub(b) } else { a.checked_mul(b) };
+                Ok(match v { Some(x) => Value::Int(x), None => Value::Num(if op == "-" { a as f64 - b as f64 } else { a as f64 * b as f64 }) })
+            }
+            (a, b) => Ok(Value::Num(if op == "-" { as_num(&a, node)? - as_num(&b, node)? } else { as_num(&a, node)? * as_num(&b, node)? })),
+        },
+        "/" => match (l, r) {
+            (Value::Int(a), Value::Int(b)) => {
+                if b == 0 { return Err(err("E_TYPE", "division by zero", node)); }
+                if a % b == 0 { Ok(Value::Int(a / b)) } else { Ok(Value::Num(a as f64 / b as f64)) }
+            }
+            (a, b) => {
+                let b = as_num(&b, node)?;
+                if b == 0.0 { return Err(err("E_TYPE", "division by zero", node)); }
+                Ok(Value::Num(as_num(&a, node)? / b))
+            }
+        },
+        "%" => match (l, r) {
+            (Value::Int(a), Value::Int(b)) => {
+                if b == 0 { return Err(err("E_TYPE", "division by zero", node)); }
+                Ok(Value::Int(a % b))
+            }
+            (a, b) => {
+                let b = as_num(&b, node)?;
+                if b == 0.0 { return Err(err("E_TYPE", "division by zero", node)); }
+                Ok(Value::Num(as_num(&a, node)? % b))
+            }
+        },
         "==" => Ok(Value::Bool(values_equal(&l, &r))),
         "!=" => Ok(Value::Bool(!values_equal(&l, &r))),
         "<" | "<=" | ">" | ">=" => {
+            if let (Value::Int(a), Value::Int(b)) = (&l, &r) {
+                return Ok(Value::Bool(match op { "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b }));
+            }
             let (a, b) = match (&l, &r) {
-                (Value::Num(a), Value::Num(b)) => (*a, *b),
                 (Value::Str(a), Value::Str(b)) => {
                     let res = match op { "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b };
                     return Ok(Value::Bool(res));
                 }
+                (Value::Int(_) | Value::Num(_), Value::Int(_) | Value::Num(_)) => (as_num(&l, node)?, as_num(&r, node)?),
                 _ => return Err(err("E_TYPE", format!("cannot compare {} and {}", l.type_name(), r.type_name()), node)),
             };
             Ok(Value::Bool(match op { "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b }))
@@ -467,8 +504,12 @@ fn eval_binary(op: &str, l: Value, r: Value, node: &str) -> Result<Value, AilErr
 
 fn cmp_values(a: &Value, b: &Value, node: &str) -> Result<std::cmp::Ordering, AilError> {
     match (a, b) {
-        (Value::Num(x), Value::Num(y)) => Ok(x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)),
+        (Value::Int(x), Value::Int(y)) => Ok(x.cmp(y)),
         (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
+        (Value::Int(_) | Value::Num(_), Value::Int(_) | Value::Num(_)) => {
+            let (x, y) = (as_num(a, node)?, as_num(b, node)?);
+            Ok(x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal))
+        }
         _ => Err(err("E_TYPE", format!("cannot compare {} and {}", a.type_name(), b.type_name()), node)),
     }
 }
@@ -477,7 +518,9 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Nil, Value::Nil) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Int(x), Value::Num(y)) | (Value::Num(y), Value::Int(x)) => (*x as f64) == *y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::List(x), Value::List(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| values_equal(a, b)),
         (Value::Map(x), Value::Map(y)) => x.len() == y.len() && x.iter().zip(y).all(|((k1, v1), (k2, v2))| k1 == k2 && values_equal(v1, v2)),
@@ -487,9 +530,10 @@ fn values_equal(a: &Value, b: &Value) -> bool {
 
 fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
     match (av, bv) {
-        (Value::List(xs), Value::Num(i)) => {
-            let idx = i as isize;
-            if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {i} out of range (len {})", xs.len()), node)) }
+        (Value::List(xs), i) if matches!(i, Value::Int(_) | Value::Num(_)) => {
+            let n = match i { Value::Int(i) => i as f64, Value::Num(n) => n, _ => 0.0 };
+            let idx = n as isize;
+            if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)) }
             else { Ok(xs[idx as usize].clone()) }
         }
         (Value::Map(m), Value::Str(k)) => m.get(&k).cloned().ok_or_else(|| err("E_INDEX", format!("key not found: {k}"), node)),
@@ -500,7 +544,11 @@ fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
 fn unary_value(op: &str, v: Value, node: &str) -> Result<Value, AilError> {
     match op {
         "!" => Ok(Value::Bool(!v.truthy())),
-        "-" => match v { Value::Num(n) => Ok(Value::Num(-n)), _ => Err(err("E_TYPE", "unary - expects number", node)) },
+        "-" => match v {
+            Value::Int(i) => Ok(i.checked_neg().map(Value::Int).unwrap_or(Value::Num(-(i as f64)))),
+            Value::Num(n) => Ok(Value::Num(-n)),
+            _ => Err(err("E_TYPE", "unary - expects number", node)),
+        },
         other => Err(err("E_RUNTIME", format!("unknown unary operator: {other}"), node)),
     }
 }
@@ -553,6 +601,7 @@ impl<'a> Compiler<'a> {
         match e {
             Expr::Nil => { let i = self.const_idx(Value::Nil); self.ops.push(Op::Const(i)); }
             Expr::Bool(b) => { let i = self.const_idx(Value::Bool(*b)); self.ops.push(Op::Const(i)); }
+            Expr::Int(n) => { let i = self.const_idx(Value::Int(*n)); self.ops.push(Op::Const(i)); }
             Expr::Num(n) => { let i = self.const_idx(Value::Num(*n)); self.ops.push(Op::Const(i)); }
             Expr::Str(s) => { let i = self.const_idx(Value::Str(s.clone())); self.ops.push(Op::Const(i)); }
             Expr::Ident(name) => { let op = self.resolve_ident(name)?; self.ops.push(op); }
@@ -761,6 +810,11 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "sum" => {
             need_args("sum", &args, 1, 1, node)?;
             let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("sum: list expected, got {}", other.type_name()), node)) };
+            if xs.iter().all(|x| matches!(x, Value::Int(_))) {
+                let mut total: i128 = 0;
+                for x in xs { if let Value::Int(i) = x { total += *i as i128; } }
+                return Ok(int_or_num(total));
+            }
             let mut total = 0.0;
             for x in xs { total += as_num(x, node)?; }
             Ok(Value::Num(total))
@@ -797,7 +851,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "count" => {
             need_args("count", &args, 2, 2, node)?;
             let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("count: list expected, got {}", other.type_name()), node)) };
-            Ok(Value::Num(xs.iter().filter(|x| values_equal(x, &args[1])).count() as f64))
+            Ok(Value::Int(xs.iter().filter(|x| values_equal(x, &args[1])).count() as i64))
         }
         "rev" => {
             need_args("rev", &args, 1, 1, node)?;
@@ -819,22 +873,27 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 Value::Str(s) => s.chars().count(),
                 other => return Err(err("E_TYPE", format!("len: cannot take length of {}", other.type_name()), node)),
             };
-            Ok(Value::Num(n as f64))
+            Ok(Value::Int(n as i64))
         }
         "str" => { need_args("str", &args, 1, 1, node)?; Ok(Value::Str(args[0].display())) }
         "type" => { need_args("type", &args, 1, 1, node)?; Ok(Value::Str(args[0].type_name().into())) }
         "int" => {
             need_args("int", &args, 1, 1, node)?;
             match &args[0] {
-                Value::Num(n) => Ok(Value::Num(n.trunc())),
-                Value::Str(s) => s.trim().parse::<f64>().map(Value::Num).map_err(|_| err("E_TYPE", format!("int: bad number: {s}"), node)),
+                Value::Int(i) => Ok(Value::Int(*i)),
+                Value::Num(n) => Ok(int_or_num(n.trunc() as i128)),
+                Value::Str(s) => {
+                    let t = s.trim();
+                    if let Ok(i) = t.parse::<i64>() { Ok(Value::Int(i)) }
+                    else { t.parse::<f64>().map(|n| int_or_num(n.trunc() as i128)).map_err(|_| err("E_TYPE", format!("int: bad number: {s}"), node)) }
+                }
                 other => Err(err("E_TYPE", format!("int: unexpected {}", other.type_name()), node)),
             }
         }
         "count_lines" => {
             need_args("count_lines", &args, 1, 1, node)?;
             let s = as_str(&args[0], "count_lines", node)?;
-            Ok(Value::Num(s.lines().filter(|l| !l.is_empty()).count() as f64))
+            Ok(Value::Int(s.lines().filter(|l| !l.is_empty()).count() as i64))
         }
         "mkdir" => {
             need_args("mkdir", &args, 1, 1, node)?;
@@ -991,6 +1050,37 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             if let Value::Lambda(l) = &f {
                 if l.params.len() == 2 && l.locals.is_empty() {
                     if let Some(op) = simple_binop(&l.body, &l.params[0], &l.params[1]) {
+                        if let Value::Int(start) = &acc {
+                            if xs.iter().all(|x| matches!(x, Value::Int(_))) {
+                                if op == "+" {
+                                    let mut total: i128 = *start as i128;
+                                    for x in xs { if let Value::Int(i) = x { total += *i as i128; } }
+                                    return Ok(int_or_num(total));
+                                }
+                                let mut a = *start;
+                                let mut ok = true;
+                                for x in xs {
+                                    let b = match x { Value::Int(i) => *i, _ => unreachable!() };
+                                    a = match op {
+                                        "-" => match a.checked_sub(b) { Some(v) => v, None => { ok = false; break; } },
+                                        "*" => match a.checked_mul(b) { Some(v) => v, None => { ok = false; break; } },
+                                        "/" => {
+                                            if b == 0 { return Err(err("E_TYPE", "division by zero", node)); }
+                                            match a.checked_rem(b) {
+                                                Some(0) => match a.checked_div(b) { Some(v) => v, None => { ok = false; break; } },
+                                                _ => { ok = false; break; }
+                                            }
+                                        }
+                                        "%" => {
+                                            if b == 0 { return Err(err("E_TYPE", "division by zero", node)); }
+                                            a % b
+                                        }
+                                        _ => { ok = false; break; }
+                                    };
+                                }
+                                if ok { return Ok(Value::Int(a)); }
+                            }
+                        }
                         if let Value::Num(start) = &acc {
                             let mut a = *start;
                             let mut all_num = true;
@@ -1026,6 +1116,16 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         }
         "range" => {
             need_args("range", &args, 1, 2, node)?;
+            if let (Some(start), Some(end)) = (
+                if args.len() == 1 { Some(0) } else { as_i64(&args[0]) },
+                as_i64(&args[args.len() - 1]),
+            ) {
+                let cap = if end > start { ((end - start) as usize).min(50_000_000) } else { 0 };
+                let mut out = Vec::with_capacity(cap);
+                let mut i = start;
+                while i < end { out.push(Value::Int(i)); i += 1; }
+                return Ok(Value::List(out));
+            }
             let (start, end) = if args.len() == 1 { (0.0, as_num(&args[0], node)?) } else { (as_num(&args[0], node)?, as_num(&args[1], node)?) };
             let cap = if end > start { ((end - start).ceil() as usize).min(50_000_000) } else { 0 };
             let mut out = Vec::with_capacity(cap);
@@ -1037,8 +1137,8 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("get", &args, 2, 2, node)?;
             match (&args[0], &args[1]) {
                 (Value::Map(m), Value::Str(k)) => Ok(m.get(k).cloned().unwrap_or(Value::Nil)),
-                (Value::List(xs), Value::Num(i)) => {
-                    let idx = *i as isize;
+                (Value::List(xs), i) if matches!(i, Value::Int(_) | Value::Num(_)) => {
+                    let idx = match i { Value::Int(i) => *i as isize, Value::Num(n) => *n as isize, _ => 0 };
                     if idx < 0 || idx as usize >= xs.len() { Ok(Value::Nil) } else { Ok(xs[idx as usize].clone()) }
                 }
                 (other, _) => Err(err("E_TYPE", format!("get: cannot index {}", other.type_name()), node)),
@@ -1055,7 +1155,10 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("has", &args, 2, 2, node)?;
             match (&args[0], &args[1]) {
                 (Value::Map(m), Value::Str(k)) => Ok(Value::Bool(m.contains_key(k))),
-                (Value::List(xs), Value::Num(i)) => Ok(Value::Bool(*i >= 0.0 && (*i as usize) < xs.len())),
+                (Value::List(xs), i) if matches!(i, Value::Int(_) | Value::Num(_)) => {
+                    let idx = match i { Value::Int(i) => *i, Value::Num(n) => *n as i64, _ => -1 };
+                    Ok(Value::Bool(idx >= 0 && (idx as usize) < xs.len()))
+                }
                 (other, _) => Err(err("E_TYPE", format!("has: cannot test {}", other.type_name()), node)),
             }
         }
@@ -1085,7 +1188,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let cmd = as_str(&args[0], "sh", node)?;
             let out = Command::new("/bin/sh").arg("-c").arg(&cmd).output().map_err(|e| err("E_IO", format!("sh: {e}"), node))?;
             let mut m = BTreeMap::new();
-            m.insert("code".into(), Value::Num(out.status.code().unwrap_or(-1) as f64));
+            m.insert("code".into(), Value::Int(out.status.code().unwrap_or(-1) as i64));
             m.insert("out".into(), Value::Str(String::from_utf8_lossy(&out.stdout).to_string()));
             m.insert("err".into(), Value::Str(String::from_utf8_lossy(&out.stderr).to_string()));
             Ok(Value::Map(m))
@@ -1103,7 +1206,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             }
             let out = cmd.output().map_err(|e| err("E_IO", format!("exec {prog}: {e}"), node))?;
             let mut m = BTreeMap::new();
-            m.insert("code".into(), Value::Num(out.status.code().unwrap_or(-1) as f64));
+            m.insert("code".into(), Value::Int(out.status.code().unwrap_or(-1) as i64));
             m.insert("out".into(), Value::Str(String::from_utf8_lossy(&out.stdout).to_string()));
             m.insert("err".into(), Value::Str(String::from_utf8_lossy(&out.stderr).to_string()));
             Ok(Value::Map(m))
@@ -1144,14 +1247,14 @@ fn curl_request(method: &str, url: &str, body: Option<&str>, node: &str) -> Resu
     let out = cmd.output().map_err(|e| err("E_IO", format!("curl not available: {e}"), node))?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let (resp_body, status) = match text.rfind('\n') {
-        Some(i) => (&text[..i], text[i + 1..].trim().parse::<f64>().unwrap_or(0.0)),
-        None => ("", 0.0),
+        Some(i) => (&text[..i], text[i + 1..].trim().parse::<i64>().unwrap_or(0)),
+        None => ("", 0),
     };
-    if status == 0.0 && !out.status.success() {
+    if status == 0 && !out.status.success() {
         return Err(err("E_IO", format!("{} {url} failed: {}", method, String::from_utf8_lossy(&out.stderr).trim()), node));
     }
     let mut m = BTreeMap::new();
-    m.insert("status".into(), Value::Num(status));
+    m.insert("status".into(), Value::Int(status));
     m.insert("body".into(), Value::Str(resp_body.to_string()));
     Ok(Value::Map(m))
 }

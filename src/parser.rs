@@ -257,6 +257,7 @@ impl Parser {
             Tok::Ident(name) if name == "false" => Pattern::Bool(false),
             Tok::Ident(name) if name == "nil" => Pattern::Nil,
             Tok::Ident(name) => Pattern::Bind(name, None),
+            Tok::Int(i) => Pattern::Num(i as f64),
             Tok::Num(n) => Pattern::Num(n),
             Tok::Str(s) => Pattern::Str(s),
             Tok::LBracket => {
@@ -310,6 +311,7 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.next() {
+            Tok::Int(i) => Ok(Expr::Int(i)),
             Tok::Num(n) => Ok(Expr::Num(n)),
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::Ident(name) => match name.as_str() {

@@ -42,6 +42,7 @@ pub struct Lambda {
 pub enum Value {
     Nil,
     Bool(bool),
+    Int(i64),
     Num(f64),
     Str(String),
     List(Vec<Value>),
@@ -59,7 +60,7 @@ impl Value {
         match self {
             Value::Nil => "nil",
             Value::Bool(_) => "bool",
-            Value::Num(_) => "number",
+            Value::Int(_) | Value::Num(_) => "number",
             Value::Str(_) => "string",
             Value::List(_) => "list",
             Value::Map(_) => "map",
@@ -71,6 +72,7 @@ impl Value {
         match self {
             Value::Nil => "nil".into(),
             Value::Bool(b) => b.to_string(),
+            Value::Int(i) => i.to_string(),
             Value::Num(n) => {
                 if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { format!("{n}") }
             }
@@ -86,6 +88,7 @@ impl Value {
         match self {
             Value::Nil => Ok("null".into()),
             Value::Bool(b) => Ok(b.to_string()),
+            Value::Int(i) => Ok(i.to_string()),
             Value::Num(n) => {
                 if !n.is_finite() { return Err("non-finite number in json".into()); }
                 if n.fract() == 0.0 && n.abs() < 1e15 { Ok(format!("{}", *n as i64)) } else { Ok(format!("{n}")) }
@@ -185,6 +188,9 @@ fn parse_json_value(c: &[char], i: &mut usize) -> Result<Value, String> {
             if c[*i] == '-' { *i += 1; }
             while *i < c.len() && (c[*i].is_ascii_digit() || c[*i] == '.' || c[*i] == 'e' || c[*i] == 'E' || c[*i] == '+' || c[*i] == '-') { *i += 1; }
             let t: String = c[st..*i].iter().collect();
+            if !t.contains('.') && !t.contains('e') && !t.contains('E') {
+                if let Ok(v) = t.parse::<i64>() { return Ok(Value::Int(v)); }
+            }
             t.parse::<f64>().map(Value::Num).map_err(|_| format!("bad json number: {t}"))
         }
     }
@@ -226,7 +232,7 @@ impl TypeExpr {
     pub fn matches(&self, v: &Value) -> bool {
         match self {
             TypeExpr::Any => true,
-            TypeExpr::Number => matches!(v, Value::Num(_)),
+            TypeExpr::Number => matches!(v, Value::Int(_) | Value::Num(_)),
             TypeExpr::String => matches!(v, Value::Str(_)),
             TypeExpr::Bool => matches!(v, Value::Bool(_)),
             TypeExpr::Nil => matches!(v, Value::Nil),

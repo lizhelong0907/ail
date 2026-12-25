@@ -445,3 +445,19 @@ fn errors_carry_line_numbers() {
     assert_eq!(code, 15);
     assert!(out.contains("\"line\":2"), "stdout: {out}");
 }
+
+#[test]
+fn exact_integers_beyond_f64_precision() {
+    let dir = tmp_dir("ints");
+    let plan = write_plan(&dir, r#"
+big = 1000000000 * 1000000000
+v1 = verify(big == 1000000000000000000, "i64 multiplication is exact")
+edge = verify(9007199254740993 == 9007199254740992 + 1, "2^53+1 stays exact")
+sqsum = fold(range(0, 1000000), 0, (acc, x) => acc + x * x)
+v2 = verify(sqsum == 333332833333500000, "sum of squares to 1e6 is exact")
+v3 = verify(sum(range(0, 1000001)) == 500000500000, "sum is exact and fast")
+v4 = verify(7 / 2 == 3.5 && 8 / 2 == 4 && type(8 / 2) == "number", "division rules")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+}

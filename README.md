@@ -70,8 +70,8 @@ cargo test --release   # 13 integration tests
 ## Measured (see `BENCH.md`)
 
 - File-IO task (200 txt files × 50 lines → JSON report): AIL-2 **2.4 ms**, Python 20.5 ms (8.7× slower), v0 AIL 74.7 ms (32× slower); identical output.
-- Pure compute fold 1e6: AIL-2 0.06 s, Python loop 0.044 s, v0 2.51 s.
-- Generic lambda sum of squares 100k: AIL-2 bytecode VM 8 ms in-node, Python generator 2.8 ms.
+- Pure compute: AIL-2 `sum(range(1e6))` 0.02 s, `fold` 0.07 s, Python `sum` 0.009 s / loop 0.044 s, v0 2.51 s. Integers are exact i64.
+- Generic lambda sum of squares 1e6: AIL-2 bytecode VM 0.08 s (exact), Python generator 0.03 s.
 - Token count on 5 equivalent tasks (`experiment/RESULTS.md`): AIL-2 433 vs Python 567 (0.76×), v0 581 (1.02×).
 
 ## Status

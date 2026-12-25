@@ -25,7 +25,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 - Operators: `+ - * / %`, comparisons, `&& || !`, unary `-`; `+` concatenates strings.
 - Indexing: `xs[0]`, `m["key"]`; `get` returns `nil` for missing keys.
 - Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; closures capture node values at creation.
-- Numeric model: all numbers are f64 (like JS). Integers are exact only up to 2^53; this is an open design issue for exact-integer workloads.
+- Numeric model: integers are exact `i64` literals/ops (`Value::Int`); `+ - *` use checked i64 and fall back to f64 on overflow; `/` stays Int only when exact; `%` is Int for Int operands. Larger results degrade to f64. `range`, `len`, `count`, `sum` return Int when possible. JSON integers serialize without `.0`.
 - Execution: lambda bodies compile to a small stack bytecode (locals, captured locals, globals, builtins, list/map construction, indexing, operators with short-circuit jumps, calls); unsupported forms (`when`, holes, nested lambda literals) fall back to the AST interpreter. `map`/`filter`/`fold` reuse one VM stack buffer across iterations, and `fold` specializes a single binary op over two params into a native loop.
 - Calls: builtins or lambdas; wrong arity is `E_ARITY`.
 - Holes: `?{Type}`.

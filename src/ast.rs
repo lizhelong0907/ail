@@ -2,6 +2,7 @@
 pub enum Expr {
     Nil,
     Bool(bool),
+    Int(i64),
     Num(f64),
     Str(String),
     Ident(String),
