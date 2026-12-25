@@ -46,7 +46,7 @@ impl AilError {
 pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
-    "has", "verify", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
+    "has", "put", "merge", "entries", "values", "fold_while", "verify", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
     "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "parent", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
 ];
@@ -1662,6 +1662,74 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 }
                 (other, _) => Err(err("E_TYPE", format!("has: cannot test {}", other.type_name()), node)),
             }
+        }
+        "put" => {
+            need_args("put", &args, 3, 3, node)?;
+            let mut m = match &args[0] {
+                Value::Map(m) => m.clone(),
+                other => return Err(err("E_TYPE", format!("put: expects put(map, key, value) — map expected as first argument, got {}", other.type_name()), node)),
+            };
+            let k = match &args[1] {
+                Value::Str(k) => k.clone(),
+                other => return Err(err("E_TYPE", format!("put: key must be a string, got {}", other.type_name()), node)),
+            };
+            m.insert(k, args[2].clone());
+            Ok(Value::Map(m))
+        }
+        "merge" => {
+            if args.len() < 2 {
+                return Err(err("E_ARITY", format!("merge: expects merge(m1, m2, ...) — at least 2 maps, got {}", args.len()), node));
+            }
+            let mut out = BTreeMap::new();
+            for (i, a) in args.iter().enumerate() {
+                match a {
+                    Value::Map(m) => { for (k, v) in m { out.insert(k.clone(), v.clone()); } }
+                    other => return Err(err("E_TYPE", format!("merge: map expected as argument {}, got {}", i + 1, other.type_name()), node)),
+                }
+            }
+            Ok(Value::Map(out))
+        }
+        "entries" => {
+            need_args("entries", &args, 1, 1, node)?;
+            match &args[0] {
+                Value::Map(m) => Ok(Value::List(m.iter().map(|(k, v)| Value::List(vec![Value::Str(k.clone()), v.clone()])).collect())),
+                other => Err(err("E_TYPE", format!("entries: map expected, got {}", other.type_name()), node)),
+            }
+        }
+        "values" => {
+            need_args("values", &args, 1, 1, node)?;
+            match &args[0] {
+                Value::Map(m) => Ok(Value::List(m.values().cloned().collect())),
+                Value::List(xs) => Ok(Value::List(xs.clone())),
+                other => Err(err("E_TYPE", format!("values: map or list expected, got {}", other.type_name()), node)),
+            }
+        }
+        "fold_while" => {
+            if args.len() != 3 && args.len() != 4 {
+                return Err(err("E_ARITY", format!("fold_while: expects fold_while(xs, init, fn) or fold_while(xs, init, pred, fn) — got {} args", args.len()), node));
+            }
+            let xs = match &args[0] {
+                Value::List(xs) => xs,
+                other => return Err(err("E_TYPE", format!("fold_while: expects fold_while(xs, init, fn) — list expected as first argument, got {}", other.type_name()), node)),
+            };
+            let mut acc = args[1].clone();
+            if args.len() == 3 {
+                let f = &args[2];
+                for x in xs.iter() {
+                    let next = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
+                    if matches!(next, Value::Nil) { break; }
+                    acc = next;
+                }
+            } else {
+                let pred = &args[2];
+                let f = &args[3];
+                for x in xs.iter() {
+                    let keep = call_value(pred, &[acc.clone(), x.clone()], node, holes)?;
+                    if !keep.truthy() { break; }
+                    acc = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
+                }
+            }
+            Ok(acc)
         }
         "print" => {
             println!("{}", args.iter().map(|v| v.display()).collect::<Vec<_>>().join(""));

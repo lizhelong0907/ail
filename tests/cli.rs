@@ -835,6 +835,18 @@ fib = n => when n {
 v22 = verify(fib(15) == 610, "recursive lambda fib")
 v23 = verify(attempt(fn() => read_file("/nonexistent-ail2-aot"), e => e["code"]) == "E_IO", "attempt E_IO")
 v24 = verify(attempt(fn() => 21 * 2, e => 0) == 42, "attempt success")
+m = {a: 1, b: 2}
+m3 = put(m, "b", 20)
+v25 = verify(m["b"] == 2 && m3["b"] == 20 && !has(m3, "c"), "persistent put")
+v26 = verify(put(m3, "c", 3)["c"] == 3, "put insert")
+merged = merge({a: 1, b: 2}, {b: 9, c: 3})
+v27 = verify(merged == {a: 1, b: 9, c: 3} && merge({a: 1}, {b: 2}, {a: 3}) == {a: 3, b: 2}, "merge")
+v28 = verify(entries(merged) == [["a", 1], ["b", 9], ["c", 3]], "entries")
+v29 = verify(values(merged) == [1, 9, 3] && values([4, 5]) == [4, 5], "values")
+fw1 = fold_while([1, 2, 3, 4], 0, (acc, x) => when acc + x { 6 => nil, _ => acc + x })
+v30 = verify(fw1 == 3, "fold_while stops on nil")
+fw2 = fold_while([1, 2, 3, 4], 0, (acc, x) => acc < 4, (acc, x) => acc + x)
+v31 = verify(fw2 == 6, "fold_while pred/fn")
 "#).unwrap();
     let holes = dir.join("holes.json");
     fs::write(&holes, r#"{"ans": 42}"#).unwrap();
@@ -924,4 +936,48 @@ v6 = verify(attempt(fn() => when 1 { 0 => "a" }, e => e["code"]) == "E_MATCH", "
     let (code, _, err) = run(&["run", cyc.to_str().unwrap()]);
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("E_CYCLE"), "stderr: {err}");
+}
+
+
+#[test]
+fn map_put_merge_entries_values_and_fold_while() {
+    let dir = tmp_dir("maps2");
+    let plan = write_plan(&dir, r#"
+m = {a: 1, b: 2}
+m2 = put(m, "b", 20)
+v1 = verify(m["b"] == 2 && m2["b"] == 20, "put is persistent")
+merged = merge({a: 1, b: 2}, {b: 9, c: 3})
+v2 = verify(merged == {a: 1, b: 9, c: 3}, "merge right wins")
+v3 = verify(merge({a: 1}, {b: 2}, {a: 3}) == {a: 3, b: 2}, "variadic merge")
+v4 = verify(entries(merged) == [["a", 1], ["b", 9], ["c", 3]], "entries pairs sorted")
+v5 = verify(values(merged) == [1, 9, 3] && values([4, 5]) == [4, 5], "values")
+s1 = fold_while([1, 2, 3, 4], 0, (acc, x) => when acc + x { 6 => nil, _ => acc + x })
+v6 = verify(s1 == 3, "fold_while nil stops returning previous acc")
+s2 = fold_while([1, 2, 3, 4], 0, (acc, x) => acc < 4, (acc, x) => acc + x)
+v7 = verify(s2 == 6, "fold_while with predicate")
+s3 = fold_while([1, 2, 3], 0, (acc, x) => acc + x)
+v8 = verify(s3 == 6, "fold_while full fold")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, "x = put({a: 1}, \"a\", 2)\n").unwrap();
+    let (code, _, err) = run(&["check", bad.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let bad2 = dir.join("bad2.ail2");
+    fs::write(&bad2, "x = put(1, \"a\", 2)\nprint(x)\n").unwrap();
+    let (code, _, err) = run(&["run", bad2.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("put: expects put(map, key, value)"), "stderr: {err}");
+    let bad3 = dir.join("bad3.ail2");
+    fs::write(&bad3, "x = merge({a: 1}, 2)\nprint(x)\n").unwrap();
+    let (code, _, err) = run(&["run", bad3.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("merge: map expected as argument 2"), "stderr: {err}");
+    let bad4 = dir.join("bad4.ail2");
+    fs::write(&bad4, "x = fold_while([1, 2], 0)\nprint(x)\n").unwrap();
+    let (code, _, err) = run(&["run", bad4.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("fold_while: expects"), "stderr: {err}");
 }
