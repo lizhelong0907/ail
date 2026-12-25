@@ -137,7 +137,7 @@ fn try_match(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> {
             binds.insert(name.clone(), v.clone());
         }
         Pattern::Num(n) => { let ok = match v { Value::Int(i) => (*i as f64) == *n, Value::Num(x) => x == n, _ => false }; if !ok { return None; } }
-        Pattern::Str(s) => { if !matches!(v, Value::Str(x) if x == s) { return None; } }
+        Pattern::Str(s) => { if !matches!(v, Value::Str(x) if x.as_str() == s.as_str()) { return None; } }
         Pattern::Bool(b) => { if !matches!(v, Value::Bool(x) if x == b) { return None; } }
         Pattern::Nil => { if !matches!(v, Value::Nil) { return None; } }
         Pattern::List(ps) => match v {
@@ -599,10 +599,10 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
         Expr::Bool(b) => Ok(Value::Bool(*b)),
         Expr::Int(i) => Ok(Value::Int(*i)),
         Expr::Num(n) => Ok(Value::Num(*n)),
-        Expr::Str(s) => Ok(Value::Str(s.clone())),
+        Expr::Str(s) => Ok(Value::str(s.clone())),
         Expr::Ident(name) => {
             if let Some(v) = lookup(name, globals, locals) { return Ok(v.clone()); }
-            if is_builtin(name) { return Ok(Value::Builtin(name.clone())); }
+            if is_builtin(name) { return Ok(Value::builtin(name.clone())); }
             Err(err("E_UNBOUND", format!("unbound name: {name}"), node))
         }
         Expr::List(items) => {
@@ -704,8 +704,8 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
             for a in args { vals.push(eval_expr(a, globals, locals, node, holes)?); }
             match f {
                 Value::Lambda(l) => call_lambda(&l, &vals, node, holes),
-                Value::Native(f) => f(&vals),
-                Value::Builtin(name) => call_builtin(&name, vals, node, holes),
+                Value::Native(f) => f.call(&vals),
+                Value::Builtin(name) => call_builtin(name.as_str(), vals, node, holes),
                 other => Err(err("E_RUNTIME", format!("{} is not callable", other.display()), node)),
             }
         }
@@ -736,7 +736,7 @@ fn eval_binary(op: &str, l: Value, r: Value, node: &str) -> Result<Value, AilErr
     match op {
         "+" => match (l, r) {
             (Value::Int(a), Value::Int(b)) => Ok(int_or_num(a as i128 + b as i128)),
-            (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
+            (Value::Str(a), Value::Str(b)) => Ok(Value::str(format!("{a}{b}"))),
             (a, b) => match (&a, &b) {
                 (Value::Int(_) | Value::Num(_), Value::Int(_) | Value::Num(_)) => Ok(Value::Num(as_num(&a, node)? + as_num(&b, node)?)),
                 _ => Err(err("E_TYPE", format!("cannot add {} and {}", a.type_name(), b.type_name()), node)),
@@ -818,7 +818,7 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
     };
     match schema {
         Value::Str(t) => {
-            if t == "any" { return; }
+            if t.as_str() == "any" { return; }
             if !matches!(t.as_str(), "string" | "number" | "bool" | "nil" | "list" | "map") {
                 errs.push(format!("{path}: unknown schema type `{t}`"));
             } else if !type_ok(t, v) {
@@ -836,11 +836,11 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
                     errs.push(format!("{path}: expected {t}, got {} ({})", v.type_name(), v.display()));
                     return;
                 }
-                if t == "list" {
+                if t.as_str() == "list" {
                     if let (Value::List(xs), Some(item_schema)) = (v, sm.get("items")) {
                         for (i, x) in xs.iter().enumerate() { validate_value(x, item_schema, &format!("{path}[{i}]"), errs); }
                     }
-                } else if t == "map" {
+                } else if t.as_str() == "map" {
                     if let (Value::Map(m), Some(val_schema)) = (v, sm.get("values")) {
                         for (k, x) in m.iter() { validate_value(x, val_schema, &format!("{path}.{k}"), errs); }
                     }
@@ -885,7 +885,7 @@ fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
             if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)) }
             else { Ok(xs[idx as usize].clone()) }
         }
-        (Value::Map(m), Value::Str(k)) => m.get(&k).cloned().ok_or_else(|| err("E_INDEX", format!("key not found: {k}"), node)),
+        (Value::Map(m), Value::Str(k)) => m.get(k.as_str()).cloned().ok_or_else(|| err("E_INDEX", format!("key not found: {k}"), node)),
         (v, _) => Err(err("E_INDEX", format!("cannot index {}", v.type_name()), node)),
     }
 }
@@ -962,7 +962,7 @@ impl<'a> Compiler<'a> {
             Expr::Bool(b) => { let i = self.const_idx(Value::Bool(*b)); self.ops.push(Op::Const(i)); }
             Expr::Int(n) => { let i = self.const_idx(Value::Int(*n)); self.ops.push(Op::Const(i)); }
             Expr::Num(n) => { let i = self.const_idx(Value::Num(*n)); self.ops.push(Op::Const(i)); }
-            Expr::Str(s) => { let i = self.const_idx(Value::Str(s.clone())); self.ops.push(Op::Const(i)); }
+            Expr::Str(s) => { let i = self.const_idx(Value::str(s.clone())); self.ops.push(Op::Const(i)); }
             Expr::Ident(name) => { let op = self.resolve_ident(name)?; self.ops.push(op); }
             Expr::List(xs) => {
                 for x in xs.iter() { self.compile(x)?; }
@@ -970,7 +970,7 @@ impl<'a> Compiler<'a> {
             }
             Expr::Map(ps) => {
                 for (k, v) in ps.iter() {
-                    let ki = self.const_idx(Value::Str(k.clone()));
+                    let ki = self.const_idx(Value::str(k.clone()));
                     self.ops.push(Op::Const(ki));
                     self.compile(v)?;
                 }
@@ -1140,7 +1140,7 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
                     None => return Err(err("E_UNBOUND", format!("unbound name: {name}"), node)),
                 }
             }
-            Op::Builtin(i) => stack.push(Value::Builtin(proto.names[*i as usize].clone())),
+            Op::Builtin(i) => stack.push(Value::builtin(proto.names[*i as usize].clone())),
             Op::List(n) => {
                 let n = *n as usize;
                 let start = stack.len() - n;
@@ -1153,7 +1153,7 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
                 let flat: Vec<Value> = stack.drain(start..).collect();
                 let mut m = BTreeMap::new();
                 for pair in flat.chunks(2) {
-                    if let Value::Str(k) = &pair[0] { m.insert(k.clone(), pair[1].clone()); }
+                    if let Value::Str(k) = &pair[0] { m.insert(k.as_str().to_string(), pair[1].clone()); }
                 }
                 stack.push(Value::map(m));
             }
@@ -1264,9 +1264,9 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
                 let args: Vec<Value> = stack.drain(start..).collect();
                 let callee = stack.pop().unwrap_or(Value::Nil);
                 match callee {
-                    Value::Builtin(name) => stack.push(call_builtin(&name, args, node, holes)?),
+                    Value::Builtin(name) => stack.push(call_builtin(name.as_str(), args, node, holes)?),
                     Value::Lambda(inner) => stack.push(call_lambda(&inner, &args, node, holes)?),
-                    Value::Native(f) => stack.push(f(&args)?),
+                    Value::Native(f) => stack.push(f.call(&args)?),
                     other => return Err(err("E_RUNTIME", format!("{} is not callable", other.display()), node)),
                 }
             }
@@ -1280,8 +1280,8 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
 fn call_value(f: &Value, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     match f {
         Value::Lambda(l) => call_lambda(l, args, node, holes),
-        Value::Native(nf) => nf(args),
-        Value::Builtin(name) => call_builtin(name, args.to_vec(), node, holes),
+        Value::Native(nf) => nf.call(args),
+        Value::Builtin(name) => call_builtin(name.as_str(), args.to_vec(), node, holes),
         other => Err(err("E_TYPE", format!("expected a function, got {}", other.type_name()), node)),
     }
 }
@@ -1289,8 +1289,8 @@ fn call_value(f: &Value, args: &[Value], node: &str, holes: &HashMap<String, Val
 fn apply_fn(f: &Value, arg: Value, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     match f {
         Value::Lambda(l) => call_lambda(l, &[arg], node, holes),
-        Value::Native(f) => f(&[arg]),
-        Value::Builtin(name) => call_builtin(name, vec![arg], node, holes),
+        Value::Native(f) => f.call(&[arg]),
+        Value::Builtin(name) => call_builtin(name.as_str(), vec![arg], node, holes),
         other => Err(err("E_TYPE", format!("expected a function, got {}", other.type_name()), node)),
     }
 }
@@ -1303,7 +1303,7 @@ fn need_args(name: &str, args: &[Value], min: usize, max: usize, node: &str) -> 
 }
 
 fn as_str(v: &Value, what: &str, node: &str) -> Result<String, AilError> {
-    match v { Value::Str(s) => Ok(s.clone()), other => Err(err("E_TYPE", format!("{what}: string expected, got {}", other.type_name()), node)) }
+    match v { Value::Str(s) => Ok((**s).clone()), other => Err(err("E_TYPE", format!("{what}: string expected, got {}", other.type_name()), node)) }
 }
 
 // ---------- interpreter fast path for builtin(range(...)) consumers ----------
@@ -1748,7 +1748,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let s = as_str(&args[0], "replace", node)?;
             let from = as_str(&args[1], "replace", node)?;
             let to = as_str(&args[2], "replace", node)?;
-            Ok(Value::Str(s.replace(&from, &to)))
+            Ok(Value::str(s.replace(&from, &to)))
         }
         "count" => {
             need_args("count", &args, 2, 2, node)?;
@@ -1770,9 +1770,9 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 Ok(v) => Ok(v),
                 Err(e) => {
                     let mut m = BTreeMap::new();
-                    m.insert("code".into(), Value::Str(e.code.to_string()));
-                    m.insert("msg".into(), Value::Str(e.msg.clone()));
-                    m.insert("node".into(), match &e.node { Some(n) => Value::Str(n.clone()), None => Value::Nil });
+                    m.insert("code".into(), Value::str(e.code.to_string()));
+                    m.insert("msg".into(), Value::str(e.msg.clone()));
+                    m.insert("node".into(), match &e.node { Some(n) => Value::str(n.clone()), None => Value::Nil });
                     call_value(handler, &[Value::map(m)], node, holes)
                 }
             }
@@ -1787,8 +1787,8 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             if values_equal(&args[0], &args[1]) { Ok(Value::Bool(true)) }
             else {
                 let label = match args.get(2) {
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(Value::Map(m)) => match m.get("hint") { Some(Value::Str(s)) => s.clone(), _ => String::new() },
+                    Some(Value::Str(s)) => s.as_str().to_string(),
+                    Some(Value::Map(m)) => match m.get("hint") { Some(Value::Str(s)) => s.as_str().to_string(), _ => String::new() },
                     _ => String::new(),
                 };
                 let prefix = if label.is_empty() { String::new() } else { format!("{label}: ") };
@@ -1803,7 +1803,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             validate_value(&args[0], &args[1], "$", &mut errs);
             let mut m = BTreeMap::new();
             m.insert("ok".to_string(), Value::Bool(errs.is_empty()));
-            m.insert("errors".to_string(), Value::list(errs.into_iter().map(Value::Str).collect()));
+            m.insert("errors".to_string(), Value::list(errs.into_iter().map(|s| Value::str(s)).collect()));
             Ok(Value::map(m))
         }
         "gather" => {
@@ -1814,10 +1814,10 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             };
             let policy = match args.get(1) {
                 None => "fail".to_string(),
-                Some(Value::Str(s)) => s.clone(),
+                Some(Value::Str(s)) => s.as_str().to_string(),
                 Some(Value::Map(m)) => match m.get("on_error") {
                     None => "fail".to_string(),
-                    Some(Value::Str(s)) => s.clone(),
+                    Some(Value::Str(s)) => s.as_str().to_string(),
                     Some(other) => return Err(err("E_TYPE", format!("gather: on_error must be a string, got {}", other.type_name()), node)),
                 },
                 Some(other) => return Err(err("E_TYPE", format!("gather: opts must be a map, got {}", other.type_name()), node)),
@@ -1846,9 +1846,9 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                         Err(e) => {
                             m.insert("ok".to_string(), Value::Bool(false));
                             let mut em = BTreeMap::new();
-                            em.insert("code".to_string(), Value::Str(e.code.to_string()));
-                            em.insert("msg".to_string(), Value::Str(e.msg.clone()));
-                            em.insert("node".to_string(), match &e.node { Some(n) => Value::Str(n.clone()), None => Value::Nil });
+                            em.insert("code".to_string(), Value::str(e.code.to_string()));
+                            em.insert("msg".to_string(), Value::str(e.msg.clone()));
+                            em.insert("node".to_string(), match &e.node { Some(n) => Value::str(n.clone()), None => Value::Nil });
                             m.insert("error".to_string(), Value::map(em));
                         }
                     }
@@ -1892,9 +1892,9 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             if let Some(e) = failure {
                 if let Some(rb) = rollback {
                     let mut em = BTreeMap::new();
-                    em.insert("code".to_string(), Value::Str(e.code.to_string()));
-                    em.insert("msg".to_string(), Value::Str(e.msg.clone()));
-                    em.insert("node".to_string(), match &e.node { Some(n) => Value::Str(n.clone()), None => Value::Nil });
+                    em.insert("code".to_string(), Value::str(e.code.to_string()));
+                    em.insert("msg".to_string(), Value::str(e.msg.clone()));
+                    em.insert("node".to_string(), match &e.node { Some(n) => Value::str(n.clone()), None => Value::Nil });
                     let em = Value::map(em);
                     let rb_res = match &rb {
                         Value::Lambda(l) if l.params.is_empty() => call_value(&rb, &[], node, holes),
@@ -1924,8 +1924,8 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             };
             Ok(Value::Int(n as i64))
         }
-        "str" => { need_args("str", &args, 1, 1, node)?; Ok(Value::Str(args[0].display())) }
-        "type" => { need_args("type", &args, 1, 1, node)?; Ok(Value::Str(args[0].type_name().into())) }
+        "str" => { need_args("str", &args, 1, 1, node)?; Ok(Value::str(args[0].display())) }
+        "type" => { need_args("type", &args, 1, 1, node)?; Ok(Value::str(args[0].type_name())) }
         "int" => {
             need_args("int", &args, 1, 1, node)?;
             match &args[0] {
@@ -1948,32 +1948,32 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("mkdir", &args, 1, 1, node)?;
             let p = as_str(&args[0], "mkdir", node)?;
             std::fs::create_dir_all(&p).map_err(|e| err("E_IO", format!("mkdir {p}: {e}"), node))?;
-            Ok(Value::Str(p))
+            Ok(Value::str(p))
         }
         "read_file" => {
             need_args("read_file", &args, 1, 1, node)?;
             let p = as_str(&args[0], "read_file", node)?;
-            std::fs::read_to_string(&p).map(Value::Str).map_err(|e| err("E_IO", format!("read_file {p}: {e}"), node))
+            std::fs::read_to_string(&p).map(|s| Value::str(s)).map_err(|e| err("E_IO", format!("read_file {p}: {e}"), node))
         }
         "write_file" => {
             need_args("write_file", &args, 2, 2, node)?;
             let p = as_str(&args[0], "write_file", node)?;
             let text = match &args[1] {
-                Value::Str(s) => s.clone(),
+                Value::Str(s) => s.as_str().to_string(),
                 v => v.to_json().map_err(|e| err("E_TYPE", e, node))?,
             };
             if let Some(parent) = std::path::Path::new(&p).parent() {
                 if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
             }
             std::fs::write(&p, text).map_err(|e| err("E_IO", format!("write_file {p}: {e}"), node))?;
-            Ok(Value::Str(p))
+            Ok(Value::str(p))
         }
         "parent" => {
             need_args("parent", &args, 1, 1, node)?;
             let p = as_str(&args[0], "parent", node)?;
             match std::path::Path::new(&p).parent() {
-                Some(par) if !par.as_os_str().is_empty() => Ok(Value::Str(par.to_string_lossy().to_string())),
-                _ => Ok(Value::Str(".".into())),
+                Some(par) if !par.as_os_str().is_empty() => Ok(Value::str(par.to_string_lossy().to_string())),
+                _ => Ok(Value::str(".")),
             }
         }
         "read_json" => {
@@ -1990,7 +1990,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
             }
             std::fs::write(&p, text).map_err(|e| err("E_IO", format!("write_json {p}: {e}"), node))?;
-            Ok(Value::Str(p))
+            Ok(Value::str(p))
         }
         "file_exists" => {
             need_args("file_exists", &args, 1, 1, node)?;
@@ -2002,7 +2002,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let mut root = String::new();
             if args.len() == 2 {
                 if let Value::Map(m) = &args[1] {
-                    if let Some(Value::Str(r)) = m.get("root") { root = r.clone(); }
+                    if let Some(Value::Str(r)) = m.get("root") { root = r.as_str().to_string(); }
                 }
             }
             let base = if root.is_empty() { ".".to_string() } else { root.clone() };
@@ -2013,7 +2013,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             for rel in entries {
                 if glob_match(&pattern, &rel) {
                     let full = if root.is_empty() { rel.clone() } else { std::path::Path::new(&root).join(&rel).to_string_lossy().to_string() };
-                    out.push(Value::Str(full));
+                    out.push(Value::str(full));
                 }
             }
             Ok(Value::list(out))
@@ -2021,23 +2021,23 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "lines" => {
             need_args("lines", &args, 1, 1, node)?;
             let s = as_str(&args[0], "lines", node)?;
-            Ok(Value::list(s.lines().map(|l| Value::Str(l.to_string())).collect()))
+            Ok(Value::list(s.lines().map(|l| Value::str(l.to_string())).collect()))
         }
         "split" => {
             need_args("split", &args, 2, 2, node)?;
             let s = as_str(&args[0], "split", node)?;
             let sep = as_str(&args[1], "split", node)?;
-            Ok(Value::list(s.split(&sep).map(|p| Value::Str(p.to_string())).collect()))
+            Ok(Value::list(s.split(&sep).map(|p| Value::str(p.to_string())).collect()))
         }
         "join" => {
             need_args("join", &args, 2, 2, node)?;
             let sep = as_str(&args[0], "join", node)?;
             match &args[1] {
-                Value::List(xs) => Ok(Value::Str(xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(&sep))),
+                Value::List(xs) => Ok(Value::str(xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(&sep))),
                 other => Err(err("E_TYPE", format!("join: list expected, got {}", other.type_name()), node)),
             }
         }
-        "json" => { need_args("json", &args, 1, 1, node)?; Ok(Value::Str(args[0].to_json().map_err(|e| err("E_TYPE", e, node))?)) }
+        "json" => { need_args("json", &args, 1, 1, node)?; Ok(Value::str(args[0].to_json().map_err(|e| err("E_TYPE", e, node))?)) }
         "parse_json" => {
             need_args("parse_json", &args, 1, 1, node)?;
             let s = as_str(&args[0], "parse_json", node)?;
@@ -2207,7 +2207,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                     }
                     Value::Native(f) => {
                         let a = std::mem::replace(&mut acc, Value::Nil);
-                        acc = f(&[a, x.clone()])?;
+                        acc = f.call(&[a, x.clone()])?;
                     }
                     Value::Builtin(b) => acc = call_builtin(b, vec![acc, x.clone()], node, holes)?,
                     other => return Err(err("E_TYPE", format!("fold: expected a function, got {}", other.type_name()), node)),
@@ -2237,7 +2237,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "get" => {
             need_args("get", &args, 2, 2, node)?;
             match (&args[0], &args[1]) {
-                (Value::Map(m), Value::Str(k)) => Ok(m.get(k).cloned().unwrap_or(Value::Nil)),
+                (Value::Map(m), Value::Str(k)) => Ok(m.get(k.as_str()).cloned().unwrap_or(Value::Nil)),
                 (Value::List(xs), i) if matches!(i, Value::Int(_) | Value::Num(_)) => {
                     let idx = match i { Value::Int(i) => *i as isize, Value::Num(n) => *n as isize, _ => 0 };
                     if idx < 0 || idx as usize >= xs.len() { Ok(Value::Nil) } else { Ok(xs[idx as usize].clone()) }
@@ -2248,14 +2248,14 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "keys" => {
             need_args("keys", &args, 1, 1, node)?;
             match &args[0] {
-                Value::Map(m) => Ok(Value::list(m.keys().map(|k| Value::Str(k.clone())).collect())),
+                Value::Map(m) => Ok(Value::list(m.keys().map(|k| Value::str(k.clone())).collect())),
                 other => Err(err("E_TYPE", format!("keys: map expected, got {}", other.type_name()), node)),
             }
         }
         "has" => {
             need_args("has", &args, 2, 2, node)?;
             match (&args[0], &args[1]) {
-                (Value::Map(m), Value::Str(k)) => Ok(Value::Bool(m.contains_key(k))),
+                (Value::Map(m), Value::Str(k)) => Ok(Value::Bool(m.contains_key(k.as_str()))),
                 (Value::List(xs), i) if matches!(i, Value::Int(_) | Value::Num(_)) => {
                     let idx = match i { Value::Int(i) => *i, Value::Num(n) => *n as i64, _ => -1 };
                     Ok(Value::Bool(idx >= 0 && (idx as usize) < xs.len()))
@@ -2273,7 +2273,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 Value::Str(k) => k.clone(),
                 other => return Err(err("E_TYPE", format!("put: key must be a string, got {}", other.type_name()), node)),
             };
-            m.insert(k, args[2].clone());
+            m.insert(k.as_str().to_string(), args[2].clone());
             Ok(Value::map(m))
         }
         "merge" => {
@@ -2292,7 +2292,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "entries" => {
             need_args("entries", &args, 1, 1, node)?;
             match &args[0] {
-                Value::Map(m) => Ok(Value::list(m.iter().map(|(k, v)| Value::list(vec![Value::Str(k.clone()), v.clone()])).collect())),
+                Value::Map(m) => Ok(Value::list(m.iter().map(|(k, v)| Value::list(vec![Value::str(k.clone()), v.clone()])).collect())),
                 other => Err(err("E_TYPE", format!("entries: map expected, got {}", other.type_name()), node)),
             }
         }
@@ -2308,7 +2308,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("get_or", &args, 3, 3, node)?;
             match &args[0] {
                 Value::Map(m) => match &args[1] {
-                    Value::Str(k) => Ok(m.get(k).cloned().unwrap_or_else(|| args[2].clone())),
+                    Value::Str(k) => Ok(m.get(k.as_str()).cloned().unwrap_or_else(|| args[2].clone())),
                     other => Err(err("E_TYPE", format!("get_or: key must be a string, got {}", other.type_name()), node)),
                 },
                 other => Err(err("E_TYPE", format!("get_or: expects get_or(map, key, default) — map expected as first argument, got {}", other.type_name()), node)),
@@ -2324,9 +2324,9 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 Value::Str(k) => k.clone(),
                 other => return Err(err("E_TYPE", format!("update: key must be a string, got {}", other.type_name()), node)),
             };
-            let old = m.get(&k).cloned().unwrap_or_else(|| args[2].clone());
+            let old = m.get(k.as_str()).cloned().unwrap_or_else(|| args[2].clone());
             let newv = call_value(&args[3], &[old], node, holes)?;
-            m.insert(k, newv);
+            m.insert(k.as_str().to_string(), newv);
             Ok(Value::map(m))
         }
         "stop" | "continue" => {
@@ -2381,7 +2381,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("join_path", &args, 2, 2, node)?;
             let a = as_str(&args[0], "join_path", node)?;
             let b = as_str(&args[1], "join_path", node)?;
-            Ok(Value::Str(std::path::Path::new(&a).join(b).to_string_lossy().to_string()))
+            Ok(Value::str(std::path::Path::new(&a).join(b).to_string_lossy().to_string()))
         }
         "http_get" => {
             need_args("http_get", &args, 1, 2, node)?;
@@ -2400,8 +2400,8 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let out = shell_command(&cmd).output().map_err(|e| err("E_IO", format!("sh: {e}"), node))?;
             let mut m = BTreeMap::new();
             m.insert("code".into(), Value::Int(out.status.code().unwrap_or(-1) as i64));
-            m.insert("out".into(), Value::Str(String::from_utf8_lossy(&out.stdout).to_string()));
-            m.insert("err".into(), Value::Str(String::from_utf8_lossy(&out.stderr).to_string()));
+            m.insert("out".into(), Value::str(String::from_utf8_lossy(&out.stdout).to_string()));
+            m.insert("err".into(), Value::str(String::from_utf8_lossy(&out.stderr).to_string()));
             Ok(Value::map(m))
         }
         "exec" => {
@@ -2418,8 +2418,8 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let out = cmd.output().map_err(|e| err("E_IO", format!("exec {prog}: {e}"), node))?;
             let mut m = BTreeMap::new();
             m.insert("code".into(), Value::Int(out.status.code().unwrap_or(-1) as i64));
-            m.insert("out".into(), Value::Str(String::from_utf8_lossy(&out.stdout).to_string()));
-            m.insert("err".into(), Value::Str(String::from_utf8_lossy(&out.stderr).to_string()));
+            m.insert("out".into(), Value::str(String::from_utf8_lossy(&out.stdout).to_string()));
+            m.insert("err".into(), Value::str(String::from_utf8_lossy(&out.stderr).to_string()));
             Ok(Value::map(m))
         }
         "sleep_ms" => {
@@ -2428,9 +2428,9 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             std::thread::sleep(std::time::Duration::from_millis(ms));
             Ok(Value::Nil)
         }
-        "trim" => { need_args("trim", &args, 1, 1, node)?; Ok(Value::Str(as_str(&args[0], "trim", node)?.trim().to_string())) }
-        "upper" => { need_args("upper", &args, 1, 1, node)?; Ok(Value::Str(as_str(&args[0], "upper", node)?.to_uppercase())) }
-        "lower" => { need_args("lower", &args, 1, 1, node)?; Ok(Value::Str(as_str(&args[0], "lower", node)?.to_lowercase())) }
+        "trim" => { need_args("trim", &args, 1, 1, node)?; Ok(Value::str(as_str(&args[0], "trim", node)?.trim().to_string())) }
+        "upper" => { need_args("upper", &args, 1, 1, node)?; Ok(Value::str(as_str(&args[0], "upper", node)?.to_uppercase())) }
+        "lower" => { need_args("lower", &args, 1, 1, node)?; Ok(Value::str(as_str(&args[0], "lower", node)?.to_lowercase())) }
         "contains" => {
             need_args("contains", &args, 2, 2, node)?;
             let s = as_str(&args[0], "contains", node)?;
@@ -2449,7 +2449,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("env", &args, 1, 2, node)?;
             let name = as_str(&args[0], "env", node)?;
             match std::env::var(&name) {
-                Ok(v) => Ok(Value::Str(v)),
+                Ok(v) => Ok(Value::str(v)),
                 Err(_) => {
                     if args.len() == 2 { Ok(args[1].clone()) } else { Ok(Value::Nil) }
                 }
@@ -2458,7 +2458,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "cwd" => {
             need_args("cwd", &args, 0, 0, node)?;
             let p = std::env::current_dir().map_err(|e| err("E_IO", format!("cwd: {e}"), node))?;
-            Ok(Value::Str(p.to_string_lossy().to_string()))
+            Ok(Value::str(p.to_string_lossy().to_string()))
         }
         "now" => { need_args("now", &args, 0, 0, node)?; Ok(Value::Num(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0))) }
         other => Err(err("E_RUNTIME", format!("unknown builtin: {other}"), node)),
@@ -2481,7 +2481,7 @@ fn curl_request(method: &str, url: &str, body: Option<&str>, node: &str) -> Resu
     }
     let mut m = BTreeMap::new();
     m.insert("status".into(), Value::Int(status));
-    m.insert("body".into(), Value::Str(resp_body.to_string()));
+    m.insert("body".into(), Value::str(resp_body.to_string()));
     Ok(Value::map(m))
 }
 
@@ -2577,7 +2577,7 @@ pub mod rt {
 
     pub fn apply(f: &Value, args: &[Value], node: &str) -> Result<Value, AilError> {
         match f {
-            Value::Native(nf) => nf(args),
+            Value::Native(nf) => nf.call(args),
             Value::Lambda(l) => call_lambda(l, args, node, &HashMap::new()),
             Value::Builtin(name) => call_builtin(name, args.to_vec(), node, &HashMap::new()),
             other => Err(AilError::new("E_RUNTIME", format!("{} is not callable", other.display())).with_node(node)),
@@ -2586,7 +2586,7 @@ pub mod rt {
 
     pub fn call(f: Value, args: Vec<Value>, node: &str) -> Result<Value, AilError> {
         match f {
-            Value::Native(nf) => nf(&args),
+            Value::Native(nf) => nf.call(&args),
             Value::Lambda(l) => call_lambda(&l, &args, node, &HashMap::new()),
             Value::Builtin(name) => call_builtin(&name, args, node, &HashMap::new()),
             other => Err(AilError::new("E_RUNTIME", format!("{} is not callable", other.display())).with_node(node)),

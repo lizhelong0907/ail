@@ -13,6 +13,7 @@
 - `and/or/not` aliases; structured JSON errors with line/column and did-you-mean; `E_EFFECT` static checks for write/write, read/write and glob-directory conflicts.
 
 ### Performance
+- `Value` compacted 32 → 16 bytes: Arc-shared strings/builtins, thin `Arc<NativeFn>`; list build+scan 20.6 → 13.95 ms for 1e6 ints (still ~4× native `Vec<i64>`).
 - `Value::List` / `Value::Map` are `Arc`-shared (node handoff and identifier reads are pointer clones; range-node plan 51 → 18 ms, fold over list node 72 → 20 ms).
 - Interpreter fast paths for pure numeric/boolean lambdas in `map/filter/fold/all/any/find/find_index`, plus closed-form `sum(range)` and direct range loops for `map/filter/fold/all/any/find/find_index(range(...))` without building the range list; safe fallback on non-int/overflow/`% 0`.
 - AOT compiles pure numeric/boolean lambda bodies to raw `i128` expressions with checked fallback and fuses `map(filter(...))`; C/Rust baseline harness in `bench/native/`.

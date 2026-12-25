@@ -94,7 +94,7 @@ fn value_code(v: &Value) -> Result<String, AilError> {
         Value::Bool(b) => format!("Value::Bool({b})"),
         Value::Int(i) => format!("Value::Int({i})"),
         Value::Num(n) => format!("Value::Num({})", float_lit(*n)),
-        Value::Str(s) => format!("Value::Str({}.into())", rust_str(s)),
+        Value::Str(s) => format!("Value::str({})", rust_str(s.as_str())),
         Value::List(xs) => {
             let mut parts = Vec::new();
             for x in xs.iter() { parts.push(value_code(x)?); }
@@ -189,12 +189,12 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
         Expr::Bool(b) => format!("Ok(Value::Bool({b}))"),
         Expr::Int(i) => format!("Ok(Value::Int({i}))"),
         Expr::Num(n) => format!("Ok(Value::Num({}))", float_lit(*n)),
-        Expr::Str(s) => format!("Ok(Value::Str({}.into()))", rust_str(s)),
+        Expr::Str(s) => format!("Ok(Value::str({}))", rust_str(s)),
         Expr::Ident(name) => {
             if let Some(var) = scope.get(name) {
                 format!("Ok(({}).clone())", var)
             } else if is_builtin(name) {
-                format!("Ok(Value::Builtin({}.into()))", rust_str(name))
+                format!("Ok(Value::builtin({}))", rust_str(name))
             } else {
                 return Err(AilError::new("E_UNBOUND", format!("unbound name: {name}")).with_node(node));
             }
@@ -573,7 +573,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
             let n = params.len();
             let bindings: Vec<String> = param_vars.iter().map(|(pv, src)| format!("let {pv}: Value = {src};")).collect();
             format!(
-                "{{ {} Ok(Value::Native(std::sync::Arc::new(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} {} {body_code} }}))) }}",
+                "{{ {} Ok(Value::native(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} {} {body_code} }})) }}",
                 cap_lets.join(" "), bindings.join(" ")
             )
         }
@@ -667,7 +667,7 @@ fn recursive_lambda_code(g: &mut Gen, params: &[String], body: &Expr, scope: &Ha
         param_binds.push(format!("let {pv}: Value = {src};"));
     }
     Ok(format!(
-        "{{ let __self_cell = std::sync::Arc::new(std::sync::OnceLock::<Value>::new()); {} let __self_cell_in = std::sync::Arc::clone(&__self_cell); let __made = Value::Native(std::sync::Arc::new(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} let {selfv}: Value = __self_cell_in.get().cloned().unwrap_or(Value::Nil); {} {body_code} }})); let _ = __self_cell.set(__made.clone()); Ok(__made) }}",
+        "{{ let __self_cell = std::sync::Arc::new(std::sync::OnceLock::<Value>::new()); {} let __self_cell_in = std::sync::Arc::clone(&__self_cell); let __made = Value::native(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} let {selfv}: Value = __self_cell_in.get().cloned().unwrap_or(Value::Nil); {} {body_code} }}); let _ = __self_cell.set(__made.clone()); Ok(__made) }}",
         cap_lets.join(" "), param_binds.join(" ")
     ))
 }

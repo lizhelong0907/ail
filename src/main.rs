@@ -201,7 +201,7 @@ fn main() {
                                     None => None,
                                 };
                                 if let Some(c) = conf { if !(0.0..=1.0).contains(&c) { fail(&AilError::new("E_HOLE", format!("resolver confidence {c} out of range 0..1"))); } }
-                                let src = match m.get("source") { Some(Value::Str(s)) => s.clone(), _ => String::new() };
+                                let src = match m.get("source") { Some(Value::Str(s)) => s.as_str().to_string(), _ => String::new() };
                                 (v, conf, src)
                             }
                             other => (other.clone(), None, String::new()),

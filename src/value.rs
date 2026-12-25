@@ -56,15 +56,26 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Num(f64),
-    Str(String),
+    Str(Arc<String>),
     List(Arc<Vec<Value>>),
     Map(Arc<BTreeMap<String, Value>>),
     Lambda(Arc<Lambda>),
-    Native(Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>),
-    Builtin(String),
+    Native(Arc<NativeFn>),
+    Builtin(Arc<String>),
+}
+
+#[derive(Clone)]
+pub struct NativeFn(pub Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>);
+impl NativeFn {
+    pub fn call(&self, args: &[Value]) -> Result<Value, AilError> { (self.0)(args) }
 }
 
 impl Value {
+    pub fn str(s: impl Into<String>) -> Value { Value::Str(Arc::new(s.into())) }
+    pub fn builtin(name: impl Into<String>) -> Value { Value::Builtin(Arc::new(name.into())) }
+    pub fn native<F>(f: F) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
+        Value::Native(Arc::new(NativeFn(Arc::new(f))))
+    }
     pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(xs)) }
     pub fn map(m: BTreeMap<String, Value>) -> Value { Value::Map(Arc::new(m)) }
     pub fn truthy(&self) -> bool {
@@ -95,7 +106,7 @@ impl Value {
             Value::Num(n) => {
                 if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { format!("{n}") }
             }
-            Value::Str(s) => s.clone(),
+            Value::Str(s) => (**s).clone(),
             Value::List(xs) => format!("[{}]", xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(", ")),
             Value::Map(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.display())).collect::<Vec<_>>().join(", ")),
             Value::Lambda(_) | Value::Native(_) => "<fn>".into(),
@@ -163,7 +174,7 @@ fn parse_json_value(c: &[char], i: &mut usize) -> Result<Value, String> {
     skip_ws(c, i);
     if *i >= c.len() { return Err("unexpected end of json".into()); }
     match c[*i] {
-        '"' => Ok(Value::Str(parse_json_str(c, i)?)),
+        '"' => Ok(Value::str(parse_json_str(c, i)?)),
         '[' => {
             *i += 1;
             let mut xs = Vec::new();
@@ -262,7 +273,7 @@ impl TypeExpr {
             },
             TypeExpr::Map(None) => matches!(v, Value::Map(_)),
             TypeExpr::Map(Some((kt, vt))) => match v {
-                Value::Map(m) => m.iter().all(|(k, val)| kt.matches(&Value::Str(k.clone())) && vt.matches(val)),
+                Value::Map(m) => m.iter().all(|(k, val)| kt.matches(&Value::str(k.clone())) && vt.matches(val)),
                 _ => false,
             },
             TypeExpr::Record(fields) => match v {
