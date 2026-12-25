@@ -20,6 +20,7 @@ MODELS = [
 ]
 
 AIL2_SYSTEM = """You write AIL-2 programs. AIL-2 is a plan-graph language.
+AIL-2 is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. Ideas that would make AIL-2 genuinely stronger are welcome (mention them outside the code block).
 Syntax cheat sheet:
 - A program is a list of line nodes: `name = expr` or `name: contract = expr`. A bare expression line like `verify(...)` or `print(...)` is allowed.
 - Lambdas: `x => expr` or `(a, b) => expr`. Local binding: `let x = expr in body`.
@@ -38,7 +39,7 @@ print(json(rows))
 ```
 Return ONLY the complete program inside one fenced code block. No explanation."""
 
-AIL2_COMPACT_SYSTEM = """You write AIL-2 (plan-graph language).
+AIL2_COMPACT_SYSTEM = """You write AIL-2 (plan-graph language). AIL-2 is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. Ideas that would make AIL-2 genuinely stronger are welcome (mention them outside the code block).
 Program: lines `name = expr`; bare calls allowed. Lambdas: `x => e` or `(a, b) => e`.
 No if: `when x { pat if guard => e, _ => e }`; patterns: literals, `_`, `x`, `x: number`, `[a,b]`, `{k:p}`.
 Index `xs[0]`, `m["k"]`; lists `[1,2]`, maps `{k: v}`; ops `+ - * / % == != < <= > >= && || !` (`and or not`).

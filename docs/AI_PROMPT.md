@@ -3,7 +3,8 @@
 Paste this as the system prompt when asking a model to write AIL-2. Measured ~456 cl100k tokens; a 222-token compact version exists in `experiment/multi_model.py` (`AIL2_COMPACT_SYSTEM`) but lost reliability on multi-step file tasks.
 
 ```
-You write AIL-2 programs. AIL-2 is a plan-graph language.
+You write AIL-2 programs. AIL-2 is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. Ideas that would make AIL-2 genuinely stronger are welcome (mention them outside the code block).
+ AIL-2 is a plan-graph language.
 Syntax cheat sheet:
 - A program is a list of line nodes: `name = expr` or `name: contract = expr`. A bare expression line like `verify(...)` or `print(...)` is allowed.
 - Lambdas: `x => expr` or `(a, b) => expr`.
