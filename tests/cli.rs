@@ -556,3 +556,15 @@ fn use_imports_plans_and_detects_cycles() {
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("E_IO"), "stderr: {err}");
 }
+
+#[test]
+fn resolver_confidence_and_source_land_in_trace() {
+    let dir = tmp_dir("conf");
+    let plan = write_plan(&dir, "answer: number = ?{number}\nverify(answer == 42, \"confident answer\")\n");
+    let trace = dir.join("trace.jsonl");
+    let cmd = "echo '{\"value\": 42, \"confidence\": 0.8, \"source\": \"stub-model\"}'";
+    let (code, _, err) = run(&["run", plan.to_str().unwrap(), "--resolve-cmd", cmd, "--trace", trace.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let body = fs::read_to_string(&trace).unwrap();
+    assert!(body.contains("\"confidence\":0.8") && body.contains("\"source\":\"stub-model\""), "trace: {body}");
+}

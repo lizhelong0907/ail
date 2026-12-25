@@ -291,6 +291,7 @@ pub fn first_hole_contract(expr: &Expr) -> Option<&TypeExpr> {
 // ---------- runtime ----------
 pub struct RunOptions {
     pub holes: HashMap<String, Value>,
+    pub hole_meta: HashMap<String, (f64, String)>,
 }
 
 pub struct TraceEntry {
@@ -298,6 +299,8 @@ pub struct TraceEntry {
     pub deps: Vec<String>,
     pub ms: u128,
     pub contract_ok: Option<bool>,
+    pub confidence: Option<f64>,
+    pub source: Option<String>,
 }
 
 pub struct RunResult {
@@ -367,7 +370,11 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
         for r in results {
             match r {
                 Ok((name, v, ms, contract_ok)) => {
-                    trace.push(TraceEntry { node: name.clone(), deps: deps[&name].clone(), ms, contract_ok });
+                    let (confidence, source) = match opts.hole_meta.get(&name) {
+                        Some((c, s)) => (Some(*c), Some(s.clone())),
+                        None => (None, None),
+                    };
+                    trace.push(TraceEntry { node: name.clone(), deps: deps[&name].clone(), ms, contract_ok, confidence, source });
                     values.insert(name.clone(), v);
                     done.insert(name.clone());
                     remaining.remove(&name);

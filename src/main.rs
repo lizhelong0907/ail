@@ -94,6 +94,7 @@ fn main() {
             let errors = static_check(&plan);
             if let Some(e) = errors.into_iter().next() { fail(&e); }
             let mut holes: HashMap<String, Value> = HashMap::new();
+            let mut hole_meta: HashMap<String, (f64, String)> = HashMap::new();
             if let Some(hp) = &holes_path {
                 let raw = match std::fs::read_to_string(hp) {
                     Ok(s) => s,
@@ -129,13 +130,30 @@ fn main() {
                             fail(&AilError::new("E_HOLE", format!("resolver exited {}: {}", out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).trim())));
                         }
                         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        let v = match parse_json(&text) {
+                        let parsed = match parse_json(&text) {
                             Ok(v) => v,
                             Err(e) => fail(&AilError::new("E_HOLE", format!("resolver output is not JSON: {e} ({text})"))),
                         };
+                        // Resolver may answer {"value": ..., "confidence": 0..1, "source": "..."}
+                        let (v, conf, src) = match &parsed {
+                            Value::Map(m) if m.contains_key("value") => {
+                                let v = m.get("value").cloned().unwrap_or(Value::Nil);
+                                let conf = match m.get("confidence") {
+                                    Some(Value::Num(c)) => Some(*c),
+                                    Some(Value::Int(i)) => Some(*i as f64),
+                                    Some(_) => fail(&AilError::new("E_HOLE", "resolver confidence must be a number 0..1")),
+                                    None => None,
+                                };
+                                if let Some(c) = conf { if !(0.0..=1.0).contains(&c) { fail(&AilError::new("E_HOLE", format!("resolver confidence {c} out of range 0..1"))); } }
+                                let src = match m.get("source") { Some(Value::Str(s)) => s.clone(), _ => String::new() };
+                                (v, conf, src)
+                            }
+                            other => (other.clone(), None, String::new()),
+                        };
                         if !ct.matches(&v) {
-                            fail(&AilError::new("E_CONTRACT", format!("resolved hole for `{}` violates {} (got {})", node.name, contract_s, v.display())).with_node(&node.name));
+                            fail(&AilError::new("E_CONTRACT", format!("resolved hole for `{}` violates {} (got {})", node.name, contract_s, v.display())).with_node(&node.name).with_line(node.line));
                         }
+                        if let Some(c) = conf { hole_meta.insert(node.name.clone(), (c, src)); }
                         holes.insert(node.name.clone(), v);
                         updated = true;
                     }
@@ -149,15 +167,22 @@ fn main() {
                 }
             }
             let started = std::time::Instant::now();
-            match run_plan(&plan, &RunOptions { holes }) {
+            match run_plan(&plan, &RunOptions { holes, hole_meta }) {
                 Ok(res) => {
                     if let Some(tp) = &trace_path {
                         if let Ok(mut f) = std::fs::File::create(tp) {
                             for t in &res.trace {
                                 let deps: Vec<String> = t.deps.iter().map(|d| value::json_quote(d)).collect();
                                 let contract = match t.contract_ok { Some(true) => "true", Some(false) => "false", None => "null" };
-                                let _ = writeln!(f, "{{\"node\":{},\"deps\":[{}],\"ms\":{},\"contract\":{}}}",
-                                    value::json_quote(&t.node), deps.join(","), t.ms, contract);
+                                let extra = match (&t.confidence, &t.source) {
+                                    (Some(c), src) => {
+                                        let s = src.clone().unwrap_or_default();
+                                        format!(",\"confidence\":{c},\"source\":{}", value::json_quote(&s))
+                                    }
+                                    _ => String::new(),
+                                };
+                                let _ = writeln!(f, "{{\"node\":{},\"deps\":[{}],\"ms\":{},\"contract\":{}{}}}",
+                                    value::json_quote(&t.node), deps.join(","), t.ms, contract, extra);
                             }
                         }
                     }
