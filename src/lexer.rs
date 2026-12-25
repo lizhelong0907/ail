@@ -15,12 +15,14 @@ pub enum Tok {
 pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     let b: Vec<char> = src.chars().collect();
     let mut i = 0;
+    let mut line: usize = 1;
+    let mut col: usize = 1;
     let mut out = Vec::new();
     while i < b.len() {
         let c = b[i];
         match c {
-            ' ' | '\t' | '\r' => { i += 1; }
-            '\n' => { out.push(Tok::Newline); i += 1; }
+            ' ' | '\t' | '\r' => { i += 1; col += 1; }
+            '\n' => { out.push(Tok::Newline); i += 1; line += 1; col = 1; }
             '#' => { while i < b.len() && b[i] != '\n' { i += 1; } }
             '"' => {
                 i += 1;
@@ -30,14 +32,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                     let ch = b[i];
                     if ch == '\\' {
                         i += 1;
-                        if i >= b.len() { return Err("unterminated escape".into()); }
+                        if i >= b.len() { return Err(format!("line {line}: unterminated escape")); }
                         let e = b[i];
                         s.push(match e { 'n' => '\n', 't' => '\t', 'r' => '\r', '"' => '"', '\\' => '\\', o => o });
                         i += 1;
                     } else if ch == '"' { i += 1; closed = true; break; }
                     else { s.push(ch); i += 1; }
                 }
-                if !closed { return Err("unterminated string".into()); }
+                if !closed { return Err(format!("line {line}: unterminated string")); }
                 out.push(Tok::Str(s));
             }
             '0'..='9' => {
@@ -47,12 +49,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 if !t.contains('.') {
                     if let Ok(v) = t.parse::<i64>() { out.push(Tok::Int(v)); continue; }
                 }
-                out.push(Tok::Num(t.parse::<f64>().map_err(|_| format!("bad number: {t}"))?));
+                out.push(Tok::Num(t.parse::<f64>().map_err(|_| format!("line {line}: bad number: {t}"))?));
             }
             'a'..='z' | 'A'..='Z' | '_' => {
                 let st = i;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '_') { i += 1; }
-                out.push(Tok::Ident(b[st..i].iter().collect()));
+                let word: String = b[st..i].iter().collect();
+                match word.as_str() {
+                    "and" => out.push(Tok::AndAnd),
+                    "or" => out.push(Tok::OrOr),
+                    "not" => out.push(Tok::Bang),
+                    _ => out.push(Tok::Ident(word)),
+                }
             }
             '(' => { out.push(Tok::LParen); i += 1; }
             ')' => { out.push(Tok::RParen); i += 1; }
@@ -90,7 +98,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             '*' => { out.push(Tok::Star); i += 1; }
             '/' => { out.push(Tok::Slash); i += 1; }
             '%' => { out.push(Tok::Percent); i += 1; }
-            other => return Err(format!("unexpected character: {other}")),
+            other => return Err(format!("line {line} col {col}: unexpected character: {other:?}")),
         }
     }
     out.push(Tok::Eof);

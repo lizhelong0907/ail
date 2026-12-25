@@ -609,3 +609,59 @@ v4 = verify(map([{kind: "a", n: 4}, {kind: "b"}, {kind: "c"}], rec) == [5, 0, -1
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("E_MATCH"), "stderr: {err}");
 }
+
+#[test]
+fn read_after_literal_write_is_an_effect_conflict() {
+    let dir = tmp_dir("rw_conflict");
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, "w = write_file(\"/tmp/ail2-rw.txt\", \"hi\")\nr = read_file(\"/tmp/ail2-rw.txt\")\nv = verify(r == \"hi\", \"read it\")\n").unwrap();
+    let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out}");
+    assert!(out.contains("E_EFFECT") && out.contains("use the path returned"), "stdout: {out}");
+
+    let good = dir.join("good.ail2");
+    fs::write(&good, "w = write_file(\"/tmp/ail2-rw.txt\", \"hi\")\nr = read_file(w)\nv = verify(r == \"hi\", \"read it\")\n").unwrap();
+    let (code, _, err) = run(&["run", good.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let _ = fs::remove_file("/tmp/ail2-rw.txt");
+}
+
+#[test]
+fn and_or_not_aliases_and_parse_error_lines() {
+    let dir = tmp_dir("aliases");
+    let plan = write_plan(&dir, "a = 2\nb = a > 1 and not (a > 5) or false\nv = verify(b == true, \"aliases\")\n");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, "ok = 1\nw = {a = 1}\n").unwrap();
+    let (code, _, err) = run(&["check", bad.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("line 2: map entries use"), "stderr: {err}");
+}
+
+#[test]
+fn effect_conflict_keys_cover_node_paths_and_nested_reads() {
+    let dir = tmp_dir("eff_keys");
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, r#"
+dir = mkdir("/tmp/ail2-effkeys")
+p = join_path(dir, "out.txt")
+write_file(p, "hi")
+check = verify(read_file(p) == "hi", "read back")
+"#).unwrap();
+    let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out}");
+    assert!(out.contains("E_EFFECT") && out.contains("use the path returned"), "stdout: {out}");
+
+    let good = dir.join("good.ail2");
+    fs::write(&good, r#"
+dir = mkdir("/tmp/ail2-effkeys")
+p = join_path(dir, "out.txt")
+w = write_file(p, "hi")
+check = verify(read_file(w) == "hi", "read back")
+"#).unwrap();
+    let (code, _, err) = run(&["run", good.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let _ = fs::remove_dir_all("/tmp/ail2-effkeys");
+}

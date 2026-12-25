@@ -32,6 +32,7 @@ ok = verify(total == 3, "expected 3 lines")
 - Order in the file does not matter.
 - **Dependencies are the names an expression mentions.** Nodes in the same ready layer run concurrently on OS threads (`sleep_ms` / `sh` / `read_file` overlap).
 - **Effects are ordered by dataflow only** — there is no implicit statement order. `write_file` returns the path it wrote, so `read_file(report)` is a real dependency. Use data edges to sequence effects.
+- **Operators** include `&& || !` and the keyword aliases `and or not`.
 - **No `if`**: `when` is pattern dispatch with guards — `when n { 0 => "zero", x: number if x > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings with optional `: contract`, `[...]`, `{k: p, ...}`; unmatched = `E_MATCH` (exit 13).
 - **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`. Violations exit 10 with `E_CONTRACT`.
 - **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` or `--resolve-cmd CMD` (a model/script is invoked with `AIL2_NODE`/`AIL2_CONTRACT` env vars and JSON on stdin; it must print a JSON value). Every resolved value is verified against the contract before use and written back to `--holes` as a cache. The resolver may answer `{"value": ..., "confidence": 0.0-1.0, "source": "..."}`; confidence/source land in the trace for that node. Missing hole = `E_HOLE` exit 13; wrong contract = `E_CONTRACT` exit 10.
@@ -54,7 +55,7 @@ ok = verify(total == 3, "expected 3 lines")
 
 Static checks include: duplicate/unbound names (with `did you mean` suggestions), effect conflicts (`E_EFFECT` for two `write_file` nodes with the same literal path and no data edge between them), and conservative contract-vs-literal kind mismatches (e.g. `x: number = "s"` fails at `check` time with exit 15).
 
-All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","line":12,"msg":"..."}` (source line included).
+All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","line":12,"msg":"..."}` (source line included; lexer errors add `line L col C`).
 
 ## Builtins
 

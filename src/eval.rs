@@ -186,19 +186,31 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         }
         false
     };
-    let writes: Vec<(String, String)> = plan.nodes.iter()
-        .filter_map(|n| literal_write_target(&n.expr).map(|p| (n.name.clone(), p)))
-        .collect();
-    for i in 0..writes.len() {
-        for j in (i + 1)..writes.len() {
-            let (na, pa) = &writes[i];
-            let (nb, pb) = &writes[j];
-            if pa == pb && !reaches(nb, na) && !reaches(na, nb) {
-                errors.push(AilError::new(
-                    "E_EFFECT",
-                    format!("effect conflict: `{nb}` writes `{pb}` and is not ordered after `{na}`; add a data dependency"),
-                ).with_node(nb).with_line(plan.nodes.iter().find(|n| &n.name == nb).map(|n| n.line).unwrap_or(0)));
-            }
+    // file effects per node (nested calls included): (node, "write"|"read", path-key)
+    let mut effects: Vec<(String, &'static str, String)> = Vec::new();
+    for n in &plan.nodes {
+        let mut node_effects: Vec<(&'static str, String)> = Vec::new();
+        collect_file_effects(&n.expr, &mut node_effects);
+        for (kind, key) in node_effects {
+            effects.push((n.name.clone(), kind, key));
+        }
+    }
+    let line_of = |name: &str| plan.nodes.iter().find(|n| n.name == name).map(|n| n.line).unwrap_or(0);
+    for i in 0..effects.len() {
+        for j in (i + 1)..effects.len() {
+            let (na, ka, pa) = &effects[i];
+            let (nb, kb, pb) = &effects[j];
+            if pa != pb || (*ka == "read" && *kb == "read") { continue; }
+            if reaches(nb, na) || reaches(na, nb) { continue; }
+            let shown = describe_path_key(pb);
+            let msg = if *ka == "write" && *kb == "write" {
+                format!("effect conflict: `{nb}` writes {shown} and is not ordered after `{na}`; add a data dependency")
+            } else if *ka == "write" && *kb == "read" {
+                format!("effect conflict: `{nb}` reads {shown} and is not ordered after `{na}` writes it; use the path returned by `{na}` or add a data dependency")
+            } else {
+                format!("effect conflict: `{nb}` writes {shown} and is not ordered after `{na}` reads it; add a data dependency")
+            };
+            errors.push(AilError::new("E_EFFECT", msg).with_node(nb).with_line(line_of(nb)));
         }
     }
     errors
@@ -259,17 +271,59 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
     }
 }
 
-fn literal_write_target(expr: &Expr) -> Option<String> {
+fn expr_path_key(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Str(s) => Some(format!("str:{s}")),
+        Expr::Ident(n) => Some(format!("id:{n}")),
+        Expr::Call(callee, args) => {
+            if let Expr::Ident(f) = &**callee {
+                let mut keys = Vec::new();
+                for a in args { keys.push(expr_path_key(a)?); }
+                Some(format!("{f}({})", keys.join(",")))
+            } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn describe_path_key(key: &str) -> String {
+    if let Some(p) = key.strip_prefix("str:") { format!("`{p}`") }
+    else if let Some(p) = key.strip_prefix("id:") { format!("`{p}`") }
+    else { format!("`{key}`") }
+}
+
+fn collect_file_effects(expr: &Expr, out: &mut Vec<(&'static str, String)>) {
     if let Expr::Call(callee, args) = expr {
         if let Expr::Ident(name) = &**callee {
-            if name == "write_file" {
-                if let Some(Expr::Str(p)) = args.first() {
-                    return Some(p.clone());
+            let kind = match name.as_str() {
+                "write_file" | "write_json" => Some("write"),
+                "read_file" | "read_json" => Some("read"),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                if let Some(key) = args.first().and_then(expr_path_key) {
+                    out.push((k, key));
                 }
             }
         }
     }
-    None
+    match expr {
+        Expr::Call(f, args) => { collect_file_effects(f, out); for a in args { collect_file_effects(a, out); } }
+        Expr::List(xs) => for x in xs { collect_file_effects(x, out); },
+        Expr::Map(ps) => for (_, v) in ps { collect_file_effects(v, out); },
+        Expr::Index(a, b) => { collect_file_effects(a, out); collect_file_effects(b, out); }
+        Expr::Unary(_, e) => collect_file_effects(e, out),
+        Expr::Binary(_, a, b) => { collect_file_effects(a, out); collect_file_effects(b, out); }
+        Expr::Lambda { body, .. } => collect_file_effects(body, out),
+        Expr::When { subject, arms } => {
+            collect_file_effects(subject, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard { collect_file_effects(g, out); }
+                collect_file_effects(&arm.body, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Find the contract of the first hole in an expression (used by resolver integration).

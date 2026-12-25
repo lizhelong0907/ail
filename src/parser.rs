@@ -416,6 +416,9 @@ impl Parser {
                         Tok::Str(k) => k,
                         other => return Err(format!("expected map key, got {:?}", other)),
                     };
+                    if matches!(self.peek(), Tok::Eq) {
+                        return Err(format!("line {}: map entries use `key: value`, found `=` after `{key}`", self.line()));
+                    }
                     self.expect(&Tok::Colon)?;
                     let val = self.parse_expr()?;
                     pairs.push((key, val));
@@ -438,7 +441,9 @@ impl Parser {
 pub fn parse(src: &str) -> Result<Plan, String> {
     let toks = crate::lexer::tokenize(src)?;
     let mut p = Parser::new(toks);
-    p.parse_plan()
+    p.parse_plan().map_err(|msg| {
+        if msg.starts_with("line ") { msg } else { format!("line {}: {msg}", p.line()) }
+    })
 }
 
 #[allow(dead_code)]

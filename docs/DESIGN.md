@@ -17,13 +17,13 @@ AIL-2 starts from three things an AI-written program needs instead:
 - Edges: for each node, collect free identifiers; those that name other nodes become dependencies. No other ordering exists. A dependency cycle is `E_CYCLE` (exit 13).
 - Scheduler: Kahn layering. All nodes in the current layer are spawned on scoped threads against an immutable snapshot of completed values; results are merged after the layer joins. Errors surface as JSON with the node name.
 - Effects: builtins that touch the outside world (`read_file`, `write_file`, `glob`, `sh`, `exec`, `print`, ...) are not implicitly ordered. `write_file` returns the written path so downstream reads depend on it. This keeps independent effects parallel; sequencing is expressed by dataflow.
-  - Effect-conflict check: two `write_file` nodes with the same literal path and no dependency path between them are rejected with `E_EFFECT` (exit 15). Non-literal paths are not yet tracked; sequencing them needs an explicit data edge.
+  - Effect-conflict check: write/write and write/read (or read/write) to the same structurally equal path expression (literal, node id, or same-shape call like `join_path(dir, "x")`, including calls nested inside `verify`) with no dependency path between nodes are rejected with `E_EFFECT` (exit 15). The diagnostic suggests using the path returned by the writer. Dynamic paths that cannot be compared structurally are not tracked.
 - Trace (`--trace`): per node `{node, deps, ms, contract}` — enough to replay the dependency decisions and see which nodes ran in the same layer.
 
 ## Expression language
 
 - Literals: numbers, strings, `nil`, `true`, `false`, lists `[...]`, maps `{k: v, ...}` (bare identifier or string keys).
-- Operators: `+ - * / %`, comparisons, `&& || !`, unary `-`; `+` concatenates strings.
+- Operators: `+ - * / %`, comparisons, `&& || !` (keyword aliases `and or not`), unary `-`; `+` concatenates strings.
 - Indexing: `xs[0]`, `m["key"]`; `get` returns `nil` for missing keys.
 - Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; closures capture node values at creation. Lambda sugar has the lowest precedence so `when` arms/guards still own `=>`.
 - Numeric model: integers are exact `i64` literals/ops (`Value::Int`); `+ - *` use checked i64 and fall back to f64 on overflow; `/` stays Int only when exact; `%` is Int for Int operands. Larger results degrade to f64. `range`, `len`, `count`, `sum` return Int when possible. JSON integers serialize without `.0`.
