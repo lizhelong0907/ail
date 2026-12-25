@@ -2,6 +2,7 @@
 //! embeds the runtime (ast/value/eval) and evaluates nodes as native Rust code.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::ast::{Expr, Pattern, Plan, TypeExpr};
 use crate::eval::{collect_refs, is_builtin, node_dep_refs, AilError};
@@ -110,6 +111,9 @@ fn value_code(v: &Value) -> Result<String, AilError> {
     if let Some(xs) = v.as_floats_ref() {
         let parts: Vec<String> = xs.iter().map(|f| format!("Value::Num({})", float_lit(*f))).collect();
         return Ok(format!("Value::floats(vec![{}])", parts.join(", ")));
+    }
+    if v.as_recs_ref().is_some() || v.as_matrix_ref().is_some() {
+        return value_code(&v.materialize_ints());
     }
     if let Some(m) = v.as_map_ref() {
         let mut parts = Vec::new();
@@ -251,6 +255,72 @@ fn compile_f64_expr(e: &Expr, params: &[String], vars: &[&str], types: &[FType],
     if !ft_has_float(e, params, types) { return None; }
     if ft_is_int_expr(e, params, types) { return None; }
     compile_f64_inner(e, params, vars, types, nl)
+}
+
+fn expr_pure_field(e: &Expr) -> bool {
+    match e {
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Num(_) | Expr::Str(_) | Expr::Ident(_) => true,
+        Expr::List(xs) => xs.iter().all(expr_pure_field),
+        Expr::Map(ps) => ps.iter().all(|(_, v)| expr_pure_field(v)),
+        Expr::Unary(_, x) => expr_pure_field(x),
+        Expr::Binary(op, a, b) => {
+            if !expr_pure_field(a) { return false; }
+            match op.as_str() {
+                "+" | "-" | "*" => expr_pure_field(b),
+                "%" => matches!(&**b, Expr::Int(n) if *n != 0) && matches!(&**a, Expr::Ident(_) | Expr::Int(_)),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn recs_map_template(
+    g: &mut Gen, fields: &[(Arc<String>, Expr)], params: &[String],
+    scope: &HashMap<String, String>, node: &str, a: &str, b: &str,
+    one_arg: bool, lambda_code: &str, nl: &str,
+) -> Result<String, AilError> {
+    let mut inner = scope.clone();
+    let ritem = g.fresh("ritem");
+    inner.insert(params[0].clone(), ritem.clone());
+    let mut field_codes = Vec::new();
+    let mut key_strs = Vec::new();
+    for (k, e) in fields {
+        field_codes.push(format!("({})?", expr_code(g, e, &inner, node)?));
+        key_strs.push(rust_str(k));
+    }
+    let ks = format!("__KREC_{}", g.counter);
+    g.counter += 1;
+    let ncols = fields.len();
+    let mut pushes = String::new();
+    for fc in &field_codes { pushes.push_str(&format!("__flat.push({fc});")); }
+    let key_list = key_strs.join(", ");
+    if one_arg {
+        Ok(format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ static {ks}: std::sync::OnceLock<std::sync::Arc<Vec<std::sync::Arc<String>>>> = std::sync::OnceLock::new(); let __keys = eval::rt::keys_get(&{ks}, &[{key_list}]); let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __flat: Vec<Value> = Vec::with_capacity(__cap * {ncols}); if 0 < __re {{ for __k in 0i64..__re {{ let {ritem} = Value::Int(__k); {pushes} }} }} Ok(Value::recs_shared(__keys, __flat)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}"))
+    } else {
+        Ok(format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ static {ks}: std::sync::OnceLock<std::sync::Arc<Vec<std::sync::Arc<String>>>> = std::sync::OnceLock::new(); let __keys = eval::rt::keys_get(&{ks}, &[{key_list}]); let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __flat: Vec<Value> = Vec::with_capacity(__cap * {ncols}); if __rs < __re {{ for __k in __rs..__re {{ let {ritem} = Value::Int(__k); {pushes} }} }} Ok(Value::recs_shared(__keys, __flat)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}"))
+    }
+}
+
+fn matrix_map_template(
+    g: &mut Gen, items: &[Expr], params: &[String],
+    scope: &HashMap<String, String>, node: &str, a: &str, b: &str,
+    one_arg: bool, lambda_code: &str, nl: &str,
+) -> Result<String, AilError> {
+    let mut inner = scope.clone();
+    let mitem = g.fresh("mitem");
+    inner.insert(params[0].clone(), mitem.clone());
+    let mut pushes = String::new();
+    for e in items {
+        let fc = expr_code(g, e, &inner, node)?;
+        pushes.push_str(&format!("__flat.push(({fc})?);"));
+    }
+    let width = items.len();
+    if one_arg {
+        Ok(format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __flat: Vec<Value> = Vec::with_capacity(__cap * {width}); if 0 < __re {{ for __k in 0i64..__re {{ let {mitem} = Value::Int(__k); {pushes} }} }} Ok(Value::matrix({width}, __flat)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}"))
+    } else {
+        Ok(format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __flat: Vec<Value> = Vec::with_capacity(__cap * {width}); if __rs < __re {{ for __k in __rs..__re {{ let {mitem} = Value::Int(__k); {pushes} }} }} Ok(Value::matrix({width}, __flat)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}"))
+    }
 }
 
 fn range_call_args<'a>(e: &'a Expr) -> Option<&'a [Expr]> {
@@ -406,10 +476,24 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     let lambda_code = expr_code(g, &args[1].clone(), scope, node)?;
                                     let ne = compile_num2(body, &params, &["__p"]);
                                     let fexpr = compile_f64_expr(body, &params, &["__k"], &[FType::Int], &nl);
+                                    let rec_fields: Option<Vec<(Arc<String>, Expr)>> = if let Expr::Map(fields) = &**body {
+                                        if !fields.is_empty() && fields.iter().all(|(_, e)| expr_pure_field(e)) {
+                                            let mut v: Vec<(Arc<String>, Expr)> = fields.iter().map(|(k, e)| (k.clone(), e.clone())).collect();
+                                            v.sort_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
+                                            Some(v)
+                                        } else { None }
+                                    } else { None };
+                                    let mat_items: Option<Vec<Expr>> = if let Expr::List(items) = &**body {
+                                        if (1..=4).contains(&items.len()) && items.iter().all(expr_pure_field) { Some(items.clone()) } else { None }
+                                    } else { None };
                                     let rcode = if rargs.len() == 2 {
                                         let a = expr_code(g, &rargs[0], scope, node)?;
                                         let b = expr_code(g, &rargs[1], scope, node)?;
-                                        if let Some(fe) = &fexpr {
+                                        if let Some(items) = &mat_items {
+                                            matrix_map_template(g, items, &params, scope, node, &a, &b, false, &lambda_code, &nl)?
+                                        } else if let Some(fields) = &rec_fields {
+                                            recs_map_template(g, fields, &params, scope, node, &a, &b, false, &lambda_code, &nl)?
+                                        } else if let Some(fe) = &fexpr {
                                             format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<f64> = Vec::with_capacity(__cap); if __rs < __re {{ for __k in __rs..__re {{ __out.push({fe}); }} }} Ok(Value::floats(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         } else if let Some(ne) = &ne {
                                             format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if __rs < __re {{ for __k in __rs..__re {{ let __p = __k as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(__rs), Value::Int(__re)], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
@@ -418,7 +502,11 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                         }
                                     } else {
                                         let b = expr_code(g, &rargs[0], scope, node)?;
-                                        if let Some(fe) = &fexpr {
+                                        if let Some(items) = &mat_items {
+                                            matrix_map_template(g, items, &params, scope, node, "", &b, true, &lambda_code, &nl)?
+                                        } else if let Some(fields) = &rec_fields {
+                                            recs_map_template(g, fields, &params, scope, node, "", &b, true, &lambda_code, &nl)?
+                                        } else if let Some(fe) = &fexpr {
                                             format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<f64> = Vec::with_capacity(__cap); if 0 < __re {{ for __k in 0i64..__re {{ __out.push({fe}); }} }} Ok(Value::floats(__out)) }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
                                         } else if let Some(ne) = &ne {
                                             format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __out: Vec<i64> = Vec::with_capacity(__cap); let mut __ok = true; if 0 < __re {{ for __k in 0i64..__re {{ let __p = __k as i128; let __calc = (|| -> Option<i128> {{ Some({ne}) }})(); match __calc {{ Some(__v) => __out.push(__v as i64), None => {{ __ok = false; break; }} }} }} }} if __ok {{ Ok(Value::ints(__out)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")

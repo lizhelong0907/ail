@@ -1301,3 +1301,46 @@ v8 = verify(fold(map(range(0, 5), i => [i, i]), 0, (a, q) => a + q[1]) == 10, "d
     let o = Command::new(&out_bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn unboxed_record_and_matrix_tables_behave_like_lists_everywhere() {
+    let dir = tmp_dir("unboxed_record_and_matrix_tables_behave_like_lists_everywhere");
+    let plan = write_plan(&dir, r#"rows = map(range(0, 5), i => {id: i, score: i % 17})
+v1 = verify(len(rows) == 5 && rows[2]["id"] == 2 && rows[4]["score"] == 4 && get(rows, 1)["id"] == 1 && get(rows, 9) == nil, "recs len/get/index")
+v2 = verify(json(rows) == "[{\"id\":0,\"score\":0},{\"id\":1,\"score\":1},{\"id\":2,\"score\":2},{\"id\":3,\"score\":3},{\"id\":4,\"score\":4}]", "recs json")
+v3 = verify(rows == [{id: 0, score: 0}, {id: 1, score: 1}, {id: 2, score: 2}, {id: 3, score: 3}, {id: 4, score: 4}], "recs equality")
+v4 = when rows { [a, b, c, d, e] => verify(a["id"] == 0 && e["score"] == 4, "recs pattern"), _ => false }
+v5 = verify(validate(rows, {type: "list", items: {type: "map", values: "number"}})["ok"] == true, "recs validate")
+v6 = verify(map(rows, r => r["score"]) == [0, 1, 2, 3, 4], "recs map materialize")
+v7 = verify(values(rows) == rows && type(rows) == "list" && str(rows[0]) == "{id: 0, score: 0}", "recs values/type/str")
+v8 = attempt(fn() => rows[9], (e) => e["code"] == "E_INDEX")
+v9 = verify(has(rows, 4) && !has(rows, 5), "recs has")
+ra = map(range(0, 3), i => {a: i})
+rb = map(range(0, 3), i => {b: i})
+v10 = verify(!(ra == rb) && ra == [{a: 0}, {a: 1}, {a: 2}], "recs keys matter")
+xs = map(range(0, 4), i => [i, i + 1])
+v11 = verify(len(xs) == 4 && xs[2] == [2, 3] && get(xs, 1) == [1, 2] && get(xs, 9) == nil, "matrix len/get/index")
+v12 = verify(json(xs) == "[[0,1],[1,2],[2,3],[3,4]]" && str(xs[1]) == "[1, 2]" && type(xs) == "list", "matrix json/str/type")
+v13 = verify(xs == [[0, 1], [1, 2], [2, 3], [3, 4]], "matrix equality")
+v14 = when xs { [a, b, c, d] => verify(a == [0, 1] && d == [3, 4], "matrix pattern"), _ => false }
+v15 = verify(validate(xs, {type: "list", items: {type: "list", items: "number"}})["ok"] == true, "matrix validate")
+v16 = verify(map(xs, p => p[0] + p[1]) == [1, 3, 5, 7], "matrix map materialize")
+v17 = verify(values(xs) == xs && has(xs, 3) && !has(xs, 4), "matrix values/has")
+v18 = attempt(fn() => xs[9], (e) => e["code"] == "E_INDEX")
+ones = map(range(0, 3), i => [i * 2])
+threes = map(range(0, 2), i => [i, i + 1, i + 2])
+fours = map(range(0, 2), i => [i, i + 1, i + 2, i + 3])
+v19 = verify(ones == [[0], [2], [4]] && threes == [[0, 1, 2], [1, 2, 3]] && fours == [[0, 1, 2, 3], [1, 2, 3, 4]], "matrix widths 1/3/4")
+v20 = verify(!(xs == [[0, 1]]), "matrix shape equality")
+huge = 999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999.0
+neg_inf = 0.0 - huge
+v21 = verify(neg_inf == 0.0 - huge && type(neg_inf) == "number" && !(neg_inf == 0.0), "negative infinity tag edge")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {err}");
+    let out_bin = dir.join("bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

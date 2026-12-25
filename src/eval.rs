@@ -173,6 +173,19 @@ fn try_match(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> {
                     for (k, val) in try_match(p, &x)? { binds.insert(k, val); }
                 }
             }); } }
+        if let Some(r) = __v.as_recs() { if r.nrows() == ps.len() { break '__m ({
+                let n = r.ncols;
+                for (i, p) in ps.iter().enumerate() {
+                    let x = Value::recs_row_value(&r.keys, &r.flat[i * n..i * n + n]);
+                    for (k, val) in try_match(p, &x)? { binds.insert(k, val); }
+                }
+            }); } }
+        if let Some(mx) = __v.as_matrix() { if mx.nrows() == ps.len() { break '__m ({
+                for (i, p) in ps.iter().enumerate() {
+                    let x = mx.row_value(i);
+                    for (k, val) in try_match(p, &x)? { binds.insert(k, val); }
+                }
+            }); } }
         break '__m (return None);
     }
 },
@@ -1273,6 +1286,14 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
                         for (i, x) in xs.iter().enumerate() { validate_value(&Value::Str(x.clone()), item_schema, &format!("{path}[{i}]"), errs); }
                     } else if let Some(xs) = v.as_floats_ref() {
                         for (i, x) in xs.iter().enumerate() { validate_value(&Value::Num(*x), item_schema, &format!("{path}[{i}]"), errs); }
+                    } else if let Some(r) = v.as_recs_ref() {
+                        let n = r.ncols;
+                        for i in 0..r.nrows() {
+                            let row = Value::recs_row_value(&r.keys, &r.flat[i * n..i * n + n]);
+                            validate_value(&row, item_schema, &format!("{path}[{i}]"), errs);
+                        }
+                    } else if let Some(mx) = v.as_matrix_ref() {
+                        for i in 0..mx.nrows() { validate_value(&mx.row_value(i), item_schema, &format!("{path}[{i}]"), errs); }
                     }
                 }
             } else if t.as_str() == "map" {
@@ -1333,6 +1354,38 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     if let (Some(x), Some(y)) = (b.as_floats_ref(), a.as_list_ref()) {
         return x.len() == y.len() && x.iter().zip(y.iter()).all(|(f, v)| values_equal(&Value::Num(*f), v));
     }
+    if let (Some(x), Some(y)) = (a.as_matrix_ref(), b.as_matrix_ref()) {
+        return x.width == y.width && x.flat.len() == y.flat.len() && x.flat.iter().zip(y.flat.iter()).all(|(a, b)| values_equal(a, b));
+    }
+    if let Some(mx) = a.as_matrix_ref() {
+        if let Some(y) = b.as_list_ref() {
+            return mx.nrows() == y.len() && (0..mx.nrows()).all(|i| values_equal(&mx.row_value(i), &y[i]));
+        }
+    }
+    if let Some(mx) = b.as_matrix_ref() {
+        if let Some(x) = a.as_list_ref() {
+            return mx.nrows() == x.len() && (0..mx.nrows()).all(|i| values_equal(&mx.row_value(i), &x[i]));
+        }
+    }
+    if let (Some(x), Some(y)) = (a.as_recs_ref(), b.as_recs_ref()) {
+        return x.keys.len() == y.keys.len() && x.keys.iter().zip(y.keys.iter()).all(|(a, b)| a == b) && x.flat.len() == y.flat.len() && x.flat.iter().zip(y.flat.iter()).all(|(a, b)| values_equal(a, b));
+    }
+    if let Some(r) = a.as_recs_ref() {
+        if let Some(y) = b.as_list_ref() {
+            return r.nrows() == y.len() && (0..r.nrows()).all(|i| {
+                let n = r.ncols;
+                values_equal(&Value::recs_row_value(&r.keys, &r.flat[i * n..i * n + n]), &y[i])
+            });
+        }
+    }
+    if let Some(r) = b.as_recs_ref() {
+        if let Some(x) = a.as_list_ref() {
+            return r.nrows() == x.len() && (0..r.nrows()).all(|i| {
+                let n = r.ncols;
+                values_equal(&Value::recs_row_value(&r.keys, &r.flat[i * n..i * n + n]), &x[i])
+            });
+        }
+    }
     if let (Some(x), Some(y)) = (a.as_map_ref(), b.as_map_ref()) {
         return x.len() == y.len() && x.iter().zip(y.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && values_equal(v1, v2));
     }
@@ -1369,6 +1422,23 @@ fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
             let idx = n as isize;
             if idx < 0 || idx as usize >= xs.len() { return Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)); }
             return Ok(Value::Num(xs[idx as usize]));
+        }
+    }
+    if let Some(mx) = av.as_matrix_ref() {
+        if let Some(n) = idx_of(&bv) {
+            let idx = n as isize;
+            let nrows = mx.nrows() as isize;
+            if idx < 0 || idx >= nrows { return Err(err("E_INDEX", format!("index {n} out of range (len {})", nrows), node)); }
+            return Ok(mx.row_value(idx as usize));
+        }
+    }
+    if let Some(r) = av.as_recs_ref() {
+        if let Some(n) = idx_of(&bv) {
+            let idx = n as isize;
+            let nrows = r.nrows() as isize;
+            if idx < 0 || idx >= nrows { return Err(err("E_INDEX", format!("index {n} out of range (len {})", nrows), node)); }
+            let i = idx as usize; let nc = r.ncols;
+            return Ok(Value::recs_row_value(&r.keys, &r.flat[i * nc..i * nc + nc]));
         }
     }
     if let Some(m) = av.as_map_ref() {
@@ -1921,6 +1991,53 @@ fn try_fast_range_call(
                     if let Some(p) = poly2_from_expr(&l.body, &l.params[0]) {
                         if let Some(out) = map_poly_iter(rs..re, p, cap) {
                             return Some(Ok(Value::ints(out)));
+                        }
+                    }
+                    if let Expr::Map(pairs) = &l.body {
+                        if pairs.iter().all(|(_, e)| expr_is_pure_arith(e, false)) {
+                            let mut sorted: Vec<&(Arc<String>, Expr)> = pairs.iter().collect();
+                            sorted.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                            let mut fops: Vec<(&Arc<String>, Vec<FOp>)> = Vec::new();
+                            let mut ok = true;
+                            for (k, e) in sorted.iter() {
+                                if let Some(fe) = parse_num_expr(e, &l.params) { fops.push((k, fe)); } else { ok = false; break; }
+                            }
+                            if ok {
+                                let keys: Vec<Arc<String>> = sorted.iter().map(|(k, _)| k.clone()).collect();
+                                let ncols = keys.len();
+                                if ncols > 0 {
+                                    let mut flat: Vec<Value> = Vec::with_capacity(cap * ncols);
+                                    let mut succ = true;
+                                    for k in rs..re {
+                                        for (_, fe) in &fops {
+                                            match eval_num_expr(fe, &[k as i128]) { Some(v) => flat.push(Value::Int(v as i64)), None => { succ = false; break; } }
+                                        }
+                                        if !succ { break; }
+                                    }
+                                    if succ { return Some(Ok(Value::recs(keys, flat))); }
+                                }
+                            }
+                        }
+                    }
+                    if let Expr::List(items) = &l.body {
+                        if (1..=4).contains(&items.len()) && items.iter().all(|e| expr_is_pure_arith(e, false)) {
+                            let mut fops: Vec<Vec<FOp>> = Vec::new();
+                            let mut ok = true;
+                            for e in items.iter() {
+                                if let Some(fe) = parse_num_expr(e, &l.params) { fops.push(fe); } else { ok = false; break; }
+                            }
+                            if ok {
+                                let width = fops.len();
+                                let mut flat: Vec<Value> = Vec::with_capacity(cap * width);
+                                let mut succ = true;
+                                for k in rs..re {
+                                    for fe in &fops {
+                                        match eval_num_expr(fe, &[k as i128]) { Some(v) => flat.push(Value::Int(v as i64)), None => { succ = false; break; } }
+                                    }
+                                    if !succ { break; }
+                                }
+                                if succ { return Some(Ok(Value::matrix(width, flat))); }
+                            }
                         }
                     }
                     if let Some(fp) = parse_float_expr(&l.body, &l.params, &[false]) {
@@ -2879,6 +2996,61 @@ fn try_float_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMa
     }
 }
 
+fn try_matrix_builtin(name: &str, args: &[Value], node: &str) -> Option<Result<Value, AilError>> {
+    let mx = args.first()?.as_matrix()?;
+    match name {
+        "len" => { if args.len() != 1 { return None; } Some(Ok(Value::Int(mx.nrows() as i64))) }
+        "get" => {
+            if args.len() != 2 { return None; }
+            let n = if let Some(i) = args[1].as_int() { Some(i as f64) } else { args[1].as_num() };
+            if let Some(n) = n {
+                let idx = n as isize;
+                if idx < 0 || idx >= mx.nrows() as isize { Some(Ok(Value::Nil)) } else { Some(Ok(mx.row_value(idx as usize))) }
+            } else { Some(Err(err("E_TYPE", "get: cannot index list", node))) }
+        }
+        "has" => {
+            if args.len() != 2 { return None; }
+            let idx = if let Some(i) = args[1].as_int() { Some(i) } else { args[1].as_num().map(|n| n as i64) };
+            if let Some(idx) = idx { Some(Ok(Value::Bool(idx >= 0 && (idx as usize) < mx.nrows()))) }
+            else { Some(Err(err("E_TYPE", "has: cannot test list", node))) }
+        }
+        "values" => { if args.len() == 1 { Some(Ok(Value::Matrix(mx))) } else { None } }
+        "json" => { if args.len() == 1 { Some(Ok(Value::str(match args[0].to_json() { Ok(s) => s, Err(e) => return Some(Err(err("E_TYPE", e, node))) }))) } else { None } }
+        "str" => { if args.len() == 1 { Some(Ok(Value::str(args[0].display()))) } else { None } }
+        "type" => { if args.len() == 1 { Some(Ok(Value::str("list"))) } else { None } }
+        "print" => { if args.len() == 1 { println!("{}", args[0].display()); Some(Ok(Value::Nil)) } else { None } }
+        _ => None,
+    }
+}
+
+fn try_recs_builtin(name: &str, args: &[Value], node: &str) -> Option<Result<Value, AilError>> {
+    let r = args.first()?.as_recs()?;
+    match name {
+        "len" => { if args.len() != 1 { return None; } Some(Ok(Value::Int(r.nrows() as i64))) }
+        "get" => {
+            if args.len() != 2 { return None; }
+            let n = if let Some(i) = args[1].as_int() { Some(i as f64) } else { args[1].as_num() };
+            if let Some(n) = n {
+                let idx = n as isize;
+                if idx < 0 || idx >= r.nrows() as isize { Some(Ok(Value::Nil)) }
+                else { let i = idx as usize; let nc = r.ncols; Some(Ok(Value::recs_row_value(&r.keys, &r.flat[i * nc..i * nc + nc]))) }
+            } else { Some(Err(err("E_TYPE", "get: cannot index list", node))) }
+        }
+        "has" => {
+            if args.len() != 2 { return None; }
+            let idx = if let Some(i) = args[1].as_int() { Some(i) } else { args[1].as_num().map(|n| n as i64) };
+            if let Some(idx) = idx { Some(Ok(Value::Bool(idx >= 0 && (idx as usize) < r.nrows()))) }
+            else { Some(Err(err("E_TYPE", "has: cannot test list", node))) }
+        }
+        "values" => { if args.len() == 1 { Some(Ok(Value::Recs(r))) } else { None } }
+        "json" => { if args.len() == 1 { Some(Ok(Value::str(match args[0].to_json() { Ok(s) => s, Err(e) => return Some(Err(err("E_TYPE", e, node))) }))) } else { None } }
+        "str" => { if args.len() == 1 { Some(Ok(Value::str(args[0].display()))) } else { None } }
+        "type" => { if args.len() == 1 { Some(Ok(Value::str("list"))) } else { None } }
+        "print" => { if args.len() == 1 { println!("{}", args[0].display()); Some(Ok(Value::Nil)) } else { None } }
+        _ => None,
+    }
+}
+
 fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     if args.get(0).map(|v| v.as_ints_ref().is_some()).unwrap_or(false) {
         if let Some(res) = try_int_list_builtin(name, &args, node, holes) { return res; }
@@ -2889,9 +3061,15 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
     } else if args.get(0).map(|v| v.as_floats_ref().is_some()).unwrap_or(false) {
         if let Some(res) = try_float_list_builtin(name, &args, node, holes) { return res; }
         args[0] = args[0].materialize_ints();
+    } else if args.get(0).map(|v| v.as_recs_ref().is_some()).unwrap_or(false) {
+        if let Some(res) = try_recs_builtin(name, &args, node) { return res; }
+        args[0] = args[0].materialize_ints();
+    } else if args.get(0).map(|v| v.as_matrix_ref().is_some()).unwrap_or(false) {
+        if let Some(res) = try_matrix_builtin(name, &args, node) { return res; }
+        args[0] = args[0].materialize_ints();
     }
     for a in args.iter_mut().skip(1) {
-        if a.as_ints_ref().is_some() || a.as_strs_ref().is_some() || a.as_floats_ref().is_some() { *a = a.materialize_ints(); }
+        if a.as_ints_ref().is_some() || a.as_strs_ref().is_some() || a.as_floats_ref().is_some() || a.as_recs_ref().is_some() || a.as_matrix_ref().is_some() { *a = a.materialize_ints(); }
     }
     match name {
         "sum" => {
@@ -4060,6 +4238,9 @@ pub mod rt {
     pub fn key_get(lock: &std::sync::OnceLock<std::sync::Arc<String>>, s: &str) -> std::sync::Arc<String> {
         lock.get_or_init(|| std::sync::Arc::new(s.to_string())).clone()
     }
+    pub fn keys_get(lock: &std::sync::OnceLock<std::sync::Arc<Vec<std::sync::Arc<String>>>>, keys: &[&str]) -> std::sync::Arc<Vec<std::sync::Arc<String>>> {
+        lock.get_or_init(|| std::sync::Arc::new(keys.iter().map(|k| std::sync::Arc::new(k.to_string())).collect())).clone()
+    }
     pub fn fdiv(a: f64, b: f64, node: &str) -> Result<f64, AilError> {
         if b == 0.0 { Err(AilError::new("E_TYPE", "division by zero").with_node(node)) } else { Ok(a / b) }
     }
@@ -4091,6 +4272,17 @@ pub mod rt {
         if let Some(xs) = v.as_floats_ref() {
             if idx < 0 || idx as usize >= xs.len() { return Err(AilError::new("E_INDEX", format!("index {n} out of range (len {})", xs.len())).with_node(node)); }
             return Ok(Value::Num(xs[idx as usize]));
+        }
+        if let Some(r) = v.as_recs_ref() {
+            let nrows = r.nrows() as isize;
+            if idx < 0 || idx >= nrows { return Err(AilError::new("E_INDEX", format!("index {n} out of range (len {})", nrows)).with_node(node)); }
+            let i = idx as usize; let nc = r.ncols;
+            return Ok(Value::recs_row_value(&r.keys, &r.flat[i * nc..i * nc + nc]));
+        }
+        if let Some(mx) = v.as_matrix_ref() {
+            let nrows = mx.nrows() as isize;
+            if idx < 0 || idx >= nrows { return Err(AilError::new("E_INDEX", format!("index {n} out of range (len {})", nrows)).with_node(node)); }
+            return Ok(mx.row_value(idx as usize));
         }
         Err(AilError::new("E_INDEX", format!("cannot index {}", v.type_name())).with_node(node))
     }

@@ -171,6 +171,36 @@ impl std::ops::Index<&str> for MapData {
     }
 }
 
+pub struct MatrixData {
+    pub width: usize,
+    pub flat: Vec<Value>,
+}
+impl MatrixData {
+    pub fn nrows(&self) -> usize { if self.width == 0 { 0 } else { self.flat.len() / self.width } }
+}
+impl MatrixData {
+    pub fn row_value(&self, i: usize) -> Value {
+        let w = self.width;
+        let s = i * w;
+        match w {
+            1 => Value::list1(self.flat[s].clone()),
+            2 => Value::list2(self.flat[s].clone(), self.flat[s + 1].clone()),
+            3 => Value::list3(self.flat[s].clone(), self.flat[s + 1].clone(), self.flat[s + 2].clone()),
+            4 => Value::list4(self.flat[s].clone(), self.flat[s + 1].clone(), self.flat[s + 2].clone(), self.flat[s + 3].clone()),
+            _ => Value::list(self.flat[s..s + w].to_vec()),
+        }
+    }
+}
+
+pub struct RecsData {
+    pub keys: Arc<Vec<Arc<String>>>,
+    pub ncols: usize,
+    pub flat: Vec<Value>,
+}
+impl RecsData {
+    pub fn nrows(&self) -> usize { if self.ncols == 0 { 0 } else { self.flat.len() / self.ncols } }
+}
+
 #[repr(transparent)]
 pub struct Value(u64);
 
@@ -197,12 +227,18 @@ const T_NIL: u16 = 0xFFFB;
 const T_FALSE: u16 = 0xFFFC;
 const T_TRUE: u16 = 0xFFFD;
 const T_FLOATS: u16 = 0xFFFE;
+const T_RECS: u16 = 0xFFFF;
+// 0xFFF0 normally encodes -inf (payload 0); nonzero payloads are matrix tags.
+const T_MATRIX: u16 = 0xFFF0;
 
 #[inline(always)]
 fn tag_of(bits: u64) -> u16 { (bits >> 48) as u16 }
 
 #[inline(always)]
-fn is_ptr_tag(t: u16) -> bool { (T_STR..=T_BIGINT).contains(&t) || t == T_FLOATS }
+fn is_ptr_bits(bits: u64) -> bool {
+    let t = tag_of(bits);
+    (T_STR..=T_BIGINT).contains(&t) || t == T_FLOATS || t == T_RECS || (t == T_MATRIX && (bits & PAYLOAD_MASK) != 0)
+}
 
 #[inline(always)]
 fn from_arc<T>(tag: u16, arc: Arc<T>) -> Value {
@@ -240,7 +276,7 @@ impl Clone for Value {
     fn clone(&self) -> Self {
         let bits = self.0;
         let t = tag_of(bits);
-        if is_ptr_tag(t) {
+        if is_ptr_bits(bits) {
             match t {
                 T_STR | T_BUILTIN => inc_arc::<String>(bits),
                 T_LIST => inc_arc::<ListData>(bits),
@@ -251,6 +287,8 @@ impl Clone for Value {
                 T_NATIVE => inc_arc::<NativeFn>(bits),
                 T_BIGINT => inc_arc::<i64>(bits),
                 T_FLOATS => inc_arc::<Vec<f64>>(bits),
+                T_RECS => inc_arc::<RecsData>(bits),
+                T_MATRIX => inc_arc::<MatrixData>(bits),
                 _ => {}
             }
         }
@@ -263,7 +301,7 @@ impl Drop for Value {
     fn drop(&mut self) {
         let bits = self.0;
         let t = tag_of(bits);
-        if is_ptr_tag(t) {
+        if is_ptr_bits(bits) {
             match t {
                 T_STR | T_BUILTIN => dec_arc::<String>(bits),
                 T_LIST => dec_arc::<ListData>(bits),
@@ -274,6 +312,8 @@ impl Drop for Value {
                 T_NATIVE => dec_arc::<NativeFn>(bits),
                 T_BIGINT => dec_arc::<i64>(bits),
                 T_FLOATS => dec_arc::<Vec<f64>>(bits),
+                T_RECS => dec_arc::<RecsData>(bits),
+                T_MATRIX => dec_arc::<MatrixData>(bits),
                 _ => {}
             }
         }
@@ -302,6 +342,8 @@ impl Value {
     pub fn Ints(xs: Arc<Vec<i64>>) -> Value { from_arc(T_INTS, xs) }
     pub fn Strs(xs: Arc<Vec<Arc<String>>>) -> Value { from_arc(T_STRS, xs) }
     pub fn Floats(xs: Arc<Vec<f64>>) -> Value { from_arc(T_FLOATS, xs) }
+    pub fn Recs(r: Arc<RecsData>) -> Value { from_arc(T_RECS, r) }
+    pub fn Matrix(m: Arc<MatrixData>) -> Value { from_arc(T_MATRIX, m) }
     pub fn Map(m: Arc<MapData>) -> Value { from_arc(T_MAP, m) }
     pub fn Lambda(l: Arc<Lambda>) -> Value { from_arc(T_LAMBDA, l) }
     pub fn Native(n: Arc<NativeFn>) -> Value { from_arc(T_NATIVE, n) }
@@ -339,6 +381,24 @@ impl Value {
     pub fn ints(xs: Vec<i64>) -> Value { Value::Ints(Arc::new(xs)) }
     pub fn strs(xs: Vec<Arc<String>>) -> Value { Value::Strs(Arc::new(xs)) }
     pub fn floats(xs: Vec<f64>) -> Value { Value::Floats(Arc::new(xs)) }
+    pub fn recs(keys: Vec<Arc<String>>, flat: Vec<Value>) -> Value {
+        let keys = Arc::new(keys);
+        Value::recs_shared(keys, flat)
+    }
+    pub fn recs_shared(keys: Arc<Vec<Arc<String>>>, flat: Vec<Value>) -> Value {
+        let ncols = keys.len();
+        Value::Recs(Arc::new(RecsData { keys, ncols, flat }))
+    }
+    pub fn matrix(width: usize, flat: Vec<Value>) -> Value {
+        Value::Matrix(Arc::new(MatrixData { width, flat }))
+    }
+    pub fn recs_row_value(keys: &[Arc<String>], vals: &[Value]) -> Value {
+        let entries: Vec<(Arc<String>, Value)> = keys.iter().cloned().zip(vals.iter().cloned()).collect();
+        Value::map_sorted_entries(entries)
+    }
+    pub fn map_sorted_entries(entries: Vec<(Arc<String>, Value)>) -> Value {
+        Value::Map(Arc::new(MapData::from_sorted(entries)))
+    }
     pub fn map(m: BTreeMap<String, Value>) -> Value {
         let entries: Vec<(Arc<String>, Value)> = m.into_iter().map(|(k, v)| (Arc::new(k), v)).collect();
         Value::Map(Arc::new(MapData::from_sorted(entries)))
@@ -381,6 +441,20 @@ impl Value {
             Value::list(xs.iter().map(|s| Value::Str(s.clone())).collect())
         } else if let Some(xs) = self.as_floats_ref() {
             Value::list(xs.iter().map(|f| Value::Num(*f)).collect())
+        } else if let Some(r) = self.as_recs_ref() {
+            let n = r.ncols;
+            let mut rows = Vec::with_capacity(r.nrows());
+            if n > 0 {
+                for i in 0..r.nrows() {
+                    let start = i * n;
+                    rows.push(Value::recs_row_value(&r.keys, &r.flat[start..start + n]));
+                }
+            }
+            Value::list(rows)
+        } else if let Some(mx) = self.as_matrix_ref() {
+            let mut rows = Vec::with_capacity(mx.nrows());
+            for i in 0..mx.nrows() { rows.push(mx.row_value(i)); }
+            Value::list(rows)
         } else {
             self.clone()
         }
@@ -407,7 +481,10 @@ impl Value {
     }
     #[inline(always)]
     pub fn as_num(&self) -> Option<f64> {
-        if tag_of(self.0) >= T_STR { None } else { Some(f64::from_bits(self.0)) }
+        let t = tag_of(self.0);
+        if t == T_MATRIX {
+            if (self.0 & PAYLOAD_MASK) == 0 { Some(f64::NEG_INFINITY) } else { None }
+        } else if t >= T_STR { None } else { Some(f64::from_bits(self.0)) }
     }
     #[inline(always)]
     pub fn as_str_ref(&self) -> Option<&str> {
@@ -453,6 +530,22 @@ impl Value {
         if tag_of(self.0) == T_FLOATS { Some(clone_arc::<Vec<f64>>(self.0)) } else { None }
     }
     #[inline(always)]
+    pub fn as_recs_ref(&self) -> Option<&RecsData> {
+        if tag_of(self.0) == T_RECS { Some(arc_raw::<RecsData>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_recs(&self) -> Option<Arc<RecsData>> {
+        if tag_of(self.0) == T_RECS { Some(clone_arc::<RecsData>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_matrix_ref(&self) -> Option<&MatrixData> {
+        if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 { Some(arc_raw::<MatrixData>(self.0)) } else { None }
+    }
+    #[inline(always)]
+    pub fn as_matrix(&self) -> Option<Arc<MatrixData>> {
+        if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 { Some(clone_arc::<MatrixData>(self.0)) } else { None }
+    }
+    #[inline(always)]
     pub fn as_map_ref(&self) -> Option<&MapData> {
         if tag_of(self.0) == T_MAP { Some(arc_raw::<MapData>(self.0)) } else { None }
     }
@@ -487,7 +580,7 @@ impl Value {
     pub fn is_lambda(&self) -> bool { tag_of(self.0) == T_LAMBDA }
     pub fn is_native(&self) -> bool { tag_of(self.0) == T_NATIVE }
     pub fn is_builtin(&self) -> bool { tag_of(self.0) == T_BUILTIN }
-    pub fn is_list(&self) -> bool { matches!(tag_of(self.0), T_LIST | T_INTS | T_STRS | T_FLOATS) }
+    pub fn is_list(&self) -> bool { matches!(tag_of(self.0), T_LIST | T_INTS | T_STRS | T_FLOATS | T_RECS | T_MATRIX) && !(tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) == 0) }
 
     pub fn truthy(&self) -> bool {
         !(self.is_nil() || self.as_bool() == Some(false))
@@ -503,7 +596,7 @@ impl Value {
             T_TRUE | T_FALSE => "bool",
             T_INT48 | T_BIGINT | 0..=0xFFF0 if self.as_int().is_some() || self.as_num().is_some() => "number",
             T_STR => "string",
-            T_LIST | T_INTS | T_STRS | T_FLOATS => "list",
+            T_LIST | T_INTS | T_STRS | T_FLOATS | T_RECS | T_MATRIX => "list",
             T_MAP => "map",
             T_LAMBDA | T_NATIVE | T_BUILTIN => "fn",
             _ => "number",
@@ -529,6 +622,22 @@ impl Value {
         }
         if let Some(xs) = self.as_floats_ref() {
             return format!("[{}]", xs.iter().map(|n| if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { format!("{n}") }).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(mx) = self.as_matrix_ref() {
+            let mut parts = Vec::new();
+            for i in 0..mx.nrows() { parts.push(mx.row_value(i).display()); }
+            return format!("[{}]", parts.join(", "));
+        }
+        if let Some(r) = self.as_recs_ref() {
+            let n = r.ncols;
+            let mut parts = Vec::new();
+            if n > 0 {
+                for i in 0..r.nrows() {
+                    let row = Value::recs_row_value(&r.keys, &r.flat[i * n..i * n + n]);
+                    parts.push(row.display());
+                }
+            }
+            return format!("[{}]", parts.join(", "));
         }
         if let Some(m) = self.as_map_ref() {
             return format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.display())).collect::<Vec<_>>().join(", "));
@@ -567,6 +676,22 @@ impl Value {
             for n in xs.iter() {
                 if !n.is_finite() { return Err("non-finite number in json".into()); }
                 parts.push(if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { format!("{n}") });
+            }
+            return Ok(format!("[{}]", parts.join(",")));
+        }
+        if let Some(mx) = self.as_matrix_ref() {
+            let mut parts = Vec::new();
+            for i in 0..mx.nrows() { parts.push(mx.row_value(i).to_json()?); }
+            return Ok(format!("[{}]", parts.join(",")));
+        }
+        if let Some(r) = self.as_recs_ref() {
+            let n = r.ncols;
+            let mut parts = Vec::new();
+            if n > 0 {
+                for i in 0..r.nrows() {
+                    let row = Value::recs_row_value(&r.keys, &r.flat[i * n..i * n + n]);
+                    parts.push(row.to_json()?);
+                }
             }
             return Ok(format!("[{}]", parts.join(",")));
         }
@@ -719,6 +844,13 @@ impl TypeExpr {
                 else if let Some(xs) = v.as_ints_ref() { xs.iter().all(|i| t.matches(&Value::Int(*i))) }
                 else if let Some(xs) = v.as_strs_ref() { xs.iter().all(|s| t.matches(&Value::Str(s.clone()))) }
                 else if let Some(xs) = v.as_floats_ref() { xs.iter().all(|f| t.matches(&Value::Num(*f))) }
+                else if let Some(r) = v.as_recs_ref() {
+                    let n = r.ncols;
+                    (0..r.nrows()).all(|i| t.matches(&Value::recs_row_value(&r.keys, &r.flat[i * n..i * n + n])))
+                }
+                else if let Some(mx) = v.as_matrix_ref() {
+                    (0..mx.nrows()).all(|i| t.matches(&mx.row_value(i)))
+                }
                 else { false }
             }
             TypeExpr::Map(None) => v.as_map_ref().is_some(),
