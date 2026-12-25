@@ -25,6 +25,8 @@ AIL-2 starts from three things an AI-written program needs instead:
 - Operators: `+ - * / %`, comparisons, `&& || !`, unary `-`; `+` concatenates strings.
 - Indexing: `xs[0]`, `m["key"]`; `get` returns `nil` for missing keys.
 - Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; closures capture node values at creation.
+- Numeric model: all numbers are f64 (like JS). Integers are exact only up to 2^53; this is an open design issue for exact-integer workloads.
+- Execution: lambda bodies compile to a small stack bytecode (locals, captured locals, globals, builtins, list/map construction, indexing, operators with short-circuit jumps, calls); unsupported forms (`when`, holes, nested lambda literals) fall back to the AST interpreter. `map`/`filter`/`fold` reuse one VM stack buffer across iterations, and `fold` specializes a single binary op over two params into a native loop.
 - Calls: builtins or lambdas; wrong arity is `E_ARITY`.
 - Holes: `?{Type}`.
 - Pattern dispatch: `when subject { pattern [if guard] => expr, ... }`. Patterns: `_`, literal, binding (optionally typed `x: number`), list `[p, ...]`, map `{k: p, ...}`. Arms are tried in order; a guard that is false falls through to the next arm. No match is `E_MATCH` (exit 13). Guards are lazy; there is no `if` special form.
@@ -57,5 +59,6 @@ Checked immediately after a node's expression evaluates; failure reports `E_CONT
 - Uncertainty values (provenance + confidence) and policy-driven retry/fallback.
 - LLM-backed hole resolver with caching keyed by (node, contract).
 - Effect-conflict static check; optional `seq(a, b)` ordering token.
-- AOT/bytecode backend + value pooling / zero-copy strings for large data.
+- AOT backend for the bytecode + compact value representation / zero-copy strings for large data.
+- HTTP bindings (`http_get`, `http_post`) currently shell out to curl; a native client is future work.
 - Token-efficiency benchmark vs Python / v0 across multiple tasks.

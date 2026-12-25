@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::ast::{Expr, Node, Pattern, Plan, TypeExpr};
-use crate::value::{json_quote, parse_json, Value};
+use crate::value::{json_quote, parse_json, Op, Proto, Value};
 
 #[derive(Debug, Clone)]
 pub struct AilError {
@@ -41,7 +41,7 @@ pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
     "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
-    "sum", "min", "max", "sort", "count", "rev", "count_lines", "mkdir", "read_json", "write_json",
+    "sum", "min", "max", "sort", "count", "rev", "count_lines", "mkdir", "read_json", "write_json", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
 ];
 
@@ -317,6 +317,9 @@ fn call_lambda(l: &crate::value::Lambda, args: &[Value], node: &str, holes: &Has
     if args.len() != l.params.len() {
         return Err(err("E_ARITY", format!("lambda expects {} args, got {}", l.params.len(), args.len()), node));
     }
+    if let Some(proto) = &l.proto {
+        return run_proto(proto, l, args, node, holes);
+    }
     let mut frame: Vec<(&str, Value)> = l.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     for (p, v) in l.params.iter().zip(args.iter()) {
         frame.push((p.as_str(), v.clone()));
@@ -345,12 +348,16 @@ pub fn eval_expr<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals
             for (k, v) in pairs { m.insert(k.clone(), eval_expr(v, globals, locals, node, holes)?); }
             Ok(Value::Map(m))
         }
-        Expr::Lambda { params, body } => Ok(Value::Lambda(Arc::new(crate::value::Lambda {
-            params: params.clone(),
-            body: (**body).clone(),
-            globals: Arc::clone(globals),
-            locals: locals.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
-        }))),
+        Expr::Lambda { params, body } => {
+            let proto = compile_lambda(params, locals, body, globals).map(Arc::new);
+            Ok(Value::Lambda(Arc::new(crate::value::Lambda {
+                params: params.clone(),
+                body: (**body).clone(),
+                globals: Arc::clone(globals),
+                locals: locals.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+                proto,
+            })))
+        }
         Expr::Hole { contract } => match holes.get(node) {
             Some(v) => {
                 if contract.matches(v) { Ok(v.clone()) }
@@ -361,23 +368,11 @@ pub fn eval_expr<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals
         Expr::Index(a, b) => {
             let av = eval_expr(a, globals, locals, node, holes)?;
             let bv = eval_expr(b, globals, locals, node, holes)?;
-            match (av, bv) {
-                (Value::List(xs), Value::Num(i)) => {
-                    let idx = i as isize;
-                    if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {i} out of range (len {})", xs.len()), node)) }
-                    else { Ok(xs[idx as usize].clone()) }
-                }
-                (Value::Map(m), Value::Str(k)) => m.get(&k).cloned().ok_or_else(|| err("E_INDEX", format!("key not found: {k}"), node)),
-                (v, _) => Err(err("E_INDEX", format!("cannot index {}", v.type_name()), node)),
-            }
+            index_value(av, bv, node)
         }
         Expr::Unary(op, e) => {
             let v = eval_expr(e, globals, locals, node, holes)?;
-            match op.as_str() {
-                "!" => Ok(Value::Bool(!v.truthy())),
-                "-" => match v { Value::Num(n) => Ok(Value::Num(-n)), _ => Err(err("E_TYPE", "unary - expects number", node)) },
-                other => Err(err("E_RUNTIME", format!("unknown unary operator: {other}"), node)),
-            }
+            unary_value(op, v, node)
         }
         Expr::Binary(op, a, b) => {
             if op == "&&" {
@@ -482,6 +477,236 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Map(x), Value::Map(y)) => x.len() == y.len() && x.iter().zip(y).all(|((k1, v1), (k2, v2))| k1 == k2 && values_equal(v1, v2)),
         _ => false,
     }
+}
+
+fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
+    match (av, bv) {
+        (Value::List(xs), Value::Num(i)) => {
+            let idx = i as isize;
+            if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {i} out of range (len {})", xs.len()), node)) }
+            else { Ok(xs[idx as usize].clone()) }
+        }
+        (Value::Map(m), Value::Str(k)) => m.get(&k).cloned().ok_or_else(|| err("E_INDEX", format!("key not found: {k}"), node)),
+        (v, _) => Err(err("E_INDEX", format!("cannot index {}", v.type_name()), node)),
+    }
+}
+
+fn unary_value(op: &str, v: Value, node: &str) -> Result<Value, AilError> {
+    match op {
+        "!" => Ok(Value::Bool(!v.truthy())),
+        "-" => match v { Value::Num(n) => Ok(Value::Num(-n)), _ => Err(err("E_TYPE", "unary - expects number", node)) },
+        other => Err(err("E_RUNTIME", format!("unknown unary operator: {other}"), node)),
+    }
+}
+
+fn static_op(op: &str) -> Option<&'static str> {
+    match op {
+        "+" => Some("+"), "-" => Some("-"), "*" => Some("*"), "/" => Some("/"), "%" => Some("%"),
+        "==" => Some("=="), "!=" => Some("!="), "<" => Some("<"), "<=" => Some("<="), ">" => Some(">"), ">=" => Some(">="),
+        _ => None,
+    }
+}
+
+struct Compiler<'a> {
+    params: &'a [String],
+    locals: &'a [(&'a str, Value)],
+    globals: &'a Arc<BTreeMap<String, Value>>,
+    ops: Vec<Op>,
+    consts: Vec<Value>,
+    names: Vec<String>,
+}
+
+impl<'a> Compiler<'a> {
+    fn name_idx(&mut self, name: &str) -> u32 {
+        if let Some(i) = self.names.iter().position(|n| n == name) { return i as u32; }
+        self.names.push(name.to_string());
+        (self.names.len() - 1) as u32
+    }
+    fn const_idx(&mut self, v: Value) -> u32 {
+        self.consts.push(v);
+        (self.consts.len() - 1) as u32
+    }
+    fn resolve_ident(&mut self, name: &str) -> Option<Op> {
+        if let Some(i) = self.params.iter().rposition(|p| p == name) {
+            return Some(Op::Param(i as u32));
+        }
+        if let Some(i) = self.locals.iter().rposition(|(k, _)| *k == name) {
+            return Some(Op::Captured(i as u32));
+        }
+        if self.globals.contains_key(name) {
+            let idx = self.name_idx(name);
+            return Some(Op::Global(idx));
+        }
+        if is_builtin(name) {
+            let idx = self.name_idx(name);
+            return Some(Op::Builtin(idx));
+        }
+        None
+    }
+    fn compile(&mut self, e: &Expr) -> Option<()> {
+        match e {
+            Expr::Nil => { let i = self.const_idx(Value::Nil); self.ops.push(Op::Const(i)); }
+            Expr::Bool(b) => { let i = self.const_idx(Value::Bool(*b)); self.ops.push(Op::Const(i)); }
+            Expr::Num(n) => { let i = self.const_idx(Value::Num(*n)); self.ops.push(Op::Const(i)); }
+            Expr::Str(s) => { let i = self.const_idx(Value::Str(s.clone())); self.ops.push(Op::Const(i)); }
+            Expr::Ident(name) => { let op = self.resolve_ident(name)?; self.ops.push(op); }
+            Expr::List(xs) => {
+                for x in xs { self.compile(x)?; }
+                self.ops.push(Op::List(xs.len() as u32));
+            }
+            Expr::Map(ps) => {
+                for (k, v) in ps {
+                    let ki = self.const_idx(Value::Str(k.clone()));
+                    self.ops.push(Op::Const(ki));
+                    self.compile(v)?;
+                }
+                self.ops.push(Op::Map(ps.len() as u32));
+            }
+            Expr::Index(a, b) => {
+                self.compile(a)?; self.compile(b)?;
+                self.ops.push(Op::Index);
+            }
+            Expr::Unary(op, e) => {
+                let s = match op.as_str() { "!" => "!", "-" => "-", _ => return None };
+                self.compile(e)?;
+                self.ops.push(Op::Unary(s));
+            }
+            Expr::Binary(op, a, b) => {
+                if op == "&&" {
+                    self.compile(a)?;
+                    let j = self.ops.len();
+                    self.ops.push(Op::JumpIfFalse(0));
+                    self.ops.push(Op::Pop);
+                    self.compile(b)?;
+                    let end = self.ops.len() as u32;
+                    self.ops[j] = Op::JumpIfFalse(end);
+                    return Some(());
+                }
+                if op == "||" {
+                    self.compile(a)?;
+                    let j = self.ops.len();
+                    self.ops.push(Op::JumpIfTrue(0));
+                    self.ops.push(Op::Pop);
+                    self.compile(b)?;
+                    let end = self.ops.len() as u32;
+                    self.ops[j] = Op::JumpIfTrue(end);
+                    return Some(());
+                }
+                let sop = static_op(op)?;
+                self.compile(a)?;
+                self.compile(b)?;
+                self.ops.push(Op::Binary(sop));
+            }
+            Expr::Call(callee, args) => {
+                if let Expr::Ident(name) = &**callee {
+                    if !self.params.iter().any(|p| p == name)
+                        && !self.locals.iter().any(|(k, _)| k == name)
+                        && !self.globals.contains_key(name)
+                        && is_builtin(name)
+                    {
+                        for a in args { self.compile(a)?; }
+                        let idx = self.name_idx(name);
+                        self.ops.push(Op::CallBuiltin(idx, args.len() as u32));
+                        return Some(());
+                    }
+                }
+                self.compile(callee)?;
+                for a in args { self.compile(a)?; }
+                self.ops.push(Op::Call(args.len() as u32));
+            }
+            Expr::Lambda { .. } | Expr::Hole { .. } | Expr::When { .. } => return None,
+        }
+        Some(())
+    }
+}
+
+fn compile_lambda(params: &[String], locals: &[(&str, Value)], body: &Expr, globals: &Arc<BTreeMap<String, Value>>) -> Option<Proto> {
+    let mut c = Compiler { params, locals, globals, ops: Vec::new(), consts: Vec::new(), names: Vec::new() };
+    c.compile(body)?;
+    Some(Proto { ops: c.ops, consts: c.consts, names: c.names })
+}
+
+fn run_proto(proto: &Proto, l: &crate::value::Lambda, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    let mut stack: Vec<Value> = Vec::with_capacity(16);
+    run_proto_stack(proto, l, args, &mut stack, node, holes)
+}
+
+fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stack: &mut Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    stack.clear();
+    let ops = &proto.ops;
+    let mut ip: usize = 0;
+    while ip < ops.len() {
+        match &ops[ip] {
+            Op::Const(i) => stack.push(proto.consts[*i as usize].clone()),
+            Op::Param(i) => stack.push(args[*i as usize].clone()),
+            Op::Captured(i) => stack.push(l.locals[*i as usize].1.clone()),
+            Op::Global(i) => {
+                let name = &proto.names[*i as usize];
+                match l.globals.get(name) {
+                    Some(v) => stack.push(v.clone()),
+                    None => return Err(err("E_UNBOUND", format!("unbound name: {name}"), node)),
+                }
+            }
+            Op::Builtin(i) => stack.push(Value::Builtin(proto.names[*i as usize].clone())),
+            Op::List(n) => {
+                let n = *n as usize;
+                let start = stack.len() - n;
+                let items: Vec<Value> = stack.drain(start..).collect();
+                stack.push(Value::List(items));
+            }
+            Op::Map(n) => {
+                let n = *n as usize;
+                let start = stack.len() - 2 * n;
+                let flat: Vec<Value> = stack.drain(start..).collect();
+                let mut m = BTreeMap::new();
+                for pair in flat.chunks(2) {
+                    if let Value::Str(k) = &pair[0] { m.insert(k.clone(), pair[1].clone()); }
+                }
+                stack.push(Value::Map(m));
+            }
+            Op::Index => {
+                let idx = stack.pop().unwrap_or(Value::Nil);
+                let container = stack.pop().unwrap_or(Value::Nil);
+                stack.push(index_value(container, idx, node)?);
+            }
+            Op::Unary(op) => {
+                let v = stack.pop().unwrap_or(Value::Nil);
+                stack.push(unary_value(op, v, node)?);
+            }
+            Op::Binary(op) => {
+                let b = stack.pop().unwrap_or(Value::Nil);
+                let a = stack.pop().unwrap_or(Value::Nil);
+                stack.push(eval_binary(op, a, b, node)?);
+            }
+            Op::JumpIfFalse(target) => {
+                if !stack.last().map(|v| v.truthy()).unwrap_or(false) { ip = *target as usize; continue; }
+            }
+            Op::JumpIfTrue(target) => {
+                if stack.last().map(|v| v.truthy()).unwrap_or(false) { ip = *target as usize; continue; }
+            }
+            Op::Pop => { stack.pop(); }
+            Op::CallBuiltin(name_i, argc) => {
+                let n = *argc as usize;
+                let start = stack.len() - n;
+                let args: Vec<Value> = stack.drain(start..).collect();
+                let name = proto.names[*name_i as usize].clone();
+                stack.push(call_builtin(&name, args, node, holes)?);
+            }
+            Op::Call(argc) => {
+                let n = *argc as usize;
+                let start = stack.len() - n;
+                let args: Vec<Value> = stack.drain(start..).collect();
+                let callee = stack.pop().unwrap_or(Value::Nil);
+                match callee {
+                    Value::Builtin(name) => stack.push(call_builtin(&name, args, node, holes)?),
+                    Value::Lambda(inner) => stack.push(call_lambda(&inner, &args, node, holes)?),
+                    other => return Err(err("E_RUNTIME", format!("{} is not callable", other.display()), node)),
+                }
+            }
+        }
+        ip += 1;
+    }
+    stack.pop().ok_or_else(|| err("E_RUNTIME", "empty bytecode stack", node))
 }
 
 // ---------- builtins ----------
@@ -700,6 +925,18 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("map", &args, 2, 2, node)?;
             let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("map: list expected, got {}", other.type_name()), node)) };
             let f = &args[1];
+            if let Value::Lambda(l) = f {
+                if let Some(proto) = &l.proto {
+                    if l.params.len() == 1 {
+                        let mut stack: Vec<Value> = Vec::with_capacity(16);
+                        let mut out = Vec::with_capacity(xs.len());
+                        for x in xs.iter() {
+                            out.push(run_proto_stack(proto, l, &[x.clone()], &mut stack, node, holes)?);
+                        }
+                        return Ok(Value::List(out));
+                    }
+                }
+            }
             let mut out = Vec::with_capacity(xs.len());
             for x in xs.iter() { out.push(apply_fn(f, x.clone(), node, holes)?); }
             Ok(Value::List(out))
@@ -722,6 +959,18 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("filter", &args, 2, 2, node)?;
             let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("filter: list expected, got {}", other.type_name()), node)) };
             let f = &args[1];
+            if let Value::Lambda(l) = f {
+                if let Some(proto) = &l.proto {
+                    if l.params.len() == 1 {
+                        let mut stack: Vec<Value> = Vec::with_capacity(16);
+                        let mut out = Vec::new();
+                        for x in xs.iter() {
+                            if run_proto_stack(proto, l, &[x.clone()], &mut stack, node, holes)?.truthy() { out.push(x.clone()); }
+                        }
+                        return Ok(Value::List(out));
+                    }
+                }
+            }
             let mut out = Vec::new();
             for x in xs.iter() { if apply_fn(f, x.clone(), node, holes)?.truthy() { out.push(x.clone()); } }
             Ok(Value::List(out))
@@ -731,6 +980,7 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("fold: list expected, got {}", other.type_name()), node)) };
             let f = args[2].clone();
             let mut acc = args[1].clone();
+            let mut fold_stack: Vec<Value> = Vec::with_capacity(16);
             // Specialization: a numeric binary-op lambda over two params compiles to a native loop.
             if let Value::Lambda(l) = &f {
                 if l.params.len() == 2 && l.locals.is_empty() {
@@ -752,22 +1002,15 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                     }
                 }
             }
-            let mut fold_frame: Option<(usize, Vec<(&str, Value)>)> = None;
             for x in xs.iter() {
                 match &f {
                     Value::Lambda(l) => {
-                        if l.params.len() != 2 {
-                            return Err(err("E_ARITY", format!("fold lambda expects 2 args (acc, item), got {}", l.params.len()), node));
+                        let a = std::mem::replace(&mut acc, Value::Nil);
+                        if let Some(proto) = &l.proto {
+                            acc = run_proto_stack(proto, l, &[a, x.clone()], &mut fold_stack, node, holes)?;
+                        } else {
+                            acc = call_lambda(l, &[a, x.clone()], node, holes)?;
                         }
-                        if fold_frame.is_none() {
-                            let base: Vec<(&str, Value)> = l.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-                            fold_frame = Some((base.len(), base));
-                        }
-                        let (base_len, frame) = fold_frame.as_mut().unwrap();
-                        frame.truncate(*base_len);
-                        frame.push((l.params[0].as_str(), std::mem::replace(&mut acc, Value::Nil)));
-                        frame.push((l.params[1].as_str(), x.clone()));
-                        acc = eval_expr(&l.body, &l.globals, frame, node, holes)?;
                     }
                     Value::Builtin(b) => acc = call_builtin(b, vec![acc, x.clone()], node, holes)?,
                     other => return Err(err("E_TYPE", format!("fold: expected a function, got {}", other.type_name()), node)),
@@ -819,6 +1062,17 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let a = as_str(&args[0], "join_path", node)?;
             let b = as_str(&args[1], "join_path", node)?;
             Ok(Value::Str(std::path::Path::new(&a).join(b).to_string_lossy().to_string()))
+        }
+        "http_get" => {
+            need_args("http_get", &args, 1, 2, node)?;
+            let url = as_str(&args[0], "http_get", node)?;
+            curl_request("GET", &url, None, node)
+        }
+        "http_post" => {
+            need_args("http_post", &args, 2, 2, node)?;
+            let url = as_str(&args[0], "http_post", node)?;
+            let body = as_str(&args[1], "http_post", node)?;
+            curl_request("POST", &url, Some(&body), node)
         }
         "sh" => {
             need_args("sh", &args, 1, 1, node)?;
@@ -874,6 +1128,26 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "now" => { need_args("now", &args, 0, 0, node)?; Ok(Value::Num(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0))) }
         other => Err(err("E_RUNTIME", format!("unknown builtin: {other}"), node)),
     }
+}
+
+fn curl_request(method: &str, url: &str, body: Option<&str>, node: &str) -> Result<Value, AilError> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "-L", "--max-time", "30", "-X", method, "-w", "\n%{http_code}"]);
+    if let Some(b) = body { cmd.args(["-d", b]); }
+    cmd.arg(url);
+    let out = cmd.output().map_err(|e| err("E_IO", format!("curl not available: {e}"), node))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (resp_body, status) = match text.rfind('\n') {
+        Some(i) => (&text[..i], text[i + 1..].trim().parse::<f64>().unwrap_or(0.0)),
+        None => ("", 0.0),
+    };
+    if status == 0.0 && !out.status.success() {
+        return Err(err("E_IO", format!("{} {url} failed: {}", method, String::from_utf8_lossy(&out.stderr).trim()), node));
+    }
+    let mut m = BTreeMap::new();
+    m.insert("status".into(), Value::Num(status));
+    m.insert("body".into(), Value::Str(resp_body.to_string()));
+    Ok(Value::Map(m))
 }
 
 // ---------- glob helpers ----------

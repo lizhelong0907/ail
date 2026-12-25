@@ -375,3 +375,57 @@ verify(back["a"] == 1 && sum(back["b"]) == 5 && back["s"] == "ok", "json roundtr
     assert_eq!(code, 0, "stderr: {err}");
     let _ = fs::remove_dir_all("/tmp/ail2-jsonio-test");
 }
+
+#[test]
+fn http_get_and_post_against_local_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if req.starts_with("POST") { "posted-ok" } else { "hello-http" };
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let dir = tmp_dir("http");
+    let plan = write_plan(&dir, &format!(r#"
+g = http_get("http://{addr}/")
+p = http_post("http://{addr}/echo", "ping")
+ok1 = verify(g["status"] == 200 && g["body"] == "hello-http", "http_get")
+ok2 = verify(p["status"] == 200 && p["body"] == "posted-ok", "http_post")
+"#));
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    server.join().unwrap();
+    assert_eq!(code, 0, "stderr: {err}");
+}
+
+#[test]
+fn bytecode_vm_closures_and_higher_order_calls() {
+    let dir = tmp_dir("vm");
+    let plan = write_plan(&dir, r#"
+offset = 10
+square = x => x * x
+sum_sq = fold([1, 2, 3], 0, (acc, x) => acc + square(x))
+verify(sum_sq == 14, "nested lambda call")
+compose = (f, x) => f(x)
+verify(compose(square, 4) == 16, "lambda value called from lambda")
+make = a => (b => a + b)
+add5 = make(5)
+verify(add5(7) == 12, "closure captures local from outer lambda")
+with_global = x => x + offset
+verify(map([1, 2], with_global) == [11, 12], "global capture")
+flags = [x => x > 1 && x < 4, x => x == 0 || x == 2]
+verify(flags[0](2) && !flags[0](5) && flags[1](0) && flags[1](2), "short-circuit && ||")
+verify(map([1, 2], x => {v: x * 2}) == [{v: 2}, {v: 4}], "map literal in lambda")
+classify = x => when x { 0 => "zero", _ => "other" }
+verify(map([0, 1], classify) == ["zero", "other"], "when falls back to interpreter")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+}

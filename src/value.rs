@@ -3,12 +3,39 @@ use std::sync::Arc;
 
 use crate::ast::{Expr, TypeExpr};
 
+#[derive(Debug, Clone)]
+pub enum Op {
+    Const(u32),
+    Param(u32),
+    Captured(u32),
+    Global(u32),
+    Builtin(u32),
+    List(u32),
+    Map(u32),
+    Index,
+    Unary(&'static str),
+    Binary(&'static str),
+    JumpIfFalse(u32),
+    JumpIfTrue(u32),
+    Pop,
+    Call(u32),
+    CallBuiltin(u32, u32),
+}
+
+#[derive(Clone)]
+pub struct Proto {
+    pub ops: Vec<Op>,
+    pub consts: Vec<Value>,
+    pub names: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct Lambda {
     pub params: Vec<String>,
     pub body: Expr,
     pub globals: Arc<BTreeMap<String, Value>>,
     pub locals: Vec<(String, Value)>,
+    pub proto: Option<Arc<Proto>>,
 }
 
 #[derive(Clone)]
