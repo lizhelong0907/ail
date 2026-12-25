@@ -40,7 +40,8 @@ impl AilError {
 pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
-    "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains",
+    "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
+    "sum", "min", "max", "sort", "count", "rev", "count_lines", "mkdir",
     "startswith", "endswith", "upper", "lower", "now",
 ];
 
@@ -399,6 +400,14 @@ fn eval_binary(op: &str, l: Value, r: Value, node: &str) -> Result<Value, AilErr
     }
 }
 
+fn cmp_values(a: &Value, b: &Value, node: &str) -> Result<std::cmp::Ordering, AilError> {
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => Ok(x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)),
+        (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
+        _ => Err(err("E_TYPE", format!("cannot compare {} and {}", a.type_name(), b.type_name()), node)),
+    }
+}
+
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Nil, Value::Nil) => true,
@@ -454,6 +463,54 @@ fn simple_binop(body: &Expr, acc_param: &str, item_param: &str) -> Option<&'stat
 
 fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     match name {
+        "sum" => {
+            need_args("sum", &args, 1, 1, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("sum: list expected, got {}", other.type_name()), node)) };
+            let mut total = 0.0;
+            for x in xs { total += as_num(x, node)?; }
+            Ok(Value::Num(total))
+        }
+        "min" => {
+            need_args("min", &args, 1, 1, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("min: list expected, got {}", other.type_name()), node)) };
+            if xs.is_empty() { return Err(err("E_TYPE", "min: empty list", node)); }
+            let mut best = &xs[0];
+            for x in xs.iter().skip(1) { if cmp_values(x, best, node)? == std::cmp::Ordering::Less { best = x; } }
+            Ok(best.clone())
+        }
+        "max" => {
+            need_args("max", &args, 1, 1, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("max: list expected, got {}", other.type_name()), node)) };
+            if xs.is_empty() { return Err(err("E_TYPE", "max: empty list", node)); }
+            let mut best = &xs[0];
+            for x in xs.iter().skip(1) { if cmp_values(x, best, node)? == std::cmp::Ordering::Greater { best = x; } }
+            Ok(best.clone())
+        }
+        "sort" => {
+            need_args("sort", &args, 1, 1, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("sort: list expected, got {}", other.type_name()), node)) };
+            let mut out = xs.clone();
+            for i in 1..out.len() {
+                let mut j = i;
+                while j > 0 && cmp_values(&out[j], &out[j - 1], node)? == std::cmp::Ordering::Less {
+                    out.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+            Ok(Value::List(out))
+        }
+        "count" => {
+            need_args("count", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("count: list expected, got {}", other.type_name()), node)) };
+            Ok(Value::Num(xs.iter().filter(|x| values_equal(x, &args[1])).count() as f64))
+        }
+        "rev" => {
+            need_args("rev", &args, 1, 1, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("rev: list expected, got {}", other.type_name()), node)) };
+            let mut out = xs.clone();
+            out.reverse();
+            Ok(Value::List(out))
+        }
         "verify" => {
             need_args("verify", &args, 2, 2, node)?;
             if args[0].truthy() { Ok(Value::Bool(true)) }
@@ -478,6 +535,17 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 Value::Str(s) => s.trim().parse::<f64>().map(Value::Num).map_err(|_| err("E_TYPE", format!("int: bad number: {s}"), node)),
                 other => Err(err("E_TYPE", format!("int: unexpected {}", other.type_name()), node)),
             }
+        }
+        "count_lines" => {
+            need_args("count_lines", &args, 1, 1, node)?;
+            let s = as_str(&args[0], "count_lines", node)?;
+            Ok(Value::Num(s.lines().filter(|l| !l.is_empty()).count() as f64))
+        }
+        "mkdir" => {
+            need_args("mkdir", &args, 1, 1, node)?;
+            let p = as_str(&args[0], "mkdir", node)?;
+            std::fs::create_dir_all(&p).map_err(|e| err("E_IO", format!("mkdir {p}: {e}"), node))?;
+            Ok(Value::Str(p))
         }
         "read_file" => {
             need_args("read_file", &args, 1, 1, node)?;
@@ -555,6 +623,20 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let mut out = Vec::with_capacity(xs.len());
             for x in xs.iter() { out.push(apply_fn(f, x.clone(), node, holes)?); }
             Ok(Value::List(out))
+        }
+        "all" => {
+            need_args("all", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("all: list expected, got {}", other.type_name()), node)) };
+            let f = &args[1];
+            for x in xs.iter() { if !apply_fn(f, x.clone(), node, holes)?.truthy() { return Ok(Value::Bool(false)); } }
+            Ok(Value::Bool(true))
+        }
+        "any" => {
+            need_args("any", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("any: list expected, got {}", other.type_name()), node)) };
+            let f = &args[1];
+            for x in xs.iter() { if apply_fn(f, x.clone(), node, holes)?.truthy() { return Ok(Value::Bool(true)); } }
+            Ok(Value::Bool(false))
         }
         "filter" => {
             need_args("filter", &args, 2, 2, node)?;

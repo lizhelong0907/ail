@@ -295,3 +295,26 @@ ok = verify(sub == 5 && div == 2 && mul == 60 && swapped == 6 && words == "ab", 
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 }
+
+#[test]
+fn bare_nodes_lambda_sugar_and_list_builtins() {
+    let dir = tmp_dir("sugar");
+    let plan = write_plan(&dir, r#"
+make = mkdir(join_path("/tmp", "ail2-sugar-test"))
+f = write_file(join_path(make, "x.txt"), "a\n\nb\n")
+verify(count_lines(read_file(f)) == 2, "two non-empty lines")
+xs = [3, 1, 2]
+verify(sum(xs) == 6 && min(xs) == 1 && max(xs) == 3, "aggregates")
+verify(sort(xs) == [1, 2, 3] && rev(xs) == [2, 1, 3], "sort/rev")
+verify(count([1, 2, 1], 1) == 2, "count")
+dbl = x => x * 2
+add = (a, b) => a + b
+verify(map(xs, dbl) == [6, 2, 4], "single-param sugar")
+verify(fold(xs, 0, add) == 6, "two-param sugar")
+verify(any(xs, x => x > 2) && !all(xs, x => x > 2), "any/all")
+print("sugar ok")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let _ = fs::remove_dir_all("/tmp/ail2-sugar-test");
+}

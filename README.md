@@ -26,7 +26,9 @@ total: number = fold(map(back, fn(r) => r["lines"]), 0, fn(acc, x) => acc + x)
 ok = verify(total == 3, "expected 3 lines")
 ```
 
-- One node per line: `name [: contract] = expr`. Order in the file does not matter.
+- One node per line: `name [: contract] = expr`. Bare expressions (`verify(...)`, `print(...)`, `write_file(...)`) become anonymous sink nodes — no need to invent names.
+- Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`.
+- Order in the file does not matter.
 - **Dependencies are the names an expression mentions.** Nodes in the same ready layer run concurrently on OS threads (`sleep_ms` / `sh` / `read_file` overlap).
 - **Effects are ordered by dataflow only** — there is no implicit statement order. `write_file` returns the path it wrote, so `read_file(report)` is a real dependency. Use data edges to sequence effects.
 - **No `if`**: `when` is pattern dispatch with guards — `when n { 0 => "zero", x: number if x > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings with optional `: contract`, `[...]`, `{k: p, ...}`; unmatched = `E_MATCH` (exit 13).
@@ -53,7 +55,7 @@ All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","msg
 
 ## Builtins
 
-`len str int type json parse_json read_file write_file file_exists glob lines split join map filter fold range get keys has verify print join_path sh exec sleep_ms trim contains startswith endswith upper lower now`
+`len str int type json parse_json read_file write_file file_exists mkdir glob lines split join map filter fold all any sum min max sort count count_lines rev range get keys has verify print join_path sh exec sleep_ms trim contains startswith endswith upper lower now`
 
 Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold(xs, init, fn(acc, x) => ...)`.
 

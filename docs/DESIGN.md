@@ -12,7 +12,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 
 ## Execution model
 
-- Nodes: `name [: Contract] = expr`. Duplicate names and unbound names are static errors (`E_STATIC`, exit 15).
+- Nodes: `name [: Contract] = expr`. A line that is just an expression becomes an anonymous sink node (`_1`, `_2`, ...) — used for `verify`, `print`, `write_file`. Duplicate names and unbound names are static errors (`E_STATIC`, exit 15).
 - Edges: for each node, collect free identifiers; those that name other nodes become dependencies. No other ordering exists. A dependency cycle is `E_CYCLE` (exit 13).
 - Scheduler: Kahn layering. All nodes in the current layer are spawned on scoped threads against an immutable snapshot of completed values; results are merged after the layer joins. Errors surface as JSON with the node name.
 - Effects: builtins that touch the outside world (`read_file`, `write_file`, `glob`, `sh`, `exec`, `print`, ...) are not implicitly ordered. `write_file` returns the written path so downstream reads depend on it. This keeps independent effects parallel; sequencing is expressed by dataflow.
@@ -24,7 +24,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 - Literals: numbers, strings, `nil`, `true`, `false`, lists `[...]`, maps `{k: v, ...}` (bare identifier or string keys).
 - Operators: `+ - * / %`, comparisons, `&& || !`, unary `-`; `+` concatenates strings.
 - Indexing: `xs[0]`, `m["key"]`; `get` returns `nil` for missing keys.
-- Lambdas: `fn(x) => expr`, `fn(acc, x) => expr`; closures capture node values at creation.
+- Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; closures capture node values at creation.
 - Calls: builtins or lambdas; wrong arity is `E_ARITY`.
 - Holes: `?{Type}`.
 - Pattern dispatch: `when subject { pattern [if guard] => expr, ... }`. Patterns: `_`, literal, binding (optionally typed `x: number`), list `[p, ...]`, map `{k: p, ...}`. Arms are tried in order; a guard that is false falls through to the next arm. No match is `E_MATCH` (exit 13). Guards are lazy; there is no `if` special form.
