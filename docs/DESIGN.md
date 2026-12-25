@@ -12,6 +12,7 @@ AIL-2 starts from three things an AI-written program needs instead:
 
 ## Execution model
 
+- Composition: `use "relative/or/abs.ail2"` lines are resolved at load time, recursively, relative to the importing file; imported nodes are merged (duplicate names are still `E_STATIC`). A `use` cycle is `E_IMPORT` (exit 13); a missing file is `E_IO`.
 - Nodes: `name [: Contract] = expr`. A line that is just an expression becomes an anonymous sink node (`_1`, `_2`, ...) — used for `verify`, `print`, `write_file`. Static errors (`E_STATIC`, exit 15): duplicate names, unbound names (with edit-distance suggestion), and primitive contract-kind mismatches when both the contract and the expression kind are statically known (literal, collection literal, lambda, hole contract, comparison, boolean/negation op, or a referenced node with a simple contract). Every node carries its source line; error JSON includes `"line"`.
 - Edges: for each node, collect free identifiers; those that name other nodes become dependencies. No other ordering exists. A dependency cycle is `E_CYCLE` (exit 13).
 - Scheduler: Kahn layering. All nodes in the current layer are spawned on scoped threads against an immutable snapshot of completed values; results are merged after the layer joins. Errors surface as JSON with the node name.

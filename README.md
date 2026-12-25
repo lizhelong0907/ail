@@ -26,6 +26,7 @@ total: number = fold(map(back, fn(r) => r["lines"]), 0, fn(acc, x) => acc + x)
 ok = verify(total == 3, "expected 3 lines")
 ```
 
+- `use "lib.ail2"` merges another plan's nodes into this one (paths relative to the importing file; cycles are `E_IMPORT`).
 - One node per line: `name [: contract] = expr`. Bare expressions (`verify(...)`, `print(...)`, `write_file(...)`) become anonymous sink nodes — no need to invent names.
 - Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`.
 - Order in the file does not matter.
@@ -48,7 +49,7 @@ ok = verify(total == 3, "expected 3 lines")
 |---|---|
 | 0 | ok |
 | 10 | `E_VERIFY` / `E_CONTRACT` violation |
-| 13 | parse / unbound / IO / hole / cycle / runtime error |
+| 13 | parse / unbound / IO / hole / cycle / import / runtime error |
 | 15 | `E_STATIC` / `E_EFFECT` (from `check`, also blocks `run`) |
 
 Static checks include: duplicate/unbound names (with `did you mean` suggestions), effect conflicts (`E_EFFECT` for two `write_file` nodes with the same literal path and no data edge between them), and conservative contract-vs-literal kind mismatches (e.g. `x: number = "s"` fails at `check` time with exit 15).

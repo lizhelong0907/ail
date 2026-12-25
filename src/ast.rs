@@ -82,5 +82,6 @@ pub struct Node {
 
 #[derive(Debug, Clone)]
 pub struct Plan {
+    pub uses: Vec<(String, usize)>,
     pub nodes: Vec<Node>,
 }

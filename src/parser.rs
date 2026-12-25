@@ -66,10 +66,22 @@ impl Parser {
 
     pub fn parse_plan(&mut self) -> Result<Plan, String> {
         let mut nodes = Vec::new();
+        let mut uses = Vec::new();
         loop {
             while matches!(self.peek(), Tok::Newline) { self.pos += 1; }
             if matches!(self.peek(), Tok::Eof) { break; }
             let line = self.line();
+            if matches!(self.peek(), Tok::Ident(k) if k == "use") && matches!(self.peek_at(1), Tok::Str(_)) {
+                self.pos += 1;
+                let rel = match self.next() { Tok::Str(s) => s, _ => unreachable!() };
+                uses.push((rel, line));
+                match self.peek() {
+                    Tok::Newline => { self.pos += 1; }
+                    Tok::Eof => break,
+                    other => return Err(format!("expected end of line after use, got {:?}", other)),
+                }
+                continue;
+            }
             let node = if matches!(self.peek_at(1), Tok::Eq | Tok::Colon) {
                 self.parse_node(line)?
             } else {
@@ -84,7 +96,7 @@ impl Parser {
                 other => return Err(format!("expected end of line, got {:?}", other)),
             }
         }
-        Ok(Plan { nodes })
+        Ok(Plan { uses, nodes })
     }
 
     fn parse_node(&mut self, line: usize) -> Result<Node, String> {

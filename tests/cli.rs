@@ -528,3 +528,31 @@ v2 = verify(contains(here, "/"), "cwd is a path")
     let out = Command::new(bin()).args(["run", plan.to_str().unwrap()]).env("AIL2_TEST_VAR", "hello").output().unwrap();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn use_imports_plans_and_detects_cycles() {
+    let dir = tmp_dir("use");
+    fs::write(dir.join("lib.ail2"), "double = x => x * 2\n").unwrap();
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/inner.ail2"), "use \"../lib.ail2\"\nquad = x => double(double(x))\n").unwrap();
+    let main = dir.join("main.ail2");
+    fs::write(&main, "use \"sub/inner.ail2\"\nverify(quad(3) == 12, \"nested use works\")\nverify(double(5) == 10, \"lib node visible\")\n").unwrap();
+    let (code, _, err) = run(&["run", main.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, out, _) = run(&["check", main.to_str().unwrap()]);
+    assert_eq!(code, 0, "stdout: {out}");
+
+    // cycle
+    fs::write(dir.join("a.ail2"), "use \"b.ail2\"\nx = 1\n").unwrap();
+    fs::write(dir.join("b.ail2"), "use \"a.ail2\"\ny = 2\n").unwrap();
+    let (code, _, err) = run(&["run", dir.join("a.ail2").to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("E_IMPORT") && err.contains("cycle"), "stderr: {err}");
+
+    // missing file
+    let missing = dir.join("missing.ail2");
+    fs::write(&missing, "use \"nope.ail2\"\nz = 3\n").unwrap();
+    let (code, _, err) = run(&["run", missing.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("E_IO"), "stderr: {err}");
+}

@@ -6,6 +6,7 @@ mod value;
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 
 use eval::{run_plan, static_check, AilError, RunOptions};
@@ -21,6 +22,27 @@ fn usage() -> ! {
     exit(2);
 }
 
+fn load_plan(path: &Path, stack: &mut Vec<PathBuf>) -> Result<ast::Plan, AilError> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if stack.contains(&canon) {
+        return Err(AilError::new("E_IMPORT", format!("use cycle at {}", path.display())));
+    }
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| AilError::new("E_IO", format!("cannot read {}: {e}", path.display())))?;
+    let plan = parser::parse(&src)
+        .map_err(|msg| AilError::new("E_PARSE", format!("{}: {msg}", path.display())))?;
+    stack.push(canon);
+    let mut nodes = Vec::new();
+    for (rel, line) in &plan.uses {
+        let target = path.parent().unwrap_or_else(|| Path::new(".")).join(rel);
+        let sub = load_plan(&target, stack).map_err(|e| e.with_line(*line))?;
+        nodes.extend(sub.nodes);
+    }
+    stack.pop();
+    nodes.extend(plan.nodes);
+    Ok(ast::Plan { uses: Vec::new(), nodes })
+}
+
 fn fail(err: &AilError) -> ! {
     eprintln!("{}", err.to_json());
     exit(err.exit_code());
@@ -33,13 +55,9 @@ fn main() {
         "--version" | "-V" => { println!("ail2 {VERSION}"); exit(0); }
         "check" => {
             if args.len() != 3 { usage(); }
-            let src = match std::fs::read_to_string(&args[2]) {
-                Ok(s) => s,
-                Err(e) => fail(&AilError::new("E_IO", format!("cannot read {}: {e}", args[2]))),
-            };
-            let plan = match parser::parse(&src) {
+            let plan = match load_plan(Path::new(&args[2]), &mut Vec::new()) {
                 Ok(p) => p,
-                Err(msg) => fail(&AilError::new("E_PARSE", msg)),
+                Err(e) => fail(&e),
             };
             let errors = static_check(&plan);
             if errors.is_empty() {
@@ -69,13 +87,9 @@ fn main() {
                 }
                 i += 1;
             }
-            let src = match std::fs::read_to_string(file) {
-                Ok(s) => s,
-                Err(e) => fail(&AilError::new("E_IO", format!("cannot read {file}: {e}"))),
-            };
-            let plan = match parser::parse(&src) {
+            let plan = match load_plan(Path::new(file), &mut Vec::new()) {
                 Ok(p) => p,
-                Err(msg) => fail(&AilError::new("E_PARSE", msg)),
+                Err(e) => fail(&e),
             };
             let errors = static_check(&plan);
             if let Some(e) = errors.into_iter().next() { fail(&e); }
