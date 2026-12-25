@@ -152,6 +152,12 @@ fn try_match(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> {
                     for (k, val) in try_match(p, &x)? { binds.insert(k, val); }
                 }
             }
+            Value::Strs(xs) if xs.len() == ps.len() => {
+                for (p, s) in ps.iter().zip(xs.iter()) {
+                    let x = Value::Str(s.clone());
+                    for (k, val) in try_match(p, &x)? { binds.insert(k, val); }
+                }
+            }
             _ => return None,
         },
         Pattern::Map(fs) => match v {
@@ -908,7 +914,7 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
             "number" => matches!(v, Value::Int(_) | Value::Num(_)),
             "bool" => matches!(v, Value::Bool(_)),
             "nil" => matches!(v, Value::Nil),
-            "list" => matches!(v, Value::List(_) | Value::Ints(_)),
+            "list" => matches!(v, Value::List(_) | Value::Ints(_) | Value::Strs(_)),
             "map" => matches!(v, Value::Map(_)),
             _ => false,
         }
@@ -940,6 +946,9 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
                         }
                         (Value::Ints(xs), Some(item_schema)) => {
                             for (i, x) in xs.iter().enumerate() { validate_value(&Value::Int(*x), item_schema, &format!("{path}[{i}]"), errs); }
+                        }
+                        (Value::Strs(xs), Some(item_schema)) => {
+                            for (i, x) in xs.iter().enumerate() { validate_value(&Value::Str(x.clone()), item_schema, &format!("{path}[{i}]"), errs); }
                         }
                         _ => {}
                     }
@@ -979,6 +988,10 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Ints(x), Value::List(y)) | (Value::List(y), Value::Ints(x)) => {
             x.len() == y.len() && x.iter().zip(y.iter()).all(|(i, v)| values_equal(&Value::Int(*i), v))
         }
+        (Value::Strs(x), Value::Strs(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| a == b),
+        (Value::Strs(x), Value::List(y)) | (Value::List(y), Value::Strs(x)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(s, v)| values_equal(&Value::Str(s.clone()), v))
+        }
         (Value::Map(x), Value::Map(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && values_equal(v1, v2)),
         _ => false,
     }
@@ -997,6 +1010,12 @@ fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
             let idx = n as isize;
             if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)) }
             else { Ok(Value::Int(xs[idx as usize])) }
+        }
+        (Value::Strs(xs), i) if matches!(i, Value::Int(_) | Value::Num(_)) => {
+            let n = match i { Value::Int(i) => i as f64, Value::Num(n) => n, _ => 0.0 };
+            let idx = n as isize;
+            if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)) }
+            else { Ok(Value::Str(xs[idx as usize].clone())) }
         }
         (Value::Map(m), Value::Str(k)) => m.get(k.as_str()).cloned().ok_or_else(|| err("E_INDEX", format!("key not found: {k}"), node)),
         (v, _) => Err(err("E_INDEX", format!("cannot index {}", v.type_name()), node)),
@@ -1477,6 +1496,11 @@ fn try_fast_range_call(
             let lam = match eval_expr(&args[2], globals, locals, node, holes) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             if let (Value::Int(start), Value::Lambda(l)) = (&init, &lam) {
                 if l.params.len() == 2 && l.locals.is_empty() {
+                    if let Some((p, plus)) = fold_rhs_poly(&l.body, &l.params[0], &l.params[1]) {
+                        if let Some(r) = fold_poly_iter(rs..re, *start, p, plus) {
+                            return Some(Ok(Value::Int(r)));
+                        }
+                    }
                     if let Some(ne) = parse_num_expr(&l.body, &l.params) {
                         let mut acc = *start as i128;
                         let mut ok = true;
@@ -1499,8 +1523,13 @@ fn try_fast_range_call(
             let lam = match eval_expr(&args[1], globals, locals, node, holes) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             if let Value::Lambda(l) = &lam {
                 if l.params.len() == 1 && l.locals.is_empty() {
+                    let cap = if re > rs { ((re as i128 - rs as i128).min(50_000_000)) as usize } else { 0 };
+                    if let Some(p) = poly2_from_expr(&l.body, &l.params[0]) {
+                        if let Some(out) = map_poly_iter(rs..re, p, cap) {
+                            return Some(Ok(Value::ints(out)));
+                        }
+                    }
                     if let Some(ne) = parse_num_expr(&l.body, &l.params) {
-                        let cap = if re > rs { ((re as i128 - rs as i128).min(50_000_000)) as usize } else { 0 };
                         let mut out: Vec<i64> = Vec::with_capacity(cap);
                         let mut ok = true;
                         let mut k = rs;
@@ -1522,6 +1551,41 @@ fn try_fast_range_call(
             let lam = match eval_expr(&args[1], globals, locals, node, holes) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             if let Value::Lambda(l) = &lam {
                 if l.params.len() == 1 && l.locals.is_empty() {
+                    if let Some(pr) = pred_from_expr(&l.body, &l.params[0]) {
+                        match fname {
+                            "filter" => {
+                                if let Some(out) = filter_pred_iter(rs..re, &pr) {
+                                    return Some(Ok(Value::ints(out)));
+                                }
+                            }
+                            "all" | "any" => {
+                                let want_all = fname == "all";
+                                let mut ok = true;
+                                let mut res = want_all;
+                                for k in rs..re {
+                                    match pred_eval(&pr, k) {
+                                        Some(true) => { if !want_all { res = true; break; } }
+                                        Some(false) => { if want_all { res = false; break; } }
+                                        None => { ok = false; break; }
+                                    }
+                                }
+                                if ok { return Some(Ok(Value::Bool(res))); }
+                            }
+                            "find" | "find_index" => {
+                                let mut ok = true;
+                                let mut found: Value = if fname == "find" { Value::Nil } else { Value::Int(-1) };
+                                for k in rs..re {
+                                    match pred_eval(&pr, k) {
+                                        Some(true) => { found = if fname == "find" { Value::Int(k) } else { Value::Int(k - rs) }; break; }
+                                        Some(false) => {}
+                                        None => { ok = false; break; }
+                                    }
+                                }
+                                if ok { return Some(Ok(found)); }
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(be) = parse_bool_expr(&l.body, &l.params) {
                         let mut ok = true;
                         match fname {
@@ -1735,6 +1799,196 @@ fn eval_bool_expr(prog: &BoolExpr, vals: &[i128]) -> Option<bool> {
     eval_num_expr(prog, vals).map(|v| v != 0)
 }
 
+fn keep_i64(v: i128) -> Option<i128> {
+    if v >= i64::MIN as i128 && v <= i64::MAX as i128 { Some(v) } else { None }
+}
+
+// ---------- native specialized shapes for interpreter hot loops ----------
+#[derive(Clone, Copy)]
+struct Poly2 { c2: i64, c1: i64, c0: i64 }
+
+fn poly2_from_expr(e: &Expr, var: &str) -> Option<Poly2> {
+    match e {
+        Expr::Int(i) => Some(Poly2 { c2: 0, c1: 0, c0: *i }),
+        Expr::Ident(n) if n == var => Some(Poly2 { c2: 0, c1: 1, c0: 0 }),
+        Expr::Unary(op, x) if op == "-" => {
+            let p = poly2_from_expr(x, var)?;
+            Some(Poly2 { c2: p.c2.checked_neg()?, c1: p.c1.checked_neg()?, c0: p.c0.checked_neg()? })
+        }
+        Expr::Binary(op, a, b) if op == "+" || op == "-" => {
+            let x = poly2_from_expr(a, var)?;
+            let y = poly2_from_expr(b, var)?;
+            if op == "+" {
+                Some(Poly2 { c2: x.c2.checked_add(y.c2)?, c1: x.c1.checked_add(y.c1)?, c0: x.c0.checked_add(y.c0)? })
+            } else {
+                Some(Poly2 { c2: x.c2.checked_sub(y.c2)?, c1: x.c1.checked_sub(y.c1)?, c0: x.c0.checked_sub(y.c0)? })
+            }
+        }
+        Expr::Binary(op, a, b) if op == "*" => {
+            let x = poly2_from_expr(a, var)?;
+            let y = poly2_from_expr(b, var)?;
+            if x.c2 != 0 || y.c2 != 0 {
+                if x.c2 != 0 && (y.c1 != 0 || y.c0 != 0) { return None; }
+                if y.c2 != 0 && (x.c1 != 0 || x.c0 != 0) { return None; }
+                return Some(Poly2 { c2: 0, c1: 0, c0: 0 });
+            }
+            Some(Poly2 {
+                c2: x.c1.checked_mul(y.c1)?,
+                c1: x.c1.checked_mul(y.c0)?.checked_add(x.c0.checked_mul(y.c1)?)?,
+                c0: x.c0.checked_mul(y.c0)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn poly2_eval(p: &Poly2, x: i64) -> Option<i64> {
+    let mut t = p.c2;
+    if t != 0 { t = t.checked_mul(x)?.checked_add(p.c1)?; } else { t = p.c1; }
+    t.checked_mul(x)?.checked_add(p.c0)
+}
+
+#[derive(Clone, Copy)]
+enum Cmp { Eq, Ne, Lt, Le, Gt, Ge }
+
+#[derive(Clone, Copy)]
+struct SExpr { a: i64, b: i64, m: i64 }
+
+enum Pred {
+    Const(bool),
+    Cmp(SExpr, SExpr, Cmp),
+    And(Box<Pred>, Box<Pred>),
+    Or(Box<Pred>, Box<Pred>),
+    Not(Box<Pred>),
+}
+
+fn const_i64(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(i) => Some(*i),
+        Expr::Unary(op, x) if op == "-" => const_i64(x)?.checked_neg(),
+        _ => None,
+    }
+}
+
+fn affine_from_expr(e: &Expr, var: &str) -> Option<(i64, i64)> {
+    match e {
+        Expr::Int(i) => Some((0, *i)),
+        Expr::Ident(n) if n == var => Some((1, 0)),
+        Expr::Unary(op, x) if op == "-" => {
+            let (a, b) = affine_from_expr(x, var)?;
+            Some((a.checked_neg()?, b.checked_neg()?))
+        }
+        Expr::Binary(op, x, y) if op == "+" || op == "-" => {
+            let (a, b) = affine_from_expr(x, var)?;
+            let (c, d) = affine_from_expr(y, var)?;
+            if op == "+" { Some((a.checked_add(c)?, b.checked_add(d)?)) }
+            else { Some((a.checked_sub(c)?, b.checked_sub(d)?)) }
+        }
+        Expr::Binary(op, x, y) if op == "*" => {
+            match (affine_from_expr(x, var)?, affine_from_expr(y, var)?) {
+                ((0, c), (a, b)) | ((a, b), (0, c)) => Some((a.checked_mul(c)?, b.checked_mul(c)?)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn sexpr_from_expr(e: &Expr, var: &str) -> Option<SExpr> {
+    match e {
+        Expr::Binary(op, a, b) if op == "%" => {
+            let (aa, bb) = affine_from_expr(a, var)?;
+            let m = const_i64(b)?;
+            if m == 0 { return None; }
+            Some(SExpr { a: aa, b: bb, m })
+        }
+        _ => {
+            let (a, b) = affine_from_expr(e, var)?;
+            Some(SExpr { a, b, m: 0 })
+        }
+    }
+}
+
+fn pred_from_expr(e: &Expr, var: &str) -> Option<Pred> {
+    match e {
+        Expr::Bool(b) => Some(Pred::Const(*b)),
+        Expr::Unary(op, x) if op == "!" => Some(Pred::Not(Box::new(pred_from_expr(x, var)?))),
+        Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
+            let pa = pred_from_expr(a, var)?;
+            let pb = pred_from_expr(b, var)?;
+            Some(if op == "&&" { Pred::And(Box::new(pa), Box::new(pb)) } else { Pred::Or(Box::new(pa), Box::new(pb)) })
+        }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+            let c = match op.as_str() {
+                "==" => Cmp::Eq, "!=" => Cmp::Ne, "<" => Cmp::Lt, "<=" => Cmp::Le, ">" => Cmp::Gt, ">=" => Cmp::Ge,
+                _ => unreachable!(),
+            };
+            Some(Pred::Cmp(sexpr_from_expr(a, var)?, sexpr_from_expr(b, var)?, c))
+        }
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn sexpr_eval(s: &SExpr, x: i64) -> Option<i64> {
+    let mut v = s.a.checked_mul(x)?.checked_add(s.b)?;
+    if s.m != 0 { v = v.checked_rem(s.m)?; }
+    Some(v)
+}
+
+#[inline(always)]
+fn pred_eval(p: &Pred, x: i64) -> Option<bool> {
+    match p {
+        Pred::Const(b) => Some(*b),
+        Pred::Not(q) => Some(!pred_eval(q, x)?),
+        Pred::And(a, b) => Some(pred_eval(a, x)? && pred_eval(b, x)?),
+        Pred::Or(a, b) => Some(pred_eval(a, x)? || pred_eval(b, x)?),
+        Pred::Cmp(a, b, op) => {
+            let av = sexpr_eval(a, x)?;
+            let bv = sexpr_eval(b, x)?;
+            Some(match op { Cmp::Eq => av == bv, Cmp::Ne => av != bv, Cmp::Lt => av < bv, Cmp::Le => av <= bv, Cmp::Gt => av > bv, Cmp::Ge => av >= bv })
+        }
+    }
+}
+
+fn fold_rhs_poly(body: &Expr, acc: &str, var: &str) -> Option<(Poly2, bool)> {
+    if let Expr::Binary(op, a, b) = body {
+        if let Expr::Ident(n) = &**a {
+            if n == acc && (op == "+" || op == "-") {
+                return Some((poly2_from_expr(b, var)?, op == "+"));
+            }
+        }
+        if op == "+" {
+            if let Expr::Ident(n) = &**b {
+                if n == acc { return Some((poly2_from_expr(a, var)?, true)); }
+            }
+        }
+    }
+    None
+}
+
+fn map_poly_iter<I: Iterator<Item = i64>>(it: I, p: Poly2, cap: usize) -> Option<Vec<i64>> {
+    let mut out = Vec::with_capacity(cap);
+    for x in it { out.push(poly2_eval(&p, x)?); }
+    Some(out)
+}
+
+fn filter_pred_iter<I: Iterator<Item = i64>>(it: I, pred: &Pred) -> Option<Vec<i64>> {
+    let mut out = Vec::new();
+    for x in it { if pred_eval(pred, x)? { out.push(x); } }
+    Some(out)
+}
+
+fn fold_poly_iter<I: Iterator<Item = i64>>(it: I, start: i64, p: Poly2, plus: bool) -> Option<i64> {
+    let mut acc = start;
+    for x in it {
+        let v = poly2_eval(&p, x)?;
+        acc = if plus { acc.checked_add(v)? } else { acc.checked_sub(v)? };
+    }
+    Some(acc)
+}
+
 fn try_fast_map_num(xs: &[Value], ne: &NumExpr) -> Option<Vec<Value>> {
     let mut out = Vec::with_capacity(xs.len());
     for x in xs.iter() {
@@ -1830,6 +2084,10 @@ fn try_int_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<
         "map" => {
             if args.len() != 2 { return None; }
             let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            if let Some(p) = poly2_from_expr(&l.body, &l.params[0]) {
+                let out = map_poly_iter(xs.iter().copied(), p, xs.len())?;
+                return Some(Ok(Value::ints(out)));
+            }
             let ne = parse_num_expr(&l.body, &l.params)?;
             let mut out: Vec<i64> = Vec::with_capacity(xs.len());
             for x in xs.iter() {
@@ -1841,6 +2099,10 @@ fn try_int_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<
         "filter" => {
             if args.len() != 2 { return None; }
             let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            if let Some(pr) = pred_from_expr(&l.body, &l.params[0]) {
+                let out = filter_pred_iter(xs.iter().copied(), &pr)?;
+                return Some(Ok(Value::ints(out)));
+            }
             let be = parse_bool_expr(&l.body, &l.params)?;
             let mut out: Vec<i64> = Vec::new();
             for x in xs.iter() { if eval_bool_expr(&be, &[*x as i128])? { out.push(*x); } }
@@ -1850,6 +2112,10 @@ fn try_int_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<
             if args.len() != 3 { return None; }
             let start = match &args[1] { Value::Int(i) => *i, _ => return None };
             let l = match &args[2] { Value::Lambda(l) if l.params.len() == 2 && l.locals.is_empty() => l, _ => return None };
+            if let Some((p, plus)) = fold_rhs_poly(&l.body, &l.params[0], &l.params[1]) {
+                let r = fold_poly_iter(xs.iter().copied(), start, p, plus)?;
+                return Some(Ok(Value::Int(r)));
+            }
             let ne = parse_num_expr(&l.body, &l.params)?;
             let mut acc = start as i128;
             for x in xs.iter() { acc = eval_num_expr(&ne, &[acc, *x as i128])?; }
@@ -1858,6 +2124,15 @@ fn try_int_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<
         "all" | "any" => {
             if args.len() != 2 { return None; }
             let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            if let Some(pr) = pred_from_expr(&l.body, &l.params[0]) {
+                if name == "all" {
+                    for x in xs.iter() { if !pred_eval(&pr, *x)? { return Some(Ok(Value::Bool(false))); } }
+                    return Some(Ok(Value::Bool(true)));
+                } else {
+                    for x in xs.iter() { if pred_eval(&pr, *x)? { return Some(Ok(Value::Bool(true))); } }
+                    return Some(Ok(Value::Bool(false)));
+                }
+            }
             let be = parse_bool_expr(&l.body, &l.params)?;
             if name == "all" {
                 for x in xs.iter() { if !eval_bool_expr(&be, &[*x as i128])? { return Some(Ok(Value::Bool(false))); } }
@@ -1870,6 +2145,10 @@ fn try_int_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<
         "find" => {
             if args.len() != 2 { return None; }
             let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            if let Some(pr) = pred_from_expr(&l.body, &l.params[0]) {
+                for x in xs.iter() { if pred_eval(&pr, *x)? { return Some(Ok(Value::Int(*x))); } }
+                return Some(Ok(Value::Nil));
+            }
             let be = parse_bool_expr(&l.body, &l.params)?;
             for x in xs.iter() { if eval_bool_expr(&be, &[*x as i128])? { return Some(Ok(Value::Int(*x))); } }
             Some(Ok(Value::Nil))
@@ -1877,6 +2156,10 @@ fn try_int_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<
         "find_index" => {
             if args.len() != 2 { return None; }
             let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            if let Some(pr) = pred_from_expr(&l.body, &l.params[0]) {
+                for (i, x) in xs.iter().enumerate() { if pred_eval(&pr, *x)? { return Some(Ok(Value::Int(i as i64))); } }
+                return Some(Ok(Value::Int(-1)));
+            }
             let be = parse_bool_expr(&l.body, &l.params)?;
             for (i, x) in xs.iter().enumerate() { if eval_bool_expr(&be, &[*x as i128])? { return Some(Ok(Value::Int(i as i64))); } }
             Some(Ok(Value::Int(-1)))
@@ -1885,13 +2168,48 @@ fn try_int_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<
     }
 }
 
+fn try_str_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Option<Result<Value, AilError>> {
+    let xs = match args.first() { Some(Value::Strs(xs)) => xs, _ => return None };
+    match name {
+        "len" => { if args.len() != 1 { return None; } Some(Ok(Value::Int(xs.len() as i64))) }
+        "get" => {
+            if args.len() != 2 { return None; }
+            match &args[1] {
+                Value::Int(_) | Value::Num(_) => {
+                    let n = match &args[1] { Value::Int(i) => *i as f64, Value::Num(n) => *n, _ => 0.0 };
+                    let idx = n as isize;
+                    if idx < 0 || idx as usize >= xs.len() { Some(Ok(Value::Nil)) } else { Some(Ok(Value::Str(xs[idx as usize].clone()))) }
+                }
+                _ => Some(Err(err("E_TYPE", "get: cannot index list", node))),
+            }
+        }
+        "has" => {
+            if args.len() != 2 { return None; }
+            match &args[1] {
+                Value::Int(i) => Some(Ok(Value::Bool(*i >= 0 && (*i as usize) < xs.len()))),
+                Value::Num(n) => Some(Ok(Value::Bool(*n >= 0.0 && (*n as usize) < xs.len()))),
+                _ => Some(Err(err("E_TYPE", "has: cannot test list", node))),
+            }
+        }
+        "values" => { if args.len() == 1 { Some(Ok(Value::Strs(xs.clone()))) } else { None } }
+        "json" => { if args.len() == 1 { Some(Ok(Value::str(match args[0].to_json() { Ok(s) => s, Err(e) => return Some(Err(err("E_TYPE", e, node))) }))) } else { None } }
+        "str" => { if args.len() == 1 { Some(Ok(Value::str(args[0].display()))) } else { None } }
+        "type" => { if args.len() == 1 { Some(Ok(Value::str("list"))) } else { None } }
+        "print" => { if args.len() == 1 { println!("{}", args[0].display()); Some(Ok(Value::Nil)) } else { None } }
+        _ => None,
+    }
+}
+
 fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     if let Some(Value::Ints(_)) = args.get(0) {
         if let Some(res) = try_int_list_builtin(name, &args, node, holes) { return res; }
         args[0] = args[0].materialize_ints();
+    } else if let Some(Value::Strs(_)) = args.get(0) {
+        if let Some(res) = try_str_list_builtin(name, &args, node, holes) { return res; }
+        args[0] = args[0].materialize_ints();
     }
     for a in args.iter_mut().skip(1) {
-        if matches!(a, Value::Ints(_)) { *a = a.materialize_ints(); }
+        if matches!(a, Value::Ints(_) | Value::Strs(_)) { *a = a.materialize_ints(); }
     }
     match name {
         "sum" => {
@@ -2294,25 +2612,25 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
             let mut entries = Vec::new();
             collect_entries(std::path::Path::new(&base), "", &mut entries).map_err(|e| err("E_IO", format!("glob {base}: {e}"), node))?;
             entries.sort();
-            let mut out = Vec::new();
+            let mut out: Vec<Arc<String>> = Vec::new();
             for rel in entries {
                 if glob_match(&pattern, &rel) {
                     let full = if root.is_empty() { rel.clone() } else { std::path::Path::new(&root).join(&rel).to_string_lossy().to_string() };
-                    out.push(Value::str(full));
+                    out.push(Arc::new(full));
                 }
             }
-            Ok(Value::list(out))
+            Ok(Value::strs(out))
         }
         "lines" => {
             need_args("lines", &args, 1, 1, node)?;
             let s = as_str(&args[0], "lines", node)?;
-            Ok(Value::list(s.lines().map(|l| Value::str(l.to_string())).collect()))
+            Ok(Value::strs(s.lines().map(|l| Arc::new(l.to_string())).collect()))
         }
         "split" => {
             need_args("split", &args, 2, 2, node)?;
             let s = as_str(&args[0], "split", node)?;
             let sep = as_str(&args[1], "split", node)?;
-            Ok(Value::list(s.split(&sep).map(|p| Value::str(p.to_string())).collect()))
+            Ok(Value::strs(s.split(&sep).map(|p| Arc::new(p.to_string())).collect()))
         }
         "join" => {
             need_args("join", &args, 2, 2, node)?;

@@ -13,6 +13,8 @@
 - `and/or/not` aliases; structured JSON errors with line/column and did-you-mean; `E_EFFECT` static checks for write/write, read/write and glob-directory conflicts.
 
 ### Performance
+- Interpreter specialized native loops: `map/filter/fold/all/any/find/find_index` over `range(...)` and unboxed `Ints` recognize degree-≤2 polynomials, affine/remainder comparisons and `acc ± poly(x)` shapes and execute tight `i64` checked loops (fallback to stack VM/generic on overflow/non-int/`% 0`). Fold-squares 12.46 → 1.57 ms, fold-sum 8.02 → 1.27 ms, map 1m 13.16 → 3.81 ms, filter 1m 12.48 → 3.96 ms, chain 4.04 → 1.72 ms.
+- Unboxed string lists `Value::Strs(Arc<Vec<Arc<String>>>)` returned by `lines/split/glob`, with direct `len/get/has/values/json/str/type/print`, indexing, patterns, equality, contracts and `validate`; materialized lazily for generic ops.
 - Unboxed int lists: `Value::Ints(Arc<Vec<i64>>)` produced by `range` (Int bounds), numeric fast `map`/`filter`, fused range paths; handled natively by hot builtins and materialized lazily for generic list ops. Materialized 1e6 int range 3.28–3.51 ms (parity with C/Rust `Vec<i64>`); AOT map+filter chain 0.87 ms (= Rust, 1.26× C).
 - Flat-stack bytecode evaluator for numeric/boolean lambda fast paths (replaces recursive AST evaluation); literal range nodes inlined into fused consumers in both interpreter and AOT (non-escaping `xs = range(0,N)` disappears); unsafe preallocated fill for `range` (1e6 list build 12.8 → 6.8–7.8 ms).
 - Interpreter fold-squares 11.75 ms (CPython 41.9 ms), map+filter 4.5 ms (CPython 19.2 ms); AOT fused paths 1.3–1.9× of C/Rust.

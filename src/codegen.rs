@@ -104,6 +104,10 @@ fn value_code(v: &Value) -> Result<String, AilError> {
             let parts: Vec<String> = xs.iter().map(|i| format!("{i}i64")).collect();
             format!("Value::ints(vec![{}])", parts.join(", "))
         }
+        Value::Strs(xs) => {
+            let parts: Vec<String> = xs.iter().map(|s| format!("Value::str({:?})", s.as_str())).collect();
+            format!("Value::list(vec![{}])", parts.join(", "))
+        }
         Value::Map(m) => {
             let mut parts = Vec::new();
             for (k, x) in m.iter() { parts.push(format!("({}.to_string(), {})", rust_str(k), value_code(x)?)); }

@@ -1173,3 +1173,35 @@ v19 = verify(range(5, 5) == [] && len(range(3, 0)) == 0, "empty ranges")
     let o = Command::new(&out_bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+
+#[test]
+fn unboxed_string_lists_behave_like_lists_everywhere() {
+    let dir = tmp_dir("strs");
+    let plan = write_plan(&dir, r#"text = "alpha\nbeta\ngamma"
+xs = lines(text)
+v1 = verify(len(xs) == 3 && xs[0] == "alpha" && xs[2] == "gamma", "len/index")
+v2 = verify(get(xs, 1) == "beta" && get(xs, 9) == nil && has(xs, 2) && !has(xs, 3), "get/has")
+v3 = verify(type(xs) == "list" && json(xs) == "[\"alpha\",\"beta\",\"gamma\"]", "type/json")
+v4 = verify(xs == ["alpha", "beta", "gamma"] && ["a", "b"] == split("a,b", ","), "equality")
+v5 = when xs { [a, b, c] => verify(a == "alpha" && b == "beta" && c == "gamma", "pattern"), _ => false }
+v6 = verify(join("-", xs) == "alpha-beta-gamma", "join")
+v7 = verify(map(xs, x => upper(x)) == ["ALPHA", "BETA", "GAMMA"], "map materialize")
+v8 = verify(rev(split("a,b,c", ",")) == ["c", "b", "a"] && sort(split("c,a,b", ",")) == ["a", "b", "c"], "rev/sort")
+v9 = verify(values(xs) == ["alpha", "beta", "gamma"], "values")
+m = {rows: xs}
+v10 = verify(m["rows"][1] == "beta" && len(m["rows"]) == 3, "map value")
+v11 = verify(validate(xs, {type: "list", items: "string"})["ok"] == true && validate(xs, {type: "list", items: "number"})["ok"] == false, "validate")
+ys: list<string> = xs
+v12 = verify(len(ys) == 3, "contract list<string>")
+v13 = verify(str(split("a,b", ",")) == "[\"a\", \"b\"]", "str display")
+v14 = verify(fold(split("a,b,c", ","), "", (acc, x) => acc + x) == "abc", "fold materialize")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {err}");
+    let out_bin = dir.join("strs_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

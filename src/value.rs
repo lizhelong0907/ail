@@ -59,6 +59,7 @@ pub enum Value {
     Str(Arc<String>),
     List(Arc<Vec<Value>>),
     Ints(Arc<Vec<i64>>),
+    Strs(Arc<Vec<Arc<String>>>),
     Map(Arc<BTreeMap<String, Value>>),
     Lambda(Arc<Lambda>),
     Native(Arc<NativeFn>),
@@ -79,9 +80,11 @@ impl Value {
     }
     pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(xs)) }
     pub fn ints(xs: Vec<i64>) -> Value { Value::Ints(Arc::new(xs)) }
+    pub fn strs(xs: Vec<Arc<String>>) -> Value { Value::Strs(Arc::new(xs)) }
     pub fn materialize_ints(&self) -> Value {
         match self {
             Value::Ints(xs) => Value::list(xs.iter().map(|i| Value::Int(*i)).collect()),
+            Value::Strs(xs) => Value::list(xs.iter().map(|s| Value::Str(s.clone())).collect()),
             other => other.clone(),
         }
     }
@@ -100,7 +103,7 @@ impl Value {
             Value::Bool(_) => "bool",
             Value::Int(_) | Value::Num(_) => "number",
             Value::Str(_) => "string",
-            Value::List(_) | Value::Ints(_) => "list",
+            Value::List(_) | Value::Ints(_) | Value::Strs(_) => "list",
             Value::Map(_) => "map",
             Value::Lambda(_) | Value::Native(_) | Value::Builtin(_) => "fn",
         }
@@ -117,6 +120,7 @@ impl Value {
             Value::Str(s) => (**s).clone(),
             Value::List(xs) => format!("[{}]", xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(", ")),
             Value::Ints(xs) => format!("[{}]", xs.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
+            Value::Strs(xs) => format!("[{}]", xs.iter().map(|s| format!("\"{}\"", s)).collect::<Vec<_>>().join(", ")),
             Value::Map(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.display())).collect::<Vec<_>>().join(", ")),
             Value::Lambda(_) | Value::Native(_) => "<fn>".into(),
             Value::Builtin(n) => format!("<builtin {n}>"),
@@ -141,6 +145,11 @@ impl Value {
             Value::Ints(xs) => {
                 let mut parts = Vec::new();
                 for x in xs.iter() { parts.push(x.to_string()); }
+                Ok(format!("[{}]", parts.join(",")))
+            }
+            Value::Strs(xs) => {
+                let mut parts = Vec::new();
+                for x in xs.iter() { parts.push(json_quote(x)); }
                 Ok(format!("[{}]", parts.join(",")))
             }
             Value::Map(m) => {
@@ -280,10 +289,11 @@ impl TypeExpr {
             TypeExpr::String => matches!(v, Value::Str(_)),
             TypeExpr::Bool => matches!(v, Value::Bool(_)),
             TypeExpr::Nil => matches!(v, Value::Nil),
-            TypeExpr::List(None) => matches!(v, Value::List(_) | Value::Ints(_)),
+            TypeExpr::List(None) => matches!(v, Value::List(_) | Value::Ints(_) | Value::Strs(_)),
             TypeExpr::List(Some(t)) => match v {
                 Value::List(xs) => xs.iter().all(|x| t.matches(x)),
                 Value::Ints(xs) => xs.iter().all(|i| t.matches(&Value::Int(*i))),
+                Value::Strs(xs) => xs.iter().all(|s| t.matches(&Value::Str(s.clone()))),
                 _ => false,
             },
             TypeExpr::Map(None) => matches!(v, Value::Map(_)),
