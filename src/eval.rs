@@ -47,7 +47,7 @@ pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
     "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
-    "sum", "min", "max", "sort", "count", "rev", "count_lines", "mkdir", "read_json", "write_json", "http_get", "http_post",
+    "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "read_json", "write_json", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
 ];
 
@@ -731,7 +731,34 @@ fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stac
             Op::Binary(op) => {
                 let b = stack.pop().unwrap_or(Value::Nil);
                 let a = stack.pop().unwrap_or(Value::Nil);
-                stack.push(eval_binary(op, a, b, node)?);
+                if let (Value::Int(x), Value::Int(y)) = (&a, &b) {
+                    let fast = match *op {
+                        "+" => Some(int_or_num(*x as i128 + *y as i128)),
+                        "-" => Some(x.checked_sub(*y).map(Value::Int).unwrap_or(Value::Num(*x as f64 - *y as f64))),
+                        "*" => Some(x.checked_mul(*y).map(Value::Int).unwrap_or(Value::Num(*x as f64 * *y as f64))),
+                        "/" => {
+                            if *y == 0 { return Err(err("E_TYPE", "division by zero", node)); }
+                            if x % y == 0 { Some(Value::Int(x / y)) } else { Some(Value::Num(*x as f64 / *y as f64)) }
+                        }
+                        "%" => {
+                            if *y == 0 { return Err(err("E_TYPE", "division by zero", node)); }
+                            Some(Value::Int(x % y))
+                        }
+                        "==" => Some(Value::Bool(x == y)),
+                        "!=" => Some(Value::Bool(x != y)),
+                        "<" => Some(Value::Bool(x < y)),
+                        "<=" => Some(Value::Bool(x <= y)),
+                        ">" => Some(Value::Bool(x > y)),
+                        ">=" => Some(Value::Bool(x >= y)),
+                        _ => None,
+                    };
+                    match fast {
+                        Some(v) => { stack.push(v); }
+                        None => { stack.push(eval_binary(op, a, b, node)?); }
+                    }
+                } else {
+                    stack.push(eval_binary(op, a, b, node)?);
+                }
             }
             Op::JumpIfFalse(target) => {
                 if !stack.last().map(|v| v.truthy()).unwrap_or(false) { ip = *target as usize; continue; }
@@ -838,15 +865,94 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "sort" => {
             need_args("sort", &args, 1, 1, node)?;
             let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("sort: list expected, got {}", other.type_name()), node)) };
+            let all_num = xs.iter().all(|x| matches!(x, Value::Int(_) | Value::Num(_)));
+            let all_str = xs.iter().all(|x| matches!(x, Value::Str(_)));
+            if !all_num && !all_str {
+                return Err(err("E_TYPE", "sort: list must be all numbers or all strings", node));
+            }
             let mut out = xs.clone();
-            for i in 1..out.len() {
-                let mut j = i;
-                while j > 0 && cmp_values(&out[j], &out[j - 1], node)? == std::cmp::Ordering::Less {
-                    out.swap(j, j - 1);
-                    j -= 1;
+            if all_str {
+                out.sort_by(|a, b| match (a, b) { (Value::Str(x), Value::Str(y)) => x.cmp(y), _ => std::cmp::Ordering::Equal });
+            } else if xs.iter().all(|x| matches!(x, Value::Int(_))) {
+                out.sort_by(|a, b| match (a, b) { (Value::Int(x), Value::Int(y)) => x.cmp(y), _ => std::cmp::Ordering::Equal });
+            } else {
+                out.sort_by(|a, b| {
+                    let (x, y) = (a.as_f64_unchecked(), b.as_f64_unchecked());
+                    x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            Ok(Value::List(out))
+        }
+        "sort_by" => {
+            need_args("sort_by", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("sort_by: list expected, got {}", other.type_name()), node)) };
+            let f = &args[1];
+            let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(xs.len());
+            for x in xs.iter() { keyed.push((apply_fn(f, x.clone(), node, holes)?, x.clone())); }
+            let mut failed: Option<AilError> = None;
+            keyed.sort_by(|a, b| match cmp_values(&a.0, &b.0, node) {
+                Ok(o) => o,
+                Err(e) => { if failed.is_none() { failed = Some(e); } std::cmp::Ordering::Equal }
+            });
+            if let Some(e) = failed { return Err(e); }
+            Ok(Value::List(keyed.into_iter().map(|(_, v)| v).collect()))
+        }
+        "find" => {
+            need_args("find", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("find: list expected, got {}", other.type_name()), node)) };
+            for x in xs.iter() { if apply_fn(&args[1], x.clone(), node, holes)?.truthy() { return Ok(x.clone()); } }
+            Ok(Value::Nil)
+        }
+        "find_index" => {
+            need_args("find_index", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("find_index: list expected, got {}", other.type_name()), node)) };
+            for (i, x) in xs.iter().enumerate() { if apply_fn(&args[1], x.clone(), node, holes)?.truthy() { return Ok(Value::Int(i as i64)); } }
+            Ok(Value::Int(-1))
+        }
+        "flat_map" => {
+            need_args("flat_map", &args, 2, 2, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("flat_map: list expected, got {}", other.type_name()), node)) };
+            let mut out = Vec::new();
+            for x in xs.iter() {
+                match apply_fn(&args[1], x.clone(), node, holes)? {
+                    Value::List(ys) => out.extend(ys),
+                    other => out.push(other),
                 }
             }
             Ok(Value::List(out))
+        }
+        "zip" => {
+            need_args("zip", &args, 2, 2, node)?;
+            let (a, b) = match (&args[0], &args[1]) {
+                (Value::List(a), Value::List(b)) => (a, b),
+                _ => return Err(err("E_TYPE", "zip: two lists expected", node)),
+            };
+            let n = a.len().min(b.len());
+            Ok(Value::List((0..n).map(|i| Value::List(vec![a[i].clone(), b[i].clone()])).collect()))
+        }
+        "uniq" => {
+            need_args("uniq", &args, 1, 1, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("uniq: list expected, got {}", other.type_name()), node)) };
+            let mut out: Vec<Value> = Vec::new();
+            for x in xs.iter() { if !out.iter().any(|y| values_equal(y, x)) { out.push(x.clone()); } }
+            Ok(Value::List(out))
+        }
+        "slice" => {
+            need_args("slice", &args, 3, 3, node)?;
+            let xs = match &args[0] { Value::List(xs) => xs, other => return Err(err("E_TYPE", format!("slice: list expected, got {}", other.type_name()), node)) };
+            let start = as_i64(&args[1]).ok_or_else(|| err("E_TYPE", "slice: start must be an integer", node))?;
+            let end = as_i64(&args[2]).ok_or_else(|| err("E_TYPE", "slice: end must be an integer", node))?;
+            let n = xs.len() as i64;
+            let s = start.max(0).min(n) as usize;
+            let e = end.max(0).min(n) as usize;
+            Ok(Value::List(if s >= e { Vec::new() } else { xs[s..e].to_vec() }))
+        }
+        "replace" => {
+            need_args("replace", &args, 3, 3, node)?;
+            let s = as_str(&args[0], "replace", node)?;
+            let from = as_str(&args[1], "replace", node)?;
+            let to = as_str(&args[2], "replace", node)?;
+            Ok(Value::Str(s.replace(&from, &to)))
         }
         "count" => {
             need_args("count", &args, 2, 2, node)?;

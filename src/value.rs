@@ -56,6 +56,10 @@ impl Value {
         !matches!(self, Value::Nil | Value::Bool(false))
     }
 
+    pub fn as_f64_unchecked(&self) -> f64 {
+        match self { Value::Int(i) => *i as f64, Value::Num(n) => *n, _ => f64::NAN }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Nil => "nil",

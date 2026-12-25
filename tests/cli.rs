@@ -461,3 +461,25 @@ v4 = verify(7 / 2 == 3.5 && 8 / 2 == 4 && type(8 / 2) == "number", "division rul
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 }
+
+#[test]
+fn collection_helpers_and_large_sort() {
+    let dir = tmp_dir("coll");
+    let plan = write_plan(&dir, r#"
+words = ["bb", "a", "ccc", "dd"]
+by_len = sort_by(words, w => len(w))
+v1 = verify(by_len == ["a", "bb", "dd", "ccc"], "sort_by len")
+v2 = verify(find([1, 2, 3], x => x > 1) == 2 && find([1], x => x > 5) == nil, "find")
+v3 = verify(find_index([4, 5, 6], x => x == 6) == 2 && find_index([4], x => x == 9) == -1, "find_index")
+v4 = verify(flat_map([1, 2], x => [x, x * 10]) == [1, 10, 2, 20], "flat_map")
+v5 = verify(zip([1, 2, 3], ["a", "b"]) == [[1, "a"], [2, "b"]], "zip")
+v6 = verify(uniq([1, 2, 1, 3, 2]) == [1, 2, 3], "uniq")
+v7 = verify(slice([10, 20, 30, 40], 1, 3) == [20, 30] && slice([1], 5, 9) == [], "slice")
+v8 = verify(replace("a-b-c", "-", "+") == "a+b+c", "replace")
+rev_big = rev(range(0, 5000))
+sorted_big = sort(rev_big)
+v9 = verify(sorted_big[0] == 0 && sorted_big[4999] == 4999, "sort 5000 items")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+}
