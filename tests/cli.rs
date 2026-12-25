@@ -513,3 +513,18 @@ fn static_contract_kind_check_and_unbound_suggestion() {
     assert_eq!(code, 15);
     assert!(out.contains("did you mean `counter`?"), "stdout: {out}");
 }
+
+#[test]
+fn env_and_cwd_builtins() {
+    let dir = tmp_dir("env");
+    let plan = write_plan(&dir, r#"
+v = env("AIL2_TEST_VAR")
+missing = env("AIL2_TEST_MISSING_XYZ")
+fallback = env("AIL2_TEST_MISSING_XYZ", "default")
+here = cwd()
+v1 = verify(v == "hello" && missing == nil && fallback == "default", "env")
+v2 = verify(contains(here, "/"), "cwd is a path")
+"#);
+    let out = Command::new(bin()).args(["run", plan.to_str().unwrap()]).env("AIL2_TEST_VAR", "hello").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}

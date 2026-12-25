@@ -47,7 +47,7 @@ pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
     "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
-    "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "read_json", "write_json", "http_get", "http_post",
+    "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
 ];
 
@@ -1411,6 +1411,21 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
         "endswith" => {
             need_args("endswith", &args, 2, 2, node)?;
             Ok(Value::Bool(as_str(&args[0], "endswith", node)?.ends_with(&as_str(&args[1], "endswith", node)?)))
+        }
+        "env" => {
+            need_args("env", &args, 1, 2, node)?;
+            let name = as_str(&args[0], "env", node)?;
+            match std::env::var(&name) {
+                Ok(v) => Ok(Value::Str(v)),
+                Err(_) => {
+                    if args.len() == 2 { Ok(args[1].clone()) } else { Ok(Value::Nil) }
+                }
+            }
+        }
+        "cwd" => {
+            need_args("cwd", &args, 0, 0, node)?;
+            let p = std::env::current_dir().map_err(|e| err("E_IO", format!("cwd: {e}"), node))?;
+            Ok(Value::Str(p.to_string_lossy().to_string()))
         }
         "now" => { need_args("now", &args, 0, 0, node)?; Ok(Value::Num(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0))) }
         other => Err(err("E_RUNTIME", format!("unknown builtin: {other}"), node)),

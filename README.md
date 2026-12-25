@@ -57,7 +57,7 @@ All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","lin
 
 ## Builtins
 
-`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir glob lines split join replace map filter fold all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has verify print join_path sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
+`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir glob lines split join replace map filter fold all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has verify print join_path env cwd sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
 
 Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold(xs, init, fn(acc, x) => ...)`.
 

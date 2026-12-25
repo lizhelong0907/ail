@@ -10,11 +10,11 @@ Token counts via tiktoken; source files are the ground truth.
 | t1_primes | 81 | 99 | 82 | 0.99x |
 | t2_file | 57 | 62 | 68 | 0.84x |
 | t3_classify | 87 | 84 | 93 | 0.94x |
-| t4_scan | 115 | 209 | 175 | 0.66x |
-| t5_glob | 93 | 127 | 149 | 0.62x |
-| **total** | **433** | **581** | **567** | **0.76x** |
+| t4_scan | 111 | 209 | 175 | 0.63x |
+| t5_glob | 91 | 127 | 149 | 0.61x |
+| **total** | **427** | **581** | **567** | **0.75x** |
 
-AIL-2 total / Python total = **0.76x**; v0 / Python = 1.02x.
+AIL-2 total / Python total = **0.75x**; v0 / Python = 1.02x.
 
 ## o200k_base
 
@@ -23,11 +23,11 @@ AIL-2 total / Python total = **0.76x**; v0 / Python = 1.02x.
 | t1_primes | 81 | 99 | 82 | 0.99x |
 | t2_file | 57 | 62 | 68 | 0.84x |
 | t3_classify | 88 | 84 | 94 | 0.94x |
-| t4_scan | 115 | 206 | 175 | 0.66x |
-| t5_glob | 94 | 127 | 149 | 0.63x |
-| **total** | **435** | **578** | **568** | **0.77x** |
+| t4_scan | 111 | 206 | 175 | 0.63x |
+| t5_glob | 92 | 127 | 149 | 0.62x |
+| **total** | **429** | **578** | **568** | **0.76x** |
 
-AIL-2 total / Python total = **0.77x**; v0 / Python = 1.02x.
+AIL-2 total / Python total = **0.76x**; v0 / Python = 1.02x.
 
 ## Reading
 
