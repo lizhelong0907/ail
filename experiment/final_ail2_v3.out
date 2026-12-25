@@ -1,0 +1,21 @@
+[22:13:13] 1/20 deepseek-flash           t1_primes    ail2   ok=True attempts=1 ctok=952
+[22:13:14] 2/20 deepseek-flash           t2_file      ail2   ok=True attempts=1 ctok=194
+[22:13:15] 3/20 deepseek-flash           t3_classify  ail2   ok=True attempts=1 ctok=91
+[22:13:24] 4/20 deepseek-flash           t4_scan      ail2   ok=True attempts=2 ctok=2529
+[22:13:27] 5/20 deepseek-flash           t5_glob      ail2   ok=True attempts=1 ctok=552
+[22:15:53] 6/20 deepseek-v4-pro          t1_primes    ail2   ok=True attempts=2 ctok=9815
+[22:16:00] 7/20 deepseek-v4-pro          t2_file      ail2   ok=True attempts=1 ctok=489
+[22:16:15] 8/20 deepseek-v4-pro          t3_classify  ail2   ok=True attempts=1 ctok=1060
+[22:17:25] 9/20 deepseek-v4-pro          t4_scan      ail2   ok=True attempts=1 ctok=5028
+[22:18:27] 10/20 deepseek-v4-pro          t5_glob      ail2   ok=True attempts=1 ctok=4176
+[22:18:46] 11/20 kimi-k2.7-code           t1_primes    ail2   ok=True attempts=1 ctok=1416
+[22:18:50] 12/20 kimi-k2.7-code           t2_file      ail2   ok=True attempts=1 ctok=239
+[22:18:57] 13/20 kimi-k2.7-code           t3_classify  ail2   ok=True attempts=1 ctok=558
+[22:19:44] 14/20 kimi-k2.7-code           t4_scan      ail2   ok=True attempts=2 ctok=4312
+[22:20:08] 15/20 kimi-k2.7-code           t5_glob      ail2   ok=True attempts=2 ctok=1949
+[22:20:19] 16/20 MiniMax-M3.1-Flash       t1_primes    ail2   ok=True attempts=1 ctok=593
+[22:20:22] 17/20 MiniMax-M3.1-Flash       t2_file      ail2   ok=True attempts=1 ctok=252
+[22:20:48] 18/20 MiniMax-M3.1-Flash       t3_classify  ail2   ok=True attempts=1 ctok=3645
+[22:21:05] 19/20 MiniMax-M3.1-Flash       t4_scan      ail2   ok=True attempts=1 ctok=2478
+[22:21:13] 20/20 MiniMax-M3.1-Flash       t5_glob      ail2   ok=True attempts=2 ctok=1047
+done 20

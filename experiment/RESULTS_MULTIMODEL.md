@@ -97,3 +97,59 @@
 | 5 | `unexpected character: '.'`（模型在代码里写 Markdown 列表/省略号/`.d` 之类，非语法盲区） | 词法错误已带行列；未改语言 |
 | 1 | 顶层匿名 lambda 行（`expected Eq, got Arrow`） | 未改（匿名 sink 表达式暂不支持裸 lambda 开头） |
 | 1 | 模型输出无代码块（推理长度截断） | max_tokens=4096 已设；属于模型侧 |
+
+## 定向复测 v2 / v3（修复 E_EFFECT 提示 + map `=` + prompt 补数据流说明 + max_tokens 8192）
+
+原始数据：`targeted_v2_*.json`、`targeted_v3_*.json`。
+
+### v2：重跑上一轮 9 个首轮失败的 AIL-2 用例（旧 prompt，4096 max_tokens）
+
+| 模型 | 任务 | 旧尝试 | v2 尝试 | 说明 |
+|---|---|---|---|---|
+| deepseek-flash | t2_file | 2 | **1** | E_EFFECT 提示清晰后一次过 |
+| deepseek-flash | t3_classify | 2 | **1** | |
+| deepseek-v4-pro | t1_primes | 2 | 2 | 仍是 4096 截断无代码块 |
+| deepseek-v4-pro | t4_scan | 3 | 2 | 一次 `.` 词法错 |
+| deepseek-v4-pro | t5_glob | 2 | 2 | 仍是 4096 截断无代码块 |
+| kimi-k2.7-code | t2_file | 2 | 2 | 首轮仍写 `_1 = write_file(path, ...)` 后 `read_file(path)` |
+| kimi-k2.7-code | t4_scan | 2 | 2 | 一次 `.` 词法错 |
+| kimi-k2.7-code | t5_glob | 3 | **2** | |
+| MiniMax-M3.1-Flash | t2_file | 2 | 2 | 同 kimi，首轮仍直接读原路径 |
+
+### v3：把数据流 effect 规则写进系统提示 + 读返回值示例 + max_tokens 8192
+
+| 模型 | 任务 | v2 尝试 | v3 尝试 | completion tokens |
+|---|---|---|---|---|
+| deepseek-flash | t2_file | 1 | **1** | 167 |
+| deepseek-v4-pro | t2_file | 1 | **1** | 395 |
+| kimi-k2.7-code | t2_file | 2 | **1** | 203 |
+| MiniMax-M3.1-Flash | t2_file | 2 | **1** | 549 |
+| deepseek-v4-pro | t1_primes | 2 | **1** | 4627（原 6584） |
+| deepseek-v4-pro | t5_glob | 2 | **1** | 2854（原 6675） |
+
+结论：
+- `t2_file` 的 E_EFFECT 返工 4/4 消除（把“写后读必须用返回值”明确写进 cheat sheet）。
+- v4-pro 的“无代码块”返工 2/2 消除（4096 → 8192 max_tokens 后推理+代码不再被截断，tokens 还降了）。
+- 剩余偶发：模型自己输出里的 `.` 词法错误（kimi/v4-pro 的扫描任务各一次），重试即过，属于模型侧生成噪声，未改语言。
+
+## 最终可比值：同一 harness（max_tokens 8192、更新后的系统提示）重跑 AIL-2 20 组 + Python 20 组
+
+原始数据：`multi_model_final_ail2_v3.json`、`multi_model_final_python_v3.json`。
+
+| 模型 | 语言 | 通过 | 一次通过 | 尝试次数 | completion tokens | 最终代码 token |
+|---|---|---|---|---|---|---|
+| deepseek-flash | AIL-2 | 5/5 | 4/5 | 6 | 4315 | 561 |
+| deepseek-flash | Python | 5/5 | 5/5 | 5 | 1907 | 849 |
+| deepseek-v4-pro | AIL-2 | 5/5 | 4/5 | 6 | 20568 | 474 |
+| deepseek-v4-pro | Python | 5/5 | 5/5 | 5 | 5377 | 824 |
+| kimi-k2.7-code | AIL-2 | 5/5 | 3/5 | 7 | 8474 | 502 |
+| kimi-k2.7-code | Python | 5/5 | 5/5 | 5 | 2399 | 919 |
+| MiniMax-M3.1-Flash | AIL-2 | 5/5 | 4/5 | 6 | 8018 | 502 |
+| MiniMax-M3.1-Flash | Python | 5/5 | 5/5 | 5 | 2320 | 751 |
+| **合计** | AIL-2 | 20/20 | **15/20** | **25** | **41375** | **2039** |
+| **合计** | Python | 20/20 | 20/20 | 20 | 12003 | 3343 |
+
+- 最终代码长度：AIL-2 **2039** vs Python **3343** = **0.610×**（目标 ≤0.70 达成）。
+- 一次通过：AIL-2 **15/20** vs Python 20/20（修复前 11/20）；尝试 25 vs 20（修复前 31 vs 20）。
+- completion tokens（含推理/返工）：AIL-2 41375 vs Python 12003 = 3.45×（受 v4-pro 单次推理 9815 tokens 与 5 次重试波动影响，未达目标）。
+- 剩余 5 次重试：3 次模型输出里出现 `.` 字符（词法错，重试即过）、1 次 `{{` 嵌套 map 键（`expected map key, got LBrace`）、1 次 v4-pro 又返回无代码块。均属模型生成噪声/推理长度，非语言语义缺口。
