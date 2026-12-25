@@ -45,6 +45,18 @@ Notes:
 
 Outputs compared equal (same JSON rows).
 
+## Interpreter vs CPython (same machine, process end-to-end, median of 5)
+
+| workload | AIL-2 interpreter | CPython 3 |
+|---|---|---|
+| `sum(range(1000000))` | 20.2 ms | 20.5 ms |
+| sum of squares over 1e6 (`fold` lambda vs generator) | 86.2 ms | 41.9 ms (generator), 71.2 ms (for-loop) |
+| `map`/`filter` chain over 200k ints | 35.9 ms | 19.2 ms (list comprehension) |
+| 200 txt files → JSON (IO bench) | 2.5 ms | 20.1 ms |
+| process startup (`--version` vs `python3 -c pass`) | 0.6 ms | 12.9 ms |
+
+So the interpreter is not uniformly slow: startup (~20× faster), Rust builtins/IO (~8× faster) and `sum(range)` are at or above CPython; tight lambda loops are 1.2–2× slower than idiomatic CPython. AOT closes that gap (0.66 ms / 1.19 ms).
+
 ## Known limits
 
 - Integer overflow and non-exact division fall back to f64 silently (like JS number); exactness is guaranteed for i64-range integer arithmetic.
