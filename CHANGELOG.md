@@ -13,6 +13,7 @@
 - `and/or/not` aliases; structured JSON errors with line/column and did-you-mean; `E_EFFECT` static checks for write/write, read/write and glob-directory conflicts.
 
 ### Performance
+- Unboxed int lists: `Value::Ints(Arc<Vec<i64>>)` produced by `range` (Int bounds), numeric fast `map`/`filter`, fused range paths; handled natively by hot builtins and materialized lazily for generic list ops. Materialized 1e6 int range 3.28–3.51 ms (parity with C/Rust `Vec<i64>`); AOT map+filter chain 0.87 ms (= Rust, 1.26× C).
 - Flat-stack bytecode evaluator for numeric/boolean lambda fast paths (replaces recursive AST evaluation); literal range nodes inlined into fused consumers in both interpreter and AOT (non-escaping `xs = range(0,N)` disappears); unsafe preallocated fill for `range` (1e6 list build 12.8 → 6.8–7.8 ms).
 - Interpreter fold-squares 11.75 ms (CPython 41.9 ms), map+filter 4.5 ms (CPython 19.2 ms); AOT fused paths 1.3–1.9× of C/Rust.
 - `Value` compacted 32 → 16 bytes: Arc-shared strings/builtins, thin `Arc<NativeFn>`; list build+scan 20.6 → 13.95 ms for 1e6 ints (still ~4× native `Vec<i64>`).

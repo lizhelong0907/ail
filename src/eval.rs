@@ -146,6 +146,12 @@ fn try_match(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> {
                     for (k, val) in try_match(p, x)? { binds.insert(k, val); }
                 }
             }
+            Value::Ints(xs) if xs.len() == ps.len() => {
+                for (p, i) in ps.iter().zip(xs.iter()) {
+                    let x = Value::Int(*i);
+                    for (k, val) in try_match(p, &x)? { binds.insert(k, val); }
+                }
+            }
             _ => return None,
         },
         Pattern::Map(fs) => match v {
@@ -902,7 +908,7 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
             "number" => matches!(v, Value::Int(_) | Value::Num(_)),
             "bool" => matches!(v, Value::Bool(_)),
             "nil" => matches!(v, Value::Nil),
-            "list" => matches!(v, Value::List(_)),
+            "list" => matches!(v, Value::List(_) | Value::Ints(_)),
             "map" => matches!(v, Value::Map(_)),
             _ => false,
         }
@@ -928,8 +934,14 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
                     return;
                 }
                 if t.as_str() == "list" {
-                    if let (Value::List(xs), Some(item_schema)) = (v, sm.get("items")) {
-                        for (i, x) in xs.iter().enumerate() { validate_value(x, item_schema, &format!("{path}[{i}]"), errs); }
+                    match (v, sm.get("items")) {
+                        (Value::List(xs), Some(item_schema)) => {
+                            for (i, x) in xs.iter().enumerate() { validate_value(x, item_schema, &format!("{path}[{i}]"), errs); }
+                        }
+                        (Value::Ints(xs), Some(item_schema)) => {
+                            for (i, x) in xs.iter().enumerate() { validate_value(&Value::Int(*x), item_schema, &format!("{path}[{i}]"), errs); }
+                        }
+                        _ => {}
                     }
                 } else if t.as_str() == "map" {
                     if let (Value::Map(m), Some(val_schema)) = (v, sm.get("values")) {
@@ -963,6 +975,10 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Int(x), Value::Num(y)) | (Value::Num(y), Value::Int(x)) => (*x as f64) == *y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::List(x), Value::List(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| values_equal(a, b)),
+        (Value::Ints(x), Value::Ints(y)) => x.as_slice() == y.as_slice(),
+        (Value::Ints(x), Value::List(y)) | (Value::List(y), Value::Ints(x)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(i, v)| values_equal(&Value::Int(*i), v))
+        }
         (Value::Map(x), Value::Map(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && values_equal(v1, v2)),
         _ => false,
     }
@@ -975,6 +991,12 @@ fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
             let idx = n as isize;
             if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)) }
             else { Ok(xs[idx as usize].clone()) }
+        }
+        (Value::Ints(xs), i) if matches!(i, Value::Int(_) | Value::Num(_)) => {
+            let n = match i { Value::Int(i) => i as f64, Value::Num(n) => n, _ => 0.0 };
+            let idx = n as isize;
+            if idx < 0 || idx as usize >= xs.len() { Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)) }
+            else { Ok(Value::Int(xs[idx as usize])) }
         }
         (Value::Map(m), Value::Str(k)) => m.get(k.as_str()).cloned().ok_or_else(|| err("E_INDEX", format!("key not found: {k}"), node)),
         (v, _) => Err(err("E_INDEX", format!("cannot index {}", v.type_name()), node)),
@@ -1479,17 +1501,17 @@ fn try_fast_range_call(
                 if l.params.len() == 1 && l.locals.is_empty() {
                     if let Some(ne) = parse_num_expr(&l.body, &l.params) {
                         let cap = if re > rs { ((re as i128 - rs as i128).min(50_000_000)) as usize } else { 0 };
-                        let mut out = Vec::with_capacity(cap);
+                        let mut out: Vec<i64> = Vec::with_capacity(cap);
                         let mut ok = true;
                         let mut k = rs;
                         while k < re {
                             match eval_num_expr(&ne, &[k as i128]) {
-                                Some(v) => out.push(Value::Int(v as i64)),
+                                Some(v) => out.push(v as i64),
                                 None => { ok = false; break; }
                             }
                             k += 1;
                         }
-                        if ok { return Some(Ok(Value::list(out))); }
+                        if ok { return Some(Ok(Value::ints(out))); }
                     }
                 }
             }
@@ -1504,17 +1526,17 @@ fn try_fast_range_call(
                         let mut ok = true;
                         match fname {
                             "filter" => {
-                                let mut out = Vec::new();
+                                let mut out: Vec<i64> = Vec::new();
                                 let mut k = rs;
                                 while k < re {
                                     match eval_bool_expr(&be, &[k as i128]) {
-                                        Some(true) => out.push(Value::Int(k)),
+                                        Some(true) => out.push(k),
                                         Some(false) => {}
                                         None => { ok = false; break; }
                                     }
                                     k += 1;
                                 }
-                                if ok { return Some(Ok(Value::list(out))); }
+                                if ok { return Some(Ok(Value::ints(out))); }
                             }
                             "all" | "any" => {
                                 let want_all = fname == "all";
@@ -1762,7 +1784,115 @@ fn simple_binop(body: &Expr, acc_param: &str, item_param: &str) -> Option<&'stat
     None
 }
 
-fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+fn try_int_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Option<Result<Value, AilError>> {
+    let xs = match args.first() { Some(Value::Ints(xs)) => xs, _ => return None };
+    match name {
+        "len" => { if args.len() != 1 { return None; } Some(Ok(Value::Int(xs.len() as i64))) }
+        "get" => {
+            if args.len() != 2 { return None; }
+            match &args[1] {
+                Value::Int(_) | Value::Num(_) => {
+                    let n = match &args[1] { Value::Int(i) => *i as f64, Value::Num(n) => *n, _ => 0.0 };
+                    let idx = n as isize;
+                    if idx < 0 || idx as usize >= xs.len() { Some(Ok(Value::Nil)) } else { Some(Ok(Value::Int(xs[idx as usize]))) }
+                }
+                _ => Some(Err(err("E_TYPE", "get: cannot index list", node))),
+            }
+        }
+        "has" => {
+            if args.len() != 2 { return None; }
+            match &args[1] {
+                Value::Int(_) | Value::Num(_) => {
+                    let idx = match &args[1] { Value::Int(i) => *i, Value::Num(n) => *n as i64, _ => -1 };
+                    Some(Ok(Value::Bool(idx >= 0 && (idx as usize) < xs.len())))
+                }
+                _ => Some(Err(err("E_TYPE", "has: cannot test list", node))),
+            }
+        }
+        "sum" => {
+            if args.len() != 1 { return None; }
+            let mut total: i128 = 0;
+            for x in xs.iter() { total += *x as i128; }
+            Some(Ok(int_or_num(total)))
+        }
+        "min" | "max" => {
+            if args.len() != 1 { return None; }
+            if xs.is_empty() { return Some(Err(err("E_TYPE", format!("{name}: empty list"), node))); }
+            let mut best = xs[0];
+            for x in xs.iter().skip(1) { if (name == "min" && *x < best) || (name == "max" && *x > best) { best = *x; } }
+            Some(Ok(Value::Int(best)))
+        }
+        "values" => { if args.len() == 1 { Some(Ok(Value::Ints(xs.clone()))) } else { None } }
+        "json" => { if args.len() == 1 { Some(Ok(Value::str(match args[0].to_json() { Ok(s) => s, Err(e) => return Some(Err(err("E_TYPE", e, node))) }))) } else { None } }
+        "str" => { if args.len() == 1 { Some(Ok(Value::str(args[0].display()))) } else { None } }
+        "type" => { if args.len() == 1 { Some(Ok(Value::str("list"))) } else { None } }
+        "print" => { if args.len() == 1 { println!("{}", args[0].display()); Some(Ok(Value::Nil)) } else { None } }
+        "map" => {
+            if args.len() != 2 { return None; }
+            let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            let ne = parse_num_expr(&l.body, &l.params)?;
+            let mut out: Vec<i64> = Vec::with_capacity(xs.len());
+            for x in xs.iter() {
+                let v = eval_num_expr(&ne, &[*x as i128])?;
+                out.push(v as i64);
+            }
+            Some(Ok(Value::ints(out)))
+        }
+        "filter" => {
+            if args.len() != 2 { return None; }
+            let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            let be = parse_bool_expr(&l.body, &l.params)?;
+            let mut out: Vec<i64> = Vec::new();
+            for x in xs.iter() { if eval_bool_expr(&be, &[*x as i128])? { out.push(*x); } }
+            Some(Ok(Value::ints(out)))
+        }
+        "fold" => {
+            if args.len() != 3 { return None; }
+            let start = match &args[1] { Value::Int(i) => *i, _ => return None };
+            let l = match &args[2] { Value::Lambda(l) if l.params.len() == 2 && l.locals.is_empty() => l, _ => return None };
+            let ne = parse_num_expr(&l.body, &l.params)?;
+            let mut acc = start as i128;
+            for x in xs.iter() { acc = eval_num_expr(&ne, &[acc, *x as i128])?; }
+            Some(Ok(Value::Int(acc as i64)))
+        }
+        "all" | "any" => {
+            if args.len() != 2 { return None; }
+            let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            let be = parse_bool_expr(&l.body, &l.params)?;
+            if name == "all" {
+                for x in xs.iter() { if !eval_bool_expr(&be, &[*x as i128])? { return Some(Ok(Value::Bool(false))); } }
+                Some(Ok(Value::Bool(true)))
+            } else {
+                for x in xs.iter() { if eval_bool_expr(&be, &[*x as i128])? { return Some(Ok(Value::Bool(true))); } }
+                Some(Ok(Value::Bool(false)))
+            }
+        }
+        "find" => {
+            if args.len() != 2 { return None; }
+            let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            let be = parse_bool_expr(&l.body, &l.params)?;
+            for x in xs.iter() { if eval_bool_expr(&be, &[*x as i128])? { return Some(Ok(Value::Int(*x))); } }
+            Some(Ok(Value::Nil))
+        }
+        "find_index" => {
+            if args.len() != 2 { return None; }
+            let l = match &args[1] { Value::Lambda(l) if l.params.len() == 1 && l.locals.is_empty() => l, _ => return None };
+            let be = parse_bool_expr(&l.body, &l.params)?;
+            for (i, x) in xs.iter().enumerate() { if eval_bool_expr(&be, &[*x as i128])? { return Some(Ok(Value::Int(i as i64))); } }
+            Some(Ok(Value::Int(-1)))
+        }
+        _ => None,
+    }
+}
+
+fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    if let Some(Value::Ints(_)) = args.get(0) {
+        if let Some(res) = try_int_list_builtin(name, &args, node, holes) { return res; }
+        args[0] = args[0].materialize_ints();
+    }
+    for a in args.iter_mut().skip(1) {
+        if matches!(a, Value::Ints(_)) { *a = a.materialize_ints(); }
+    }
     match name {
         "sum" => {
             need_args("sum", &args, 1, 1, node)?;
@@ -2379,19 +2509,19 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 let diff = if end > start { end as i128 - start as i128 } else { 0 };
                 if diff > 0 && diff <= 50_000_000 {
                     let n = diff as usize;
-                    let mut out: Vec<Value> = Vec::with_capacity(n);
+                    let mut out: Vec<i64> = Vec::with_capacity(n);
                     unsafe {
                         let p = out.as_mut_ptr();
-                        for off in 0..n { p.add(off).write(Value::Int(start + off as i64)); }
+                        for off in 0..n { p.add(off).write(start + off as i64); }
                         out.set_len(n);
                     }
-                    return Ok(Value::list(out));
+                    return Ok(Value::ints(out));
                 }
                 let cap = if end > start { ((end - start) as usize).min(50_000_000) } else { 0 };
-                let mut out = Vec::with_capacity(cap);
+                let mut out: Vec<i64> = Vec::with_capacity(cap);
                 let mut i = start;
-                while i < end { out.push(Value::Int(i)); i += 1; }
-                return Ok(Value::list(out));
+                while i < end { out.push(i); i += 1; }
+                return Ok(Value::ints(out));
             }
             let (start, end) = if args.len() == 1 { (0.0, as_num(&args[0], node)?) } else { (as_num(&args[0], node)?, as_num(&args[1], node)?) };
             let diff = if end > start { end - start } else { 0.0 };
@@ -2717,6 +2847,7 @@ pub mod rt {
     pub fn fast_mul(a: i128, b: i128) -> Option<i128> { fast_keep(a.checked_mul(b)) }
     pub fn fast_rem(a: i128, b: i128) -> Option<i128> { if b == 0 { None } else { fast_keep(a.checked_rem(b)) } }
     pub fn fast_neg(a: i128) -> Option<i128> { fast_keep(a.checked_neg()) }
+    pub fn ensure_list(v: Value) -> Value { v.materialize_ints() }
 
     use super::*;
 

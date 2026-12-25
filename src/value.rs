@@ -58,6 +58,7 @@ pub enum Value {
     Num(f64),
     Str(Arc<String>),
     List(Arc<Vec<Value>>),
+    Ints(Arc<Vec<i64>>),
     Map(Arc<BTreeMap<String, Value>>),
     Lambda(Arc<Lambda>),
     Native(Arc<NativeFn>),
@@ -77,6 +78,13 @@ impl Value {
         Value::Native(Arc::new(NativeFn(Arc::new(f))))
     }
     pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(xs)) }
+    pub fn ints(xs: Vec<i64>) -> Value { Value::Ints(Arc::new(xs)) }
+    pub fn materialize_ints(&self) -> Value {
+        match self {
+            Value::Ints(xs) => Value::list(xs.iter().map(|i| Value::Int(*i)).collect()),
+            other => other.clone(),
+        }
+    }
     pub fn map(m: BTreeMap<String, Value>) -> Value { Value::Map(Arc::new(m)) }
     pub fn truthy(&self) -> bool {
         !matches!(self, Value::Nil | Value::Bool(false))
@@ -92,7 +100,7 @@ impl Value {
             Value::Bool(_) => "bool",
             Value::Int(_) | Value::Num(_) => "number",
             Value::Str(_) => "string",
-            Value::List(_) => "list",
+            Value::List(_) | Value::Ints(_) => "list",
             Value::Map(_) => "map",
             Value::Lambda(_) | Value::Native(_) | Value::Builtin(_) => "fn",
         }
@@ -108,6 +116,7 @@ impl Value {
             }
             Value::Str(s) => (**s).clone(),
             Value::List(xs) => format!("[{}]", xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(", ")),
+            Value::Ints(xs) => format!("[{}]", xs.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
             Value::Map(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.display())).collect::<Vec<_>>().join(", ")),
             Value::Lambda(_) | Value::Native(_) => "<fn>".into(),
             Value::Builtin(n) => format!("<builtin {n}>"),
@@ -127,6 +136,11 @@ impl Value {
             Value::List(xs) => {
                 let mut parts = Vec::new();
                 for x in xs.iter() { parts.push(x.to_json()?); }
+                Ok(format!("[{}]", parts.join(",")))
+            }
+            Value::Ints(xs) => {
+                let mut parts = Vec::new();
+                for x in xs.iter() { parts.push(x.to_string()); }
                 Ok(format!("[{}]", parts.join(",")))
             }
             Value::Map(m) => {
@@ -266,9 +280,10 @@ impl TypeExpr {
             TypeExpr::String => matches!(v, Value::Str(_)),
             TypeExpr::Bool => matches!(v, Value::Bool(_)),
             TypeExpr::Nil => matches!(v, Value::Nil),
-            TypeExpr::List(None) => matches!(v, Value::List(_)),
+            TypeExpr::List(None) => matches!(v, Value::List(_) | Value::Ints(_)),
             TypeExpr::List(Some(t)) => match v {
                 Value::List(xs) => xs.iter().all(|x| t.matches(x)),
+                Value::Ints(xs) => xs.iter().all(|i| t.matches(&Value::Int(*i))),
                 _ => false,
             },
             TypeExpr::Map(None) => matches!(v, Value::Map(_)),

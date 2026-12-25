@@ -1137,3 +1137,39 @@ v15 = verify(e2 == "E_TYPE", "non-int map fallback error")
     let o = Command::new(&out_bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+
+#[test]
+fn unboxed_int_lists_behave_like_lists_everywhere() {
+    let dir = tmp_dir("ints");
+    let plan = write_plan(&dir, r#"xs = range(-2, 4)
+v1 = verify(len(xs) == 6 && xs[0] == -2 && xs[5] == 3, "len/index negative range")
+v2 = verify(get(xs, 2) == 0 && get(xs, 99) == nil && has(xs, 5) && !has(xs, 6), "get/has")
+v3 = verify(sum(xs) == 3 && min(xs) == -2 && max(xs) == 3, "sum/min/max")
+v4 = verify(type(xs) == "list" && json(xs) == "[-2,-1,0,1,2,3]" && str(range(0, 3)) == "[0, 1, 2]", "type/json/str")
+v5 = verify(xs == [-2, -1, 0, 1, 2, 3] && [0, 1, 2] == range(0, 3), "equality mixed")
+v6 = when range(0, 3) { [a, b, c] => verify(a == 0 && b == 1 && c == 2, "pattern bind"), _ => false }
+v7 = verify(rev(range(0, 3)) == [2, 1, 0] && slice(range(0, 5), 1, 3) == [1, 2], "rev/slice")
+v8 = verify(sort(rev(range(0, 3))) == [0, 1, 2] && zip(range(0, 2), ["a", "b"]) == [[0, "a"], [1, "b"]], "sort/zip")
+v9 = verify(join("-", map(range(0, 3), x => str(x))) == "0-1-2", "map non-numeric fallback")
+v10 = verify(map(range(0, 4), x => x * x) == [0, 1, 4, 9] && filter(range(0, 6), x => x % 2 == 0) == [0, 2, 4], "map/filter ints")
+v11 = verify(all(range(0, 3), x => x >= 0) && any(range(0, 3), x => x == 2) && find(range(0, 5), x => x > 2) == 3 && find_index(range(0, 5), x => x > 2) == 3, "all/any/find")
+v12 = verify(fold_while(range(0, 5), 0, (acc, x) => when acc + x { 3 => stop(3), _ => acc + x }) == 3, "fold_while ints")
+v13 = verify(values(range(0, 3)) == [0, 1, 2], "values")
+m = {items: range(0, 3)}
+v14 = verify(len(m["items"]) == 3 && m["items"] == [0, 1, 2], "map value ints")
+v15 = verify(validate(range(0, 3), {type: "list", items: "number"})["ok"] == true && validate(range(0, 3), {type: "list", items: "string"})["ok"] == false, "validate ints")
+xs2: list<number> = range(0, 3)
+v16 = verify(len(xs2) == 3, "contract list<number> on ints")
+v17 = verify(count(range(0, 5), 2) == 1, "count via materialize")
+v18 = verify(len(flat_map(range(0, 2), x => [x, x])) == 4, "flat_map via materialize")
+v19 = verify(range(5, 5) == [] && len(range(3, 0)) == 0, "empty ranges")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {err}");
+    let out_bin = dir.join("ints_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
