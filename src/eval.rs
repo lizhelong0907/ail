@@ -647,6 +647,9 @@ struct Compiler<'a> {
     ops: Vec<Op>,
     consts: Vec<Value>,
     names: Vec<String>,
+    patterns: Vec<Pattern>,
+    pattern_vars: Vec<(String, u32)>,
+    binding_depth: u32,
 }
 
 impl<'a> Compiler<'a> {
@@ -660,6 +663,9 @@ impl<'a> Compiler<'a> {
         (self.consts.len() - 1) as u32
     }
     fn resolve_ident(&mut self, name: &str) -> Option<Op> {
+        if let Some((_, slot)) = self.pattern_vars.iter().rev().find(|(n, _)| n == name) {
+            return Some(Op::Slot(*slot));
+        }
         if let Some(i) = self.params.iter().rposition(|p| p == name) {
             return Some(Op::Param(i as u32));
         }
@@ -748,16 +754,90 @@ impl<'a> Compiler<'a> {
                 for a in args { self.compile(a)?; }
                 self.ops.push(Op::Call(args.len() as u32));
             }
-            Expr::Lambda { .. } | Expr::Hole { .. } | Expr::When { .. } => return None,
+            Expr::Hole { contract } => {
+                self.ops.push(Op::Hole(contract.clone()));
+            }
+            Expr::When { subject, arms } => self.compile_when(subject, arms)?,
+            Expr::Lambda { .. } => return None,
         }
+        Some(())
+    }
+
+    fn compile_when(&mut self, subject: &Expr, arms: &[crate::ast::Arm]) -> Option<()> {
+        self.compile(subject)?;
+        self.ops.push(Op::WhenEnter);
+        let mut end_jumps: Vec<usize> = Vec::new();
+        for arm in arms {
+            let pat_idx = self.patterns.len() as u32;
+            self.patterns.push(arm.pattern.clone());
+            let mut names: Vec<String> = Vec::new();
+            pattern_bind_names(&arm.pattern, &mut names);
+            names.sort();
+            names.dedup();
+            let n = names.len() as u32;
+            for name in &names {
+                self.pattern_vars.push((name.clone(), self.binding_depth));
+                self.binding_depth += 1;
+            }
+            let pat_op_idx = self.ops.len();
+            self.ops.push(Op::Pattern(pat_idx, 0, n));
+
+            let mut guard_fail_jump: Option<usize> = None;
+            if let Some(g) = &arm.guard {
+                self.compile(g)?;
+                guard_fail_jump = Some(self.ops.len());
+                self.ops.push(Op::JumpIfFalse(0));
+                self.ops.push(Op::Pop);
+            }
+            self.compile(&arm.body)?;
+            self.ops.push(Op::WhenEnd(n));
+            let jend = self.ops.len();
+            self.ops.push(Op::Jump(0));
+            end_jumps.push(jend);
+
+            let fail_target = match guard_fail_jump {
+                Some(j) => {
+                    let gf = self.ops.len() as u32;
+                    self.ops[j] = Op::JumpIfFalse(gf);
+                    self.ops.push(Op::Pop);
+                    self.ops.push(Op::PopSlots(n));
+                    let jskip = self.ops.len();
+                    self.ops.push(Op::Jump(0));
+                    let after = self.ops.len() as u32;
+                    self.ops[jskip] = Op::Jump(after);
+                    after
+                }
+                None => self.ops.len() as u32,
+            };
+            self.ops[pat_op_idx] = Op::Pattern(pat_idx, fail_target, n);
+
+            for _ in 0..n { self.pattern_vars.pop(); }
+            self.binding_depth -= n;
+        }
+        self.ops.push(Op::WhenNoMatch);
+        let end = self.ops.len() as u32;
+        for j in end_jumps { self.ops[j] = Op::Jump(end); }
         Some(())
     }
 }
 
+fn pattern_bind_names(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Bind(n, _) => out.push(n.clone()),
+        Pattern::List(xs) => for x in xs { pattern_bind_names(x, out); },
+        Pattern::Map(fs) => for (_, x) in fs { pattern_bind_names(x, out); },
+        _ => {}
+    }
+}
+
 fn compile_lambda(params: &[String], locals: &[(&str, Value)], body: &Expr, globals: &Arc<BTreeMap<String, Value>>) -> Option<Proto> {
-    let mut c = Compiler { params, locals, globals, ops: Vec::new(), consts: Vec::new(), names: Vec::new() };
+    let mut c = Compiler {
+        params, locals, globals,
+        ops: Vec::new(), consts: Vec::new(), names: Vec::new(),
+        patterns: Vec::new(), pattern_vars: Vec::new(), binding_depth: 0,
+    };
     c.compile(body)?;
-    Some(Proto { ops: c.ops, consts: c.consts, names: c.names })
+    Some(Proto { ops: c.ops, consts: c.consts, names: c.names, patterns: c.patterns })
 }
 
 fn run_proto(proto: &Proto, l: &crate::value::Lambda, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
@@ -769,6 +849,8 @@ fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stac
     stack.clear();
     let ops = &proto.ops;
     let mut ip: usize = 0;
+    let mut when_stack: Vec<Value> = Vec::new();
+    let mut bindings: Vec<Value> = Vec::new();
     while ip < ops.len() {
         match &ops[ip] {
             Op::Const(i) => stack.push(proto.consts[*i as usize].clone()),
@@ -852,6 +934,49 @@ fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stac
                 let args: Vec<Value> = stack.drain(start..).collect();
                 let name = proto.names[*name_i as usize].clone();
                 stack.push(call_builtin(&name, args, node, holes)?);
+            }
+            Op::Jump(target) => { ip = *target as usize; continue; }
+            Op::Slot(i) => {
+                let v = bindings.get(*i as usize).cloned().ok_or_else(|| err("E_RUNTIME", "pattern slot out of range", node))?;
+                stack.push(v);
+            }
+            Op::PopSlots(n) => {
+                let n = *n as usize;
+                let len = bindings.len().saturating_sub(n);
+                bindings.truncate(len);
+            }
+            Op::Hole(contract) => match holes.get(node) {
+                Some(v) => {
+                    if contract.matches(v) { stack.push(v.clone()); }
+                    else { return Err(err("E_CONTRACT", format!("hole for `{node}` violates {} (got {})", contract.show(), v.display()), node)); }
+                }
+                None => return Err(err("E_HOLE", format!("unresolved hole in node `{node}` (contract {})", contract.show()), node)),
+            },
+            Op::WhenEnter => {
+                let subject = stack.pop().unwrap_or(Value::Nil);
+                when_stack.push(subject);
+            }
+            Op::Pattern(idx, fail, n) => {
+                let subject = when_stack.last().cloned().unwrap_or(Value::Nil);
+                match try_match(&proto.patterns[*idx as usize], &subject) {
+                    Some(binds) => {
+                        if binds.len() as u32 != *n {
+                            return Err(err("E_RUNTIME", "internal: pattern binding count mismatch", node));
+                        }
+                        for (_, v) in binds { bindings.push(v); }
+                    }
+                    None => { ip = *fail as usize; continue; }
+                }
+            }
+            Op::WhenEnd(n) => {
+                when_stack.pop();
+                let n = *n as usize;
+                let len = bindings.len().saturating_sub(n);
+                bindings.truncate(len);
+            }
+            Op::WhenNoMatch => {
+                when_stack.pop();
+                return Err(err("E_MATCH", "no pattern arm matched", node));
             }
             Op::Call(argc) => {
                 let n = *argc as usize;

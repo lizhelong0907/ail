@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::ast::{Expr, TypeExpr};
+use crate::ast::{Expr, Pattern, TypeExpr};
 
 #[derive(Debug, Clone)]
 pub enum Op {
     Const(u32),
     Param(u32),
     Captured(u32),
+    Slot(u32),
     Global(u32),
     Builtin(u32),
     List(u32),
@@ -17,9 +18,16 @@ pub enum Op {
     Binary(&'static str),
     JumpIfFalse(u32),
     JumpIfTrue(u32),
+    Jump(u32),
     Pop,
     Call(u32),
     CallBuiltin(u32, u32),
+    Hole(TypeExpr),
+    WhenEnter,
+    WhenEnd(u32),
+    WhenNoMatch,
+    Pattern(u32, u32, u32), // pattern idx, fail target, binding count
+    PopSlots(u32),
 }
 
 #[derive(Clone)]
@@ -27,6 +35,7 @@ pub struct Proto {
     pub ops: Vec<Op>,
     pub consts: Vec<Value>,
     pub names: Vec<String>,
+    pub patterns: Vec<Pattern>,
 }
 
 #[derive(Clone)]

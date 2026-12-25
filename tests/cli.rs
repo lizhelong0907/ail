@@ -568,3 +568,44 @@ fn resolver_confidence_and_source_land_in_trace() {
     let body = fs::read_to_string(&trace).unwrap();
     assert!(body.contains("\"confidence\":0.8") && body.contains("\"source\":\"stub-model\""), "trace: {body}");
 }
+
+#[test]
+fn when_compiles_and_runs_in_vm_with_closures_and_nesting() {
+    let dir = tmp_dir("vmwhen");
+    let plan = write_plan(&dir, r#"
+bucket = (limit, x) => when x {
+  n if n > limit => "big",
+  n: number if n == 0 => "zero",
+  n => "small"
+}
+b = map([0, 3, 9, -1], x => bucket(5, x))
+v1 = verify(b == ["zero", "small", "big", "small"], "guard with outer param")
+sum = xs => when xs {
+  [] => 0,
+  [x] => x,
+  [x, y] => x + y,
+  _ => -1
+}
+v2 = verify(map([[5], [2, 3], [1, 2, 3], []], sum) == [5, 5, -1, 0], "list destructure in vm")
+nested = x => when x {
+  0 => "z",
+  n if n > 0 => when n % 2 { 0 => "even", _ => "odd" },
+  _ => "neg"
+}
+v3 = verify(map([0, 4, 3, -2, 1], nested) == ["z", "even", "odd", "neg", "odd"], "nested when in vm")
+rec = m => when m {
+  {kind: "a", n: n} => n + 1,
+  {kind: "b"} => 0,
+  _ => -1
+}
+v4 = verify(map([{kind: "a", n: 4}, {kind: "b"}, {kind: "c"}], rec) == [5, 0, -1], "map pattern in vm")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let bad = dir.join("nomatch_vm.ail2");
+    fs::write(&bad, "f = x => when x { 0 => \"zero\" }\nv = map([1], f)\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("E_MATCH"), "stderr: {err}");
+}
