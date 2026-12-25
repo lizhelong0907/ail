@@ -166,11 +166,12 @@ fn main() {
                 let mut updated = false;
                 for node in &plan.nodes {
                     if holes.contains_key(&node.name) { continue; }
-                    if let Some(ct) = eval::first_hole_contract(&node.expr) {
+                    if let Some((ct, hint, must)) = eval::first_hole_info(&node.expr) {
                         let contract_s = ct.show();
-                        let payload = format!("{{\"node\":{},\"contract\":{}}}", value::json_quote(&node.name), value::json_quote(&contract_s));
+                        let hint_s = hint.unwrap_or("");
+                        let payload = format!("{{\"node\":{},\"contract\":{},\"hint\":{}}}", value::json_quote(&node.name), value::json_quote(&contract_s), value::json_quote(hint_s));
                         let mut child = match eval::shell_command(cmd)
-                            .env("AIL2_NODE", &node.name).env("AIL2_CONTRACT", &contract_s)
+                            .env("AIL2_NODE", &node.name).env("AIL2_CONTRACT", &contract_s).env("AIL2_HINT", hint_s)
                             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
                         {
                             Ok(c) => c,
@@ -207,6 +208,15 @@ fn main() {
                         };
                         if !ct.matches(&v) {
                             fail(&AilError::new("E_CONTRACT", format!("resolved hole for `{}` violates {} (got {})", node.name, contract_s, v.display())).with_node(&node.name).with_line(node.line));
+                        }
+                        if let Some(m) = must {
+                            let g = std::sync::Arc::new(std::collections::BTreeMap::new());
+                            let locals = [(node.name.as_str(), v.clone())];
+                            match eval::eval_expr(m, &g, &locals, &node.name, &std::collections::HashMap::new()) {
+                                Ok(x) if x.truthy() => {}
+                                Ok(_) => fail(&eval::hole_must_error(&node.name, Some(hint_s)).with_line(node.line)),
+                                Err(e) => fail(&e.with_line(node.line)),
+                            }
                         }
                         if let Some(c) = conf { hole_meta.insert(node.name.clone(), (c, src)); }
                         holes.insert(node.name.clone(), v);

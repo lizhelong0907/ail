@@ -439,11 +439,32 @@ impl Parser {
                 Ok(Expr::Map(pairs))
             }
             Tok::Question => {
-                // hole: ?{contract}
+                // hole: ?{contract} or ?{contract, hint: "...", must: expr}
                 self.expect(&Tok::LBrace)?;
-                let contract = self.parse_type()?;
+                let starts_field = matches!(self.peek(), Tok::Ident(k) if k == "hint" || k == "must")
+                    && matches!(self.peek_at(1), Tok::Colon);
+                let contract = if starts_field { crate::ast::TypeExpr::Any } else { self.parse_type()? };
+                let mut hint: Option<String> = None;
+                let mut must: Option<Box<Expr>> = None;
+                while !matches!(self.peek(), Tok::RBrace) {
+                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+                    match self.next() {
+                        Tok::Ident(k) if k == "hint" => {
+                            self.expect(&Tok::Colon)?;
+                            match self.next() {
+                                Tok::Str(s) => hint = Some(s),
+                                other => return Err(format!("hole hint must be a string, got {other:?}")),
+                            }
+                        }
+                        Tok::Ident(k) if k == "must" => {
+                            self.expect(&Tok::Colon)?;
+                            must = Some(Box::new(self.parse_expr()?));
+                        }
+                        other => return Err(format!("unexpected hole annotation: {other:?}")),
+                    }
+                }
                 self.expect(&Tok::RBrace)?;
-                Ok(Expr::Hole { contract })
+                Ok(Expr::Hole { contract, hint, must })
             }
             other => Err(format!("unexpected token: {:?}", other)),
         }

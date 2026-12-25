@@ -13,6 +13,7 @@
 - `and/or/not` aliases; structured JSON errors with line/column and did-you-mean; `E_EFFECT` static checks for write/write, read/write and glob-directory conflicts.
 
 ### Runtime & stdlib
+- AI-proposed features: `verify_eq(actual, expected, opts?)` with expected/got JSON in errors; `validate(value, schema)` returning `{ok, errors}` with JSON-ish paths; parallel `gather([fn() => ...], {on_error: "fail"|"collect"})`; sequential `transaction([fn() => ...], {rollback: fn})`; hole annotations `?{T, hint: "...", must: expr}` (hint via `AIL2_HINT`, must checked at runtime/AOT/resolution).
 - Collection builtins: `put(m, k, v)`, `merge(m1, m2, ...)`, `entries(m)` (sorted `[k, v]` pairs), `values(m)` (values in key order, also accepts lists), `get_or(m, k, default)`, `update(m, k, default, fn)`, `stop(value)` / `continue(value)` markers for `fold_while` (bare `nil` still stops keeping previous acc), and 4-arg predicate form `fold_while(xs, init, pred, fn)`.
 - Local expression bindings: `let x = expr in body`.
 - Rust implementation, zero third-party deps, bytecode VM for lambdas/`when`/holes, persistent `fold` numeric specialization.

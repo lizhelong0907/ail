@@ -46,7 +46,7 @@ impl AilError {
 pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
-    "has", "put", "merge", "entries", "values", "get_or", "update", "stop", "continue", "fold_while", "verify", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
+    "has", "put", "merge", "entries", "values", "get_or", "update", "stop", "continue", "fold_while", "verify", "verify_eq", "validate", "gather", "transaction", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
     "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "parent", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
 ];
@@ -60,10 +60,25 @@ pub fn is_builtin(name: &str) -> bool {
 pub fn node_dep_refs(n: &Node) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
     collect_refs(&n.expr, &mut Vec::new(), &mut refs);
-    if matches!(n.expr, Expr::Lambda { .. }) {
+    if matches!(n.expr, Expr::Lambda { .. }) || expr_has_hole(&n.expr) {
         refs.remove(&n.name);
     }
     refs
+}
+
+pub fn expr_has_hole(expr: &Expr) -> bool {
+    match expr {
+        Expr::Hole { .. } => true,
+        Expr::List(xs) => xs.iter().any(expr_has_hole),
+        Expr::Map(ps) => ps.iter().any(|(_, v)| expr_has_hole(v)),
+        Expr::Call(f, args) => expr_has_hole(f) || args.iter().any(expr_has_hole),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => expr_has_hole(a) || expr_has_hole(b),
+        Expr::Unary(_, e) => expr_has_hole(e),
+        Expr::Lambda { body, .. } => expr_has_hole(body),
+        Expr::When { subject, arms } => expr_has_hole(subject) || arms.iter().any(|a| a.guard.as_ref().map(expr_has_hole).unwrap_or(false) || expr_has_hole(&a.body)),
+        Expr::Let(_, v, b) => expr_has_hole(v) || expr_has_hole(b),
+        _ => false,
+    }
 }
 
 pub fn collect_refs(expr: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
@@ -99,6 +114,7 @@ pub fn collect_refs(expr: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<Str
                 bound.truncate(before);
             }
         }
+        Expr::Hole { must: Some(m), .. } => collect_refs(m, bound, out),
         Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Num(_) | Expr::Str(_) | Expr::Hole { .. } => {}
     }
 }
@@ -290,7 +306,7 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::List(_) => Some("list"),
         Expr::Map(_) => Some("map"),
         Expr::Lambda { .. } => Some("fn"),
-        Expr::Hole { contract } => simple_kind(contract),
+        Expr::Hole { contract, .. } => simple_kind(contract),
         Expr::Unary(op, _) if op == "!" => Some("bool"),
         Expr::Unary(op, _) if op == "-" => Some("number"),
         Expr::Binary(op, _, _) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") => Some("bool"),
@@ -393,7 +409,7 @@ fn collect_file_effects(expr: &Expr, out: &mut Vec<(&'static str, PathKey)>) {
 pub fn first_hole_contract(expr: &Expr) -> Option<&TypeExpr> {
     match expr {
         Expr::Let(_, val, body) => first_hole_contract(val).or_else(|| first_hole_contract(body)),
-        Expr::Hole { contract } => Some(contract),
+        Expr::Hole { contract, .. } => Some(contract),
         Expr::List(xs) => xs.iter().find_map(first_hole_contract),
         Expr::Map(ps) => ps.iter().find_map(|(_, v)| first_hole_contract(v)),
         Expr::Call(f, args) => first_hole_contract(f).or_else(|| args.iter().find_map(first_hole_contract)),
@@ -405,6 +421,27 @@ pub fn first_hole_contract(expr: &Expr) -> Option<&TypeExpr> {
         _ => None,
     }
 }
+
+pub fn first_hole_info(expr: &Expr) -> Option<(&TypeExpr, Option<&str>, Option<&Expr>)> {
+    match expr {
+        Expr::Hole { contract, hint, must } => Some((contract, hint.as_deref(), must.as_deref())),
+        Expr::List(xs) => xs.iter().find_map(first_hole_info),
+        Expr::Map(ps) => ps.iter().find_map(|(_, v)| first_hole_info(v)),
+        Expr::Call(f, args) => first_hole_info(f).or_else(|| args.iter().find_map(first_hole_info)),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => first_hole_info(a).or_else(|| first_hole_info(b)),
+        Expr::Unary(_, e) => first_hole_info(e),
+        Expr::Lambda { body, .. } => first_hole_info(body),
+        Expr::When { subject, arms } => first_hole_info(subject).or_else(|| arms.iter().find_map(|a| first_hole_info(&a.body))),
+        Expr::Let(_, v, b) => first_hole_info(v).or_else(|| first_hole_info(b)),
+        _ => None,
+    }
+}
+
+pub fn hole_must_error(node: &str, hint: Option<&str>) -> AilError {
+    let h = hint.map(|h| format!("; hint: {h}")).unwrap_or_default();
+    AilError::new("E_CONTRACT", format!("hole for `{node}` violated `must`{h}")).with_node(node)
+}
+
 
 // ---------- runtime ----------
 pub struct RunOptions {
@@ -601,12 +638,24 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
                 self_name,
             })))
         }
-        Expr::Hole { contract } => match holes.get(node) {
+        Expr::Hole { contract, hint, must } => match holes.get(node) {
             Some(v) => {
-                if contract.matches(v) { Ok(v.clone()) }
-                else { Err(err("E_CONTRACT", format!("hole for `{node}` violates {} (got {})", contract.show(), v.display()), node)) }
+                if !contract.matches(v) {
+                    let h = hint.as_ref().map(|h| format!("; hint: {h}")).unwrap_or_default();
+                    return Err(err("E_CONTRACT", format!("hole for `{node}` violates {} (got {}){h}", contract.show(), v.display()), node));
+                }
+                if let Some(m) = must {
+                    let mut frame: Vec<(&str, Value)> = locals.to_vec();
+                    frame.push((node, v.clone()));
+                    let ok = eval_expr_impl(m, globals, &frame, node, holes, false)?;
+                    if !ok.truthy() { return Err(hole_must_error(node, hint.as_deref())); }
+                }
+                Ok(v.clone())
             }
-            None => Err(err("E_HOLE", format!("unresolved hole in node `{node}` (contract {})", contract.show()), node)),
+            None => {
+                let h = hint.as_ref().map(|h| format!("; hint: {h}")).unwrap_or_default();
+                Err(err("E_HOLE", format!("unresolved hole in node `{node}` (contract {}){h}", contract.show()), node))
+            }
         },
         Expr::Index(a, b) => {
             let av = eval_expr(a, globals, locals, node, holes)?;
@@ -748,6 +797,66 @@ fn cmp_values(a: &Value, b: &Value, node: &str) -> Result<std::cmp::Ordering, Ai
             Ok(x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal))
         }
         _ => Err(err("E_TYPE", format!("cannot compare {} and {}", a.type_name(), b.type_name()), node)),
+    }
+}
+
+fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>) {
+    let type_ok = |want: &str, v: &Value| -> bool {
+        match want {
+            "any" => true,
+            "string" => matches!(v, Value::Str(_)),
+            "number" => matches!(v, Value::Int(_) | Value::Num(_)),
+            "bool" => matches!(v, Value::Bool(_)),
+            "nil" => matches!(v, Value::Nil),
+            "list" => matches!(v, Value::List(_)),
+            "map" => matches!(v, Value::Map(_)),
+            _ => false,
+        }
+    };
+    match schema {
+        Value::Str(t) => {
+            if t == "any" { return; }
+            if !matches!(t.as_str(), "string" | "number" | "bool" | "nil" | "list" | "map") {
+                errs.push(format!("{path}: unknown schema type `{t}`"));
+            } else if !type_ok(t, v) {
+                errs.push(format!("{path}: expected {t}, got {} ({})", v.type_name(), v.display()));
+            }
+        }
+        Value::Map(sm) => {
+            if let Some(tv) = sm.get("type") {
+                let t = match tv { Value::Str(s) => s.clone(), other => { errs.push(format!("{path}: schema type must be a string, got {}", other.type_name())); return; } };
+                if !matches!(t.as_str(), "string" | "number" | "bool" | "nil" | "list" | "map" | "any") {
+                    errs.push(format!("{path}: unknown schema type `{t}`"));
+                    return;
+                }
+                if !type_ok(&t, v) {
+                    errs.push(format!("{path}: expected {t}, got {} ({})", v.type_name(), v.display()));
+                    return;
+                }
+                if t == "list" {
+                    if let (Value::List(xs), Some(item_schema)) = (v, sm.get("items")) {
+                        for (i, x) in xs.iter().enumerate() { validate_value(x, item_schema, &format!("{path}[{i}]"), errs); }
+                    }
+                } else if t == "map" {
+                    if let (Value::Map(m), Some(val_schema)) = (v, sm.get("values")) {
+                        for (k, x) in m { validate_value(x, val_schema, &format!("{path}.{k}"), errs); }
+                    }
+                }
+            } else {
+                match v {
+                    Value::Map(m) => {
+                        for (k, fs) in sm {
+                            match m.get(k) {
+                                Some(x) => validate_value(x, fs, &format!("{path}.{k}"), errs),
+                                None => errs.push(format!("{path}.{k}: missing required key")),
+                            }
+                        }
+                    }
+                    other => errs.push(format!("{path}: expected map, got {} ({})", other.type_name(), other.display())),
+                }
+            }
+        }
+        other => errs.push(format!("{path}: schema must be a string or map, got {}", other.type_name())),
     }
 }
 
@@ -916,7 +1025,8 @@ impl<'a> Compiler<'a> {
                 for a in args { self.compile(a)?; }
                 self.ops.push(Op::Call(args.len() as u32));
             }
-            Expr::Hole { contract } => {
+            Expr::Hole { contract, hint, must } => {
+                if hint.is_some() || must.is_some() { return None; }
                 self.ops.push(Op::Hole(contract.clone()));
             }
             Expr::When { subject, arms } => self.compile_when(subject, arms)?,
@@ -1368,6 +1478,138 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             need_args("verify", &args, 2, 2, node)?;
             if args[0].truthy() { Ok(Value::Bool(true)) }
             else { Err(err("E_VERIFY", format!("verification failed: {}", args[1].display()), node)) }
+        }
+        "verify_eq" => {
+            need_args("verify_eq", &args, 2, 3, node)?;
+            if values_equal(&args[0], &args[1]) { Ok(Value::Bool(true)) }
+            else {
+                let label = match args.get(2) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(Value::Map(m)) => match m.get("hint") { Some(Value::Str(s)) => s.clone(), _ => String::new() },
+                    _ => String::new(),
+                };
+                let prefix = if label.is_empty() { String::new() } else { format!("{label}: ") };
+                let act = args[0].to_json().unwrap_or_else(|_| args[0].display());
+                let exp = args[1].to_json().unwrap_or_else(|_| args[1].display());
+                Err(err("E_VERIFY", format!("verify_eq failed: {prefix}expected {exp}, got {act}"), node))
+            }
+        }
+        "validate" => {
+            need_args("validate", &args, 2, 2, node)?;
+            let mut errs: Vec<String> = Vec::new();
+            validate_value(&args[0], &args[1], "$", &mut errs);
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), Value::Bool(errs.is_empty()));
+            m.insert("errors".to_string(), Value::List(errs.into_iter().map(Value::Str).collect()));
+            Ok(Value::Map(m))
+        }
+        "gather" => {
+            need_args("gather", &args, 1, 2, node)?;
+            let thunks = match &args[0] {
+                Value::List(xs) => xs,
+                other => return Err(err("E_TYPE", format!("gather: expects gather([fn() => ...], {{on_error: ...}}) — list expected as first argument, got {}", other.type_name()), node)),
+            };
+            let policy = match args.get(1) {
+                None => "fail".to_string(),
+                Some(Value::Str(s)) => s.clone(),
+                Some(Value::Map(m)) => match m.get("on_error") {
+                    None => "fail".to_string(),
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(other) => return Err(err("E_TYPE", format!("gather: on_error must be a string, got {}", other.type_name()), node)),
+                },
+                Some(other) => return Err(err("E_TYPE", format!("gather: opts must be a map, got {}", other.type_name()), node)),
+            };
+            if policy != "fail" && policy != "collect" {
+                return Err(err("E_TYPE", format!("gather: unknown on_error policy `{policy}` (use \"fail\" or \"collect\")"), node));
+            }
+            let results: Vec<Result<Value, AilError>> = std::thread::scope(|s| {
+                let handles: Vec<_> = thunks.iter().map(|t| {
+                    let t = t.clone();
+                    s.spawn(move || match &t {
+                        Value::Lambda(l) if l.params.is_empty() => call_value(&t, &[], node, holes),
+                        Value::Lambda(_) => Err(err("E_TYPE", "gather: each item must be a zero-arg function like fn() => expr", node)),
+                        Value::Native(_) => call_value(&t, &[], node, holes),
+                        other => Ok(other.clone()),
+                    })
+                }).collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(err("E_RUNTIME", "gather worker panicked", node)))).collect()
+            });
+            if policy == "collect" {
+                let mut out = Vec::with_capacity(results.len());
+                for r in results {
+                    let mut m = BTreeMap::new();
+                    match r {
+                        Ok(v) => { m.insert("ok".to_string(), Value::Bool(true)); m.insert("value".to_string(), v); }
+                        Err(e) => {
+                            m.insert("ok".to_string(), Value::Bool(false));
+                            let mut em = BTreeMap::new();
+                            em.insert("code".to_string(), Value::Str(e.code.to_string()));
+                            em.insert("msg".to_string(), Value::Str(e.msg.clone()));
+                            em.insert("node".to_string(), match &e.node { Some(n) => Value::Str(n.clone()), None => Value::Nil });
+                            m.insert("error".to_string(), Value::Map(em));
+                        }
+                    }
+                    out.push(Value::Map(m));
+                }
+                Ok(Value::List(out))
+            } else {
+                let mut out = Vec::with_capacity(results.len());
+                for r in results { out.push(r?); }
+                Ok(Value::List(out))
+            }
+        }
+        "transaction" => {
+            need_args("transaction", &args, 2, 2, node)?;
+            let actions = match &args[0] {
+                Value::List(xs) => xs,
+                other => return Err(err("E_TYPE", format!("transaction: expects transaction([fn() => ...], {{rollback: fn}}) — list expected as first argument, got {}", other.type_name()), node)),
+            };
+            let rollback = match &args[1] {
+                Value::Map(m) => match m.get("rollback") {
+                    Some(r @ (Value::Lambda(_) | Value::Native(_) | Value::Builtin(_))) => Some(r.clone()),
+                    Some(other) => return Err(err("E_TYPE", format!("transaction: rollback must be a function, got {}", other.type_name()), node)),
+                    None => None,
+                },
+                other => return Err(err("E_TYPE", format!("transaction: opts must be a map {{rollback: fn}}, got {}", other.type_name()), node)),
+            };
+            let mut out = Vec::new();
+            let mut failure: Option<AilError> = None;
+            for a in actions {
+                let res = match a {
+                    Value::Lambda(l) if l.params.is_empty() => call_value(a, &[], node, holes),
+                    Value::Lambda(_) => Err(err("E_TYPE", "transaction: each action must be a zero-arg function like fn() => expr", node)),
+                    Value::Native(_) => call_value(a, &[], node, holes),
+                    other => Ok(other.clone()),
+                };
+                match res {
+                    Ok(v) => out.push(v),
+                    Err(e) => { failure = Some(e); break; }
+                }
+            }
+            if let Some(e) = failure {
+                if let Some(rb) = rollback {
+                    let mut em = BTreeMap::new();
+                    em.insert("code".to_string(), Value::Str(e.code.to_string()));
+                    em.insert("msg".to_string(), Value::Str(e.msg.clone()));
+                    em.insert("node".to_string(), match &e.node { Some(n) => Value::Str(n.clone()), None => Value::Nil });
+                    let em = Value::Map(em);
+                    let rb_res = match &rb {
+                        Value::Lambda(l) if l.params.is_empty() => call_value(&rb, &[], node, holes),
+                        Value::Lambda(l) if l.params.len() == 1 => call_value(&rb, &[em], node, holes),
+                        Value::Lambda(_) => Err(err("E_ARITY", "transaction: rollback must take 0 or 1 args", node)),
+                        Value::Native(_) | Value::Builtin(_) => match call_value(&rb, &[em.clone()], node, holes) {
+                            Err(re) if re.code == "E_ARITY" => call_value(&rb, &[], node, holes),
+                            other => other,
+                        },
+                        _ => Ok(Value::Nil),
+                    };
+                    if let Err(rb_err) = rb_res {
+                        return Err(err(rb_err.code, format!("transaction rollback failed after `{}`; rollback error: {}", e.msg, rb_err.msg), node));
+                    }
+                }
+                return Err(e);
+            }
+            Ok(Value::List(out))
         }
         "len" => {
             need_args("len", &args, 1, 1, node)?;
@@ -2023,6 +2265,21 @@ pub mod rt {
                 else { Err(AilError::new("E_CONTRACT", format!("hole for `{node}` violates {} (got {})", contract.show(), v.display())).with_node(node)) }
             }
             None => Err(AilError::new("E_HOLE", format!("unresolved hole in node `{node}` (contract {})", contract.show())).with_node(node)),
+        }
+    }
+    pub fn hole_annot(node: &str, contract: &TypeExpr, hint: Option<&str>, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+        match holes.get(node) {
+            Some(v) => {
+                if contract.matches(v) { Ok(v.clone()) }
+                else {
+                    let h = hint.map(|h| format!("; hint: {h}")).unwrap_or_default();
+                    Err(AilError::new("E_CONTRACT", format!("hole for `{node}` violates {} (got {}){h}", contract.show(), v.display())).with_node(node))
+                }
+            }
+            None => {
+                let h = hint.map(|h| format!("; hint: {h}")).unwrap_or_default();
+                Err(AilError::new("E_HOLE", format!("unresolved hole in node `{node}` (contract {}){h}", contract.show())).with_node(node))
+            }
         }
     }
 }

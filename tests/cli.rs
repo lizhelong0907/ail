@@ -852,6 +852,17 @@ v33 = verify(update({a: 1}, "a", 0, v => v + 1) == {a: 2} && update({}, "k", 5, 
 v34 = verify(let a = 2 in let b = a * 3 in b + 1 == 7, "let binding")
 fw3 = fold_while([10, 20, 30, 40, 50, 60], 0, (acc, x) => let n = acc + x in when n > 100 { true => stop(n), _ => continue(n) })
 v35 = verify(fw3 == 150, "fold_while stop/continue with let")
+v36 = verify_eq(2 + 2, 4, {hint: "four"})
+m36 = attempt(fn() => verify_eq([1, 2], [1, 3], {hint: "arr"}), e => e["msg"])
+v37 = verify(contains(m36, "expected [1,2]") == false && contains(m36, "got [1,2]") && contains(m36, "arr"), "verify_eq message")
+val37 = validate([{file: "a", lines: 3}, {file: 1, lines: "x"}], {type: "list", items: {file: "string", lines: "number"}})
+v38 = verify(val37["ok"] == false && len(val37["errors"]) == 2, "validate")
+g37 = gather([fn() => 1 + 1, fn() => 3 * 3])
+v39 = verify(g37 == [2, 9], "gather")
+g38 = gather([fn() => read_file("/nonexistent-ail2-gather"), fn() => 42], {on_error: "collect"})
+v40 = verify(g38[0]["ok"] == false && g38[0]["error"]["code"] == "E_IO" && g38[1]["value"] == 42, "gather collect")
+tx37 = transaction([fn() => 1, fn() => 2 + 3], {rollback: fn() => 0})
+v41 = verify(tx37 == [1, 5], "transaction")
 "#).unwrap();
     let holes = dir.join("holes.json");
     fs::write(&holes, r#"{"ans": 42}"#).unwrap();
@@ -1010,4 +1021,85 @@ v8 = verify(let xs = [1, 2, 3] in len(map(xs, x => let y = x * 2 in y + 1)) == 3
     assert_eq!(code, 0, "stderr: {err}");
     let (code, out, _) = run(&["check", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {out}");
+}
+
+
+#[test]
+fn ai_proposed_verify_eq_validate_gather_transaction_and_hole_annotations() {
+    let dir = tmp_dir("ai5");
+    let plan = write_plan(&dir, r#"
+v1 = verify_eq({a: 1}, {a: 1})
+m1 = attempt(fn() => verify_eq([1, 2], [1, 3], {hint: "arr mismatch"}), e => e["msg"])
+v2 = verify(contains(m1, "expected [1,3], got [1,2]") && contains(m1, "arr mismatch"), "verify_eq msg")
+bad = validate([{file: "a", lines: 3}, {file: 1, lines: "x"}], {type: "list", items: {file: "string", lines: "number"}})
+v3 = verify(bad["ok"] == false && len(bad["errors"]) == 2 && contains(bad["errors"][0], "$[1].file"), "validate errors")
+good = validate({file: "a", lines: 2}, {file: "string", lines: "number"})
+v4 = verify(good["ok"] == true && len(good["errors"]) == 0, "validate ok")
+miss = validate({}, {file: "string"})
+v5 = verify(miss["ok"] == false && contains(miss["errors"][0], "missing required key"), "validate missing")
+g = gather([fn() => 1 + 1, fn() => 3 * 3])
+v6 = verify(g == [2, 9], "gather order")
+g2 = gather([fn() => read_file("/nonexistent-ail2-gather"), fn() => 42], {on_error: "collect"})
+v7 = verify(g2[0]["ok"] == false && g2[0]["error"]["code"] == "E_IO" && g2[1]["ok"] == true && g2[1]["value"] == 42, "gather collect")
+g3 = attempt(fn() => gather([fn() => read_file("/nonexistent-ail2-gather"), fn() => 42]), e => e["code"])
+v8 = verify(g3 == "E_IO", "gather fail")
+t = transaction([fn() => 1, fn() => 2 + 3], {rollback: fn() => 0})
+v9 = verify(t == [1, 5], "transaction ok")
+marker = "/tmp/ail2-test-tx-marker.txt"
+r1 = attempt(fn() => transaction([fn() => 7, fn() => verify(false, "tx boom")], {rollback: e => write_file(marker, e["code"])}), e => e["code"])
+v10 = verify(r1 == "E_VERIFY" && read_file(marker) == "E_VERIFY", "transaction rollback")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+
+    // Parallel gather: two 180ms sleeps should overlap.
+    let par = dir.join("par.ail2");
+    fs::write(&par, "r = gather([fn() => sleep_ms(180), fn() => sleep_ms(180)])\nv = verify(len(r) == 2, \"par\")\n").unwrap();
+    let t0 = Instant::now();
+    let (code, _, err) = run(&["run", par.to_str().unwrap()]);
+    let ms = t0.elapsed().as_millis();
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(ms < 340, "gather should run thunks in parallel, took {ms}ms");
+
+    // Hole hint/must: runtime, AOT, and resolver hint env.
+    let hp = dir.join("holes.ail2");
+    fs::write(&hp, "rows = ?{list<number>, hint: \"load rows from data\", must: len(rows) > 0}\nv = verify(len(rows) > 0, \"nonempty\")\n").unwrap();
+    let good_h = dir.join("good.json");
+    fs::write(&good_h, "{\"rows\": [1, 2]}").unwrap();
+    let bad_h = dir.join("bad.json");
+    fs::write(&bad_h, "{\"rows\": []}").unwrap();
+    let (code, _, err) = run(&["run", hp.to_str().unwrap(), "--holes", good_h.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, _, err) = run(&["run", hp.to_str().unwrap(), "--holes", bad_h.to_str().unwrap()]);
+    assert_eq!(code, 10, "stderr: {err}");
+    assert!(err.contains("E_CONTRACT") && err.contains("load rows from data"), "stderr: {err}");
+    let (code, _, err) = run(&["run", hp.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("hint: load rows from data"), "stderr: {err}");
+    let out_bin = dir.join("holes_bin");
+    let (code, _, err) = run(&["build", hp.to_str().unwrap(), "--holes", good_h.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let o = Command::new(&out_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0);
+    let out_bin_bad = dir.join("holes_bin_bad");
+    let (code, _, err) = run(&["build", hp.to_str().unwrap(), "--holes", bad_h.to_str().unwrap(), "-o", out_bin_bad.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let o = Command::new(&out_bin_bad).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 10);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("violated `must`"));
+
+    let hint_plan = dir.join("hint.ail2");
+    fs::write(&hint_plan, "x = ?{string, hint: \"hello-hint\"}\nprint(x)\n").unwrap();
+    let res_script = dir.join("resolve.sh");
+    fs::write(&res_script, "#!/bin/sh\nprintf '\"%s\"' \"$AIL2_HINT\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&res_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&res_script, perms).unwrap();
+        let (code, out, err) = run(&["run", hint_plan.to_str().unwrap(), "--resolve-cmd", res_script.to_str().unwrap()]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("hello-hint"), "stdout: {out}");
+    }
 }

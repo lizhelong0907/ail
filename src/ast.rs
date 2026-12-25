@@ -13,7 +13,7 @@ pub enum Expr {
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
     Lambda { params: Vec<String>, body: Box<Expr> },
-    Hole { contract: TypeExpr },
+    Hole { contract: TypeExpr, hint: Option<String>, must: Option<Box<Expr>> },
     When { subject: Box<Expr>, arms: Vec<Arm> },
     Let(String, Box<Expr>, Box<Expr>),
 }

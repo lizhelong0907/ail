@@ -419,9 +419,26 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                 format!("eval::rt::call(({fv})?, {}, {})", args_vec, rust_str(node))
             }
         }
-        Expr::Hole { contract } => {
+        Expr::Hole { contract, hint, must } => {
             let holes_var = scope.get("__holes").cloned().unwrap_or_else(|| "holes".to_string());
-            format!("eval::rt::hole({}, &{}, &{})", rust_str(node), type_code(contract), holes_var)
+            if hint.is_none() && must.is_none() {
+                format!("eval::rt::hole({}, &{}, &{})", rust_str(node), type_code(contract), holes_var)
+            } else {
+                let hv = g.fresh("hole_val");
+                let hint_code = match hint { Some(h) => format!("Some({})", rust_str(h)), None => "None".into() };
+                let call = format!("eval::rt::hole_annot({}, &{}, {}, &{})", rust_str(node), type_code(contract), hint_code, holes_var);
+                match must {
+                    None => format!("{{ let {hv} = ({call})?; Ok({hv}) }}"),
+                    Some(m) => {
+                        let bind = g.fresh("hole_bind");
+                        let mut inner = scope.clone();
+                        inner.insert(node.to_string(), bind.clone());
+                        let mc = expr_code(g, m, &inner, node)?;
+                        let hint_disp = match hint { Some(h) => format!("Some({})", rust_str(h)), None => "None".into() };
+                        format!("{{ let {hv} = ({call})?; let {bind} = {hv}.clone(); if (({mc})?).truthy() {{ Ok({hv}) }} else {{ Err(eval::hole_must_error({}, {hint_disp})) }} }}", rust_str(node))
+                    }
+                }
+            }
         }
         Expr::Lambda { params, body } => {
             let mut free = BTreeSet::new();
