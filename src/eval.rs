@@ -488,9 +488,100 @@ pub fn shell_command(cmd: &str) -> Command {
     }
 }
 
+fn int_bound_expr(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(i) => Some(*i),
+        Expr::Unary(op, x) if op == "-" => match &**x { Expr::Int(i) => i.checked_neg(), _ => None },
+        _ => None,
+    }
+}
+
+fn literal_range_args(e: &Expr) -> Option<Vec<Expr>> {
+    if let Expr::Call(callee, args) = e {
+        if let Expr::Ident(name) = &**callee {
+            if name == "range" && (args.len() == 1 || args.len() == 2) && args.iter().all(|a| int_bound_expr(a).is_some()) {
+                return Some(args.clone());
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_range_refs(e: &Expr, ranges: &HashMap<String, Vec<Expr>>, hit: &mut BTreeSet<String>) -> Expr {
+    match e {
+        Expr::Call(callee, args) => {
+            let new_args: Vec<Expr> = args.iter().map(|a| rewrite_range_refs(a, ranges, hit)).collect();
+            let mut out_args = new_args;
+            if let Expr::Ident(name) = &**callee {
+                let hot = matches!(name.as_str(), "map" | "filter" | "fold" | "all" | "any" | "find" | "find_index" | "sum");
+                if hot && !out_args.is_empty() {
+                    let repl = if let Expr::Ident(first) = &out_args[0] {
+                        ranges.get(first).map(|bounds| (first.clone(), bounds.clone()))
+                    } else { None };
+                    if let Some((first, bounds)) = repl {
+                        out_args[0] = Expr::Call(Box::new(Expr::Ident("range".into())), bounds);
+                        hit.insert(first);
+                    }
+                }
+            }
+            Expr::Call(Box::new((**callee).clone()), out_args)
+        }
+        Expr::List(xs) => Expr::List(xs.iter().map(|x| rewrite_range_refs(x, ranges, hit)).collect()),
+        Expr::Map(ps) => Expr::Map(ps.iter().map(|(k, v)| (k.clone(), rewrite_range_refs(v, ranges, hit))).collect()),
+        Expr::Index(a, b) => Expr::Index(Box::new(rewrite_range_refs(a, ranges, hit)), Box::new(rewrite_range_refs(b, ranges, hit))),
+        Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(rewrite_range_refs(x, ranges, hit))),
+        Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(rewrite_range_refs(a, ranges, hit)), Box::new(rewrite_range_refs(b, ranges, hit))),
+        Expr::Lambda { params, body } => Expr::Lambda { params: params.clone(), body: Box::new(rewrite_range_refs(body, ranges, hit)) },
+        Expr::When { subject, arms } => Expr::When {
+            subject: Box::new(rewrite_range_refs(subject, ranges, hit)),
+            arms: arms.iter().map(|a| crate::ast::Arm {
+                pattern: a.pattern.clone(),
+                guard: a.guard.as_ref().map(|g| rewrite_range_refs(g, ranges, hit)),
+                body: rewrite_range_refs(&a.body, ranges, hit),
+            }).collect(),
+        },
+        Expr::Let(n, v, b) => Expr::Let(n.clone(), Box::new(rewrite_range_refs(v, ranges, hit)), Box::new(rewrite_range_refs(b, ranges, hit))),
+        Expr::Hole { contract, hint, must } => Expr::Hole {
+            contract: contract.clone(), hint: hint.clone(),
+            must: must.as_ref().map(|m| Box::new(rewrite_range_refs(m, ranges, hit))),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Optimize away non-escaping `xs = range(<int literals>)` nodes by inlining the range into
+/// consuming builtins (fold/map/filter/sum/...), where codegen already has fused direct loops.
+pub fn inline_literal_ranges(plan: &Plan) -> Plan {
+    let mut ranges: HashMap<String, Vec<Expr>> = HashMap::new();
+    for n in &plan.nodes {
+        if n.contract.is_none() { if let Some(bounds) = literal_range_args(&n.expr) { ranges.insert(n.name.clone(), bounds); } }
+    }
+    if ranges.is_empty() { return plan.clone(); }
+    let mut hit: BTreeSet<String> = BTreeSet::new();
+    let mut new_nodes: Vec<crate::ast::Node> = Vec::with_capacity(plan.nodes.len());
+    for n in &plan.nodes {
+        if ranges.contains_key(&n.name) {
+            new_nodes.push(n.clone());
+        } else {
+            let mut nn = n.clone();
+            nn.expr = rewrite_range_refs(&n.expr, &ranges, &mut hit);
+            new_nodes.push(nn);
+        }
+    }
+    if hit.is_empty() { return plan.clone(); }
+    let mut still_referenced: BTreeSet<String> = BTreeSet::new();
+    for n in &new_nodes {
+        for r in node_dep_refs(n) { still_referenced.insert(r); }
+    }
+    new_nodes.retain(|n| !(ranges.contains_key(&n.name) && hit.contains(&n.name) && !still_referenced.contains(&n.name)));
+    Plan { uses: plan.uses.clone(), nodes: new_nodes }
+}
+
 pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
     let errors = static_check(plan);
     if let Some(e) = errors.into_iter().next() { return Err(e); }
+    let effective_plan = inline_literal_ranges(plan);
+    let plan = &effective_plan;
 
     let by_name: HashMap<String, Node> = plan.nodes.iter().map(|n| (n.name.clone(), n.clone())).collect();
     let names: HashSet<String> = by_name.keys().cloned().collect();
@@ -1464,98 +1555,162 @@ fn try_fast_range_call(
 }
 
 // ---------- fast numeric/bool expression evaluation for interpreter builtins ----------
-#[derive(Clone)]
-enum NumExpr {
-    Param(usize),
+#[derive(Clone, Copy)]
+enum FOp {
+    Param(u8),
     Const(i128),
-    Neg(Box<NumExpr>),
-    Bin(&'static str, Box<NumExpr>, Box<NumExpr>),
+    Neg,
+    Not,
+    Add, Sub, Mul, Rem,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    And, Or,
 }
 
-#[derive(Clone)]
-enum BoolExpr {
-    Const(bool),
-    Not(Box<BoolExpr>),
-    And(Box<BoolExpr>, Box<BoolExpr>),
-    Or(Box<BoolExpr>, Box<BoolExpr>),
-    Cmp(&'static str, NumExpr, NumExpr),
+type NumExpr = Vec<FOp>;
+type BoolExpr = Vec<FOp>;
+
+fn compile_num_into(e: &Expr, params: &[String], out: &mut Vec<FOp>) -> Option<()> {
+    match e {
+        Expr::Int(i) => out.push(FOp::Const(*i as i128)),
+        Expr::Ident(n) => {
+            let idx = params.iter().position(|p| p == n)?;
+            if idx > 255 { return None; }
+            out.push(FOp::Param(idx as u8));
+        }
+        Expr::Unary(op, x) if op == "-" => { compile_num_into(x, params, out)?; out.push(FOp::Neg); }
+        Expr::Binary(op, a, b) => {
+            let inst = match op.as_str() {
+                "+" => FOp::Add, "-" => FOp::Sub, "*" => FOp::Mul, "%" => FOp::Rem,
+                _ => return None,
+            };
+            compile_num_into(a, params, out)?;
+            compile_num_into(b, params, out)?;
+            out.push(inst);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn compile_bool_into(e: &Expr, params: &[String], out: &mut Vec<FOp>) -> Option<()> {
+    match e {
+        Expr::Bool(b) => out.push(FOp::Const(if *b { 1 } else { 0 })),
+        Expr::Unary(op, x) if op == "!" => { compile_bool_into(x, params, out)?; out.push(FOp::Not); }
+        Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
+            compile_bool_into(a, params, out)?;
+            compile_bool_into(b, params, out)?;
+            out.push(if op == "&&" { FOp::And } else { FOp::Or });
+        }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+            let inst = match op.as_str() {
+                "==" => FOp::Eq, "!=" => FOp::Ne, "<" => FOp::Lt, "<=" => FOp::Le, ">" => FOp::Gt, ">=" => FOp::Ge,
+                _ => return None,
+            };
+            compile_num_into(a, params, out)?;
+            compile_num_into(b, params, out)?;
+            out.push(inst);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn valid_prog(prog: &[FOp]) -> bool {
+    let mut depth: i32 = 0;
+    for op in prog {
+        match op {
+            FOp::Param(_) | FOp::Const(_) => depth += 1,
+            FOp::Neg | FOp::Not => {}
+            _ => depth -= 1,
+        }
+        if depth < 1 || depth > 16 { return false; }
+    }
+    depth == 1
 }
 
 fn parse_num_expr(e: &Expr, params: &[String]) -> Option<NumExpr> {
-    match e {
-        Expr::Int(i) => Some(NumExpr::Const(*i as i128)),
-        Expr::Ident(n) => params.iter().position(|p| p == n).map(NumExpr::Param),
-        Expr::Unary(op, x) if op == "-" => Some(NumExpr::Neg(Box::new(parse_num_expr(x, params)?))),
-        Expr::Binary(op, a, b) => {
-            let sop = match op.as_str() { "+" => "+", "-" => "-", "*" => "*", "%" => "%", _ => return None };
-            Some(NumExpr::Bin(sop, Box::new(parse_num_expr(a, params)?), Box::new(parse_num_expr(b, params)?)))
-        }
-        _ => None,
-    }
+    let mut out = Vec::new();
+    compile_num_into(e, params, &mut out)?;
+    if !valid_prog(&out) { return None; }
+    Some(out)
 }
 
 fn parse_bool_expr(e: &Expr, params: &[String]) -> Option<BoolExpr> {
-    match e {
-        Expr::Bool(b) => Some(BoolExpr::Const(*b)),
-        Expr::Unary(op, x) if op == "!" => Some(BoolExpr::Not(Box::new(parse_bool_expr(x, params)?))),
-        Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
-            let a = parse_bool_expr(a, params)?;
-            let b = parse_bool_expr(b, params)?;
-            if op == "&&" { Some(BoolExpr::And(Box::new(a), Box::new(b))) } else { Some(BoolExpr::Or(Box::new(a), Box::new(b))) }
+    let mut out = Vec::new();
+    compile_bool_into(e, params, &mut out)?;
+    if !valid_prog(&out) { return None; }
+    Some(out)
+}
+
+#[inline(always)]
+fn eval_num_expr(prog: &NumExpr, vals: &[i128]) -> Option<i128> {
+    let mut st = [0i128; 16];
+    let mut sp: usize = 0;
+    unsafe {
+        let base = st.as_mut_ptr();
+        for op in prog {
+            match *op {
+                FOp::Param(i) => {
+                    if (i as usize) >= vals.len() { return None; }
+                    *base.add(sp) = *vals.get_unchecked(i as usize);
+                    sp += 1;
+                }
+                FOp::Const(c) => { *base.add(sp) = c; sp += 1; }
+                FOp::Neg => {
+                    let p = base.add(sp - 1);
+                    let v = (*p).checked_neg()?;
+                    if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
+                    *p = v;
+                }
+                FOp::Not => {
+                    let p = base.add(sp - 1);
+                    *p = if *p == 0 { 1 } else { 0 };
+                }
+                FOp::Add | FOp::Sub | FOp::Mul | FOp::Rem => {
+                    let p = base.add(sp - 2);
+                    let b = *base.add(sp - 1);
+                    let a = *p;
+                    sp -= 1;
+                    let r = match *op {
+                        FOp::Add => a.checked_add(b),
+                        FOp::Sub => a.checked_sub(b),
+                        FOp::Mul => a.checked_mul(b),
+                        FOp::Rem => if b == 0 { None } else { a.checked_rem(b) },
+                        _ => unreachable!(),
+                    }?;
+                    if r < i64::MIN as i128 || r > i64::MAX as i128 { return None; }
+                    *p = r;
+                }
+                FOp::Eq | FOp::Ne | FOp::Lt | FOp::Le | FOp::Gt | FOp::Ge => {
+                    let p = base.add(sp - 2);
+                    let b = *base.add(sp - 1);
+                    let a = *p;
+                    sp -= 1;
+                    let r = match *op {
+                        FOp::Eq => a == b, FOp::Ne => a != b,
+                        FOp::Lt => a < b, FOp::Le => a <= b,
+                        FOp::Gt => a > b, FOp::Ge => a >= b,
+                        _ => unreachable!(),
+                    };
+                    *p = if r { 1 } else { 0 };
+                }
+                FOp::And | FOp::Or => {
+                    let p = base.add(sp - 2);
+                    let b = *base.add(sp - 1);
+                    let a = *p;
+                    sp -= 1;
+                    let r = if matches!(*op, FOp::And) { a != 0 && b != 0 } else { a != 0 || b != 0 };
+                    *p = if r { 1 } else { 0 };
+                }
+            }
         }
-        Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
-            let sop = match op.as_str() { "==" => "==", "!=" => "!=", "<" => "<", "<=" => "<=", ">" => ">", ">=" => ">=", _ => unreachable!() };
-            Some(BoolExpr::Cmp(sop, parse_num_expr(a, params)?, parse_num_expr(b, params)?))
-        }
-        _ => None,
+        Some(*base)
     }
 }
 
-fn keep_i64(v: i128) -> Option<i128> {
-    if v >= i64::MIN as i128 && v <= i64::MAX as i128 { Some(v) } else { None }
-}
-
-fn eval_num_expr(e: &NumExpr, vals: &[i128]) -> Option<i128> {
-    match e {
-        NumExpr::Param(i) => vals.get(*i).copied(),
-        NumExpr::Const(v) => Some(*v),
-        NumExpr::Neg(x) => keep_i64(-eval_num_expr(x, vals)?),
-        NumExpr::Bin(op, a, b) => {
-            let av = eval_num_expr(a, vals)?;
-            let bv = eval_num_expr(b, vals)?;
-            let r = match *op {
-                "+" => av.checked_add(bv),
-                "-" => av.checked_sub(bv),
-                "*" => av.checked_mul(bv),
-                "%" => if bv == 0 { None } else { av.checked_rem(bv) },
-                _ => None,
-            }?;
-            keep_i64(r)
-        }
-    }
-}
-
-fn eval_bool_expr(e: &BoolExpr, vals: &[i128]) -> Option<bool> {
-    match e {
-        BoolExpr::Const(b) => Some(*b),
-        BoolExpr::Not(x) => Some(!eval_bool_expr(x, vals)?),
-        BoolExpr::And(a, b) => {
-            if !eval_bool_expr(a, vals)? { return Some(false); }
-            eval_bool_expr(b, vals)
-        }
-        BoolExpr::Or(a, b) => {
-            if eval_bool_expr(a, vals)? { return Some(true); }
-            eval_bool_expr(b, vals)
-        }
-        BoolExpr::Cmp(op, a, b) => {
-            let av = eval_num_expr(a, vals)?;
-            let bv = eval_num_expr(b, vals)?;
-            Some(match *op {
-                "==" => av == bv, "!=" => av != bv,
-                "<" => av < bv, "<=" => av <= bv, ">" => av > bv, _ => av >= bv,
-            })
-        }
-    }
+#[inline(always)]
+fn eval_bool_expr(prog: &BoolExpr, vals: &[i128]) -> Option<bool> {
+    eval_num_expr(prog, vals).map(|v| v != 0)
 }
 
 fn try_fast_map_num(xs: &[Value], ne: &NumExpr) -> Option<Vec<Value>> {
@@ -2221,6 +2376,17 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 if args.len() == 1 { Some(0) } else { as_i64(&args[0]) },
                 as_i64(&args[args.len() - 1]),
             ) {
+                let diff = if end > start { end as i128 - start as i128 } else { 0 };
+                if diff > 0 && diff <= 50_000_000 {
+                    let n = diff as usize;
+                    let mut out: Vec<Value> = Vec::with_capacity(n);
+                    unsafe {
+                        let p = out.as_mut_ptr();
+                        for off in 0..n { p.add(off).write(Value::Int(start + off as i64)); }
+                        out.set_len(n);
+                    }
+                    return Ok(Value::list(out));
+                }
                 let cap = if end > start { ((end - start) as usize).min(50_000_000) } else { 0 };
                 let mut out = Vec::with_capacity(cap);
                 let mut i = start;
@@ -2228,6 +2394,18 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 return Ok(Value::list(out));
             }
             let (start, end) = if args.len() == 1 { (0.0, as_num(&args[0], node)?) } else { (as_num(&args[0], node)?, as_num(&args[1], node)?) };
+            let diff = if end > start { end - start } else { 0.0 };
+            if diff > 0.0 && diff <= 50_000_000.0 {
+                let n = diff.ceil() as usize;
+                let mut out: Vec<Value> = Vec::with_capacity(n);
+                unsafe {
+                    let p = out.as_mut_ptr();
+                    let mut i = start;
+                    for off in 0..n { if i >= end { out.set_len(off); return Ok(Value::list(out)); } p.add(off).write(Value::Num(i)); i += 1.0; }
+                    out.set_len(n);
+                }
+                return Ok(Value::list(out));
+            }
             let cap = if end > start { ((end - start).ceil() as usize).min(50_000_000) } else { 0 };
             let mut out = Vec::with_capacity(cap);
             let mut i = start;

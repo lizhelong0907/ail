@@ -704,6 +704,8 @@ fn topo_layers(plan: &Plan) -> Result<Vec<Vec<usize>>, AilError> {
 }
 
 pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, AilError> {
+    let effective_plan = crate::eval::inline_literal_ranges(plan);
+    let plan = &effective_plan;
     let layers = topo_layers(plan)?;
     let mut g = Gen { counter: 0 };
     let mut top_scope: HashMap<String, String> = HashMap::new();

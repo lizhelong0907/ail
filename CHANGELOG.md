@@ -13,6 +13,8 @@
 - `and/or/not` aliases; structured JSON errors with line/column and did-you-mean; `E_EFFECT` static checks for write/write, read/write and glob-directory conflicts.
 
 ### Performance
+- Flat-stack bytecode evaluator for numeric/boolean lambda fast paths (replaces recursive AST evaluation); literal range nodes inlined into fused consumers in both interpreter and AOT (non-escaping `xs = range(0,N)` disappears); unsafe preallocated fill for `range` (1e6 list build 12.8 → 6.8–7.8 ms).
+- Interpreter fold-squares 11.75 ms (CPython 41.9 ms), map+filter 4.5 ms (CPython 19.2 ms); AOT fused paths 1.3–1.9× of C/Rust.
 - `Value` compacted 32 → 16 bytes: Arc-shared strings/builtins, thin `Arc<NativeFn>`; list build+scan 20.6 → 13.95 ms for 1e6 ints (still ~4× native `Vec<i64>`).
 - `Value::List` / `Value::Map` are `Arc`-shared (node handoff and identifier reads are pointer clones; range-node plan 51 → 18 ms, fold over list node 72 → 20 ms).
 - Interpreter fast paths for pure numeric/boolean lambdas in `map/filter/fold/all/any/find/find_index`, plus closed-form `sum(range)` and direct range loops for `map/filter/fold/all/any/find/find_index(range(...))` without building the range list; safe fallback on non-int/overflow/`% 0`.
