@@ -1,7 +1,7 @@
 dir = "/tmp/ail-exp/data"
-files: list<string> = glob("**/*.txt", {root: dir})
+files = glob("**/*.txt", {root: dir})
 verify(len(files) == 2, "two txt files")
 rows = map(files, f => {file: f, lines: count_lines(read_file(f))})
-write_file("/tmp/ail-exp/report5.json", json(rows))
+write_json("/tmp/ail-exp/report5.json", rows)
 verify(get(rows[1], "lines") == 5, "second file has 5 lines")
 print(json(rows))

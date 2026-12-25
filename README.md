@@ -57,7 +57,7 @@ All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","msg
 
 ## Builtins
 
-`len str int type json parse_json read_file write_file file_exists mkdir glob lines split join map filter fold all any sum min max sort count count_lines rev range get keys has verify print join_path sh exec sleep_ms trim contains startswith endswith upper lower now`
+`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir glob lines split join map filter fold all any sum min max sort count count_lines rev range get keys has verify print join_path sh exec sleep_ms trim contains startswith endswith upper lower now`
 
 Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold(xs, init, fn(acc, x) => ...)`.
 
@@ -66,6 +66,12 @@ Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold
 ```bash
 cargo test --release   # 13 integration tests
 ```
+
+## Measured (see `BENCH.md`)
+
+- File-IO task (200 txt files × 50 lines → JSON report): AIL-2 **2.7 ms**, Python 19.8 ms (7.4× slower), v0 AIL 74 ms (27× slower); identical output.
+- Pure compute fold 1e6: AIL-2 0.07 s, Python loop 0.044 s, v0 2.51 s.
+- Token count on 5 equivalent tasks (`experiment/RESULTS.md`): AIL-2 433 vs Python 567 (0.76×), v0 581 (1.02×).
 
 ## Status
 

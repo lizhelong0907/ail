@@ -17,3 +17,13 @@ Notes:
 - Parallelism: two independent `sleep_ms(250)` nodes finish in ~250 ms wall time (test `plan_graph_runs_independent_nodes_in_parallel`).
 
 Next performance steps: bytecode/AOT for generic lambdas, compact value representation (32-byte enum today), zero-copy strings, arena for large lists.
+
+## File-IO benchmark (200 txt files × 50 lines → JSON report)
+
+| runtime | median | relative |
+|---|---|---|
+| AIL-2 | 2.7 ms | 1× |
+| Python 3 | 19.8 ms | 7.37x |
+| v0 AIL (Python tree-walk) | 74.0 ms | 27.48x |
+
+Outputs compared equal (same JSON rows).

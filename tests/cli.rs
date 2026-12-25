@@ -361,3 +361,17 @@ fn resolve_cmd_fills_hole_verifies_and_caches() {
     assert_eq!(code, 10, "stderr: {err}");
     assert!(err.contains("E_CONTRACT"), "stderr: {err}");
 }
+
+#[test]
+fn read_write_json_roundtrip() {
+    let dir = tmp_dir("jsonio");
+    let plan = write_plan(&dir, r#"
+root = mkdir(join_path("/tmp", "ail2-jsonio-test"))
+p = write_json(join_path(root, "x.json"), {a: 1, b: [2, 3], s: "ok"})
+back = read_json(p)
+verify(back["a"] == 1 && sum(back["b"]) == 5 && back["s"] == "ok", "json roundtrip")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let _ = fs::remove_dir_all("/tmp/ail2-jsonio-test");
+}

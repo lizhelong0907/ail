@@ -41,7 +41,7 @@ pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
     "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
-    "sum", "min", "max", "sort", "count", "rev", "count_lines", "mkdir",
+    "sum", "min", "max", "sort", "count", "rev", "count_lines", "mkdir", "read_json", "write_json",
     "startswith", "endswith", "upper", "lower", "now",
 ];
 
@@ -627,6 +627,22 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
                 if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
             }
             std::fs::write(&p, text).map_err(|e| err("E_IO", format!("write_file {p}: {e}"), node))?;
+            Ok(Value::Str(p))
+        }
+        "read_json" => {
+            need_args("read_json", &args, 1, 1, node)?;
+            let p = as_str(&args[0], "read_json", node)?;
+            let text = std::fs::read_to_string(&p).map_err(|e| err("E_IO", format!("read_json {p}: {e}"), node))?;
+            parse_json(&text).map_err(|e| err("E_TYPE", format!("read_json {p}: {e}"), node))
+        }
+        "write_json" => {
+            need_args("write_json", &args, 2, 2, node)?;
+            let p = as_str(&args[0], "write_json", node)?;
+            let text = args[1].to_json().map_err(|e| err("E_TYPE", e, node))?;
+            if let Some(parent) = std::path::Path::new(&p).parent() {
+                if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+            }
+            std::fs::write(&p, text).map_err(|e| err("E_IO", format!("write_json {p}: {e}"), node))?;
             Ok(Value::Str(p))
         }
         "file_exists" => {
