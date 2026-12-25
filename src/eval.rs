@@ -46,7 +46,7 @@ impl AilError {
 pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
-    "has", "verify", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
+    "has", "verify", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
     "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "parent", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
 ];
@@ -56,6 +56,16 @@ pub fn is_builtin(name: &str) -> bool {
 }
 
 // ---------- static analysis ----------
+/// References of a node used for scheduling: a lambda node may reference itself (recursion).
+pub fn node_dep_refs(n: &Node) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    collect_refs(&n.expr, &mut Vec::new(), &mut refs);
+    if matches!(n.expr, Expr::Lambda { .. }) {
+        refs.remove(&n.name);
+    }
+    refs
+}
+
 pub fn collect_refs(expr: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<String>) {
     match expr {
         Expr::Ident(n) => {
@@ -169,9 +179,7 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
     // Effect-conflict check: two nodes writing the same literal path with no ordering path between them.
     let mut deps_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for n in &plan.nodes {
-        let mut refs = BTreeSet::new();
-        collect_refs(&n.expr, &mut Vec::new(), &mut refs);
-        deps_map.insert(n.name.clone(), refs.into_iter().filter(|r| names.contains(r)).collect());
+        deps_map.insert(n.name.clone(), node_dep_refs(n).into_iter().filter(|r| names.contains(r)).collect());
     }
     let reaches = |from: &str, to: &str| -> bool {
         let mut seen: HashSet<&str> = HashSet::new();
@@ -413,9 +421,7 @@ pub struct RunResult {
 fn node_deps(plan: &Plan, names: &HashSet<String>) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for n in &plan.nodes {
-        let mut refs = BTreeSet::new();
-        collect_refs(&n.expr, &mut Vec::new(), &mut refs);
-        let deps: Vec<String> = refs.into_iter().filter(|r| names.contains(r)).collect();
+        let deps: Vec<String> = node_dep_refs(n).into_iter().filter(|r| names.contains(r)).collect();
         out.insert(n.name.clone(), deps);
     }
     out
@@ -469,7 +475,7 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
                 handles.push(scope.spawn(move || -> Result<(String, Value, u128, Option<bool>), AilError> {
                     let _ = deps_for_node;
                     let t0 = Instant::now();
-                    let v = eval_expr(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line))?;
+                    let v = eval_expr_top(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line))?;
                     let ms = t0.elapsed().as_millis();
                     let contract_ok = if let Some(c) = &node.contract {
                         if !c.matches(&v) {
@@ -516,7 +522,7 @@ fn lookup<'a>(name: &str, globals: &'a Arc<BTreeMap<String, Value>>, locals: &'a
     globals.get(name)
 }
 
-fn call_lambda(l: &crate::value::Lambda, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+fn call_lambda(l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     if args.len() != l.params.len() {
         return Err(err("E_ARITY", format!("lambda expects {} args, got {}", l.params.len(), args.len()), node));
     }
@@ -524,6 +530,9 @@ fn call_lambda(l: &crate::value::Lambda, args: &[Value], node: &str, holes: &Has
         return run_proto(proto, l, args, node, holes);
     }
     let mut frame: Vec<(&str, Value)> = l.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    if let Some(sn) = &l.self_name {
+        frame.push((sn.as_str(), Value::Lambda(Arc::clone(l))));
+    }
     for (p, v) in l.params.iter().zip(args.iter()) {
         frame.push((p.as_str(), v.clone()));
     }
@@ -531,6 +540,15 @@ fn call_lambda(l: &crate::value::Lambda, args: &[Value], node: &str, holes: &Has
 }
 
 pub fn eval_expr<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals: &[(&'a str, Value)], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    eval_expr_impl(expr, globals, locals, node, holes, false)
+}
+
+/// Evaluate a node's top-level expression (allows a recursive lambda node to bind its own name).
+pub fn eval_expr_top<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals: &[(&'a str, Value)], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    eval_expr_impl(expr, globals, locals, node, holes, true)
+}
+
+fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals: &[(&'a str, Value)], node: &str, holes: &HashMap<String, Value>, top: bool) -> Result<Value, AilError> {
     match expr {
         Expr::Nil => Ok(Value::Nil),
         Expr::Bool(b) => Ok(Value::Bool(*b)),
@@ -553,13 +571,20 @@ pub fn eval_expr<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals
             Ok(Value::Map(m))
         }
         Expr::Lambda { params, body } => {
-            let proto = compile_lambda(params, locals, body, globals).map(Arc::new);
+            let mut self_name: Option<String> = None;
+            if top {
+                let mut refs = BTreeSet::new();
+                collect_refs(body, &mut params.clone(), &mut refs);
+                if refs.contains(node) { self_name = Some(node.to_string()); }
+            }
+            let proto = compile_lambda(params, locals, body, globals, self_name.as_deref()).map(Arc::new);
             Ok(Value::Lambda(Arc::new(crate::value::Lambda {
                 params: params.clone(),
                 body: (**body).clone(),
                 globals: Arc::clone(globals),
                 locals: locals.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
                 proto,
+                self_name,
             })))
         }
         Expr::Hole { contract } => match holes.get(node) {
@@ -769,6 +794,7 @@ struct Compiler<'a> {
     patterns: Vec<Pattern>,
     pattern_vars: Vec<(String, u32)>,
     binding_depth: u32,
+    self_name: Option<String>,
 }
 
 impl<'a> Compiler<'a> {
@@ -787,6 +813,9 @@ impl<'a> Compiler<'a> {
         }
         if let Some(i) = self.params.iter().rposition(|p| p == name) {
             return Some(Op::Param(i as u32));
+        }
+        if let Some(sn) = &self.self_name {
+            if sn == name { return Some(Op::SelfRef); }
         }
         if let Some(i) = self.locals.iter().rposition(|(k, _)| *k == name) {
             return Some(Op::Captured(i as u32));
@@ -949,22 +978,23 @@ fn pattern_bind_names(p: &Pattern, out: &mut Vec<String>) {
     }
 }
 
-fn compile_lambda(params: &[String], locals: &[(&str, Value)], body: &Expr, globals: &Arc<BTreeMap<String, Value>>) -> Option<Proto> {
+fn compile_lambda(params: &[String], locals: &[(&str, Value)], body: &Expr, globals: &Arc<BTreeMap<String, Value>>, self_name: Option<&str>) -> Option<Proto> {
     let mut c = Compiler {
         params, locals, globals,
         ops: Vec::new(), consts: Vec::new(), names: Vec::new(),
         patterns: Vec::new(), pattern_vars: Vec::new(), binding_depth: 0,
+        self_name: self_name.map(|s| s.to_string()),
     };
     c.compile(body)?;
     Some(Proto { ops: c.ops, consts: c.consts, names: c.names, patterns: c.patterns })
 }
 
-fn run_proto(proto: &Proto, l: &crate::value::Lambda, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+fn run_proto(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     let mut stack: Vec<Value> = Vec::with_capacity(16);
     run_proto_stack(proto, l, args, &mut stack, node, holes)
 }
 
-fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stack: &mut Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value], stack: &mut Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     stack.clear();
     let ops = &proto.ops;
     let mut ip: usize = 0;
@@ -1055,6 +1085,9 @@ fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stac
                 stack.push(call_builtin(&name, args, node, holes)?);
             }
             Op::Jump(target) => { ip = *target as usize; continue; }
+            Op::SelfRef => {
+                stack.push(Value::Lambda(Arc::clone(l)));
+            }
             Op::Slot(i) => {
                 let v = bindings.get(*i as usize).cloned().ok_or_else(|| err("E_RUNTIME", "pattern slot out of range", node))?;
                 stack.push(v);
@@ -1116,6 +1149,15 @@ fn run_proto_stack(proto: &Proto, l: &crate::value::Lambda, args: &[Value], stac
 }
 
 // ---------- builtins ----------
+fn call_value(f: &Value, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    match f {
+        Value::Lambda(l) => call_lambda(l, args, node, holes),
+        Value::Native(nf) => nf(args),
+        Value::Builtin(name) => call_builtin(name, args.to_vec(), node, holes),
+        other => Err(err("E_TYPE", format!("expected a function, got {}", other.type_name()), node)),
+    }
+}
+
 fn apply_fn(f: &Value, arg: Value, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     match f {
         Value::Lambda(l) => call_lambda(l, &[arg], node, holes),
@@ -1291,6 +1333,21 @@ fn call_builtin(name: &str, args: Vec<Value>, node: &str, holes: &HashMap<String
             let mut out = xs.clone();
             out.reverse();
             Ok(Value::List(out))
+        }
+        "attempt" => {
+            need_args("attempt", &args, 2, 2, node)?;
+            let thunk = &args[0];
+            let handler = &args[1];
+            match call_value(thunk, &[], node, holes) {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    let mut m = BTreeMap::new();
+                    m.insert("code".into(), Value::Str(e.code.to_string()));
+                    m.insert("msg".into(), Value::Str(e.msg.clone()));
+                    m.insert("node".into(), match &e.node { Some(n) => Value::Str(n.clone()), None => Value::Nil });
+                    call_value(handler, &[Value::Map(m)], node, holes)
+                }
+            }
         }
         "verify" => {
             need_args("verify", &args, 2, 2, node)?;

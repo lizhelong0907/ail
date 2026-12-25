@@ -31,11 +31,12 @@ ok = verify(total == 3, "expected 3 lines")
 
 - `use "lib.ail2"` merges another plan's nodes into this one (paths relative to the importing file; cycles are `E_IMPORT`).
 - One node per line: `name [: contract] = expr`. Bare expressions (`verify(...)`, `print(...)`, `write_file(...)`) become anonymous sink nodes — no need to invent names.
-- Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`.
+- Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; zero-arg thunks are `fn() => expr`. A lambda node may call itself recursively (`fact = n => when n { 0 => 1, _ => n * fact(n - 1) }`).
 - Order in the file does not matter.
 - **Dependencies are the names an expression mentions.** Nodes in the same ready layer run concurrently on OS threads (`sleep_ms` / `sh` / `read_file` overlap).
 - **Effects are ordered by dataflow only** — there is no implicit statement order. `write_file` returns the path it wrote, so `read_file(report)` is a real dependency. Use data edges to sequence effects.
 - **Operators** include `&& || !` and the keyword aliases `and or not`.
+- **Error recovery**: `attempt(fn() => expr, e => fallback)` catches any runtime/verify/contract/IO/match error; `e` is `{code, msg, node}`. Without `attempt`, errors exit with JSON as before.
 - **No `if`**: `when` is pattern dispatch with guards — `when n { 0 => "zero", x: number if x > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings with optional `: contract`, `[...]`, `{k: p, ...}`; unmatched = `E_MATCH` (exit 13).
 - **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`. Violations exit 10 with `E_CONTRACT`.
 - **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` or `--resolve-cmd CMD` (a model/script is invoked with `AIL2_NODE`/`AIL2_CONTRACT` env vars and JSON on stdin; it must print a JSON value). Every resolved value is verified against the contract before use and written back to `--holes` as a cache. The resolver may answer `{"value": ..., "confidence": 0.0-1.0, "source": "..."}`; confidence/source land in the trace for that node. Missing hole = `E_HOLE` exit 13; wrong contract = `E_CONTRACT` exit 10.
@@ -71,7 +72,7 @@ Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list)
 
 ## Builtins
 
-`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir parent glob lines split join replace map filter fold all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has verify print join_path env cwd sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
+`len str int type json parse_json read_file write_file read_json write_json file_exists mkdir parent glob lines split join replace map filter fold all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has verify attempt print join_path env cwd sh exec http_get http_post sleep_ms trim contains startswith endswith upper lower now`
 
 Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold(xs, init, fn(acc, x) => ...)`.
 

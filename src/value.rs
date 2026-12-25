@@ -10,6 +10,7 @@ pub enum Op {
     Param(u32),
     Captured(u32),
     Slot(u32),
+    SelfRef,
     Global(u32),
     Builtin(u32),
     List(u32),
@@ -46,6 +47,7 @@ pub struct Lambda {
     pub globals: Arc<BTreeMap<String, Value>>,
     pub locals: Vec<(String, Value)>,
     pub proto: Option<Arc<Proto>>,
+    pub self_name: Option<String>,
 }
 
 #[derive(Clone)]

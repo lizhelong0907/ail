@@ -823,6 +823,19 @@ v18 = verify(filter(range(0, 10), x => x % 2 == 0) == [0, 2, 4, 6, 8], "fused fi
 v19 = verify(filter(range(0.5, 3), x => x > 1) == [1.5, 2.5], "float range fallback filter")
 ov = fold([9223372036854775807, 1], 0, (acc, x) => acc + x)
 v20 = verify(ov == 9223372036854775808.0, "overflow fallback equals interpreter")
+fact = n => when n {
+  0 => 1,
+  _ => n * fact(n - 1)
+}
+v21 = verify(fact(10) == 3628800, "recursive lambda fact")
+fib = n => when n {
+  0 => 0,
+  1 => 1,
+  _ => fib(n - 1) + fib(n - 2)
+}
+v22 = verify(fib(15) == 610, "recursive lambda fib")
+v23 = verify(attempt(fn() => read_file("/nonexistent-ail2-aot"), e => e["code"]) == "E_IO", "attempt E_IO")
+v24 = verify(attempt(fn() => 21 * 2, e => 0) == 42, "attempt success")
 "#).unwrap();
     let holes = dir.join("holes.json");
     fs::write(&holes, r#"{"ans": 42}"#).unwrap();
@@ -878,4 +891,38 @@ fn aot_parallel_layers_and_error_exit_codes() {
     let (code, _, err) = build_aot_file(&dir, &bad, &bad_bin, &[]);
     assert_eq!(code, 15, "stderr: {err}");
     assert!(err.contains("E_STATIC"));
+}
+
+
+#[test]
+fn recursion_attempt_and_cycle_rules() {
+    let dir = tmp_dir("rec");
+    let plan = write_plan(&dir, r#"
+fact = n => when n {
+  0 => 1,
+  _ => n * fact(n - 1)
+}
+v1 = verify(fact(10) == 3628800, "factorial")
+fib = n => when n {
+  0 => 0,
+  1 => 1,
+  _ => fib(n - 1) + fib(n - 2)
+}
+v2 = verify(fib(15) == 610, "fibonacci")
+v3 = verify(attempt(fn() => read_file("/nonexistent-ail2"), e => e["code"]) == "E_IO", "attempt E_IO")
+v4 = verify(attempt(fn() => 21 * 2, e => 0) == 42, "attempt success")
+v5 = verify(attempt(fn() => verify(false, "boom"), e => e["code"]) == "E_VERIFY", "attempt E_VERIFY")
+v6 = verify(attempt(fn() => when 1 { 0 => "a" }, e => e["code"]) == "E_MATCH", "attempt E_MATCH")
+"#);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, out, _) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "stdout: {out}");
+
+    // Non-function self reference is still a cycle.
+    let cyc = dir.join("cyc.ail2");
+    fs::write(&cyc, "a = a + 1\n").unwrap();
+    let (code, _, err) = run(&["run", cyc.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("E_CYCLE"), "stderr: {err}");
 }

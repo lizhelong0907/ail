@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ast::{Expr, Pattern, Plan, TypeExpr};
-use crate::eval::{collect_refs, is_builtin, AilError};
+use crate::eval::{collect_refs, is_builtin, node_dep_refs, AilError};
 use crate::value::Value;
 
 const RUNTIME_AST: &str = include_str!("ast.rs");
@@ -425,7 +425,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
         }
         Expr::Lambda { params, body } => {
             let mut free = BTreeSet::new();
-            let mut bound: Vec<String> = params.clone();
+            let mut bound: Vec<String> = params.to_vec();
             collect_refs(body, &mut bound, &mut free);
             let mut capture_src: Vec<(String, String)> = Vec::new();
             // always capture holes for nested hole expressions
@@ -498,12 +498,68 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
     })
 }
 
+fn is_recursive_lambda(node: &crate::ast::Node) -> bool {
+    if let Expr::Lambda { params, body } = &node.expr {
+        let mut refs = BTreeSet::new();
+        collect_refs(body, &mut params.to_vec(), &mut refs);
+        return refs.contains(&node.name);
+    }
+    false
+}
+
+fn recursive_lambda_code(g: &mut Gen, params: &[String], body: &Expr, scope: &HashMap<String, String>, node: &str) -> Result<String, AilError> {
+    let mut free = BTreeSet::new();
+    let mut bound: Vec<String> = params.to_vec();
+    collect_refs(body, &mut bound, &mut free);
+    let mut cap_lets = Vec::new();
+    let mut inner_scope: HashMap<String, String> = scope.clone();
+    if let Some(h) = scope.get("__holes") {
+        let cap = g.fresh("cap");
+        cap_lets.push(format!("let {cap} = ({h}).clone();"));
+        inner_scope.insert("__holes".into(), cap);
+    }
+    for name in &free {
+        if params.contains(name) || name == node { continue; }
+        if let Some(outer) = scope.get(name) {
+            let cap = g.fresh("cap");
+            cap_lets.push(format!("let {cap} = ({outer}).clone();"));
+            inner_scope.insert(name.clone(), cap);
+        }
+    }
+    let selfv = g.fresh("selfv");
+    inner_scope.insert(node.to_string(), selfv.clone());
+    let mut param_binds = Vec::new();
+    let mut param_names = Vec::new();
+    for (i, p) in params.iter().enumerate() {
+        let pv = format!("p{i}");
+        inner_scope.insert(p.clone(), pv.clone());
+        param_names.push((pv.clone(), format!("args[{i}].clone()")));
+    }
+    let body_code = expr_code(g, body, &inner_scope, node)?;
+    let n = params.len();
+    for (pv, src) in param_names {
+        param_binds.push(format!("let {pv}: Value = {src};"));
+    }
+    Ok(format!(
+        "{{ let __self_cell = std::sync::Arc::new(std::sync::OnceLock::<Value>::new()); {} let __self_cell_in = std::sync::Arc::clone(&__self_cell); let __made = Value::Native(std::sync::Arc::new(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} let {selfv}: Value = __self_cell_in.get().cloned().unwrap_or(Value::Nil); {} {body_code} }})); let _ = __self_cell.set(__made.clone()); Ok(__made) }}",
+        cap_lets.join(" "), param_binds.join(" ")
+    ))
+}
+
+fn node_expr_code(g: &mut Gen, node: &crate::ast::Node, scope: &HashMap<String, String>) -> Result<String, AilError> {
+    if is_recursive_lambda(node) {
+        if let Expr::Lambda { params, body } = &node.expr {
+            return recursive_lambda_code(g, params, body, scope, &node.name);
+        }
+    }
+    expr_code(g, &node.expr, scope, &node.name)
+}
+
 fn topo_layers(plan: &Plan) -> Result<Vec<Vec<usize>>, AilError> {
     let names: HashMap<&str, usize> = plan.nodes.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
     let mut deps: Vec<BTreeSet<usize>> = Vec::new();
     for n in &plan.nodes {
-        let mut refs = BTreeSet::new();
-        collect_refs(&n.expr, &mut Vec::new(), &mut refs);
+        let refs = node_dep_refs(n);
         deps.push(refs.iter().filter_map(|r| names.get(r.as_str()).copied()).collect());
     }
     let mut done = vec![false; plan.nodes.len()];
@@ -535,7 +591,7 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
             let node = &plan.nodes[idx];
             let mut scope = top_scope.clone();
             for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
-            let ec = expr_code(&mut g, &node.expr, &scope, &node.name)?;
+            let ec = node_expr_code(&mut g, node, &scope)?;
             let var = format!("v_{idx}");
             body_code.push_str(&format!("    let {var}: Value = ({ec})?;\n"));
             if let Some(ct) = &node.contract {
@@ -557,7 +613,7 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
                 let node = &plan.nodes[*idx];
                 let mut scope = top_scope.clone();
                 for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
-                let ec = expr_code(&mut g, &node.expr, &scope, &node.name)?;
+                let ec = node_expr_code(&mut g, node, &scope)?;
                 let handle = format!("__h_{idx}");
                 let checks = match &node.contract {
                     Some(ct) => format!(
