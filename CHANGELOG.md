@@ -1,0 +1,26 @@
+# Changelog
+
+## 0.1.0 — AIL-2 prototype
+
+### Core language
+- Plan-graph execution: `name [: contract] = expr` nodes, dependency inference, parallel layers on OS threads, pure dataflow effect ordering.
+- Contracts: `number string bool nil list<T> map<K,V> record{...} T? T | U`, static primitive-kind checks at `ail2 check` time.
+- Holes: `?{T}` resolved via `--holes` or `--resolve-cmd` (JSON `{value, confidence, source}` supported; provenance recorded in `--trace`).
+- Pattern dispatch `when` with guards, list/map destructuring, typed bindings, nested `when`; no `if`/`while`.
+- Lambdas `x => e`, `(a, b) => e`, `fn() => e`; anonymous sink nodes; `use "file.ail2"` imports.
+- Exact i64 integer arithmetic with checked overflow fallback to f64; JSON ints stay exact.
+- Direct recursion in lambda nodes (`fact = n => ... fact(n-1)`); `attempt(thunk, handler)` error recovery with `{code, msg, node}` maps.
+- `and/or/not` aliases; structured JSON errors with line/column and did-you-mean; `E_EFFECT` static checks for write/write, read/write and glob-directory conflicts.
+
+### Runtime & stdlib
+- Rust implementation, zero third-party deps, bytecode VM for lambdas/`when`/holes, persistent `fold` numeric specialization.
+- Builtins: strings/lists/maps/JSON/files/glob/mkdir/parent/env/cwd/sh/exec/http_get/http_post/sort/sort_by/find/find_index/flat_map/zip/uniq/slice/contains/... .
+- Cross-platform shell (cmd /C on Windows), Windows cross-build (`x86_64-pc-windows-gnu`), verified on Windows 11.
+
+### AOT
+- `ail2 build plan.ail2 -o out [--holes h.json]` compiles plans to standalone native binaries via rustc backend with embedded runtime.
+- Inline loops for literal callbacks (`map/filter/fold/all/any/find/find_index/flat_map`), integer fast paths, fused `sum(range)` / `fold(range)` / `map(range)` / `filter(range)` with checked overflow fallback, parallel layers via scoped threads.
+
+### Verification
+- 39 integration tests (`cargo test --release`).
+- Benchmarks in `BENCH.md`; token comparison in `experiment/RESULTS.md`; multi-model experiment in `experiment/RESULTS_MULTIMODEL.md` and `experiment/multi_model*.json`.

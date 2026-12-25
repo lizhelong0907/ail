@@ -1,0 +1,126 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "t1_primes",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 187,
+    "prompt_tokens": 547,
+    "code": "is_prime = n => n > 1 and not any(range(2, n), d => n % d == 0)\nprimes = filter(range(1, 31), is_prime)\nverify(len(primes) == 10, \"expected 10 primes in 1..30\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t1_primes",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 269,
+    "prompt_tokens": 97,
+    "code": "import json\n\ndef is_prime(n):\n    if n < 2:\n        return False\n    d = 2\n    while d * d <= n:\n        if n % d == 0:\n            return False\n        d += 1\n    return True\n\nprimes = [n for n in range(1, 31) if is_prime(n)]\n\nassert len(primes) == 10\nassert sum(primes) == 129\nassert primes == [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]\n\nprint(json.dumps(primes))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t2_file",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 188,
+    "prompt_tokens": 1307,
+    "code": "dir = mkdir(\"/tmp/ail-exp\")\np = join_path(dir, \"out.txt\")\nwritten_path = write_file(p, \"sum=15\")\nback = read_file(written_path)\nverify(back == \"sum=15\", \"expected sum=15\")\nprint(\"written: \" + back)",
+    "errors": [
+      "exit code 15: {\"code\":\"E_EFFECT\",\"node\":\"back\",\"line\":4,\"msg\":\"effect conflict: `back` reads `p` and is not ordered after `_1` writes it; use the path returned by `_1` or add a data dependency\"}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t2_file",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 218,
+    "prompt_tokens": 105,
+    "code": "import os\n\ntarget_dir = \"/tmp/ail-exp\"\ntarget_file = os.path.join(target_dir, \"out.txt\")\nexpected = \"sum=15\"\n\nos.makedirs(target_dir, exist_ok=True)\n\nwith open(target_file, \"w\", encoding=\"utf-8\") as f:\n    f.write(expected)\n\nwith open(target_file, \"r\", encoding=\"utf-8\") as f:\n    read_back = f.read()\n\nif read_back == expected:\n    print(f\"written: {read_back}\")\nelse:\n    raise SystemExit(f\"verification failed: expected {expected!r}, got {read_back!r}\")",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t3_classify",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 500,
+    "prompt_tokens": 1348,
+    "code": "classify = n => when n {\n  0 => \"zero\",\n  x if x < 0 => \"neg\",\n  x if x < 10 => \"small\",\n  _ => \"big\"\n}\n\nnums = [-5, 0, 3, 12]\nlabels = map(nums, classify)\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"expected [neg, zero, small, big]\")\nprint(json(labels))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 1: expected Eq, got Arrow\"}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t3_classify",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 451,
+    "prompt_tokens": 119,
+    "code": "def classify(n):\n    if n < 0:\n        return \"neg\"\n    elif n == 0:\n        return \"zero\"\n    elif 1 <= n <= 9:\n        return \"small\"\n    else:\n        return \"big\"\n\nnumbers = [-5, 0, 3, 12]\nlabels = [classify(n) for n in numbers]\nexpected = [\"neg\", \"zero\", \"small\", \"big\"]\n\nassert labels == expected\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t4_scan",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1319,
+    "prompt_tokens": 590,
+    "code": "data_dir = \"/tmp/ail-exp/data\"\nfiles = glob(\"*.txt\", {root: data_dir})\ncount_nonempty = p => len(filter(split(read_file(p), \"\\n\"), l => len(trim(l)) > 0))\nrows = map(files, f => {file: f, lines: count_nonempty(f)})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(files) == 2, \"expected 2 .txt files\")\na_path = join_path(data_dir, \"a.txt\")\nb_path = join_path(data_dir, \"b.txt\")\na_rows = filter(rows, r => r[\"file\"] == a_path)\nb_rows = filter(rows, r => r[\"file\"] == b_path)\nverify(len(a_rows) == 1, \"expected a.txt row\")\nverify(len(b_rows) == 1, \"expected b.txt row\")\nverify(a_rows[0][\"lines\"] == 3, \"expected a.txt to have 3 non-empty lines\")\nverify(b_rows[0][\"lines\"] == 5, \"expected b.txt to have 5 non-empty lines\")\nprint(json(rows))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t4_scan",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 764,
+    "prompt_tokens": 140,
+    "code": "import json\nimport os\n\nDATA_DIR = \"/tmp/ail-exp/data\"\nREPORT_PATH = \"/tmp/ail-exp/report.json\"\n\nrows = []\nfor name in sorted(os.listdir(DATA_DIR)):\n    path = os.path.join(DATA_DIR, name)\n    if name.endswith(\".txt\") and os.path.isfile(path):\n        with open(path, \"r\", encoding=\"utf-8\") as f:\n            lines = sum(1 for line in f if line.strip())\n        rows.append({\"file\": path, \"lines\": lines})\n\nwith open(REPORT_PATH, \"w\", encoding=\"utf-8\") as f:\n    json.dump(rows, f, indent=2)\n\nassert len(rows) == 2, f\"expected 2 files, got {len(rows)}\"\nby_name = {os.path.basename(r[\"file\"]): r[\"lines\"] for r in rows}\nassert by_name.get(\"a.txt\") == 3, f\"a.txt expected 3 lines, got {by_name.get('a.txt')}\"\nassert by_name.get(\"b.txt\") == 5, f\"b.txt expected 5 lines, got {by_name.get('b.txt')}\"\n\nprint(json.dumps(rows, indent=2))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t5_glob",
+    "lang": "ail2",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 395,
+    "prompt_tokens": 585,
+    "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {\n  file: f,\n  lines: len(filter(split(read_file(f), \"\\n\"), l => len(trim(l)) > 0))\n})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 .txt files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row to have 5 non-empty lines\")\nprint(json(rows))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t5_glob",
+    "lang": "python",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 685,
+    "prompt_tokens": 135,
+    "code": "import json\nfrom pathlib import Path\n\nDATA_DIR = Path(\"/tmp/ail-exp/data\")\nREPORT = Path(\"/tmp/ail-exp/report5.json\")\n\nfiles = sorted(DATA_DIR.glob(\"**/*.txt\"))\n\nrows = []\nfor path in files:\n    with path.open(\"r\", encoding=\"utf-8\", errors=\"replace\") as fh:\n        non_empty = sum(1 for line in fh if line.strip())\n    rows.append({\"file\": str(path), \"lines\": non_empty})\n\nREPORT.parent.mkdir(parents=True, exist_ok=True)\nwith REPORT.open(\"w\", encoding=\"utf-8\") as fh:\n    json.dump(rows, fh, indent=2)\n\nprint(json.dumps(rows, indent=2))\n\nassert len(rows) == 2, f\"Expected 2 files, found {len(rows)}: {rows}\"\nassert rows[1][\"lines\"] == 5, f\"Expected second row to have 5 lines, got {rows[1]['lines']}\"",
+    "errors": []
+  }
+]

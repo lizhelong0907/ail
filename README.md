@@ -4,6 +4,14 @@ A plan-graph language for AI: **no statements, no `if`/`while`, no type-annotati
 
 > v0 (S-expression Python implementation, 64 tests) lives in `../ailang` and stays as the reference semantics + benchmark baseline.
 
+## Install
+
+```bash
+cargo install --path .          # installs `ail2` into ~/.cargo/bin
+# or build locally:
+cargo build --release
+```
+
 ## Build & run
 
 ```bash
