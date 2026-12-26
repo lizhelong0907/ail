@@ -15987,6 +15987,148 @@ fn x25519_base(k: &[u8; 32]) -> [u8; 32] {
 
 // ---- generic Montgomery bignum (u32 limbs, little-endian) ----
 
+// ---- Ed25519 (RFC 8032) signature verification ----
+
+fn x_pow25519(a: &XGf, exp_le: &[u8; 32]) -> XGf {
+    let mut r: XGf = [0; 16];
+    r[0] = 1;
+    for i in (0..256).rev() {
+        r = x_sq(&r);
+        if (exp_le[i / 8] >> (i % 8)) & 1 == 1 { r = x_mul(&r, a); }
+    }
+    r
+}
+
+fn ed_d() -> XGf {
+    let mut b = [0u8; 32];
+    b.copy_from_slice(&tls_hex("a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352"));
+    x_unpack25519(&b)
+}
+
+fn ed_sqrt_m1() -> XGf {
+    let mut b = [0u8; 32];
+    b.copy_from_slice(&tls_hex("b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b"));
+    x_unpack25519(&b)
+}
+
+fn ed_fe_one() -> XGf { let mut a: XGf = [0; 16]; a[0] = 1; a }
+fn ed_fe_two() -> XGf { let mut a: XGf = [0; 16]; a[0] = 2; a }
+fn ed_fe_eq(a: &XGf, b: &XGf) -> bool { x_pack25519(a) == x_pack25519(b) }
+
+#[derive(Clone)]
+struct EdPoint { x: XGf, y: XGf, z: XGf, t: XGf }
+
+fn ed_identity() -> EdPoint { EdPoint { x: [0; 16], y: ed_fe_one(), z: ed_fe_one(), t: [0; 16] } }
+
+fn ed_add(p: &EdPoint, q: &EdPoint) -> EdPoint {
+    let a = x_mul(&x_sub(&p.y, &p.x), &x_sub(&q.y, &q.x));
+    let b = x_mul(&x_add(&p.y, &p.x), &x_add(&q.y, &q.x));
+    let c = x_mul(&x_mul(&p.t, &q.t), &x_add(&ed_d(), &ed_d()));
+    let dd = x_mul(&x_mul(&p.z, &q.z), &ed_fe_two());
+    let e = x_sub(&b, &a);
+    let f = x_sub(&dd, &c);
+    let g = x_add(&dd, &c);
+    let h = x_add(&b, &a);
+    EdPoint { x: x_mul(&e, &f), y: x_mul(&g, &h), t: x_mul(&e, &h), z: x_mul(&f, &g) }
+}
+
+fn ed_double(p: &EdPoint) -> EdPoint {
+    let a = x_sq(&p.x);
+    let b = x_sq(&p.y);
+    let c = x_mul(&x_sq(&p.z), &ed_fe_two());
+    let h = x_add(&a, &b);
+    let e = x_sub(&h, &x_sq(&x_add(&p.x, &p.y)));
+    let g = x_sub(&a, &b);
+    let f = x_add(&c, &g);
+    EdPoint { x: x_mul(&e, &f), y: x_mul(&g, &h), t: x_mul(&e, &h), z: x_mul(&f, &g) }
+}
+
+fn ed_scalar_mul(p: &EdPoint, k_limbs: &[u32]) -> EdPoint {
+    let mut r = ed_identity();
+    for i in (0..256).rev() {
+        r = ed_double(&r);
+        let limb = i / 32;
+        let w = if limb < k_limbs.len() { k_limbs[limb] } else { 0 };
+        if (w >> (i % 32)) & 1 == 1 { r = ed_add(&r, p); }
+    }
+    r
+}
+
+fn ed_encode(p: &EdPoint) -> [u8; 32] {
+    let zi = x_inv(&p.z);
+    let x = x_mul(&p.x, &zi);
+    let y = x_mul(&p.y, &zi);
+    let mut out = x_pack25519(&y);
+    let xb = x_pack25519(&x);
+    out[31] |= (xb[0] & 1) << 7;
+    out
+}
+
+fn ed_decompress(b: &[u8; 32]) -> Option<EdPoint> {
+    let sign = (b[31] >> 7) & 1;
+    let y = x_unpack25519(b);
+    let y2 = x_sq(&y);
+    let num = x_sub(&y2, &ed_fe_one());
+    let den = x_add(&x_mul(&ed_d(), &y2), &ed_fe_one());
+    let x2 = x_mul(&num, &x_inv(&den));
+    let mut e = [0xffu8; 32];
+    e[0] = 0xfe;
+    e[31] = 0x0f;
+    let mut x = x_pow25519(&x2, &e);
+    if !ed_fe_eq(&x_sq(&x), &x2) {
+        x = x_mul(&x, &ed_sqrt_m1());
+        if !ed_fe_eq(&x_sq(&x), &x2) { return None; }
+    }
+    let xb = x_pack25519(&x);
+    if (xb[0] & 1) != sign {
+        if xb.iter().all(|&v| v == 0) { return None; }
+        x = x_sub(&[0; 16], &x);
+    }
+    Some(EdPoint { t: x_mul(&x, &y), x, y, z: ed_fe_one() })
+}
+
+fn le_u32_limbs(b: &[u8]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let mut v = 0u32;
+        for k in 0..4 { if i + k < b.len() { v |= (b[i + k] as u32) << (8 * k); } }
+        out.push(v);
+        i += 4;
+    }
+    out
+}
+
+fn ed25519_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), String> {
+    if pubkey.len() != 32 || sig.len() != 64 { return Err("ed25519: bad key or signature length".into()); }
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(pubkey);
+    let a_pt = ed_decompress(&pk).ok_or_else(|| "ed25519: public key is not a curve point".to_string())?;
+    let mut r_bytes = [0u8; 32];
+    r_bytes.copy_from_slice(&sig[..32]);
+    let r_pt = ed_decompress(&r_bytes).ok_or_else(|| "ed25519: signature R is not a curve point".to_string())?;
+    let s_limbs = le_u32_limbs(&sig[32..64]);
+    let l_le = le_u32_limbs(&tls_hex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"));
+    if big_cmp(&s_limbs, &l_le) != std::cmp::Ordering::Less { return Err("ed25519: signature s is not canonical".into()); }
+    let mut h_in = Vec::with_capacity(64 + msg.len());
+    h_in.extend_from_slice(&sig[..32]);
+    h_in.extend_from_slice(&pk);
+    h_in.extend_from_slice(msg);
+    let h = sha512_bytes(&h_in);
+    let m = Mont::new(&l_le);
+    let mut k = vec![0u32; 8];
+    for byte in h.iter().rev() {
+        k = m.mul_mod(&k, &[256]);
+        k = m.add_mod(&k, &[*byte as u32]);
+    }
+    let mut b_enc = [0x66u8; 32];
+    b_enc[0] = 0x58;
+    let b_pt = ed_decompress(&b_enc).ok_or_else(|| "ed25519: base point decode failed".to_string())?;
+    let lhs = ed_scalar_mul(&b_pt, &s_limbs);
+    let rhs = ed_add(&r_pt, &ed_scalar_mul(&a_pt, &k));
+    if ed_encode(&lhs) == ed_encode(&rhs) { Ok(()) } else { Err("ed25519: signature does not verify".into()) }
+}
+
 fn big_from_be(bytes: &[u8]) -> Vec<u32> {
     let mut out: Vec<u32> = Vec::new();
     let mut i = bytes.len();
@@ -16406,6 +16548,141 @@ fn ecdsa_p256_public_from_priv(d: &[u32]) -> Result<(Vec<u32>, Vec<u32>), String
 
 // ---- RSA (PKCS#1 v1.5 verify, PSS verify + sign) ----
 
+// ---- P-384 (secp384r1) ECDSA ----
+
+fn p384_cfg() -> &'static (Mont, Mont, Vec<u32>, Vec<u32>, Vec<u32>) {
+    static C: OnceLock<(Mont, Mont, Vec<u32>, Vec<u32>, Vec<u32>)> = OnceLock::new();
+    C.get_or_init(|| {
+        let p = big_from_be(&tls_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"));
+        let n = big_from_be(&tls_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"));
+        let gx = big_from_be(&tls_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"));
+        let gy = big_from_be(&tls_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"));
+        let pad12 = |v: Vec<u32>| { let mut v = v; v.resize(12, 0); v };
+        let pp = pad12(p);
+        let nn = pad12(n);
+        (Mont::new(&pp), Mont::new(&nn), pad12(gx), pad12(gy), pp)
+    })
+}
+
+fn p384_n_limbs() -> Vec<u32> { big_from_be_fixed(&tls_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"), 12) }
+fn p384_fadd(a: &[u32], b: &[u32]) -> Vec<u32> { p384_cfg().0.add_mod(a, b) }
+fn p384_fsub(a: &[u32], b: &[u32]) -> Vec<u32> { p384_cfg().0.sub_mod(a, b) }
+fn p384_fmul(a: &[u32], b: &[u32]) -> Vec<u32> { p384_cfg().0.mul_mod(a, b) }
+fn p384_fsq(a: &[u32]) -> Vec<u32> { p384_cfg().0.sq_mod(a) }
+fn p384_finv(a: &[u32]) -> Vec<u32> { p384_cfg().0.inv_mod(a) }
+fn p384_fdouble(a: &[u32]) -> Vec<u32> { p384_fadd(a, a) }
+fn p384_mul_n(a: &[u32], b: &[u32]) -> Vec<u32> { p384_cfg().1.mul_mod(a, b) }
+fn p384_red_n(a: &[u32]) -> Vec<u32> {
+    let n = p384_n_limbs();
+    let mut r = a.to_vec();
+    r.resize(12, 0);
+    if big_cmp(&r, &n) != std::cmp::Ordering::Less { r = big_sub(&r, &n); r.resize(12, 0); }
+    r
+}
+
+#[derive(Clone)]
+struct P384Jac { x: Vec<u32>, y: Vec<u32>, z: Vec<u32> }
+
+fn p384_one() -> Vec<u32> { let mut z = vec![0u32; 12]; z[0] = 1; z }
+fn p384_inf() -> P384Jac { P384Jac { x: vec![0u32; 12], y: vec![0u32; 12], z: vec![0u32; 12] } }
+fn p384_is_inf(p: &P384Jac) -> bool { big_is_zero(&p.z) }
+fn p384_gen() -> P384Jac { let c = p384_cfg(); P384Jac { x: c.2.clone(), y: c.3.clone(), z: p384_one() } }
+
+fn p384_double(p: &P384Jac) -> P384Jac {
+    if p384_is_inf(p) { return p.clone(); }
+    let delta = p384_fsq(&p.z);
+    let gamma = p384_fsq(&p.y);
+    let beta = p384_fmul(&p.x, &gamma);
+    let alpha_t = p384_fmul(&p384_fsub(&p.x, &delta), &p384_fadd(&p.x, &delta));
+    let alpha = p384_fadd(&p384_fdouble(&alpha_t), &alpha_t);
+    let beta2 = p384_fdouble(&beta);
+    let beta4 = p384_fdouble(&beta2);
+    let beta8 = p384_fdouble(&beta4);
+    let x3 = p384_fsub(&p384_fsq(&alpha), &beta8);
+    let g2 = p384_fsq(&gamma);
+    let g2_8 = p384_fdouble(&p384_fdouble(&p384_fdouble(&g2)));
+    let y3 = p384_fsub(&p384_fmul(&alpha, &p384_fsub(&beta4, &x3)), &g2_8);
+    let zsum = p384_fadd(&p.y, &p.z);
+    let z3 = p384_fsub(&p384_fsub(&p384_fsq(&zsum), &gamma), &delta);
+    P384Jac { x: x3, y: y3, z: z3 }
+}
+
+fn p384_add(p: &P384Jac, q: &P384Jac) -> P384Jac {
+    if p384_is_inf(p) { return q.clone(); }
+    if p384_is_inf(q) { return p.clone(); }
+    let z1z1 = p384_fsq(&p.z);
+    let z2z2 = p384_fsq(&q.z);
+    let u1 = p384_fmul(&p.x, &z2z2);
+    let u2 = p384_fmul(&q.x, &z1z1);
+    let s1 = p384_fmul(&p.y, &p384_fmul(&q.z, &z2z2));
+    let s2 = p384_fmul(&q.y, &p384_fmul(&p.z, &z1z1));
+    let h = p384_fsub(&u2, &u1);
+    let rr = p384_fsub(&s2, &s1);
+    if big_is_zero(&h) {
+        if big_is_zero(&rr) { return p384_double(p); }
+        return p384_inf();
+    }
+    let h2 = p384_fdouble(&h);
+    let i = p384_fsq(&h2);
+    let j = p384_fmul(&h, &i);
+    let r2 = p384_fdouble(&rr);
+    let v = p384_fmul(&u1, &i);
+    let v2 = p384_fdouble(&v);
+    let x3 = p384_fsub(&p384_fsub(&p384_fsq(&r2), &j), &v2);
+    let t = p384_fdouble(&p384_fmul(&s1, &j));
+    let y3 = p384_fsub(&p384_fmul(&r2, &p384_fsub(&v, &x3)), &t);
+    let zsum = p384_fadd(&p.z, &q.z);
+    let z3 = p384_fmul(&p384_fsub(&p384_fsub(&p384_fsq(&zsum), &z1z1), &z2z2), &h);
+    P384Jac { x: x3, y: y3, z: z3 }
+}
+
+fn p384_scalar_mul(k: &[u32], p: &P384Jac) -> P384Jac {
+    let mut r = p384_inf();
+    let kk = k.to_vec();
+    for i in (0..384).rev() {
+        r = p384_double(&r);
+        let limb = i / 32;
+        let w = if limb < kk.len() { kk[limb] } else { 0 };
+        if (w >> (i % 32)) & 1 == 1 { r = p384_add(&r, p); }
+    }
+    r
+}
+
+fn p384_to_affine(p: &P384Jac) -> Option<(Vec<u32>, Vec<u32>)> {
+    if p384_is_inf(p) { return None; }
+    let zi = p384_finv(&p.z);
+    let z2 = p384_fsq(&zi);
+    let z3 = p384_fmul(&z2, &zi);
+    Some((p384_fmul(&p.x, &z2), p384_fmul(&p.y, &z3)))
+}
+
+fn p384_on_curve(x: &[u32], y: &[u32]) -> bool {
+    let b = big_from_be_fixed(&tls_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"), 12);
+    let lhs = p384_fsq(y);
+    let x3 = p384_fmul(&p384_fsq(x), x);
+    let three_x = p384_fadd(&p384_fdouble(x), x);
+    let rhs = p384_fadd(&p384_fsub(&x3, &three_x), &b);
+    lhs == rhs
+}
+
+fn ecdsa_p384_verify(x: &[u32], y: &[u32], digest: &[u8], r: &[u32], s: &[u32]) -> Result<(), String> {
+    let rr = p384_red_n(r);
+    let ss = p384_red_n(s);
+    if big_is_zero(&rr) || big_is_zero(&ss) { return Err("ecdsa: zero r or s".into()); }
+    let xx = { let mut v = x.to_vec(); v.resize(12, 0); v };
+    let yy = { let mut v = y.to_vec(); v.resize(12, 0); v };
+    if !p384_on_curve(&xx, &yy) { return Err("ecdsa: public key not on curve".into()); }
+    let take = digest.len().min(48);
+    let z = p384_red_n(&big_from_be_fixed(&digest[..take], 12));
+    let w = p384_cfg().1.inv_mod(&ss);
+    let u1 = p384_mul_n(&z, &w);
+    let u2 = p384_mul_n(&rr, &w);
+    let q = P384Jac { x: xx, y: yy, z: p384_one() };
+    let pt = p384_add(&p384_scalar_mul(&u1, &p384_gen()), &p384_scalar_mul(&u2, &q));
+    let (px, _) = p384_to_affine(&pt).ok_or_else(|| "ecdsa: point at infinity".to_string())?;
+    if p384_red_n(&px) == rr { Ok(()) } else { Err("ecdsa: signature does not verify".into()) }
+}
+
 fn rsa_mgf1(h: TlsHash, seed: &[u8], len: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut c = 0u32;
@@ -16582,6 +16859,8 @@ fn der_alg_hash(d: &[u8], t: DerTlv) -> Option<TlsHash> {
 enum TlsPubKey {
     Rsa { n: Vec<u32>, e: Vec<u32> },
     EcP256 { x: Vec<u32>, y: Vec<u32> },
+    EcP384 { x: Vec<u32>, y: Vec<u32> },
+    Ed25519(Vec<u8>),
     Unsupported(String),
 }
 
@@ -16590,6 +16869,8 @@ enum TlsSigAlg {
     RsaPkcs1(TlsHash),
     RsaPss(TlsHash),
     EcdsaP256(TlsHash),
+    EcdsaP384(TlsHash),
+    Ed25519,
     Unsupported(String),
 }
 
@@ -16598,11 +16879,14 @@ impl TlsSigAlg {
         match self {
             TlsSigAlg::EcdsaP256(TlsHash::Sha256) => 0x0403,
             TlsSigAlg::EcdsaP256(TlsHash::Sha384) => 0x0503,
+            TlsSigAlg::EcdsaP384(TlsHash::Sha384) => 0x0503,
             TlsSigAlg::RsaPkcs1(TlsHash::Sha256) => 0x0401,
             TlsSigAlg::RsaPkcs1(TlsHash::Sha384) => 0x0501,
             TlsSigAlg::RsaPss(TlsHash::Sha256) => 0x0804,
             TlsSigAlg::RsaPss(TlsHash::Sha384) => 0x0805,
+            TlsSigAlg::Ed25519 => 0x0807,
             TlsSigAlg::Unsupported(_) => 0,
+            TlsSigAlg::EcdsaP384(_) => 0,
         }
     }
 }
@@ -16631,7 +16915,8 @@ fn x509_alg_id(d: &[u8], t: DerTlv) -> Result<TlsSigAlg, String> {
         "1.2.840.113549.1.1.11" => TlsSigAlg::RsaPkcs1(TlsHash::Sha256),
         "1.2.840.113549.1.1.12" => TlsSigAlg::RsaPkcs1(TlsHash::Sha384),
         "1.2.840.10045.4.3.2" => TlsSigAlg::EcdsaP256(TlsHash::Sha256),
-        "1.2.840.10045.4.3.3" => TlsSigAlg::EcdsaP256(TlsHash::Sha384),
+        "1.2.840.10045.4.3.3" => TlsSigAlg::EcdsaP384(TlsHash::Sha384),
+        "1.3.101.112" => TlsSigAlg::Ed25519,
         "1.2.840.113549.1.1.10" => {
             let mut hash = TlsHash::Sha256;
             let mut salt = 32usize;
@@ -16705,9 +16990,21 @@ fn x509_parse_spki(d: &[u8], t: DerTlv) -> Result<TlsPubKey, String> {
         }
         "1.2.840.10045.2.1" => {
             let curve = if alg.len() > 1 { der_oid_str(&d[alg[1].vs..alg[1].ve]) } else { String::new() };
-            if curve != "1.2.840.10045.3.1.7" { return Ok(TlsPubKey::Unsupported(format!("ec curve {curve}"))); }
-            if bits.len() != 65 || bits[0] != 4 { return Err("x509: bad EC point".into()); }
-            Ok(TlsPubKey::EcP256 { x: big_from_be_fixed(&bits[1..33], 8), y: big_from_be_fixed(&bits[33..65], 8) })
+            match curve.as_str() {
+                "1.2.840.10045.3.1.7" => {
+                    if bits.len() != 65 || bits[0] != 4 { return Err("x509: bad EC point".into()); }
+                    Ok(TlsPubKey::EcP256 { x: big_from_be_fixed(&bits[1..33], 8), y: big_from_be_fixed(&bits[33..65], 8) })
+                }
+                "1.3.132.0.34" => {
+                    if bits.len() != 97 || bits[0] != 4 { return Err("x509: bad P-384 EC point".into()); }
+                    Ok(TlsPubKey::EcP384 { x: big_from_be_fixed(&bits[1..49], 12), y: big_from_be_fixed(&bits[49..97], 12) })
+                }
+                other => Ok(TlsPubKey::Unsupported(format!("ec curve {other}"))),
+            }
+        }
+        "1.3.101.112" => {
+            if bits.len() != 32 { return Err("x509: bad Ed25519 public key".into()); }
+            Ok(TlsPubKey::Ed25519(bits.to_vec()))
         }
         other => Ok(TlsPubKey::Unsupported(other.to_string())),
     }
@@ -16837,6 +17134,16 @@ fn tls_parse_sec1_ec(der: &[u8]) -> Result<TlsPrivKey, String> {
     if t.tag != 0x30 { return Err("pem: bad EC private key".into()); }
     let k = der_kids(der, t.vs, t.ve)?;
     if k.len() < 2 || k[1].tag != 0x04 { return Err("pem: bad EC private key".into()); }
+    // Optional [0] parameters carry the named curve OID; reject non-P-256 curves explicitly.
+    for kk in &k {
+        if kk.tag == 0xa0 {
+            let inner = der_tlv(der, kk.vs)?;
+            let curve = der_oid_str(&der[inner.vs..inner.ve]);
+            if curve == "1.3.132.0.34" { return Err("tls: P-384 private keys are not supported (only RSA and P-256 EC keys can sign)".into()); }
+            if curve != "1.2.840.10045.3.1.7" { return Err(format!("tls: unsupported EC private key curve {curve} (only P-256)")); }
+        }
+    }
+    if k[1].ve - k[1].vs != 32 { return Err("tls: EC private keys must be P-256 (32-byte scalar)".into()); }
     let d = big_from_be_fixed(&der[k[1].vs..k[1].ve], 8);
     let (x, y) = ecdsa_p256_public_from_priv(&d)?;
     Ok(TlsPrivKey::EcP256 { d, x, y })
@@ -16856,7 +17163,15 @@ fn tls_load_private_key(path: &str) -> Result<TlsPrivKey, String> {
         let inner = &b[k[2].vs..k[2].ve];
         return match oid.as_str() {
             "1.2.840.113549.1.1.1" => tls_parse_rsa_pkcs1(inner),
-            "1.2.840.10045.2.1" => tls_parse_sec1_ec(inner),
+            "1.2.840.10045.2.1" => {
+                if alg.len() > 1 {
+                    let curve = der_oid_str(&b[alg[1].vs..alg[1].ve]);
+                    if curve == "1.3.132.0.34" { return Err("tls: P-384 private keys are not supported (only RSA and P-256 EC keys can sign)".into()); }
+                    if curve != "1.2.840.10045.3.1.7" { return Err(format!("tls: unsupported EC private key curve {curve} (only P-256)")); }
+                }
+                tls_parse_sec1_ec(inner)
+            }
+            "1.3.101.112" => Err("tls: Ed25519 private keys are not supported (only RSA and P-256 EC keys can sign)".into()),
             other => Err(format!("tls: unsupported private key algorithm {other}")),
         };
     }
@@ -16866,19 +17181,29 @@ fn tls_load_private_key(path: &str) -> Result<TlsPrivKey, String> {
 }
 
 fn tls_verify_sig(pk: &TlsPubKey, alg: &TlsSigAlg, msg: &[u8], sig: &[u8]) -> Result<(), String> {
+    let ecdsa_der = |limbs: usize| -> Result<(Vec<u32>, Vec<u32>), String> {
+        let t = der_tlv(sig, 0)?;
+        if t.tag != 0x30 { return Err("ecdsa: bad DER signature".into()); }
+        let kk = der_kids(sig, t.vs, t.ve)?;
+        if kk.len() < 2 { return Err("ecdsa: bad DER signature".into()); }
+        let r = big_from_be_fixed(&sig[kk[0].vs..kk[0].ve], limbs);
+        let s = big_from_be_fixed(&sig[kk[1].vs..kk[1].ve], limbs);
+        Ok((r, s))
+    };
     match (pk, alg) {
         (TlsPubKey::Rsa { n, e }, TlsSigAlg::RsaPkcs1(h)) => rsa_verify_pkcs1(n, e, *h, msg, sig),
         (TlsPubKey::Rsa { n, e }, TlsSigAlg::RsaPss(h)) => rsa_verify_pss(n, e, *h, msg, sig, h.len()),
-        (TlsPubKey::EcP256 { x, y }, TlsSigAlg::EcdsaP256(h)) => {
+        (TlsPubKey::EcP256 { x, y }, TlsSigAlg::EcdsaP256(h)) | (TlsPubKey::EcP256 { x, y }, TlsSigAlg::EcdsaP384(h)) => {
+            let (r, s) = ecdsa_der(8)?;
             let dig = h.digest(msg);
-            let t = der_tlv(sig, 0)?;
-            if t.tag != 0x30 { return Err("ecdsa: bad DER signature".into()); }
-            let kk = der_kids(sig, t.vs, t.ve)?;
-            if kk.len() < 2 { return Err("ecdsa: bad DER signature".into()); }
-            let r = big_from_be_fixed(&sig[kk[0].vs..kk[0].ve], 8);
-            let s = big_from_be_fixed(&sig[kk[1].vs..kk[1].ve], 8);
             ecdsa_p256_verify(x, y, &dig, &r, &s)
         }
+        (TlsPubKey::EcP384 { x, y }, TlsSigAlg::EcdsaP384(h)) | (TlsPubKey::EcP384 { x, y }, TlsSigAlg::EcdsaP256(h)) => {
+            let (r, s) = ecdsa_der(12)?;
+            let dig = h.digest(msg);
+            ecdsa_p384_verify(x, y, &dig, &r, &s)
+        }
+        (TlsPubKey::Ed25519(pk_bytes), TlsSigAlg::Ed25519) => ed25519_verify(pk_bytes, msg, sig),
         (_, TlsSigAlg::Unsupported(a)) => Err(format!("tls: unsupported signature algorithm {a}")),
         (TlsPubKey::Unsupported(a), _) => Err(format!("tls: unsupported public key type {a}")),
         _ => Err("tls: signature algorithm does not match key type".into()),
@@ -17070,6 +17395,45 @@ mod tls_crypto_tests {
     }
 
     #[test]
+    fn unsupported_private_key_curves_error_clearly() {
+        let dir = format!("{}/tests/fixtures/", env!("CARGO_MANIFEST_DIR"));
+        let err = |name: &str| match tls_load_private_key(&format!("{dir}{name}")) {
+            Ok(_) => panic!("{name} should be rejected"),
+            Err(e) => e,
+        };
+        assert!(err("p384_srv.key").contains("P-384 private keys are not supported"));
+        assert!(err("ed25519_srv.key").contains("Ed25519 private keys are not supported"));
+        assert!(tls_load_private_key(&format!("{dir}pure_tls_srv.key")).is_ok());
+        assert!(tls_load_private_key(&format!("{dir}tls_key.pem")).is_ok());
+    }
+
+    #[test]
+    fn ed25519_and_p384_verify_vectors() {
+        // RFC 8032 test vector 1: empty message
+        let pk = h("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let sig = h("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+        ed25519_verify(&pk, b"", &sig).unwrap();
+        assert!(ed25519_verify(&pk, b"x", &sig).is_err());
+        let mut bad = sig.clone();
+        bad[0] ^= 1;
+        assert!(ed25519_verify(&pk, b"", &bad).is_err());
+        // RFC 8032 test vector 2: one-byte message 0x72
+        let pk2 = h("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+        let sig2 = h("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00");
+        ed25519_verify(&pk2, &[0x72], &sig2).unwrap();
+        assert!(ed25519_verify(&pk2, &[0x73], &sig2).is_err());
+        // P-384 ECDSA (secp384r1 key, SHA-384 over "hello p384")
+        let px = big_from_be_fixed(&h("dfdd5d534c40a5f54b2afa64c1dcd8d9397143566b6ca6e8d6933bb8118f05acfa886c880f80bd685799cfb110b8aad1"), 12);
+        let py = big_from_be_fixed(&h("3faeead5e75da5c302af7b500e5de695a43d07506a3acfbbd8de283dfde47fef3174965d5d1928ec038898761a44c677"), 12);
+        assert!(p384_on_curve(&px, &py));
+        let dig = tls_sha384_bytes(b"hello p384");
+        let r = big_from_be_fixed(&h("5102d92540f362b9ecb9ebe5c1eddebf047b52ea7b008b178ed23ab6b4aff4deb373819f857f6d6f736591be964f55be"), 12);
+        let s = big_from_be_fixed(&h("6d93be41fe3d52415446427cb8e842d70715ccfc1c096de80caaeb466e1924ae649e16d633efa0803e3d9da09f084859"), 12);
+        ecdsa_p384_verify(&px, &py, &dig, &r, &s).unwrap();
+        assert!(ecdsa_p384_verify(&px, &py, &tls_sha384_bytes(b"hello p384!"), &r, &s).is_err());
+    }
+
+    #[test]
     fn rsa_pkcs1_verify_openssl_vector() {
         // 1024-bit key + PKCS#1 v1.5 SHA-256 signature over "hello rsa test" generated with openssl
         let n = big_from_be(&h("b823741d1df86cc9961bef8501c08e85e1281e2cc1029a7e154af905eb1cede4aa3c197c40de0f402e0a5c6f3a99eae9093543a90734e96547258a765a7ab55551533ea308dfd98cda40e70dc1bfe4cd7a3706c5ab4510a385a2696996dd012043bf44b4a9d66cedf776b819f474ab8d0148d3c4b271e623f6c51000ba80cbdb"));
@@ -17244,11 +17608,12 @@ fn tls_parse_exts(body: &[u8]) -> Result<Vec<(u16, &[u8])>, String> {
 fn tls_sigalg_from_code(code: u16) -> Option<TlsSigAlg> {
     match code {
         0x0403 => Some(TlsSigAlg::EcdsaP256(TlsHash::Sha256)),
-        0x0503 => Some(TlsSigAlg::EcdsaP256(TlsHash::Sha384)),
+        0x0503 => Some(TlsSigAlg::EcdsaP384(TlsHash::Sha384)),
         0x0401 => Some(TlsSigAlg::RsaPkcs1(TlsHash::Sha256)),
         0x0501 => Some(TlsSigAlg::RsaPkcs1(TlsHash::Sha384)),
         0x0804 => Some(TlsSigAlg::RsaPss(TlsHash::Sha256)),
         0x0805 => Some(TlsSigAlg::RsaPss(TlsHash::Sha384)),
+        0x0807 => Some(TlsSigAlg::Ed25519),
         _ => None,
     }
 }
@@ -17305,8 +17670,8 @@ fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> 
         sni.extend_from_slice(hb);
         tls_push_ext(&mut exts, 0x0000, &sni);
     }
-    tls_push_ext(&mut exts, 0x000a, &[0, 4, 0, 0x1d, 0, 0x17]); // supported_groups: x25519, secp256r1
-    let sigalgs: [u16; 6] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0501, 0x0805];
+    tls_push_ext(&mut exts, 0x000a, &[0, 6, 0, 0x1d, 0, 0x17, 0, 0x18]); // supported_groups: x25519, secp256r1, secp384r1
+    let sigalgs: [u16; 7] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0501, 0x0805, 0x0807];
     let mut sa = Vec::new();
     tls_put_u16(&mut sa, (sigalgs.len() * 2) as u16);
     for s in sigalgs { tls_put_u16(&mut sa, s); }

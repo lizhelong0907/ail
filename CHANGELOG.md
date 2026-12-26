@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### TLS: Ed25519 and ECDSA P-384 certificates (verification)
+- New pure-Rust `ed25519_verify` (extended twisted-Edwards point arithmetic on the existing curve25519
+  field ops, RFC 8032 decompress/sqrt, scalars reduced mod L with the generic `Mont`, base point
+  `58 66…66`) and full P-384 field/curve arithmetic (`Mont` with 12 limbs, Jacobian double/add with
+  a = −3, `ecdsa_p384_verify`).
+- `X509Cert` / `TlsPubKey` now parse Ed25519 (OID 1.3.101.112) and secp384r1 (OID 1.3.132.0.34) keys;
+  `TlsSigAlg` gained `Ed25519` (0x0807) and `EcdsaP384` (0x0503), with cross-digest ECDSA verification
+  (P-256 key + SHA-384 / P-384 key + SHA-256, as X.509 permits). ClientHello offers 7 signature schemes
+  (+Ed25519) and 3 groups (+secp384r1, which OpenSSL TLS 1.2 requires for P-384 ECDSA certs).
+- Non-P-256/Ed25519 **private keys** fail early with a clear `E_TLS` instead of being misparsed as P-256.
+- Fixtures `ed25519_ca.pem`/`ed25519_srv.pem`/`ed25519_srv.key` and `p384_ca.pem`/`p384_srv.pem`/
+  `p384_srv.key`; unit vectors `ed25519_and_p384_verify_vectors` (RFC 8032 vectors 1–2, OpenSSL P-384
+  signature), `unsupported_private_key_curves_error_clearly`; integration test
+  `ed25519_and_p384_certificates_work_in_tls` (TLS 1.3 + 1.2, interp/AOT parity, mismatched CA → `E_TLS`).
+
 ### Static checks (v4) — structural contract compatibility for node references
 - `contract_compat` in `src/eval.rs`: when a node contract is checked against an `Ident` whose node has
   its own declared contract, compare the shapes structurally (list element, map value with string-key

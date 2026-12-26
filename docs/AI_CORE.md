@@ -55,7 +55,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
 | M7 | **Raw sockets + DNS** | TCP/UDP/Unix/IPv6 handles, own DNS client (A/AAAA/CNAME, TCP fallback) | **Done (v1)** — `net_*` builtins, interp + AOT |
 | M9 | **Protocol modules (AIL-source)** | Redis RESP2, SMTP (plain/STARTTLS/TLS, AUTH PLAIN, dot-stuffing), MQTT 3.1.1 (connect/publish/subscribe/ping), PostgreSQL v3 (MD5/SCRAM-SHA-256/TLS, simple + extended queries) on top of `net_*` + `net_tls_connect` | **Done (v1)** — `std/redis`, `std/smtp`, `std/mqtt`, `std/postgres` |
-| M8 | **Pure-Rust TLS 1.3** | client + server, X25519, AES-128/256-GCM, RSA (PKCS#1/PSS) + ECDSA P-256, chain/hostname verify, ALPN, mTLS — no OpenSSL/dlopen | **Done (v2)** — client also negotiates TLS 1.2 (ECDHE x25519/secp256r1, AES-GCM, mTLS); server TLS 1.2 + Ed25519/P-384 certs not supported |
+| M8 | **Pure-Rust TLS 1.3** | client + server, X25519, AES-128/256-GCM, RSA (PKCS#1/PSS) + ECDSA P-256, chain/hostname verify, ALPN, mTLS — no OpenSSL/dlopen | **Done (v3)** — client also negotiates TLS 1.2 (ECDHE x25519/secp256r1, AES-GCM, mTLS); certificate verification accepts RSA, ECDSA P-256/P-384 and Ed25519 keys (any chain depth, TLS 1.2 + 1.3); server TLS 1.2 and non-RSA/P-256 private keys (signing) still unsupported |
 | M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json`, `std/csv`, `std/ini`, `std/date`, `std/regex` ported; embedded module loader done |
 
 M1–M5 are the precondition for M6: you cannot write an AIL stdlib without loops, mutable state,

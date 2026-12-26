@@ -26,6 +26,34 @@ fn alloc_ports(n: usize) -> Vec<u16> {
     (0..n).map(|k| (base + start + k) as u16).collect()
 }
 
+/// Kills and reaps spawned fixture processes when dropped (including on test panic).
+struct ChildGuard(Vec<std::process::Child>);
+
+impl ChildGuard {
+    fn new() -> ChildGuard { ChildGuard(Vec::new()) }
+    fn spawn_py(&mut self, args: Vec<String>) {
+        let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        self.0.push(c);
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        for c in self.0.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    }
+}
+
+fn wait_ports(ports: &[u16], label: &str) {
+    for &p in ports {
+        let mut ok = false;
+        for _ in 0..200 {
+            if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() { ok = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ok, "{label} fixture on {p} did not start");
+    }
+}
+
 fn write_plan(dir: &Path, src: &str) -> PathBuf {
     let p = dir.join("plan.ail2");
     fs::write(&p, src).unwrap();
@@ -3952,24 +3980,13 @@ fn tls12_client_interoperates_with_legacy_servers() {
     let (ca, srvpem, srvkey, clipem, clikey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("pure_tls_cli.pem"), fx("pure_tls_cli.key"));
     let pp = alloc_ports(5);
     let (p1, p2, p3, p4, p5) = (pp[0], pp[1], pp[2], pp[3], pp[4]);
-    let mut children: Vec<std::process::Child> = Vec::new();
-    let mut spawn = |args: Vec<String>, children: &mut Vec<std::process::Child>| {
-        let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
-        children.push(c);
-    };
-    spawn(vec![fx("https_server.py"), p1.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12".into()], &mut children);
-    spawn(vec![fx("https_server.py"), p2.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12-p256".into()], &mut children);
-    spawn(vec![fx("https_server.py"), p3.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12-aes256".into()], &mut children);
-    spawn(vec![fx("pure_tls_peer.py"), "server".into(), p4.to_string(), srvpem.clone(), srvkey.clone(), "tls12".into()], &mut children);
-    spawn(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p5.to_string(), srvpem.clone(), srvkey.clone(), ca.clone(), "tls12".into()], &mut children);
-    for p in [p1, p2, p3, p4, p5] {
-        let mut ok = false;
-        for _ in 0..120 {
-            if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() { ok = true; break; }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(ok, "tls12 fixture on {p} did not start");
-    }
+    let mut children = ChildGuard::new();
+    children.spawn_py(vec![fx("https_server.py"), p1.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12".into()]);
+    children.spawn_py(vec![fx("https_server.py"), p2.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12-p256".into()]);
+    children.spawn_py(vec![fx("https_server.py"), p3.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12-aes256".into()]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p4.to_string(), srvpem.clone(), srvkey.clone(), "tls12".into()]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p5.to_string(), srvpem.clone(), srvkey.clone(), ca.clone(), "tls12".into()]);
+    wait_ports(&[p1, p2, p3, p4, p5], "tls12");
     let src = r#"read_all_soft = t => loop_while(bytes_from_ints([]), fn(acc) => true, fn(acc) => when attempt(fn() => net_read(t, 4096, {timeout_ms: 2000}), e => nil) {
   nil => stop(acc),
   b => when len(b) { 0 => stop(acc), _ => bytes_concat(acc, b) }
@@ -3995,9 +4012,59 @@ print("tls12-ok", v1, v2, v3)
     let plan = dir.join("tls12.ail2");
     fs::write(&plan, src).unwrap();
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
-    for c in children.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    drop(children);
     assert_eq!(code, 0, "tls12 interp stderr: {err}");
     assert!(out.contains("tls12-oktrue") && out.matches("true").count() >= 3, "stdout: {out}");
+}
+
+#[test]
+fn ed25519_and_p384_certificates_work_in_tls() {
+    let dir = tmp_dir("ed384");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let pp = alloc_ports(4);
+    let (p1, p2, p3, p4) = (pp[0], pp[1], pp[2], pp[3]);
+    let mut children = ChildGuard::new();
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p1.to_string(), fx("ed25519_srv.pem"), fx("ed25519_srv.key")]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p2.to_string(), fx("p384_srv.pem"), fx("p384_srv.key")]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p3.to_string(), fx("ed25519_srv.pem"), fx("ed25519_srv.key"), "tls12".into()]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p4.to_string(), fx("p384_srv.pem"), fx("p384_srv.key"), "tls12".into()]);
+    wait_ports(&[p1, p2, p3, p4], "ed25519/p384");
+    let src = r#"read_all_soft = t => loop_while(bytes_from_ints([]), fn(acc) => true, fn(acc) => when attempt(fn() => net_read(t, 4096, {timeout_ms: 2000}), e => nil) {
+  nil => stop(acc),
+  b => when len(b) { 0 => stop(acc), _ => bytes_concat(acc, b) }
+})
+fetch = (port, host, opts) => let h = net_tcp_connect("127.0.0.1", port, {timeout_ms: 5000}) in let t = net_tls_connect(h, host, opts) in seq([
+  fn() => net_write(t, "GET /hello HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"),
+  fn() => read_all_soft(t),
+  fn() => net_close(t)
+])
+r1 = fetch(__P1__, "localhost", {ca_file: "__EDCA__"})
+r2 = fetch(__P2__, "localhost", {ca_file: "__P384CA__"})
+r3 = fetch(__P3__, "localhost", {ca_file: "__EDCA__"})
+r4 = fetch(__P4__, "localhost", {ca_file: "__P384CA__"})
+bad1 = attempt(fn() => fetch(__P1__, "localhost", {ca_file: "__P384CA__"}), e => e["code"])
+bad2 = attempt(fn() => fetch(__P2__, "localhost", {ca_file: "__EDCA__"}), e => e["code"])
+v1 = verify(contains(bytes_to_text(r1[1]), "hello ") && contains(bytes_to_text(r2[1]), "hello "), "TLS 1.3 with Ed25519 and ECDSA P-384 server certificates")
+v2 = verify(contains(bytes_to_text(r3[1]), "hello ") && contains(bytes_to_text(r4[1]), "hello "), "TLS 1.2 with Ed25519 and ECDSA P-384 server certificates")
+v3 = verify(bad1 == "E_TLS" && bad2 == "E_TLS", "Ed25519 and P-384 certificates reject a mismatched CA")
+print("ed384-ok", v1, v2, v3)
+"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string())
+   .replace("__P3__", &p3.to_string()).replace("__P4__", &p4.to_string())
+   .replace("__EDCA__", &fx("ed25519_ca.pem")).replace("__P384CA__", &fx("p384_ca.pem"));
+    let plan = dir.join("ed384.ail2");
+    fs::write(&plan, &src).unwrap();
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "ed384 interp stderr: {err}");
+    assert!(out.contains("ed384-oktrue") && out.matches("true").count() >= 3, "interp stdout: {out}");
+    let (bcode, bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "build failed: {berr}");
+    let aout = Command::new(&bin).output().expect("run aot binary");
+    let astdout = String::from_utf8_lossy(&aout.stdout).to_string();
+    let astderr = String::from_utf8_lossy(&aout.stderr).to_string();
+    drop(children);
+    assert_eq!(aout.status.code(), Some(0), "aot stderr: {astderr}");
+    assert_eq!(astdout, out, "interp/AOT output parity");
 }
 
 #[test]

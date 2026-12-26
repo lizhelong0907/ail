@@ -298,7 +298,8 @@ entities decoded) both return a document node:
 - **Built-in TLS 1.3 (pure Rust)**: `https://`, `wss://` and TLS servers use our own TLS 1.3
   implementation — no OpenSSL, no `dlopen`, no C library, no external crate, no curl. Suites
   `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`, X25519 key exchange, RSA (PKCS#1 v1.5 /
-  PSS) and ECDSA P-256 certificates, SHA-256/SHA-384/HMAC/HKDF, AES-GCM. Client-side verification
+  PSS), ECDSA P-256/P-384 and Ed25519 certificates, SHA-256/SHA-384/SHA-512/HMAC/HKDF, AES-GCM.
+  Client-side verification
   checks the certificate chain against `ca_file` / `ca_path` or the system bundle
   (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-certificates.crt`,
   `/etc/ssl/cert.pem`), validity dates, hostname/IP SAN (wildcard `*.example.com` matches one
@@ -310,7 +311,12 @@ entities decoded) both return a document node:
   ECDHE on x25519 or secp256r1, TLS 1.2 PRF (SHA-256 / SHA-384) and the RFC 5288 AES-GCM record format
   (4-byte salt + 8-byte explicit nonce), with the same certificate-chain / hostname verification,
   ServerKeyExchange signature check, server Finished verification and mTLS (`cert_file`/`key_file`).
-  TLS 1.2 server side, TLS 1.1 and older, Ed25519 and P-384 certificates are not supported yet.
+  Offered signature schemes: ECDSA P-256/SHA-256, ECDSA P-384/SHA-384, Ed25519, RSA-PSS and RSA-PKCS#1
+  (SHA-256/SHA-384); offered groups x25519, secp256r1, secp384r1. Certificate verification supports
+  RSA, ECDSA P-256, ECDSA P-384 and Ed25519 keys in the leaf and any chain certificate (certificate
+  signatures themselves may be Ed25519, ECDSA P-256/P-384 or RSA).
+  TLS 1.2 server side, TLS 1.1 and older, and non-RSA/P-256 **private keys** (server or mTLS client
+  keys) are not supported yet — a P-384/Ed25519 private key file is rejected with a clear `E_TLS`.
   A clean TCP close at a record boundary (servers that skip `close_notify`) is treated as end-of-stream;
   a timeout returns the usual `E_NET` timeout error.
   Options: `verify_tls: false` disables verification (explicit opt-in for
@@ -366,7 +372,7 @@ entities decoded) both return a document node:
   (extensions + trailers), concurrent connections, idle timeout `timeout_ms`,
   body cap 16 MB. If `tls_cert` + `tls_key` (PEM) are
   given the listener speaks HTTPS via the built-in pure-Rust TLS 1.3 server
-  (ECDSA P-256 or RSA certificates, PKCS#8/PKCS#1/SEC1 keys); adding
+  (ECDSA P-256 or RSA private keys, PKCS#8/PKCS#1/SEC1; P-384/Ed25519 keys are verification-only); adding
   `tls_client_ca` (PEM CA) enables mutual TLS requiring a client certificate
   (`E_TLS` on TLS setup failure, fatal `certificate_required` alert sent). Handler receives `req = {method, path, query, raw_path, version,
   tls, headers: {...lowercase}, body, body_bytes}` (`tls` is a bool) and
