@@ -125,8 +125,11 @@ found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => s
 - Raw `while`/`break` syntax was deliberately not added: dataflow + `loop_while` keeps the language
   expression-only and parallel-layer friendly.
 - Performance: AOT inlines literal-lambda `loop_while` into a native loop; pure-int cond/body run as an
-  i128 register loop (1e6 iterations: 1.09 ms vs 158 ms before; `BENCH.md`). Non-int state or overflow
-  falls back to the generic inlined loop — identical semantics.
+  i128 register loop (1e6 iterations: 1.09 ms vs 158 ms before; `BENCH.md`). Scalar float state and
+  fixed float-list state run as f64 register loops in both the interpreter and AOT (50M-iteration
+  float-tuple loop: interp 18.05 s → 1.38 s, AOT 8.41 s → 0.28 s; `BENCH.md`). Non-int/non-float
+  state, mixed int/float lists, overflow or division by zero fall back to the generic inlined loop —
+  identical semantics.
 
 ## M4: Concurrency primitives — implemented (v2, cooperative cancellation)
 

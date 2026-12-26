@@ -136,3 +136,23 @@ through these fast paths, so bulk TLS throughput improves by the same factor. Co
 `aesni_matches_software_aes_gcm_cbc` cross-checks CTR/GHASH/CBC against the software reference for
 16/24/32-byte keys and lengths 0..1000 plus NIST GCM test vectors 1 & 3. `AIL2_NO_AESNI=1`
 forces the software path (used by the benchmark and available as a diagnostic escape hatch).
+
+## Float loop state (scalar float / float-tuple registers)
+
+`loop_while` state that is a float scalar or a fixed list of floats is unboxed into f64 registers
+in both the interpreter (`try_lw_fast_float`: `FfOp` stack program, pure arithmetic + comparisons +
+`&&`/`||`/`!`) and AOT (`FcCtx` templates emitting an f64 register loop). The comparison is a
+50M-iteration float-tuple loop `loop_while([1.5, 0.0], p => p[1] < 50000000, p => [p[0] + p[1] / 7,
+p[1] + 1])` against a body that cannot take the fast path (`sqrt(p[1])` instead of `p[1] / 7`, same
+iteration count, generic inlined loop):
+
+| runtime | generic loop | float register loop | speedup |
+|---|---|---|---|
+| interpreter | 18.05 s | **1.38 s** | 13× |
+| AOT binary | 8.41 s | **0.28 s** | 30× |
+
+AOT is now ~180M iterations/s for a two-register float state. Mixed int/float lists (e.g.
+`[1.5, 0]`), non-float state, `when` in body, integer literals/outer ints outside ±2^53, and
+division/modulo by zero fall back to the generic loop with identical results (division by zero
+still raises `E_TYPE`). Interpreter and AOT return identical values (parity checked in
+`float_loop_fast_path_matches_generic`).

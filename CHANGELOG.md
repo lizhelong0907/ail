@@ -2,6 +2,27 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Float `loop_while` fast path: f64 register state in interpreter + AOT
+- Interpreter (`try_lw_fast_float` in `src/eval.rs`): scalar float state (`Value::Num`) or a list
+  state whose slots are all floats (`Value::floats` or a list of floats) is held in an f64 register
+  stack program (`FfOp`: add/sub/mul/div/rem/neg, comparisons, `&&`/`||`/`!`, truthiness). Condition
+  and body must be pure arithmetic/comparison expressions over the state (scalar `x`, or tuple
+  `p[k]`) plus float/int outer captures; integer literals and outer ints are folded only when
+  exactly representable (`|v| <= 2^53`, checked on the integer before casting). Division/modulo by
+  zero, unsupported shapes (e.g. `when` in the body, mixed int/float slots, oversized ints) and
+  cancellation return `None`, so the generic loop runs or raises `E_TYPE`/`E_CANCELLED` unchanged.
+- AOT (`FcCtx` / `fc_num` / `fc_bool` / `fc_ext_decls` in `src/codegen.rs`): emits a real f64 register
+  loop for scalar float state (`__lw_init.as_num()?`) and fixed float-list state (`as_floats_ref`
+  or a list of `as_num` slots), bailing to the generic inlined loop on any runtime mismatch. New
+  runtime helpers `eval::rt::fast_fdiv` / `fast_frem` return `None` on a zero divisor so the generic
+  path raises `E_TYPE`.
+- Benchmark (50M-iteration float-tuple loop `[p[0] + p[1] / 7, p[1] + 1]` vs a `sqrt(p[1])` body that
+  forces the generic loop): interpreter 18.05 s → 1.38 s (13×), AOT 8.41 s → 0.28 s (30×).
+- Test `float_loop_fast_path_matches_generic` (interp + AOT parity): scalar loop, float tuple loop,
+  `&&`/`!`/comparison conditions, `%` body, already-false condition, outer float/int captures,
+  mixed int/float list fallback preserving slot kinds, outer int `9007199254740993` precision
+  fallback, `x / 0` and `x % 0` → `E_TYPE`, cancellation of an infinite float loop → `E_CANCELLED`.
+
 ### Static checks v5: container element/value kinds, inferred node types, dead `when` arms
 - `infer_elem_kind` / `infer_map_val_kind`: element kind of list expressions (list literals with a
   uniform element kind, `list<T>` contracts, `split`/`lines`/`keys`/`args`/`glob` → string,

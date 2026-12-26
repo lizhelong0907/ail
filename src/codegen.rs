@@ -424,6 +424,90 @@ fn st_ext_decls(ext: &[(String, String)]) -> String {
     ext.iter().map(|(reg, src)| format!("let {reg}: i128 = match ({src}).as_int() {{ Some(__x) => __x as i128, None => return None }};")).collect()
 }
 
+/// Float counterpart of `StCtx`: pure-numeric loop state held in f64 registers (`__lwv` scalar,
+/// `__lwv0..` for float-list state). All arithmetic runs in the f64 domain, which matches the
+/// generic semantics whenever the state starts as floats; integer literals/outer ints are folded
+/// to f64 only when exactly representable (|x| <= 2^53) and `/` or `%` by zero bails out.
+#[derive(Clone)]
+struct FcCtx<'a> {
+    params: &'a [String],
+    tuple_n: Option<usize>,
+    scope: &'a HashMap<String, String>,
+    ext: Vec<(String, String)>,
+    tmp: usize,
+}
+
+impl<'a> FcCtx<'a> {
+    fn fresh(&mut self, tag: &str) -> String { let n = self.tmp; self.tmp += 1; format!("__{tag}{n}") }
+}
+
+fn fc_num(e: &Expr, cx: &mut FcCtx) -> Option<String> {
+    match e {
+        Expr::Num(n) => Some(format!("({:?}f64)", n)),
+        Expr::Int(i) => {
+            if *i > 9007199254740992i64 || *i < -9007199254740992i64 { return None; }
+            Some(format!("({:?}f64)", *i as f64))
+        }
+        Expr::Ident(n) => {
+            if cx.tuple_n.is_none() && cx.params.len() == 1 && &cx.params[0] == n { return Some("(__lwv)".to_string()); }
+            if cx.params.iter().any(|p| p == n) { return None; }
+            if n.starts_with("__") || is_builtin(n) { return None; }
+            let src = cx.scope.get(n)?.clone();
+            let reg = match cx.ext.iter().find(|(_, sr)| sr == &src) {
+                Some((r, _)) => r.clone(),
+                None => { let r = cx.fresh("lwf"); cx.ext.push((r.clone(), src)); r }
+            };
+            Some(format!("({reg})"))
+        }
+        Expr::Index(base, idx) => {
+            let n = cx.tuple_n?;
+            if let (Expr::Ident(bn), Expr::Int(k)) = (&**base, &**idx) {
+                if cx.params.len() == 1 && &cx.params[0] == bn && *k >= 0 && (*k as usize) < n {
+                    return Some(format!("(__lwv{k})"));
+                }
+            }
+            None
+        }
+        Expr::Unary(op, x) if op == "-" => Some(format!("(-({}))", fc_num(x, cx)?)),
+        Expr::Binary(op, a, b) => match op.as_str() {
+            "+" => Some(format!("(({}) + ({}))", fc_num(a, cx)?, fc_num(b, cx)?)),
+            "-" => Some(format!("(({}) - ({}))", fc_num(a, cx)?, fc_num(b, cx)?)),
+            "*" => Some(format!("(({}) * ({}))", fc_num(a, cx)?, fc_num(b, cx)?)),
+            "/" => Some(format!("eval::rt::fast_fdiv(({}), ({}))?", fc_num(a, cx)?, fc_num(b, cx)?)),
+            "%" => Some(format!("eval::rt::fast_frem(({}), ({}))?", fc_num(a, cx)?, fc_num(b, cx)?)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn fc_bool(e: &Expr, cx: &mut FcCtx) -> Option<String> {
+    match e {
+        Expr::Bool(b) => Some(b.to_string()),
+        Expr::Unary(op, x) if op == "!" => Some(format!("(!({}))", fc_bool(x, cx)?)),
+        Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
+            let av = fc_bool(a, cx)?;
+            let bv = fc_bool(b, cx)?;
+            Some(format!("(({av}) {op} ({bv}))"))
+        }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+            let av = fc_num(a, cx)?;
+            let bv = fc_num(b, cx)?;
+            Some(format!("(({av}) {op} ({bv}))"))
+        }
+        _ => {
+            let v = fc_num(e, cx)?;
+            Some(format!("(({v}) != 0.0)"))
+        }
+    }
+}
+
+fn fc_ext_decls(ext: &[(String, String)]) -> String {
+    ext.iter().map(|(reg, src)| format!(
+        "let {reg}: f64 = match ({src}).as_num() {{ Some(__x) => __x, None => match ({src}).as_int() {{ Some(__i) => {{ if __i > 9007199254740992i64 || __i < -9007199254740992i64 {{ return None; }} __i as f64 }}, None => return None }} }};"
+    )).collect()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum FType { Int, Float }
 
@@ -801,6 +885,20 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                         ));
                                     }
                                 }
+                                // Scalar float fast path: `loop_while(1.5, x => x < 10, x => x + 0.5)`
+                                // keeps the state in one f64 register; int init falls back to the int path/generic.
+                                {
+                                    let mut fcx = FcCtx { params: cparams, tuple_n: None, scope, ext: Vec::new(), tmp: 0 };
+                                    if let Some(cb) = fc_bool(cbody, &mut fcx) {
+                                        fcx.params = bparams;
+                                        if let Some(nb) = fc_num(bbody, &mut fcx) {
+                                            let ext_decls = fc_ext_decls(&fcx.ext);
+                                            return Ok(format!(
+                                                "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let mut __lwv: f64 = __lw_init.as_num()?; {ext_decls} let mut __lw_t: u32 = 0; loop {{ __lw_t = __lw_t.wrapping_add(1); if (__lw_t & 0xff) == 0 && eval::rt::task_cancelled() {{ return None; }} if !({cb}) {{ break; }} let __lw_n: f64 = {nb}; __lwv = __lw_n; }} Some(Value::Num(__lwv)) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                            ));
+                                        }
+                                    }
+                                }
                                 // Tuple fast path: fixed-length int list state `[a, b, ...]` unboxed into
                                 // `__lwv0..` i128 registers (no list allocation per iteration).
                                 if let Expr::List(items) = &**bbody {
@@ -857,6 +955,32 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                                         "{{ let __lw_init = ({initc})?; let mut __lw_next: Value = __lw_init.clone(); let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} {ext_decls} let mut __lw_t: u32 = 0; loop {{ __lw_t = __lw_t.wrapping_add(1); if (__lw_t & 0xff) == 0 && eval::rt::task_cancelled() {{ __lw_next = Value::ints(vec![{ret}]); return None; }} let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => {{ __lw_next = Value::ints(vec![{ret}]); return Some(Value::ints(vec![{ret}])); }}, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }} let __lw_pre = (|| -> Option<[i128; {n}]> {{ Some([{pre_arr}]) }})(); let __lw_pre = match __lw_pre {{ Some(__v) => __v, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }}; let __lw_cok = (|| -> Option<bool> {{ Some(({call}).is_ok()) }})(); if !matches!(__lw_cok, Some(true)) {{ __lw_next = Value::ints(vec![{ret}]); return None; }} if __lw_pre.iter().any(|__x| *__x < i64::MIN as i128 || *__x > i64::MAX as i128) {{ __lw_next = Value::ints(vec![{ret}]); return None; }} {assigns} }} }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {{ let __lw_init = __lw_next; {generic} }} }} }}"
                                                     ));
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Float tuple fast path: list state whose slots all start as floats,
+                                // unboxed into f64 registers (no list allocation per iteration).
+                                if let Expr::List(items) = &**bbody {
+                                    let n = items.len();
+                                    if (1..=8).contains(&n) {
+                                        let mut fcx = FcCtx { params: cparams, tuple_n: Some(n), scope, ext: Vec::new(), tmp: 0 };
+                                        if let Some(cb) = fc_bool(cbody, &mut fcx) {
+                                            fcx.params = bparams;
+                                            let mut bexprs = Vec::new();
+                                            let mut ok = true;
+                                            for it in items {
+                                                match fc_num(it, &mut fcx) { Some(x) => bexprs.push(x), None => { ok = false; break; } }
+                                            }
+                                            if ok {
+                                                let decls: String = (0..n).map(|k| format!("let mut __lwv{k}: f64 = __lw_xs[{k}];")).collect();
+                                                let ext_decls = fc_ext_decls(&fcx.ext);
+                                                let arr: String = bexprs.join(", ");
+                                                let assign: String = (0..n).map(|k| format!("__lwv{k} = __lw_arr[{k}];")).collect();
+                                                let ret: String = (0..n).map(|k| format!("__lwv{k}")).collect::<Vec<_>>().join(", ");
+                                                return Ok(format!(
+                                                    "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs: Vec<f64> = if let Some(__fs) = __lw_init.as_floats_ref() {{ __fs.clone() }} else if let Some(__xs) = __lw_init.as_list_ref() {{ let mut __v: Vec<f64> = Vec::with_capacity(__xs.len()); for __x in __xs.iter() {{ __v.push(__x.as_num()?); }} __v }} else {{ return None; }}; if __lw_xs.len() != {n} {{ return None; }} {decls} {ext_decls} let mut __lw_t: u32 = 0; loop {{ __lw_t = __lw_t.wrapping_add(1); if (__lw_t & 0xff) == 0 && eval::rt::task_cancelled() {{ return None; }} if !({cb}) {{ break; }} let __lw_arr: [f64; {n}] = (|| -> Option<[f64; {n}]> {{ Some([{arr}]) }})()?; {assign} }} Some(Value::floats(vec![{ret}])) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                                ));
                                             }
                                         }
                                     }

@@ -4982,6 +4982,258 @@ fn lf_str_pieces_outer(c: &mut LfComp, e: &Expr, pieces: &mut Vec<LfStrPiece>, b
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FfOp {
+    Const(f64),
+    Val(u8),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Neg,
+    Not,
+    ToBool,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+/// Register-stack evaluator for pure float expressions. Booleans are carried as 1.0 / 0.0;
+/// NaN comparisons follow IEEE 754, matching the generic `eval_binary` paths.
+fn fexec(ops: &[FfOp], vals: &[f64], out: &mut [f64; 8]) -> Option<usize> {
+    let mut st = [0f64; 32];
+    let mut sp: usize = 0;
+    for op in ops {
+        match *op {
+            FfOp::Const(x) => { if sp >= 32 { return None; } st[sp] = x; sp += 1; }
+            FfOp::Val(i) => { if sp >= 32 { return None; } st[sp] = *vals.get(i as usize)?; sp += 1; }
+            FfOp::Neg => { if sp == 0 { return None; } st[sp - 1] = -st[sp - 1]; }
+            FfOp::Not => { if sp == 0 { return None; } st[sp - 1] = if st[sp - 1] == 0.0 { 1.0 } else { 0.0 }; }
+            FfOp::ToBool => { if sp == 0 { return None; } st[sp - 1] = if st[sp - 1] != 0.0 { 1.0 } else { 0.0 }; }
+            FfOp::Add | FfOp::Sub | FfOp::Mul | FfOp::Div | FfOp::Rem => {
+                if sp < 2 { return None; }
+                let b = st[sp - 1];
+                let a = st[sp - 2];
+                sp -= 1;
+                st[sp - 1] = match *op {
+                    FfOp::Add => a + b,
+                    FfOp::Sub => a - b,
+                    FfOp::Mul => a * b,
+                    FfOp::Div => { if b == 0.0 { return None; } a / b }
+                    FfOp::Rem => { if b == 0.0 { return None; } a % b }
+                    _ => unreachable!(),
+                };
+            }
+            FfOp::Eq | FfOp::Ne | FfOp::Lt | FfOp::Le | FfOp::Gt | FfOp::Ge => {
+                if sp < 2 { return None; }
+                let b = st[sp - 1];
+                let a = st[sp - 2];
+                sp -= 1;
+                let r = match *op {
+                    FfOp::Eq => a == b, FfOp::Ne => a != b,
+                    FfOp::Lt => a < b, FfOp::Le => a <= b,
+                    FfOp::Gt => a > b, FfOp::Ge => a >= b,
+                    _ => unreachable!(),
+                };
+                st[sp - 1] = if r { 1.0 } else { 0.0 };
+            }
+            FfOp::And | FfOp::Or => {
+                if sp < 2 { return None; }
+                let b = st[sp - 1];
+                let a = st[sp - 2];
+                sp -= 1;
+                let r = if matches!(*op, FfOp::And) { a != 0.0 && b != 0.0 } else { a != 0.0 || b != 0.0 };
+                st[sp - 1] = if r { 1.0 } else { 0.0 };
+            }
+        }
+    }
+    if sp > out.len() { return None; }
+    out[..sp].copy_from_slice(&st[..sp]);
+    Some(sp)
+}
+
+const F_SAFE_INT: f64 = 9007199254740992.0; // 2^53: integers are exact in f64
+
+struct FfComp<'a> {
+    param: &'a str,
+    scalar: bool,
+    state_n: usize,
+    base: usize,
+    lam: &'a crate::value::Lambda,
+    frame: Vec<(&'a str, Value)>,
+    // (name, constant value as f64, is_bool, raw slot index in vals base+idx)
+    outer: Vec<(String, f64, bool)>,
+}
+
+/// Compile a pure numeric/boolean expression into float register ops. Returns whether the
+/// expression's result kind is bool (1.0/0.0) rather than a number.
+fn ff_compile(c: &mut FfComp, e: &Expr, ops: &mut Vec<FfOp>, want_bool: bool) -> Option<bool> {
+    if want_bool {
+        match e {
+            Expr::Bool(b) => { ops.push(FfOp::Const(if *b { 1.0 } else { 0.0 })); return Some(true); }
+            Expr::Unary(op, a) if op == "!" => {
+                if !ff_compile(c, a, ops, true)? { return None; }
+                ops.push(FfOp::Not);
+                return Some(true);
+            }
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "&&" | "||") => {
+                if !ff_compile(c, a, ops, true)? || !ff_compile(c, b, ops, true)? { return None; }
+                ops.push(if op == "&&" { FfOp::And } else { FfOp::Or });
+                return Some(true);
+            }
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+                if ff_compile(c, a, ops, false)? || ff_compile(c, b, ops, false)? { return None; }
+                ops.push(match op.as_str() {
+                    "==" => FfOp::Eq, "!=" => FfOp::Ne, "<" => FfOp::Lt,
+                    "<=" => FfOp::Le, ">" => FfOp::Gt, _ => FfOp::Ge,
+                });
+                return Some(true);
+            }
+            _ => {
+                if ff_compile(c, e, ops, false)? { return None; }
+                ops.push(FfOp::ToBool);
+                return Some(true);
+            }
+        }
+    }
+    match e {
+        Expr::Num(n) => { ops.push(FfOp::Const(*n)); Some(false) }
+        Expr::Int(i) => {
+            if *i > 9007199254740992i64 || *i < -9007199254740992i64 { return None; }
+            ops.push(FfOp::Const(*i as f64));
+            Some(false)
+        }
+        Expr::Ident(n) => {
+            if n == c.param {
+                if c.scalar { ops.push(FfOp::Val(0)); return Some(false); }
+                return None;
+            }
+            if is_builtin(n) { return None; }
+            if let Some(pos) = c.outer.iter().position(|(nm, _, _)| nm == n) {
+                if c.outer[pos].2 { return None; }
+                ops.push(FfOp::Val((c.base + pos) as u8));
+                return Some(false);
+            }
+            let v = lookup(n, &c.lam.globals, &c.frame)?;
+            let (f, is_bool) = if let Some(x) = v.as_num() {
+                (x, false)
+            } else if let Some(i) = v.as_int() {
+                if i > 9007199254740992i64 || i < -9007199254740992i64 { return None; }
+                (i as f64, false)
+            } else if let Some(b) = v.as_bool() {
+                (if b { 1.0 } else { 0.0 }, true)
+            } else { return None };
+            if is_bool { return None; }
+            let idx = c.outer.len();
+            c.outer.push((n.clone(), f, is_bool));
+            ops.push(FfOp::Val((c.base + idx) as u8));
+            Some(false)
+        }
+        Expr::Index(base, idx) => {
+            if let (Expr::Ident(n), Expr::Int(k)) = (&**base, &**idx) {
+                if n == c.param && !c.scalar && *k >= 0 && (*k as usize) < c.state_n {
+                    ops.push(FfOp::Val(*k as u8));
+                    return Some(false);
+                }
+            }
+            None
+        }
+        Expr::Unary(op, a) if op == "-" => {
+            if ff_compile(c, a, ops, false)? { return None; }
+            ops.push(FfOp::Neg);
+            Some(false)
+        }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") => {
+            if ff_compile(c, a, ops, false)? || ff_compile(c, b, ops, false)? { return None; }
+            ops.push(match op.as_str() {
+                "+" => FfOp::Add, "-" => FfOp::Sub, "*" => FfOp::Mul,
+                "/" => FfOp::Div, _ => FfOp::Rem,
+            });
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Float loop fast path: scalar float state or a list of 1..=8 floats, with pure arithmetic
+/// condition/body. Keeps state in registers instead of re-allocating a float list per iteration.
+/// Pure: any bailout (non-float init/state, unsupported expression, division by zero, cancel)
+/// returns None and the generic loop handles it.
+fn try_lw_fast_float(args: &[Value]) -> Option<LwOutcome> {
+    let cl = args[1].as_lambda()?;
+    let bl = args[2].as_lambda()?;
+    if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
+    let init = &args[0];
+    let (mut vals, state_n, scalar): (Vec<f64>, usize, bool);
+    if let Some(f) = init.as_num() {
+        vals = vec![f]; state_n = 1; scalar = true;
+    } else if let Some(xs) = init.as_floats_ref() {
+        let n = xs.len();
+        if n == 0 || n > 8 { return None; }
+        vals = xs.clone(); state_n = n; scalar = false;
+    } else if let Some(xs) = init.as_list_ref() {
+        let n = xs.len();
+        if n == 0 || n > 8 { return None; }
+        let mut v = Vec::with_capacity(n);
+        for x in xs.iter() { v.push(x.as_num()?); }
+        vals = v; state_n = n; scalar = false;
+    } else {
+        return None;
+    }
+    let mut cops: Vec<FfOp> = Vec::new();
+    let cond_outer_len;
+    {
+        let mut cc = FfComp {
+            param: cl.params[0].as_str(), scalar, state_n, base: state_n, lam: &cl,
+            frame: cl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+            outer: Vec::new(),
+        };
+        if !ff_compile(&mut cc, &cl.body, &mut cops, true)? { return None; }
+        for (_, f, _) in &cc.outer { vals.push(*f); }
+        cond_outer_len = cc.outer.len();
+    }
+    let mut bops: Vec<FfOp> = Vec::new();
+    {
+        let mut bc = FfComp {
+            param: bl.params[0].as_str(), scalar, state_n, base: state_n + cond_outer_len, lam: &bl,
+            frame: bl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+            outer: Vec::new(),
+        };
+        if scalar {
+            if ff_compile(&mut bc, &bl.body, &mut bops, false)? { return None; }
+        } else {
+            let items = match &bl.body { Expr::List(items) if items.len() == state_n => items, _ => return None };
+            for it in items {
+                if ff_compile(&mut bc, it, &mut bops, false)? { return None; }
+            }
+        }
+        for (_, f, _) in &bc.outer { vals.push(*f); }
+    }
+    let mut res = [0f64; 8];
+    let mut tick: u32 = 0;
+    loop {
+        tick = tick.wrapping_add(1);
+        if (tick & 0xff) == 0 && crate::stdlib::task_cancelled() { return None; }
+        let sp = fexec(&cops, &vals, &mut res)?;
+        if sp != 1 { return None; }
+        if res[0] == 0.0 { break; }
+        let sp = fexec(&bops, &vals, &mut res)?;
+        if sp != state_n { return None; }
+        vals[..state_n].copy_from_slice(&res[..state_n]);
+    }
+    if scalar {
+        Some(LwOutcome::Done(Value::Num(vals[0])))
+    } else {
+        Some(LwOutcome::Done(Value::floats(vals[..state_n].to_vec())))
+    }
+}
+
 /// String-accumulator loop fast path: `loop_while(s0, s => len(s) <|<= B, s => s + <outer-only str>)`.
 /// The appended chunk depends only on loop-invariant outer values, so the iteration count is
 /// computed arithmetically and the result is built in one growing buffer (O(n) instead of the
@@ -5072,6 +5324,7 @@ fn try_lw_fast_string(args: &[Value]) -> Option<LwOutcome> {
 
 fn try_lw_fast_inner(args: &[Value]) -> Option<LwOutcome> {
     if let Some(r) = try_lw_fast_string(args) { return Some(r); }
+    if let Some(r) = try_lw_fast_float(args) { return Some(r); }
     let cl = args[1].as_lambda()?;
     let bl = args[2].as_lambda()?;
     if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
@@ -6433,6 +6686,8 @@ pub mod rt {
     pub fn fast_sub(a: i128, b: i128) -> Option<i128> { fast_keep(a.checked_sub(b)) }
     pub fn fast_mul(a: i128, b: i128) -> Option<i128> { fast_keep(a.checked_mul(b)) }
     pub fn fast_rem(a: i128, b: i128) -> Option<i128> { if b == 0 { None } else { fast_keep(a.checked_rem(b)) } }
+    pub fn fast_fdiv(a: f64, b: f64) -> Option<f64> { if b == 0.0 { None } else { Some(a / b) } }
+    pub fn fast_frem(a: f64, b: f64) -> Option<f64> { if b == 0.0 { None } else { Some(a % b) } }
     pub fn fast_neg(a: i128) -> Option<i128> { fast_keep(a.checked_neg()) }
     pub fn ensure_list(v: Value) -> Value { v.materialize_ints() }
     pub fn key_get(lock: &std::sync::OnceLock<std::sync::Arc<String>>, s: &str) -> std::sync::Arc<String> {

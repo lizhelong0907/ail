@@ -5267,6 +5267,47 @@ print("strloop-ok", ok, cok, len(big))
 }
 
 #[test]
+fn float_loop_fast_path_matches_generic() {
+    let dir = tmp_dir("floatloop");
+    let src = r#"a = loop_while(0.0, fn(x) => x < 1.0, fn(x) => x + 0.1)
+b = loop_while([1.5, 0.0], fn(p) => p[1] < 100, fn(p) => [p[0] + p[1] / 7, p[1] + 1])
+c = loop_while(0.0, fn(x) => x < 10 && !(x > 8), fn(x) => x + 0.5)
+d = loop_while(10.5, fn(x) => x > 0, fn(x) => x - (x % 1) - 0.5)
+lim = 3.25
+step = 2
+e = loop_while(0.25, fn(x) => x < lim, fn(x) => x + 0.5 * step / 2)
+z0 = loop_while([9.0, 1.0], fn(p) => p[0] < p[1], fn(p) => [p[0] + 1.0, p[1]])
+ok1 = verify(a > 1.09 and a < 1.11 and c == 8.5 and d == -0.5 and e == 3.25 and z0 == [9.0, 1.0], "float scalar loops")
+ok2 = verify(b[1] == 100 and b[0] > 708.64 and b[0] < 708.65, "float tuple loop " + str(b[0]))
+div0 = attempt(fn() => loop_while(1.0, fn(x) => x < 2, fn(x) => x / 0), er => er["code"])
+rem0 = attempt(fn() => loop_while(1.0, fn(x) => x < 2, fn(x) => x % 0), er => er["code"])
+ok3 = verify(div0 == "E_TYPE" and rem0 == "E_TYPE", "float div/rem zero")
+mix = loop_while([0.5, 0], fn(p) => p[1] < 4, fn(p) => [p[0] + 0.25, p[1] + 1])
+ok4 = verify(mix == [1.5, 4], "mixed int/float state falls back " + str(mix))
+big = 9007199254740993
+fb = loop_while(0.25, fn(x) => x < 2, fn(x) => x + 0.25 + (big - (big - 1)))
+ok5 = verify(fb == 2.75, "big outer int precision fallback " + str(fb))
+t = task(fn() => seq([fn() => loop_while(0.0, fn(x) => true, fn(x) => x + 0.5)]))
+cl = seq([
+  fn() => sleep_ms(30),
+  fn() => cancel(t),
+  fn() => attempt(fn() => await(t), er => er["code"])
+])
+ok6 = verify(cl[2] == "E_CANCELLED", "float loop honours cancellation")
+print("floatloop-ok", ok1, ok2, ok3, ok4, ok5, ok6, b[0])
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "floatloop interp stderr: {ierr}");
+    assert!(iout.contains("floatloop-oktruetruetruetruetruetrue"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "floatloop build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "floatloop aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
