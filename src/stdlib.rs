@@ -291,6 +291,14 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "net_resolve" => Some(b_net_resolve(args, node)),
         "net_tcp_connect" => Some(b_net_tcp_connect(args, node)),
         "net_tcp_listen" => Some(b_net_tcp_listen(args, node)),
+        "net_set_nonblocking" => Some(b_net_set_nonblocking(args, node)),
+        "net_connected" => Some(b_net_connected(args, node)),
+        "poll_new" => Some(b_poll_new(args, node)),
+        "poll_add" => Some(b_poll_add(args, node)),
+        "poll_mod" => Some(b_poll_mod(args, node)),
+        "poll_del" => Some(b_poll_del(args, node)),
+        "poll_wait" => Some(b_poll_wait(args, node)),
+        "poll_close" => Some(b_poll_close(args, node)),
         "net_accept" => Some(b_net_accept(args, node)),
         "net_read" => Some(b_net_read(args, node)),
         "net_read_exact" => Some(b_net_read_exact(args, node)),
@@ -15222,26 +15230,45 @@ pub enum NetHandle {
 }
 
 type NetEntry = Arc<std::sync::Mutex<NetHandle>>;
-static NET_TABLE: OnceLock<std::sync::Mutex<Vec<Option<NetEntry>>>> = OnceLock::new();
-fn net_table() -> &'static std::sync::Mutex<Vec<Option<NetEntry>>> { NET_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
 
-fn net_push(h: NetHandle) -> Value {
+/// Table slot: the socket plus its non-blocking flag (read by net_read/net_write/net_accept without a
+/// second lock). `nb` is only ever true for plain sockets — TLS streams always run in blocking mode.
+struct NetSlot {
+    h: NetEntry,
+    nb: Arc<std::sync::atomic::AtomicBool>,
+}
+static NET_TABLE: OnceLock<std::sync::Mutex<Vec<Option<NetSlot>>>> = OnceLock::new();
+fn net_table() -> &'static std::sync::Mutex<Vec<Option<NetSlot>>> { NET_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+
+fn net_push_nb(h: NetHandle, nb: bool) -> Value {
     let mut t = net_table().lock().unwrap();
-    t.push(Some(Arc::new(std::sync::Mutex::new(h))));
+    t.push(Some(NetSlot { h: Arc::new(std::sync::Mutex::new(h)), nb: Arc::new(std::sync::atomic::AtomicBool::new(nb)) }));
     Value::Int((t.len() - 1) as i64)
 }
 
-fn net_entry(name: &str, args: &[Value], node: &str) -> Result<NetEntry, AilError> {
+fn net_push(h: NetHandle) -> Value { net_push_nb(h, false) }
+
+fn net_slot(name: &str, args: &[Value], node: &str) -> Result<NetSlot, AilError> {
     let id = match args.get(0).and_then(|v| v.as_int()) {
         Some(i) if i >= 0 => i as usize,
         Some(_) => return Err(err("E_NET", format!("{name}: negative net handle"), node)),
         None => return Err(err("E_TYPE", format!("{name}: handle must be an integer from net_tcp_connect()/net_tcp_listen()/net_udp_bind()/net_unix_connect()/net_unix_listen()"), node)),
     };
     let t = net_table().lock().unwrap();
-    match t.get(id).and_then(|e| e.clone()) {
-        Some(e) => Ok(e),
+    match t.get(id).and_then(|e| e.as_ref()) {
+        Some(slot) => Ok(NetSlot { h: slot.h.clone(), nb: slot.nb.clone() }),
         None => Err(err("E_NET", format!("{name}: unknown net handle {id} (closed or already consumed)"), node)),
     }
+}
+
+fn net_entry(name: &str, args: &[Value], node: &str) -> Result<NetEntry, AilError> {
+    Ok(net_slot(name, args, node)?.h)
+}
+
+fn net_entry_nb(name: &str, args: &[Value], node: &str) -> Result<(NetEntry, bool), AilError> {
+    let s = net_slot(name, args, node)?;
+    let nb = s.nb.load(std::sync::atomic::Ordering::Relaxed);
+    Ok((s.h, nb))
 }
 
 fn net_bytes<'a>(name: &str, v: &'a Value, node: &str) -> Result<&'a [u8], AilError> {
@@ -15640,15 +15667,96 @@ fn b_net_tcp_connect(args: &[Value], node: &str) -> Result<Value, AilError> {
     let to = net_opt_timeout(args, 2);
     let ips = net_resolve_host(&host, args, 2).map_err(|e| err("E_NET", format!("net_tcp_connect {host}: {e}"), node))?;
     let mut last = String::new();
+    let nb = args.get(2).and_then(|v| v.as_map_ref()).and_then(|m| m.get("nonblocking")).map(|v| v.truthy()).unwrap_or(false);
     for ip in ips {
         let Ok(ipaddr) = ip.parse::<std::net::IpAddr>() else { continue };
         let addr = std::net::SocketAddr::new(ipaddr, port as u16);
-        match std::net::TcpStream::connect_timeout(&addr, to) {
-            Ok(s) => { let _ = s.set_nodelay(true); return Ok(net_push(NetHandle::Tcp(s))); }
-            Err(e) => last = format!("{addr}: {e}"),
+        if nb {
+            match net_tcp_connect_nb(addr) {
+                Ok(s) => { let _ = s.set_nodelay(true); return Ok(net_push_nb(NetHandle::Tcp(s), true)); }
+                Err(e) => last = format!("{addr}: {e}"),
+            }
+        } else {
+            match std::net::TcpStream::connect_timeout(&addr, to) {
+                Ok(s) => { let _ = s.set_nodelay(true); return Ok(net_push(NetHandle::Tcp(s))); }
+                Err(e) => last = format!("{addr}: {e}"),
+            }
         }
     }
     Err(err("E_NET", format!("net_tcp_connect {host}:{port}: failed ({last})"), node))
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn socket(domain: std::ffi::c_int, ty: std::ffi::c_int, proto: std::ffi::c_int) -> std::ffi::c_int;
+    fn connect(fd: std::ffi::c_int, addr: *const std::ffi::c_void, len: u32) -> std::ffi::c_int;
+    fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+/// Start a non-blocking TCP connect (`connect` returns EINPROGRESS). The caller waits for the handle to
+/// become writable with `poll_wait`/`poll_add(..., ["out"])` and checks `net_connected(h)`.
+#[cfg(unix)]
+fn net_tcp_connect_nb(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream> {
+    use std::os::unix::io::FromRawFd;
+    #[repr(C)]
+    struct SockAddrIn { sin_family: u16, sin_port: u16, sin_addr: [u8; 4], sin_zero: [u8; 8] }
+    #[repr(C)]
+    struct SockAddrIn6 { sin6_family: u16, sin6_port: u16, sin6_flowinfo: u32, sin6_addr: [u8; 16], sin6_scope_id: u32 }
+    let (fd, sa4, sa6) = unsafe {
+        match addr {
+            std::net::SocketAddr::V4(a) => {
+                let fd = socket(2 /*AF_INET*/, 1 /*SOCK_STREAM*/, 0);
+                if fd < 0 { return Err(std::io::Error::last_os_error()); }
+                let sa = SockAddrIn { sin_family: 2, sin_port: a.port().to_be(), sin_addr: a.ip().octets(), sin_zero: [0; 8] };
+                (fd, Some(Box::into_raw(Box::new(sa))), None)
+            }
+            std::net::SocketAddr::V6(a) => {
+                let fd = socket(10 /*AF_INET6*/, 1, 0);
+                if fd < 0 { return Err(std::io::Error::last_os_error()); }
+                let sa = SockAddrIn6 { sin6_family: 10, sin6_port: a.port().to_be(), sin6_flowinfo: a.flowinfo(), sin6_addr: a.ip().octets(), sin6_scope_id: a.scope_id() };
+                (fd, None, Some(Box::into_raw(Box::new(sa))))
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0x800;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const O_NONBLOCK: i32 = 0x4;
+    extern "C" { fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int; }
+    unsafe {
+        let fl = fcntl(fd, 3 /*F_GETFL*/);
+        if fl < 0 || fcntl(fd, 4 /*F_SETFL*/, fl | O_NONBLOCK) < 0 {
+            let e = std::io::Error::last_os_error();
+            close(fd);
+            if let Some(p4) = sa4 { drop(Box::from_raw(p4)); }
+            if let Some(p6) = sa6 { drop(Box::from_raw(p6)); }
+            return Err(e);
+        }
+    }
+    let rc = unsafe {
+        match (sa4, sa6) {
+            (Some(p4), _) => { let r = connect(fd, p4 as *const std::ffi::c_void, std::mem::size_of::<SockAddrIn>() as u32); drop(Box::from_raw(p4)); r }
+            (_, Some(p6)) => { let r = connect(fd, p6 as *const std::ffi::c_void, std::mem::size_of::<SockAddrIn6>() as u32); drop(Box::from_raw(p6)); r }
+            _ => unreachable!(),
+        }
+    };
+    if rc == 0 { return Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) }); }
+    let err = std::io::Error::last_os_error();
+    #[cfg(target_os = "linux")]
+    let in_progress = err.raw_os_error() == Some(115); // EINPROGRESS
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let in_progress = err.raw_os_error() == Some(36); // EINPROGRESS on macOS/BSD
+    if in_progress {
+        Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+    } else {
+        unsafe { close(fd); }
+        Err(err)
+    }
+}
+
+#[cfg(not(unix))]
+fn net_tcp_connect_nb(_addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "non-blocking connect is not supported on this platform"))
 }
 
 fn net_bind_addr(host: &str, port: i64) -> String {
@@ -15662,12 +15770,39 @@ fn b_net_tcp_listen(args: &[Value], node: &str) -> Result<Value, AilError> {
     let port = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_tcp_listen: port must be an integer", node))?;
     if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_tcp_listen: port {port} out of range"), node)); }
     let l = std::net::TcpListener::bind(net_bind_addr(&host, port)).map_err(|e| err("E_NET", format!("net_tcp_listen {host}:{port}: {e}"), node))?;
-    Ok(net_push(NetHandle::TcpListener(l)))
+    let nb = args.get(2).and_then(|v| v.as_map_ref()).and_then(|m| m.get("nonblocking")).map(|v| v.truthy()).unwrap_or(false);
+    if nb { let _ = l.set_nonblocking(true); }
+    Ok(net_push_nb(NetHandle::TcpListener(l), nb))
 }
 
 fn b_net_accept(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_accept", args, 1, 2, node)?;
-    let e = net_entry("net_accept", args, node)?;
+    let (e, nb) = net_entry_nb("net_accept", args, node)?;
+    if nb {
+        // Non-blocking listener: accept at most one pending connection; nil when the queue is empty.
+        let r = {
+            let g = e.lock().map_err(|_| err("E_NET", "net_accept: handle lock poisoned", node))?;
+            match &*g {
+                NetHandle::TcpListener(l) => match l.accept() {
+                    Ok((s, _a)) => { let _ = s.set_nonblocking(false); Ok(Some(NetHandle::Tcp(s))) }
+                    Err(err_item) if err_item.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                    Err(err_item) => Err(err_item),
+                },
+                #[cfg(unix)]
+                NetHandle::UnixListener(l) => match l.accept() {
+                    Ok((s, _a)) => { let _ = s.set_nonblocking(false); Ok(Some(NetHandle::Unix(s))) }
+                    Err(err_item) if err_item.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                    Err(err_item) => Err(err_item),
+                },
+                _ => return Err(err("E_NET", "net_accept: handle is not a listener (from net_tcp_listen/net_unix_listen)", node)),
+            }
+        };
+        return match r {
+            Ok(Some(h)) => Ok(net_push(h)),
+            Ok(None) => Ok(Value::Nil),
+            Err(ioe) => Err(err("E_NET", format!("net_accept: {ioe}"), node)),
+        };
+    }
     let to = net_opt_timeout(args, 1);
     let deadline = std::time::Instant::now() + to;
     loop {
@@ -15708,9 +15843,28 @@ fn b_net_accept(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_net_read(args: &[Value], node: &str) -> Result<Value, AilError> {
     use std::io::Read;
     need("net_read", args, 2, 3, node)?;
-    let e = net_entry("net_read", args, node)?;
+    let (e, nb) = net_entry_nb("net_read", args, node)?;
     let n = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_read: count must be an integer", node))?;
     if n < 0 { return Err(err("E_NET", format!("net_read: negative count {n}"), node)); }
+    if nb {
+        // Non-blocking: one read, nil when no data is ready yet, bytes on data, empty bytes on EOF.
+        let mut buf = vec![0u8; (n as usize).min(64 * 1024 * 1024)];
+        let res = {
+            let mut g = e.lock().map_err(|_| err("E_NET", "net_read: handle lock poisoned", node))?;
+            match &mut *g {
+                NetHandle::Tcp(s) => s.read(&mut buf),
+                #[cfg(unix)]
+                NetHandle::Unix(s) => s.read(&mut buf),
+                NetHandle::Tls(_) => return Err(err("E_NET", "net_read: handle is in non-blocking mode; TLS streams need blocking mode (call net_set_nonblocking(h, false))", node)),
+                _ => return Err(err("E_NET", "net_read: handle is not a connected stream (from net_tcp_connect/net_accept/net_unix_connect)", node)),
+            }
+        };
+        return match res {
+            Ok(k) => { buf.truncate(k); Ok(Value::bytes(buf)) }
+            Err(ioe) if ioe.kind() == std::io::ErrorKind::WouldBlock => Ok(Value::Nil),
+            Err(ioe) => Err(err("E_NET", format!("net_read: {ioe}"), node)),
+        };
+    }
     let to = net_opt_timeout(args, 2);
     let mut buf = vec![0u8; (n as usize).min(64 * 1024 * 1024)];
     let res = {
@@ -15732,7 +15886,8 @@ fn b_net_read(args: &[Value], node: &str) -> Result<Value, AilError> {
 
 fn net_read_fold(args: &[Value], node: &str, name: &str, exact: bool, all: bool) -> Result<Value, AilError> {
     use std::io::Read;
-    let e = net_entry(name, args, node)?;
+    let (e, nb) = net_entry_nb(name, args, node)?;
+    if nb { return Err(err("E_NET", format!("{name}: requires a blocking socket (non-blocking handles use net_read in a poll loop)"), node)); }
     let want = if all { 0usize } else { args.get(1).and_then(|v| v.as_int()).ok_or_else(|| err("E_TYPE", format!("{name}: count must be an integer"), node))?.max(0) as usize };
     let to = net_opt_timeout(args, 2);
     let mut out: Vec<u8> = Vec::new();
@@ -15769,7 +15924,25 @@ fn b_net_read_all(args: &[Value], node: &str) -> Result<Value, AilError> { need(
 fn b_net_write(args: &[Value], node: &str) -> Result<Value, AilError> {
     use std::io::Write;
     need("net_write", args, 2, 3, node)?;
-    let e = net_entry("net_write", args, node)?;
+    let (e, nb) = net_entry_nb("net_write", args, node)?;
+    if nb {
+        let data = net_bytes("net_write", &args[1], node)?.to_vec();
+        let res = {
+            let mut g = e.lock().map_err(|_| err("E_NET", "net_write: handle lock poisoned", node))?;
+            match &mut *g {
+                NetHandle::Tcp(s) => s.write(&data),
+                #[cfg(unix)]
+                NetHandle::Unix(s) => s.write(&data),
+                NetHandle::Tls(_) => return Err(err("E_NET", "net_write: handle is in non-blocking mode; TLS streams need blocking mode (call net_set_nonblocking(h, false))", node)),
+                _ => return Err(err("E_NET", "net_write: handle is not a connected stream", node)),
+            }
+        };
+        return match res {
+            Ok(k) => Ok(Value::Int(k as i64)),
+            Err(ioe) if ioe.kind() == std::io::ErrorKind::WouldBlock => Ok(Value::Nil),
+            Err(ioe) => Err(err("E_NET", format!("net_write: {ioe}"), node)),
+        };
+    }
     let data = net_bytes("net_write", &args[1], node)?.to_vec();
     let to = net_opt_timeout(args, 2);
     let res = {
@@ -15797,7 +15970,7 @@ fn b_net_write(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_net_close(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_close", args, 1, 1, node)?;
     let id = match args[0].as_int() { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "net_close: handle must be an integer from net_*", node)) };
-    let entry = { let mut t = net_table().lock().unwrap(); t.get_mut(id).and_then(|e| e.take()) };
+    let entry = { let mut t = net_table().lock().unwrap(); t.get_mut(id).and_then(|e| e.take()).map(|slot| slot.h) };
     match entry {
         Some(e) => {
             let mut g = e.lock().map_err(|_| err("E_NET", "net_close: handle lock poisoned", node))?;
@@ -15829,6 +16002,354 @@ fn b_net_peer(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(r.unwrap_or(Value::Nil))
 }
 
+fn b_net_set_nonblocking(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_set_nonblocking", args, 1, 2, node)?;
+    let slot = net_slot("net_set_nonblocking", args, node)?;
+    let flag = match args.get(1) { None => true, Some(v) if v.is_nil() => true, Some(v) => v.truthy() };
+    let g = slot.h.lock().map_err(|_| err("E_NET", "net_set_nonblocking: handle lock poisoned", node))?;
+    let r = match &*g {
+        NetHandle::Tcp(s) => s.set_nonblocking(flag),
+        NetHandle::TcpListener(l) => l.set_nonblocking(flag),
+        NetHandle::Udp(u) => u.set_nonblocking(flag),
+        #[cfg(unix)]
+        NetHandle::Unix(s) => s.set_nonblocking(flag),
+        #[cfg(unix)]
+        NetHandle::UnixListener(l) => l.set_nonblocking(flag),
+        NetHandle::Tls(_) => return Err(err("E_NET", "net_set_nonblocking: TLS streams are blocking-only (run each TLS connection on a task)", node)),
+        NetHandle::Closed => return Err(err("E_NET", "net_set_nonblocking: handle is closed", node)),
+    };
+    drop(g);
+    r.map_err(|e| err("E_NET", format!("net_set_nonblocking: {e}"), node))?;
+    slot.nb.store(flag, std::sync::atomic::Ordering::Relaxed);
+    Ok(Value::Bool(flag))
+}
+
+/// net_connected(h) -> bool: true once a (possibly non-blocking) TCP connect has completed.
+fn b_net_connected(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_connected", args, 1, 1, node)?;
+    let e = net_entry("net_connected", args, node)?;
+    let g = e.lock().map_err(|_| err("E_NET", "net_connected: handle lock poisoned", node))?;
+    match &*g {
+        NetHandle::Tcp(s) => Ok(Value::Bool(s.peer_addr().is_ok())),
+        #[cfg(unix)]
+        NetHandle::Unix(s) => Ok(Value::Bool(s.peer_addr().is_ok())),
+        NetHandle::Tls(_) => Ok(Value::Bool(true)),
+        _ => Ok(Value::Bool(false)),
+    }
+}
+
+// ---------------- event loop: poller (epoll on Linux, poll(2) on other Unix) ----------------
+// AI-native shape: plain integer handle + function builtins, no raw epoll fds/masks exposed.
+//   p = poll_new()
+//   poll_add(p, sock, ["in"])            # or "in" / "out" / "inout" / {in: true, out: true}
+//   poll_mod(p, sock, ["in", "out"]), poll_del(p, sock), poll_close(p)
+//   poll_wait(p, timeout_ms?) -> [{handle, events}]   # events subset of ["in", "out", "err", "hup"];
+//                                                      [] on timeout; timeout -1/nil/omitted = block forever
+// Level-triggered; works on every plain socket handle (TCP/UDP/Unix listeners and streams). TLS
+// handles are handled by blocking worker tasks (net_set_nonblocking(h, false) before TLS upgrade).
+
+const EV_IN: u32 = 1;
+const EV_OUT: u32 = 2;
+
+struct PollEntry { handle: usize, fd: i32, events: u32 }
+struct Poller {
+    #[cfg(target_os = "linux")]
+    epfd: i32,
+    entries: Vec<PollEntry>,
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+#[derive(Clone, Copy)]
+struct EpollEvent { events: u32, data: u64 }
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(epfd: i32, op: i32, fd: i32, ev: *mut EpollEvent) -> i32;
+    fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[repr(C)]
+struct PollFd { fd: i32, events: i16, revents: i16 }
+#[cfg(all(unix, not(target_os = "linux")))]
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+}
+
+impl Poller {
+    fn new() -> Result<Poller, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let epfd = unsafe { epoll_create1(0) };
+            if epfd < 0 { return Err(format!("epoll_create1: {}", std::io::Error::last_os_error())); }
+            Ok(Poller { epfd, entries: Vec::new() })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Poller { entries: Vec::new() })
+        }
+    }
+    fn add(&mut self, handle: usize, fd: i32, events: u32) -> Result<(), String> {
+        // A closed socket frees its fd number; drop any stale registration for the same fd first.
+        if let Some(pos) = self.entries.iter().position(|e| e.fd == fd) { self.entries.remove(pos); }
+        #[cfg(target_os = "linux")]
+        {
+            let mut ev = EpollEvent { events: Self::epoll_mask(events) | 0x008 /*ERR*/ | 0x010 /*HUP*/ | 0x2000 /*RDHUP*/, data: fd as u32 as u64 };
+            let rc = unsafe { epoll_ctl(self.epfd, 1 /*ADD*/, fd, &mut ev) };
+            if rc < 0 { return Err(format!("epoll_ctl ADD fd {fd}: {}", std::io::Error::last_os_error())); }
+        }
+        self.entries.push(PollEntry { handle, fd, events });
+        Ok(())
+    }
+    fn modify(&mut self, handle: usize, events: u32) -> Result<bool, String> {
+        let Some(e) = self.entries.iter_mut().find(|e| e.handle == handle) else { return Ok(false); };
+        e.events = events;
+        #[cfg(target_os = "linux")]
+        {
+            let fd = e.fd;
+            let mut ev = EpollEvent { events: Self::epoll_mask(events) | 0x008 | 0x010 | 0x2000, data: fd as u32 as u64 };
+            let rc = unsafe { epoll_ctl(self.epfd, 3 /*MOD*/, fd, &mut ev) };
+            if rc < 0 { return Err(format!("epoll_ctl MOD fd {fd}: {}", std::io::Error::last_os_error())); }
+        }
+        Ok(true)
+    }
+    fn remove(&mut self, handle: usize) -> bool {
+        let Some(pos) = self.entries.iter().position(|e| e.handle == handle) else { return false; };
+        let e = self.entries.remove(pos);
+        #[cfg(target_os = "linux")]
+        {
+            let mut ev = EpollEvent { events: 0, data: 0 };
+            unsafe { epoll_ctl(self.epfd, 2 /*DEL*/, e.fd, &mut ev); }
+        }
+        true
+    }
+    #[cfg(target_os = "linux")]
+    fn epoll_mask(events: u32) -> u32 {
+        let mut m = 0u32;
+        if events & EV_IN != 0 { m |= 0x001; }
+        if events & EV_OUT != 0 { m |= 0x004; }
+        m
+    }
+    fn collect(&self, fd: i32, raw: u32, out: &mut Vec<Value>) {
+        let Some(e) = self.entries.iter().find(|e| e.fd == fd) else { return; };
+        let mut names: Vec<Value> = Vec::with_capacity(4);
+        if raw & 0x001 != 0 { names.push(Value::str("in")); }
+        if raw & 0x004 != 0 { names.push(Value::str("out")); }
+        if raw & 0x008 != 0 { names.push(Value::str("err")); }
+        if raw & 0x010 != 0 || raw & 0x2000 != 0 { names.push(Value::str("hup")); }
+        out.push(Value::record(vec![
+            (Arc::new("handle".to_string()), Value::Int(e.handle as i64)),
+            (Arc::new("events".to_string()), Value::list(names)),
+        ]));
+    }
+}
+
+static POLL_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<Poller>>>>>> = OnceLock::new();
+fn poll_table() -> &'static std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<Poller>>>>> { POLL_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+
+fn poll_handle(name: &str, args: &[Value], node: &str) -> Result<Arc<std::sync::Mutex<Poller>>, AilError> {
+    let id = match args.get(0).and_then(|v| v.as_int()) {
+        Some(i) if i >= 0 => i as usize,
+        _ => return Err(err("E_TYPE", format!("{name}: poller handle must be an integer from poll_new()"), node)),
+    };
+    let t = poll_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.clone()) {
+        Some(p) => Ok(p),
+        None => Err(err("E_NET", format!("{name}: unknown or closed poller handle {id}"), node)),
+    }
+}
+
+fn poll_mask_of(v: Option<&Value>, node: &str) -> Result<u32, AilError> {
+    let one = |s: &str| -> Result<u32, AilError> {
+        match s {
+            "in" | "read" | "r" => Ok(EV_IN),
+            "out" | "write" | "w" => Ok(EV_OUT),
+            "inout" | "both" | "rw" => Ok(EV_IN | EV_OUT),
+            other => Err(err("E_ARGS", format!("poll: unknown event {other:?} (use \"in\", \"out\" or \"inout\")"), node)),
+        }
+    };
+    let Some(val) = v else { return Ok(EV_IN); };
+    if val.is_nil() { return Ok(EV_IN); }
+    if let Some(s) = val.as_str_ref() { return one(s.as_ref()); }
+    if let Some(xs) = val.as_list_ref() {
+        let mut m = 0;
+        for x in xs.iter() {
+            let s = x.as_str_ref().ok_or_else(|| err("E_TYPE", "poll: events list must contain strings", node))?;
+            m |= one(s.as_ref())?;
+        }
+        if m == 0 { return Err(err("E_ARGS", "poll: events list is empty", node)); }
+        return Ok(m);
+    }
+    if let Some(mp) = val.as_map_ref() {
+        let mut m = 0;
+        if mp.get("in").map(|v| v.truthy()).unwrap_or(false) { m |= EV_IN; }
+        if mp.get("out").map(|v| v.truthy()).unwrap_or(false) { m |= EV_OUT; }
+        if m == 0 { return Err(err("E_ARGS", "poll: events map must set in and/or out", node)); }
+        return Ok(m);
+    }
+    Err(err("E_TYPE", format!("poll: events must be a string, a list of strings or {{in, out}}, got {}", val.type_name()), node))
+}
+
+#[cfg(unix)]
+fn net_socket_fd(name: &str, args: &[Value], node: &str) -> Result<(usize, i32), AilError> {
+    use std::os::unix::io::AsRawFd;
+    let id = match args.get(1).and_then(|v| v.as_int()) {
+        Some(i) if i >= 0 => i as usize,
+        _ => return Err(err("E_TYPE", format!("{name}: socket handle must be an integer from net_*"), node)),
+    };
+    let t = net_table().lock().unwrap();
+    let Some(slot) = t.get(id).and_then(|e| e.as_ref()) else {
+        return Err(err("E_NET", format!("{name}: unknown net handle {id} (closed or already consumed)"), node));
+    };
+    let h = slot.h.clone();
+    drop(t);
+    let g = h.lock().map_err(|_| err("E_NET", format!("{name}: handle lock poisoned"), node))?;
+    let fd = match &*g {
+        NetHandle::Tcp(s) => s.as_raw_fd(),
+        NetHandle::TcpListener(l) => l.as_raw_fd(),
+        NetHandle::Udp(u) => u.as_raw_fd(),
+        NetHandle::Unix(s) => s.as_raw_fd(),
+        NetHandle::UnixListener(l) => l.as_raw_fd(),
+        NetHandle::Tls(_) => return Err(err("E_NET", format!("{name}: TLS handles cannot be polled (TLS streams are blocking; run them on tasks)"), node)),
+        NetHandle::Closed => return Err(err("E_NET", format!("{name}: handle {id} is closed"), node)),
+    };
+    Ok((id, fd))
+}
+
+fn b_poll_new(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("poll_new", args, 0, 0, node)?;
+    let p = Poller::new().map_err(|e| err("E_NET", format!("poll_new: {e}"), node))?;
+    let mut t = poll_table().lock().unwrap();
+    t.push(Some(Arc::new(std::sync::Mutex::new(p))));
+    Ok(Value::Int((t.len() - 1) as i64))
+}
+
+fn b_poll_add(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("poll_add", args, 2, 3, node)?;
+    let p = poll_handle("poll_add", args, node)?;
+    let events = poll_mask_of(args.get(2), node)?;
+    #[cfg(unix)]
+    {
+        let (hid, fd) = net_socket_fd("poll_add", args, node)?;
+        let mut g = p.lock().map_err(|_| err("E_NET", "poll_add: poller lock poisoned", node))?;
+        if g.entries.iter().any(|e| e.handle == hid) { return Err(err("E_NET", format!("poll_add: handle {hid} is already registered (use poll_mod to change events, poll_del to remove)"), node)); }
+        g.add(hid, fd, events).map_err(|e| err("E_NET", format!("poll_add: {e}"), node))?;
+        Ok(args[0].clone())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (p, events);
+        Err(err("E_NET", "poll_add: not supported on this platform", node))
+    }
+}
+
+fn b_poll_mod(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("poll_mod", args, 3, 3, node)?;
+    let p = poll_handle("poll_mod", args, node)?;
+    let events = poll_mask_of(args.get(2), node)?;
+    let hid = match args.get(1).and_then(|v| v.as_int()) { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "poll_mod: socket handle must be an integer from net_*", node)) };
+    let mut g = p.lock().map_err(|_| err("E_NET", "poll_mod: poller lock poisoned", node))?;
+    match g.modify(hid, events) {
+        Ok(true) => Ok(args[0].clone()),
+        Ok(false) => Err(err("E_NET", format!("poll_mod: handle {hid} is not registered (use poll_add first)"), node)),
+        Err(e) => Err(err("E_NET", format!("poll_mod: {e}"), node)),
+    }
+}
+
+fn b_poll_del(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("poll_del", args, 2, 2, node)?;
+    let p = poll_handle("poll_del", args, node)?;
+    let hid = match args.get(1).and_then(|v| v.as_int()) { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "poll_del: socket handle must be an integer from net_*", node)) };
+    let mut g = p.lock().map_err(|_| err("E_NET", "poll_del: poller lock poisoned", node))?;
+    g.remove(hid);
+    Ok(args[0].clone())
+}
+
+fn b_poll_wait(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("poll_wait", args, 1, 2, node)?;
+    let p = poll_handle("poll_wait", args, node)?;
+    let timeout: i32 = match args.get(1) {
+        None => -1,
+        Some(v) if v.is_nil() => -1,
+        Some(v) => match v.as_int() {
+            Some(i) => i.clamp(-1, i32::MAX as i64) as i32,
+            None => return Err(err("E_TYPE", "poll_wait: timeout_ms must be an integer (or -1/nil to block)", node)),
+        },
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let epfd = { p.lock().map_err(|_| err("E_NET", "poll_wait: poller lock poisoned", node))?.epfd };
+        let mut buf = [EpollEvent { events: 0, data: 0 }; 128];
+        let n = loop {
+            let n = unsafe { epoll_wait(epfd, buf.as_mut_ptr(), 128, timeout) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted { continue; }
+                return Err(err("E_NET", format!("poll_wait: {e}"), node));
+            }
+            break n;
+        };
+        let g = p.lock().map_err(|_| err("E_NET", "poll_wait: poller lock poisoned", node))?;
+        let mut out: Vec<Value> = Vec::with_capacity(n as usize);
+        for i in 0..n as usize {
+            let ev = buf[i];
+            let raw = ev.events;
+            let fd = ev.data as i32;
+            g.collect(fd, raw, &mut out);
+        }
+        Ok(Value::list(out))
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let mut g = p.lock().map_err(|_| err("E_NET", "poll_wait: poller lock poisoned", node))?;
+        let mut fds: Vec<PollFd> = g.entries.iter().map(|e| PollFd { fd: e.fd, events: ((if e.events & EV_IN != 0 { 1 } else { 0 }) | (if e.events & EV_OUT != 0 { 4 } else { 0 })) as i16, revents: 0 }).collect();
+        let n = unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, timeout) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted { return Ok(Value::list(Vec::new())); }
+            return Err(err("E_NET", format!("poll_wait: {e}"), node));
+        }
+        let mut out: Vec<Value> = Vec::new();
+        if n > 0 {
+            for pf in fds.iter() {
+                if pf.revents == 0 { continue; }
+                let mut raw = 0u32;
+                if pf.revents & 0x1 != 0 { raw |= 0x001; }
+                if pf.revents & 0x4 != 0 { raw |= 0x004; }
+                if pf.revents & 0x8 != 0 { raw |= 0x008; }
+                if pf.revents & 0x10 != 0 { raw |= 0x010; }
+                g.collect(pf.fd, raw, &mut out);
+            }
+        }
+        Ok(Value::list(out))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (p, timeout);
+        Err(err("E_NET", "poll_wait: not supported on this platform", node))
+    }
+}
+
+fn b_poll_close(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("poll_close", args, 1, 1, node)?;
+    let id = match args[0].as_int() { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "poll_close: poller handle must be an integer from poll_new()", node)) };
+    let entry = { let mut t = poll_table().lock().unwrap(); t.get_mut(id).and_then(|e| e.take()) };
+    match entry {
+        Some(p) => {
+            #[cfg(target_os = "linux")]
+            {
+                let epfd = p.lock().unwrap().epfd;
+                unsafe { close(epfd); }
+            }
+            Ok(Value::Bool(true))
+        }
+        None => Ok(Value::Bool(false)),
+    }
+}
+
 fn b_net_local(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_local", args, 1, 1, node)?;
     let e = net_entry("net_local", args, node)?;
@@ -15848,10 +16369,18 @@ fn b_net_local(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 fn net_take_stream(name: &str, args: &[Value], node: &str) -> Result<(NetEntry, std::net::TcpStream), AilError> {
-    let e = net_entry(name, args, node)?;
+    let slot = net_slot(name, args, node)?;
+    let e = slot.h;
     let mut g = e.lock().map_err(|_| err("E_NET", format!("{name}: handle lock poisoned"), node))?;
     match std::mem::replace(&mut *g, NetHandle::Closed) {
-        NetHandle::Tcp(s) => Ok((Arc::clone(&e), s)),
+        NetHandle::Tcp(s) => {
+            // TLS handshakes/records need a blocking socket; switch a non-blocking handle back.
+            if slot.nb.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = s.set_nonblocking(false);
+                slot.nb.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok((Arc::clone(&e), s))
+        }
         other => { *g = other; Err(err("E_NET", format!("{name}: handle must be an accepted TCP connection (from net_tcp_connect/net_accept)"), node)) }
     }
 }

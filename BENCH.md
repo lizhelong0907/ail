@@ -56,6 +56,13 @@ Median of 5–7 runs, process-inclusive ms (C -O2 reference builds flat arrays/s
 
 Map→fold rows/nested/floats now match or beat the C flat-array reference because fusion eliminates the intermediate list and projection simplification reduces field/index access to arithmetic. When a pure `map` node is also consumed elsewhere (`fold(rows, ...)` + `len`/indexing), the optimizer fuses a cloned map into the fold while keeping the map node for the other consumers, so the fold never materializes rows: 16.2→2.2 ms AOT / 22.3→3.1 ms interp. Unfused `map(range, record literal)` / `map(range, list literal)` builds are now single flat table allocations (`Recs`/`Matrix`) at 1.5–1.8× C's flat array instead of one `Arc` per row. String lists (`lines`/`split`/`glob`/`map(range, str)`) now use a contiguous `StrsData` table (one string buffer + offsets `Vec`, instead of one `Arc` per string); `map(range, i => str(expr))` and concatenation templates (`"item-" + str(i)`) are built directly in both interpreter and AOT: 2.07/2.60 ms AOT for 100k (vs 11.0 ms before), faster than the malloc/snprintf C reference. Arbitrary shapes outside the literal-record/list/str range builders still allocate per element. Compact `Value` alone (before the fusion pass) already sped these workloads 1.2–2.5×.
 
+## Event loop (`poll_*` + non-blocking sockets)
+
+Single AIL thread, non-blocking listener + `poll_wait` + `net_accept`/`net_read`/`net_write`, Python
+`asyncio` client opening 1000 concurrent connections echoing 512 bytes each: interpreter 1272 ms
+(785 conn/s), AOT 1475 ms (677 conn/s — client/TCP setup dominates). 50 concurrent clients: 24 ms.
+2M+ `poll_wait` events/s capacity is syscall-bound; per event cost is one record + list allocation.
+
 ## Control-flow loop (`loop_while`)
 
 Cooperative cancellation adds one `wrapping_add` + mask test per iteration in the fast loops and a

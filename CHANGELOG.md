@@ -2,6 +2,25 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Event loop: non-blocking sockets + epoll poller
+- `NetSlot` now carries a non-blocking flag next to each socket; `net_tcp_listen`/`net_tcp_connect` accept
+  `{nonblocking: true}` (connect uses raw `socket`/`fcntl(O_NONBLOCK)`/`connect` → `EINPROGRESS`, wrapped
+  back into `TcpStream`), `net_set_nonblocking(h, flag?)` toggles any plain socket and `net_connected(h)`
+  checks completion of a non-blocking connect. In non-blocking mode `net_read` returns `nil` for
+  would-block (empty bytes stays EOF), `net_write` performs one write returning the count or `nil`, and
+  `net_accept` returns immediately with `nil` when nothing is queued. TLS upgrades auto-switch the handle
+  back to blocking; `net_read_exact`/`net_read_all` reject non-blocking handles with a clear `E_NET`.
+- New poller builtins (level-triggered; `epoll` on Linux via direct libc `epoll_create1`/`epoll_ctl`/
+  `epoll_wait` with a stack event buffer, `poll(2)` fallback on other Unix, `E_NET` elsewhere):
+  `poll_new`, `poll_add(p, sock, events?)`, `poll_mod`, `poll_del`, `poll_wait(p, timeout_ms?) ->
+  [{handle, events}]` (`events` ⊂ `["in","out","err","hup"]`, `[]` on timeout, `-1`/`nil` blocks),
+  `poll_close`. Builtin inventory 294 → 302.
+- Tests: `event_loop_nonblocking_sockets_and_poller` — single-threaded epoll echo server (non-blocking
+  listener + `poll_add`/`poll_mod`/`poll_del`) serving 30 concurrent Python clients, plus non-blocking
+  connect (`poll_add ... ["out"]`, `net_connected`, `poll_mod ["in"]`, write/read) with interp/AOT parity.
+- Benchmark: 1000 concurrent connections (512-byte echo) served by one AIL thread in ~1.27 s (~785
+  conn/s; AOT binary ~1.48 s; client is a Python `asyncio` gather doing the TCP setup).
+
 ### Cooperative task cancellation (`cancel` / `cancelled`)
 - Task table entries now carry an `Arc<AtomicBool>` token + done flag; every task thread runs inside a
   thread-local cancel scope (`stdlib::task_cancelled` / `check_cancel` / `sleep_cancellable`).

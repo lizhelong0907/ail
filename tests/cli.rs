@@ -4494,6 +4494,134 @@ print("cancel-ok", r1[2], r2[2]["c"], r3[3], r4[2], r5[2], r5[3], cancelled(), u
 }
 
 #[test]
+fn event_loop_nonblocking_sockets_and_poller() {
+    let dir = tmp_dir("evloop");
+    let pp = alloc_ports(3);
+    let (p_srv, p_cli, p_idle) = (pp[0], pp[1], pp[2]);
+    // ---- Part A: single-threaded epoll echo server serving concurrent clients ----
+    let srv_src = r#"l = net_tcp_listen("127.0.0.1", __PORT__, {nonblocking: true})
+p = poll_new()
+reg = poll_add(p, l, ["in"])
+ready = print("ready-ev:", net_local(l)["port"])
+st = loop_while({conns: dict_new(), n: 0, idle: 0}, fn(s) => s["idle"] < 15, fn(s) => when poll_wait(p, 100) {
+  evs => when len(evs) {
+    0 => {conns: s["conns"], n: s["n"], idle: s["idle"] + 1},
+    _ => when fold_while(evs, {conns: s["conns"], n: s["n"]}, fn(acc, ev) => when ev["handle"] {
+      h => when h == l {
+        true => when loop_while(acc, fn(a) => true, fn(a) => when net_accept(l) {
+          nil => stop(a),
+          c => when (net_set_nonblocking(c, true) and poll_add(p, c, ["in"])) { _ => continue({conns: a["conns"], n: a["n"]}) }
+        }) { a => a },
+        _ => when net_read(h, 4096) {
+          nil => acc,
+          b => when len(b) {
+            0 => when poll_del(p, h) { _ => when (dict_set(acc["conns"], str(h), false) and net_close(h)) { _ => {conns: acc["conns"], n: acc["n"] + 1} } },
+            n => when net_write(h, b) { _ => acc }
+          }
+        }
+      }
+    }) { acc => {conns: acc["conns"], n: acc["n"], idle: 0} }
+  }
+})
+verify(st["n"] == __CLIENTS__, "epoll echo server served every client")
+print("evsrv-ok", st["n"])
+"#.replace("__PORT__", &p_srv.to_string()).replace("__CLIENTS__", "30");
+    fs::write(dir.join("evsrv.ail2"), &srv_src).unwrap();
+    let mut srv = Command::new(bin())
+        .args(["run", dir.join("evsrv.ail2").to_str().unwrap()])
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    wait_ready_line(&mut srv, "ready-ev:");
+    let pyclients = r#"import socket, threading, sys
+port = int(sys.argv[1]); n = 30
+ok = [0]; lock = threading.Lock()
+def client(i):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    msg = ("hello-%d" % i).encode()
+    s.sendall(msg)
+    got = b""
+    while len(got) < len(msg):
+        chunk = s.recv(100)
+        if not chunk: break
+        got += chunk
+    s.close()
+    if got == msg:
+        with lock: ok[0] += 1
+ts = [threading.Thread(target=client, args=(i,)) for i in range(n)]
+for t in ts: t.start()
+for t in ts: t.join()
+assert ok[0] == n, ok
+print("clients-ok")
+"#;
+    let pyf = dir.join("clients.py");
+    fs::write(&pyf, pyclients).unwrap();
+    let pyo = Command::new("python3").args([pyf.to_str().unwrap(), &p_srv.to_string()]).output().unwrap();
+    assert_eq!(pyo.status.code(), Some(0), "clients stderr: {}", String::from_utf8_lossy(&pyo.stderr));
+    let so = srv.wait_with_output().unwrap();
+    assert_eq!(so.status.code(), Some(0), "echo server stderr: {}\nstdout: {}", String::from_utf8_lossy(&so.stderr), String::from_utf8_lossy(&so.stdout));
+    // stdout was drained by wait_ready_line; the server's own `verify(st["n"] == 30)` gates exit code 0.
+    // ---- Part B: non-blocking connect + poll out/in client (interp + AOT parity) ----
+    let pysrv = r#"import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port)); s.listen(4)
+s.settimeout(180)
+try:
+    # 3 accepts: 1 for the wait_ports TCP probe, 1 for the interpreter run, 1 for the AOT run
+    for _ in range(3):
+        c, _ = s.accept()
+        d = c.recv(100)
+        c.sendall(b"pong:" + d)
+        c.close()
+finally:
+    s.close()
+"#;
+    let pysf = dir.join("oneshot.py");
+    fs::write(&pysf, pysrv).unwrap();
+    let mut pys_guard = ChildGuard::new();
+    pys_guard.spawn_py(vec![pysf.to_str().unwrap().to_string(), p_cli.to_string()]);
+    wait_ports(&[p_cli], "nbclient");
+    let cli_src = r#"out = seq([
+  fn() => net_tcp_connect("127.0.0.1", __PORT__, {nonblocking: true}),
+  fn() => poll_new(),
+  fn() => 0,
+  fn() => 0
+])
+h = out[0]
+p = out[1]
+r = seq([
+  fn() => poll_add(p, h, ["out"]),
+  fn() => poll_wait(p, 2000),
+  fn() => net_connected(h),
+  fn() => poll_mod(p, h, ["in"]),
+  fn() => net_write(h, "ping"),
+  fn() => poll_wait(p, 2000),
+  fn() => net_read(h, 100),
+  fn() => net_read(h, 100),
+  fn() => poll_close(p),
+  fn() => net_close(h)
+])
+d2 = when r[7] { nil => r[6], b => bytes_concat(when r[6] { nil => bytes_from_ints([]), x => x }, b) }
+txt = bytes_to_text(when d2 { nil => bytes_from_ints([]), x => x })
+z = let q = poll_new() in seq([fn() => poll_wait(q, 0), fn() => poll_close(q)])
+empty = z[0]
+pc = z[1]
+v = verify(len(r[1]) == 1 and r[2] == true and len(r[5]) >= 1 and txt == "pong:ping" and r[8] == true and empty == [] and pc == true, "non-blocking connect + poll out/in + empty poll timeout")
+print("evclient-ok", v, txt)
+"#.replace("__PORT__", &p_cli.to_string());
+    let plan = write_plan(&dir, &cli_src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "nb client interp stderr: {ierr}");
+    assert!(iout.contains("evclient-oktruepong:ping"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &cli_src, &[]);
+    assert_eq!(bcode, 0, "build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    drop(pys_guard);
+    assert_eq!(aout.status.code(), Some(0), "aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
+    let _ = p_idle;
+}
+
+#[test]
 fn aot_loop_while_side_effect_fast_path_matches_interp() {
     let dir = tmp_dir("sidefast");
     let src = r#"

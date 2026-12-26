@@ -627,8 +627,34 @@ reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
   - `"SRV"` → `list<{priority, weight, port, target}>` sorted by priority/weight/port/target.
   - `"TXT"` → `list<string>`, character-strings inside one record concatenated.
   Empty answer sets and NXDOMAIN raise `E_NET`; IP literals are rejected for MX/SRV/TXT.
-- `net_tcp_connect(host, port, opts) -> h`, `net_tcp_listen(host, port) -> h` (port 0 = ephemeral; `""`
-  means `0.0.0.0`, `"::"` binds IPv6), `net_accept(h, opts) -> conn | nil` (nil on timeout).
+- `net_tcp_connect(host, port, opts) -> h`, `net_tcp_listen(host, port, opts) -> h` (port 0 = ephemeral; `""`
+  means `0.0.0.0`, `"::"` binds IPv6; `{nonblocking: true}` starts a non-blocking socket: listeners return
+  nil from `net_accept` when no connection is queued, connectors return immediately and are polled via
+  `poll_add(p, h, ["out"])` + `net_connected(h)`), `net_accept(h, opts) -> conn | nil` (nil on timeout for
+  blocking listeners, nil immediately for non-blocking ones).
+- **Non-blocking sockets + event loop** (no new syntax; plain handles + builtins):
+  `net_set_nonblocking(h, flag?) -> bool` switches any plain socket (TCP/UDP/Unix, listener or stream)
+  between blocking and non-blocking; in non-blocking mode `net_read(h, n)` returns `nil` when no data is
+  ready (empty bytes still means EOF), `net_write(h, data)` performs one write and returns the byte count
+  written or `nil` (partial writes are possible — loop on the remainder), `net_accept` never waits.
+  `net_read_exact`/`net_read_all` require blocking sockets; TLS streams are blocking-only
+  (`net_set_nonblocking`/non-blocking I/O raise `E_NET` and `net_tls_accept`/`net_tls_connect`
+  automatically switch a non-blocking handle back to blocking — run TLS connections on `task` workers,
+  or keep the accept loop non-blocking and hand each connection to `task(fn() => ...)` after upgrading).
+  Poller builtins (level-triggered; Linux `epoll`, other Unix `poll(2)`, no allocation per event beyond
+  the returned records):
+  - `poll_new() -> p`, `poll_close(p) -> bool`
+  - `poll_add(p, socket, events?) -> p` — events `"in"` (default), `"out"`, `"inout"`, a list of those,
+    or `{in: true, out: true}`; sockets are the same handles from `net_tcp_listen`/`net_accept`/
+    `net_tcp_connect`/`net_udp_bind`/`net_unix_*`; registering the same handle twice is `E_NET`
+  - `poll_mod(p, socket, events) -> p`, `poll_del(p, socket) -> p`
+  - `poll_wait(p, timeout_ms?) -> [{handle, events}]` — each `events` is a subset of `["in", "out", "err",
+    "hup"]`; `[]` on timeout; `-1`/`nil`/omitted blocks until an event
+  ```
+  l = net_tcp_listen("127.0.0.1", 8080, {nonblocking: true})
+  p = poll_add(poll_new(), l, ["in"])
+  loop_while({}, fn(_) => true, fn(s) => when poll_wait(p, 100) { evs => fold_while(evs, ...) })
+  ```
 - `net_read(h, n, opts) -> bytes` (empty = EOF, short reads allowed), `net_read_exact(h, n, opts) -> bytes`
   (`E_NET` on early EOF), `net_read_all(h, opts) -> bytes` (until EOF), `net_write(h, bytes|text, opts) -> n`
   (writes all bytes; on a UDP handle the 3rd argument is a `"host:port"` string destination instead of opts).
@@ -645,7 +671,7 @@ reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
   connection (server side, TLS 1.3 only). The same handle id keeps working with `net_read`/`net_write`/
   `net_read_exact`/`net_read_all`/`net_peer`/`net_local`/`net_close`; TLS failures raise `E_TLS`.
 
-Errors: unknown/closed handle -> `E_NET` (`unknown net handle N`), wrong handle kind -> `E_NET`,
+Errors: unknown/closed handle -> `E_NET` (`unknown net handle N`), unknown poller -> `E_NET`, wrong handle kind -> `E_NET`,
 non-integer handle -> `E_TYPE`. Note: with `task`, put `await` behind a data dependency on the client work
 (`done = when resp { _ => await(srv) }`) — a layer waits for every node in it, so a bare `await(srv)` in
 the same layer as the client steps blocks that layer.
