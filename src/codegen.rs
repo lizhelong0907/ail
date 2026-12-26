@@ -335,10 +335,34 @@ enum LwItem {
     Call { pre: String, call: String },
 }
 
-fn lw_call_arg_val(a: &Expr, cx: &StCtx, scope: &HashMap<String, String>) -> Option<String> {
+/// Rust String expression for a string-valued call argument piece: string literal, `str(<int|bool>)`,
+/// or `a + b` of two string pieces.
+fn lw_str_piece(a: &Expr, cx: &mut StCtx, scope: &HashMap<String, String>) -> Option<String> {
+    match a {
+        Expr::Str(s) => Some(format!("({}).to_string()", rust_str(s))),
+        Expr::Call(callee, args) if args.len() == 1 => {
+            if let Expr::Ident(n) = &**callee {
+                if n == "str" && !scope.contains_key(n) && !cx.params.iter().any(|p| p == n) {
+                    if let Some(x) = st_num(&args[0], cx) { return Some(format!("({x}).to_string()")); }
+                    if let Some(b) = st_bool(&args[0], cx) { return Some(format!("({b}).to_string()")); }
+                }
+            }
+            None
+        }
+        Expr::Binary(op, x, y) if op == "+" => {
+            let lx = lw_str_piece(x, cx, scope)?;
+            let ly = lw_str_piece(y, cx, scope)?;
+            Some(format!("format!(\"{{}}{{}}\", {lx}, {ly})"))
+        }
+        _ => None,
+    }
+}
+
+fn lw_call_arg_val(a: &Expr, cx: &mut StCtx, scope: &HashMap<String, String>) -> Option<String> {
     match a {
         Expr::Int(i) => Some(format!("Value::Int({i})")),
         Expr::Bool(b) => Some(format!("Value::Bool({b})")),
+        Expr::Str(s) => Some(format!("Value::str(({}).to_string())", rust_str(s))),
         Expr::Index(base, idx) => {
             let n = cx.tuple_n?;
             if let (Expr::Ident(bn), Expr::Int(k)) = (&**base, &**idx) {
@@ -356,7 +380,16 @@ fn lw_call_arg_val(a: &Expr, cx: &StCtx, scope: &HashMap<String, String>) -> Opt
             let src = scope.get(n)?;
             Some(format!("({src}).clone()"))
         }
-        _ => None,
+        _ => {
+            // string expression ("k" + str(i), str(i), "lit" + "x")
+            if let Some(sp) = lw_str_piece(a, cx, scope) {
+                return Some(format!("Value::str({sp})"));
+            }
+            // pure int / bool expression (i + 1, s[1] * 2, ...)
+            if let Some(x) = st_num(a, cx) { return Some(format!("Value::Int(({x}) as i64)")); }
+            if let Some(b) = st_bool(a, cx) { return Some(format!("Value::Bool({b})")); }
+            None
+        }
     }
 }
 
@@ -716,7 +749,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     if let Some(LwItem::Call { pre, call }) = lw_body_item(bbody, &mut scx, scope, node, false) {
                                         let ext_decls = st_ext_decls(&scx.ext);
                                         return Ok(format!(
-                                            "{{ let __lw_init = ({initc})?; let mut __lw_next: Value = __lw_init.clone(); let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_i0 = __lw_init.as_int()?; let mut __lwv: i128 = __lw_i0 as i128; {ext_decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return Some(eval::rt::int_or_num_pub(__lwv)); }}, None => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} }} let __lw_pre = (|| -> Option<i128> {{ Some({pre}) }})(); let __lw_pre = match __lw_pre {{ Some(__v) => __v, None => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} }}; if ({call}).is_err() {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} if __lw_pre < i64::MIN as i128 || __lw_pre > i64::MAX as i128 {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} __lwv = __lw_pre; }} }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {{ let __lw_init = __lw_next; {generic} }} }} }}"
+                                            "{{ let __lw_init = ({initc})?; let mut __lw_next: Value = __lw_init.clone(); let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_i0 = __lw_init.as_int()?; let mut __lwv: i128 = __lw_i0 as i128; {ext_decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return Some(eval::rt::int_or_num_pub(__lwv)); }}, None => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} }} let __lw_pre = (|| -> Option<i128> {{ Some({pre}) }})(); let __lw_pre = match __lw_pre {{ Some(__v) => __v, None => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} }}; let __lw_cok = (|| -> Option<bool> {{ Some(({call}).is_ok()) }})(); if !matches!(__lw_cok, Some(true)) {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} if __lw_pre < i64::MIN as i128 || __lw_pre > i64::MAX as i128 {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} __lwv = __lw_pre; }} }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {{ let __lw_init = __lw_next; {generic} }} }} }}"
                                         ));
                                     }
                                 }
@@ -773,7 +806,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                                     let pre_arr: String = pre_exprs.join(", ");
                                                     let assigns: String = (0..n).map(|k| format!("__lwv{k} = __lw_pre[{k}];")).collect();
                                                     return Ok(format!(
-                                                        "{{ let __lw_init = ({initc})?; let mut __lw_next: Value = __lw_init.clone(); let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} {ext_decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => {{ __lw_next = Value::ints(vec![{ret}]); return Some(Value::ints(vec![{ret}])); }}, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }} let __lw_pre = (|| -> Option<[i128; {n}]> {{ Some([{pre_arr}]) }})(); let __lw_pre = match __lw_pre {{ Some(__v) => __v, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }}; if ({call}).is_err() {{ __lw_next = Value::ints(vec![{ret}]); return None; }} if __lw_pre.iter().any(|__x| *__x < i64::MIN as i128 || *__x > i64::MAX as i128) {{ __lw_next = Value::ints(vec![{ret}]); return None; }} {assigns} }} }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {{ let __lw_init = __lw_next; {generic} }} }} }}"
+                                                        "{{ let __lw_init = ({initc})?; let mut __lw_next: Value = __lw_init.clone(); let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} {ext_decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => {{ __lw_next = Value::ints(vec![{ret}]); return Some(Value::ints(vec![{ret}])); }}, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }} let __lw_pre = (|| -> Option<[i128; {n}]> {{ Some([{pre_arr}]) }})(); let __lw_pre = match __lw_pre {{ Some(__v) => __v, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }}; let __lw_cok = (|| -> Option<bool> {{ Some(({call}).is_ok()) }})(); if !matches!(__lw_cok, Some(true)) {{ __lw_next = Value::ints(vec![{ret}]); return None; }} if __lw_pre.iter().any(|__x| *__x < i64::MIN as i128 || *__x > i64::MAX as i128) {{ __lw_next = Value::ints(vec![{ret}]); return None; }} {assigns} }} }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {{ let __lw_init = __lw_next; {generic} }} }} }}"
                                                     ));
                                                 }
                                             }

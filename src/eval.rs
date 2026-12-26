@@ -4306,9 +4306,39 @@ fn lf_compile(c: &mut LfComp, e: &Expr, ops: &mut Vec<LOp>, binds: &mut Vec<(Str
 
 // ---- side-effect fast path: one hot builtin call (`vec_push`, `dict_set`, ...) in the loop body ----
 
+enum LfStrPiece {
+    Lit(String),
+    /// `<int|bool expr>` rendered with `str()` semantics (Int -> decimal, Bool -> "true"/"false")
+    Num(Vec<LOp>, LfKind),
+}
+
 enum LfArg {
     Lit(Value),
     Dyn(Vec<LOp>, LfKind),
+    Str(Vec<LfStrPiece>),
+}
+
+fn lf_str_pieces(c: &mut LfComp, e: &Expr, binds: &mut Vec<(String, u32, LfKind)>) -> Option<Vec<LfStrPiece>> {
+    match e {
+        Expr::Str(s) => Some(vec![LfStrPiece::Lit(s.clone())]),
+        Expr::Call(callee, args) if args.len() == 1 => {
+            if let Expr::Ident(n) = &**callee {
+                let shadowed = binds.iter().any(|(nm, _, _)| nm == n) || n == c.param;
+                if n == "str" && !shadowed {
+                    let mut ops = Vec::new();
+                    let k = lf_compile(c, &args[0], &mut ops, binds, None)?;
+                    return Some(vec![LfStrPiece::Num(ops, k)]);
+                }
+            }
+            None
+        }
+        Expr::Binary(op, a, b) if op == "+" => {
+            let mut v = lf_str_pieces(c, a, binds)?;
+            v.extend(lf_str_pieces(c, b, binds)?);
+            Some(v)
+        }
+        _ => None,
+    }
 }
 
 enum LfBodyItem {
@@ -4339,6 +4369,12 @@ fn lf_call_arg(c: &mut LfComp, e: &Expr, binds: &mut Vec<(String, u32, LfKind)>)
             }
         }
         _ => {
+            if let Some(pieces) = lf_str_pieces(c, e, binds) {
+                // only reached for str(...) / concat / binary + where both sides are strings
+                if pieces.iter().any(|p| matches!(p, LfStrPiece::Num(..))) || matches!(e, Expr::Binary(..)) {
+                    return Some(LfArg::Str(pieces));
+                }
+            }
             let mut ops = Vec::new();
             let k = lf_compile(c, e, &mut ops, binds, None)?;
             if k != LfKind::Int { return None; }
@@ -4382,6 +4418,21 @@ fn lf_invoke_call(name: &str, args: &[LfArg], vals: &[i128]) -> Option<()> {
                 let sp = lexec(ops, vals, &mut out)?;
                 if sp != 1 { return None; }
                 av.push(if *k == LfKind::Bool { Value::Bool(out[0] != 0) } else { Value::Int(out[0] as i64) });
+            }
+            LfArg::Str(pieces) => {
+                let mut s = String::new();
+                for p in pieces {
+                    match p {
+                        LfStrPiece::Lit(t) => s.push_str(t),
+                        LfStrPiece::Num(ops, k) => {
+                            let sp = lexec(ops, vals, &mut out)?;
+                            if sp != 1 { return None; }
+                            if *k == LfKind::Bool { s.push_str(if out[0] != 0 { "true" } else { "false" }); }
+                            else { s.push_str(&out[0].to_string()); }
+                        }
+                    }
+                }
+                av.push(Value::str(s));
             }
         }
     }

@@ -3824,7 +3824,16 @@ ve = verify(e == [30, 30] and vec_get(vs, 0) == 29, "vec_set 3-arg fast path")
 d0 = dict_new()
 f = loop_while([0, 0], fn(s) => s[1] < 25, fn(s) => [s[0] + s[1], when dict_set(d0, "sum", s[0]) { _ => s[1] + 1 }])
 vf = verify(f[1] == 25 and dict_get(d0, "sum") == sum(range(24)), "dict_set literal-key fast path")
-print(a, b, c, d, e, f, vf, lv[0], lc[9])
+d1 = dict_new()
+g = loop_while([0, 0], fn(s) => s[1] < 40, fn(s) => [s[0] + s[1], when dict_set(d1, "k" + str(s[1]), s[0]) { _ => s[1] + 1 }])
+vg = verify(g[1] == 40 and dict_len(d1) == 40 and dict_get(d1, "k0") == 0 and dict_get(d1, "k39") == sum(range(39)), "dict_set computed string key fast path")
+d2 = dict_new()
+h2 = loop_while(0, fn(i) => i < 25, fn(i) => when dict_set(d2, "i" + str(i), i * 2) { _ => i + 1 })
+vh = verify(h2 == 25 and dict_len(d2) == 25 and dict_get(d2, "i24") == 48, "scalar dict_set computed key fast path")
+v7 = vec_new()
+k = loop_while([0, 0], fn(s) => s[1] < 10, fn(s) => [s[0], when vec_push(v7, s[1] * 3 + 1) { _ => s[1] + 1 }])
+vk = verify(k[1] == 10 and vec_len(v7) == 10 and vec_get(v7, 9) == 28, "pure int expression arg fast path")
+print(a, b, c, d, e, f, g, h2, k, vf, vg, vh, vk, lv[0], lc[9])
 "#;
     let plan = write_plan(&dir, src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);

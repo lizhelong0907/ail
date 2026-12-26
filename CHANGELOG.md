@@ -2,6 +2,15 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance (v6) — string-expression and pure-int args in side-effect register loops
+- AOT + interpreter side-call args now accept `"k" + str(i)` (string literal / `str(<int|bool>)` / `+` concat
+  pieces) and pure int expressions (`i + 1`, `s[1] * 3 + 1`); outer idents still pass their Value (handle or
+  anything else) and remain snapshotted once. AOT wraps the hot call in an `Option` closure so an arg
+  evaluation failure bails with `__lw_next` set to the iteration-start state (no side-effect replay).
+  100k `dict_set(d, "k" + str(i), v)`: AOT 58 ms → 35–38 ms, interp 79 ms → 36 ms.
+  Test `aot_loop_while_side_effect_fast_path_matches_interp` extended (tuple/scalar computed keys,
+  int-expression arg).
+
 ### PostgreSQL — connection pool, migrations, error-drain fix
 - `std/postgres` fix: an ErrorResponse (`E`) used to raise immediately, leaving the trailing
   `ReadyForQuery` unread so the next query on the same connection got an empty result. The loop now

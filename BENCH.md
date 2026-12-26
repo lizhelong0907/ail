@@ -69,6 +69,7 @@ Median of 7 runs, process-inclusive ms, 1e6 iterations.
 | `when` in loop body: bool literal `when true { true => …, _ => … }` (200k) | 16–18 ms (VM) | **<1 ms** | 50–57 ms |
 | `when` with `vec_push` side effect (200k) | 59 ms (VM) | **9–10 ms** (single hot builtin call compiled into the register loop; pure parts pre-evaluated, fallback resumes from current state so side effects never replay) | **19–21 ms** (was 66–74 ms; same side-call fast path in the interpreter, generic continuation from the current state on bailout) |
 | interpreter `loop_while` pure-int/mini-`when` loops (200k) | — | — | **4–11 ms** (was 50–74 ms; same register-program fast path as AOT, generic fallback on overflow/`% 0`/unsupported shapes) |
+| `when dict_set(d, "k" + str(i), v)` (100k) | — | **35–38 ms** vs 58 ms VM (string-expr + pure-int arg compiled into the call; arg failures bail to the state at iteration start) | **36 ms** vs 79 ms VM (same fast path in the interpreter: `LfArg::Str` pieces) |
 
 AOT inlines literal-lambda `loop_while` into a native Rust `loop`; pure-int cond/body shapes run as an i128
 register loop with checked overflow → fallback. Fixed-length int list states (`[a, b, ...]`, 1..=8 elements,
