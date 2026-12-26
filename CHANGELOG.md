@@ -2,6 +2,25 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### MongoDB client (`std/mongo.ail2`) + BSON float builtins
+- Self-hosted MongoDB driver in AIL over `net_*` + `net_tls_connect`: OP_MSG (2013) framing, full BSON
+  encode/decode (double, string, doc, array, binary, ObjectId, bool, UTC datetime, null, regex,
+  int32, timestamp, int64, decimal128), `hello`/`isMaster` handshake with `maxWireVersion >= 6` check,
+  SCRAM-SHA-256 (`saslStart`/`saslContinue` with PBKDF2-HMAC-SHA256, HMAC-SHA256 proof and server
+  signature verification, optional empty continuation), commands `insert`/`find`/`getMore`/`update`/
+  `delete`/`count`/`aggregate`/`ping` plus raw `mongo_command`; `mongo_find`/`mongo_aggregate`
+  auto-paginate cursors; `$set`/`$inc`/`$unset`/`$push` updates, upsert & multi; writeErrors
+  (duplicate key 11000) and `{ok: 0}` raise `E_MONGO` (connection stays usable); socket closed on a
+  failed connect before re-raising `E_NET`/`E_TLS`/`E_MONGO`.
+- New builtins `bytes_from_f64(x)` (int or float → 8-byte little-endian IEEE-754 double) and
+  `bytes_to_f64(b)` (exactly 8 bytes → number), registered in runtime dispatch, static arity table and
+  return-kind inference (292 builtins).
+- Fixture `tests/fixtures/mongo_fake.py` (Python BSON + OP_MSG server with in-memory collections,
+  filters `$eq/$ne/$gt/$gte/$lt/$lte/$in/$nin/$exists/$and/$or`, sort/skip/limit/projection, cursors,
+  upsert/multi updates, pipeline `$match/$sort/$limit/$skip/$count/$project/$group`, SCRAM-SHA-256 auth);
+  integration test `self_hosted_mongo_module_interoperates` (interp + AOT parity, cursor pagination,
+  aggregation, duplicate-key/unknown-command/unauthorized errors, auth success/wrong password).
+
 ### TLS 1.2 server side (pure Rust)
 - `tls13_server_handshake` now parses the full TLS 1.2 ClientHello (supported_versions, signature_algorithms, supported_groups, ALPN, extended_master_secret, renegotiation_info/SCSV) and dispatches to the new `tls12_server_handshake` when the client does not offer 1.3.
 - Server flight: ServerHello (empty session id, cipher suite, ALPN, EMS + renegotiation_info + ec_point_formats extensions), TLS 1.2 Certificate (`tls_build_cert_msg12`), ECDHE x25519 ServerKeyExchange signed with RSA-PSS or ECDSA P-256 (selected from the client's signature_algorithms), optional CertificateRequest (mTLS), ServerHelloDone.

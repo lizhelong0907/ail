@@ -122,6 +122,8 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "bytes_to_text" => Some(b_bytes_to_text(args, node, false)),
         "bytes_to_text_lossy" => Some(b_bytes_to_text(args, node, true)),
         "bytes_from_ints" => Some(b_bytes_from_ints(args, node)),
+        "bytes_from_f64" => Some(b_bytes_from_f64(args, node)),
+        "bytes_to_f64" => Some(b_bytes_to_f64(args, node)),
         "bytes_to_ints" => Some(b_bytes_to_ints(args, node)),
         "bytes_slice" => Some(b_bytes_slice(args, node)),
         "bytes_concat" => Some(b_bytes_concat(args, node)),
@@ -726,6 +728,26 @@ fn b_bytes_to_ints(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::ints(b.iter().map(|x| *x as i64).collect()))
 }
 
+/// bytes_from_f64(x) -> 8-byte little-endian IEEE-754 binary64 (accepts int or float).
+fn b_bytes_from_f64(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_from_f64", args, 1, 1, node)?;
+    let x = match args[0].as_int() {
+        Some(i) => i as f64,
+        None => args[0].as_num().ok_or_else(|| err("E_TYPE", format!("bytes_from_f64: expects a number, got {}", args[0].type_name()), node))?,
+    };
+    Ok(Value::bytes(x.to_le_bytes().to_vec()))
+}
+
+/// bytes_to_f64(b) -> number decoded from exactly 8 little-endian IEEE-754 binary64 bytes.
+fn b_bytes_to_f64(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_to_f64", args, 1, 1, node)?;
+    let b = bytes_only_arg("bytes_to_f64", args, 0, node)?;
+    if b.len() != 8 { return Err(err("E_TYPE", format!("bytes_to_f64: expects exactly 8 bytes, got {}", b.len()), node)); }
+    let mut a = [0u8; 8];
+    a.copy_from_slice(b);
+    Ok(Value::Num(f64::from_le_bytes(a)))
+}
+
 fn b_bytes_slice(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("bytes_slice", args, 2, 3, node)?;
     let b = bytes_only_arg("bytes_slice", args, 0, node)?;
@@ -959,7 +981,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some("args") => "E_ARGS", Some("db") => "E_DB", Some("http") => "E_HTTP",
         Some("csv") => "E_CSV", Some("ini") => "E_INI", Some("date") => "E_DATE", Some("regex") => "E_REGEX",
         Some("smtp") => "E_SMTP", Some("redis") => "E_REDIS", Some("mqtt") => "E_MQTT", Some("net") => "E_NET",
-        Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL",
+        Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL", Some("mongo") => "E_MONGO",
         Some(_) => "E_USER",
     };
     Err(err(code, msg, node))

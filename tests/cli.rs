@@ -3949,6 +3949,114 @@ print("mysql-ok", v1, v2)
 }
 
 #[test]
+fn self_hosted_mongo_module_interoperates() {
+    let dir = tmp_dir("mongo");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let pp = alloc_ports(2);
+    let (p_plain, p_auth) = (pp[0], pp[1]);
+    let src = r#"use "std/mongo" as mo
+h = mo::mongo_connect({host: "127.0.0.1", port: __P1__})
+docs = map(range(5), fn(i) => {_id: i, name: "n" + str(i), score: i * 1.5, big: {"$int64": 5000000000 + i}, when: {"$date": 1700000000000 + i}, blob: bytes_from_text("b" + str(i))})
+r = seq([
+  fn() => mo::mongo_ping(h),
+  fn() => mo::mongo_insert(h, "app", "items", docs),
+  fn() => mo::mongo_insert(h, "app", "items", [{_id: 5, name: "n5", score: 0.5, tags: ["a", "b"], meta: {ok: true, oid: {"$oid": "0123456789abcdef01234567"}}}]),
+  fn() => mo::mongo_count(h, "app", "items", {}),
+  fn() => mo::mongo_find_opts(h, "app", "items", {}, {batch_size: 2, sort: {_id: 1}}),
+  fn() => mo::mongo_find_opts(h, "app", "items", {score: {"$gte": 3}}, {sort: {score: -1}, projection: {name: 1, _id: 0}}),
+  fn() => mo::mongo_find_one(h, "app", "items", {_id: 5}),
+  fn() => mo::mongo_update(h, "app", "items", {_id: 0}, {"$set": {name: "zero"}, "$inc": {score: 10}}),
+  fn() => mo::mongo_update_opts(h, "app", "items", {_id: 99}, {"$set": {name: "new"}}, {upsert: true}),
+  fn() => mo::mongo_update_opts(h, "app", "items", {_id: {"$gte": 3, "$lte": 4}}, {"$set": {tag: "hi"}}, {multi: true}),
+  fn() => mo::mongo_count(h, "app", "items", {tag: "hi"}),
+  fn() => mo::mongo_aggregate(h, "app", "items", [{"$match": {_id: {"$lte": 4}}}, {"$group": {"_id": nil, "total": {"$sum": 1}, "avg_score": {"$avg": "$score"}}}, {"$project": {"_id": 0}}]),
+  fn() => mo::mongo_aggregate(h, "app", "items", [{"$match": {_id: {"$gte": 3}}}, {"$sort": {_id: -1}}, {"$limit": 2}, {"$project": {name: 1, _id: 0}}]),
+  fn() => mo::mongo_aggregate(h, "app", "items", [{"$match": {tag: "hi"}}, {"$count": "n"}]),
+  fn() => mo::mongo_delete(h, "app", "items", {_id: {"$in": [3, 4]}}),
+  fn() => mo::mongo_count(h, "app", "items", {}),
+  fn() => mo::mongo_delete_one(h, "app", "items", {_id: 99}),
+  fn() => mo::mongo_find_one(h, "app", "items", {_id: 99}),
+  fn() => mo::mongo_find(h, "app", "items", {}),
+  fn() => attempt(fn() => mo::mongo_insert(h, "app", "items", [{_id: 1, name: "dup"}]), e => {code: e["code"], msg: e["msg"]}),
+  fn() => attempt(fn() => mo::mongo_command(h, "app", "nosuchcmd", 1, {}), e => {code: e["code"], msg: e["msg"]}),
+  fn() => mo::mongo_find_one(h, "app", "items", {_id: 1}),
+  fn() => mo::mongo_command(h, "app", "ping", 1, {}),
+  fn() => mo::mongo_close(h)
+])
+cr = r[4]
+d5 = r[6]
+print("m1:", r[0], r[1]["n"], r[2]["n"], r[3])
+print("m2:", len(cr), map(cr, fn(d) => d["_id"]), bytes_to_text(cr[0]["blob"]), cr[0]["big"] == 5000000000, cr[0]["when"] == {"$date": 1700000000000}, type(cr[0]["blob"]) == "bytes")
+print("m3:", r[5])
+print("m4:", d5["name"], d5["score"], d5["tags"], d5["meta"], d5 == nil)
+print("m5:", r[7]["n"], r[7]["nModified"], r[8]["n"], len(r[8]["upserted"]), r[9]["n"], r[10])
+print("m6:", r[11], r[12], r[13])
+print("m7:", r[14]["n"], r[15], r[17], len(r[18]), map(r[18], fn(d) => d["_id"]))
+print("m8:", r[19]["code"], contains(r[19]["msg"], "11000"), contains(r[19]["msg"], "duplicate"), r[20]["code"], contains(r[20]["msg"], "CommandNotFound"))
+print("m9:", r[21]["name"], r[22]["ok"], r[23])
+h2 = mo::mongo_connect({host: "127.0.0.1", port: __P2__, user: "ail", password: "ailpw", auth_source: "admin"})
+a = seq([
+  fn() => mo::mongo_ping(h2),
+  fn() => mo::mongo_insert(h2, "sec", "c", [{v: 1}, {v: 2}]),
+  fn() => mo::mongo_count(h2, "sec", "c", {}),
+  fn() => mo::mongo_close(h2)
+])
+bada = attempt(fn() => mo::mongo_connect({host: "127.0.0.1", port: __P2__, user: "ail", password: "bad"}), e => {code: e["code"], msg: e["msg"]})
+h3 = mo::mongo_connect({host: "127.0.0.1", port: __P2__})
+unauth = seq([
+  fn() => attempt(fn() => mo::mongo_find(h3, "sec", "c", {}), e => {code: e["code"], msg: e["msg"]}),
+  fn() => mo::mongo_close(h3)
+])
+print("m10:", a[0], a[1]["n"], a[2], bada["code"], contains(bada["msg"], "AuthenticationFailed"), unauth[0]["code"], contains(unauth[0]["msg"], "Unauthorized"))
+"#
+        .replace("__P1__", &p_plain.to_string())
+        .replace("__P2__", &p_auth.to_string());
+    let plan = dir.join("mongo.ail2");
+    fs::write(&plan, &src).unwrap();
+    let spawn_servers = |children: &mut ChildGuard| {
+        children.spawn_py(vec![fx("mongo_fake.py"), p_plain.to_string()]);
+        children.spawn_py(vec![fx("mongo_fake.py"), p_auth.to_string(), "auth".into()]);
+        wait_ports(&[p_plain, p_auth], "mongo");
+    };
+    let mut c1 = ChildGuard::new();
+    spawn_servers(&mut c1);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    drop(c1);
+    assert_eq!(code, 0, "mongo interp stderr: {err}");
+    for want in [
+        "m1:true516",
+        "m2:6[0, 1, 2, 3, 4, 5]b0truetruetrue",
+        "m3:[{name: n4}, {name: n3}, {name: n2}]",
+        "m4:n50.5[a, b]{oid: {$oid: 0123456789abcdef01234567}, ok: true}false",
+        "m5:111122",
+        "m6:[{avg_score: 5, total: 5}][{name: new}, {name: n5}][{n: 2}]",
+        "m7:25nil4[0, 1, 2, 5]",
+        "m8:E_MONGOtruetrueE_MONGOtrue",
+        "m9:n11true",
+        "m10:true22E_MONGOtrueE_MONGOtrue",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in interp output: {out}");
+    }
+    let mut ilines: Vec<&str> = out.lines().collect();
+    ilines.sort();
+    assert_eq!(ilines.len(), 10, "expected 10 output lines: {out}");
+    // AOT parity (print order between parallel plan nodes is not deterministic -> compare sorted lines)
+    let mut c2 = ChildGuard::new();
+    spawn_servers(&mut c2);
+    let bin = dir.join("mongo_bin");
+    let (bcode, _, berr) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(bcode, 0, "mongo module build stderr: {berr}");
+    let o = Command::new(&bin).output().unwrap();
+    drop(c2);
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "mongo module aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let aout = String::from_utf8_lossy(&o.stdout).to_string();
+    let mut alines: Vec<&str> = aout.lines().collect();
+    alines.sort();
+    assert_eq!(alines, ilines, "interp and AOT output differ");
+}
+
+#[test]
 fn mysql_pool_and_migrations_work() {
     let dir = tmp_dir("mypool");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
