@@ -2,6 +2,17 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AOT compiler fuzz test (random plans interp vs AOT parity)
+- New integration test `aot_compiler_fuzz_random_plans_match_interp`: deterministic LCG
+  generator produces 64 random plans (6–8 nodes each) mixing int/str/bool/list/map
+  expressions: arithmetic, comparisons, boolean logic, strings
+  (`upper`/`lower`/`trim`/`replace`/`join`), `when` with literal arms + guard + binding,
+  `let`, typed lambda params (`fn(x: number) => ...`), `loop_while` (progressing steps),
+  `fold_while` (`continue`/`stop`), `map`/`filter`/`fold`/`sort`/`uniq`/`rev`/`slice`/
+  `flat_map`, `put`/`merge`, and prints `json(...)` of the last node. For every seed the
+  interpreter run and the AOT-built binary must produce identical stdout and exit 0.
+- Integration count 127 → 128.
+
 ### Remote package registry support (`ail2 add` URL / registry), `ail2 pack`
 - `ail2 add <alias> <source> [--sha256 HEX] [--registry URL]` now accepts:
   local file/dir (unchanged), `http(s)://` URL to a `.zip` / `.tar` / `.tar.gz`

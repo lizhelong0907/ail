@@ -6260,6 +6260,161 @@ fn package_registry_pack_and_remote_add_work() {
     assert!(!bad_list.status.success(), "404 index/add should fail");
 }
 
+struct FuzzRng(u64);
+impl FuzzRng {
+    fn new(seed: u64) -> FuzzRng { FuzzRng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0xDEADBEEFCAFEBABE) }
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 17
+    }
+    fn pick(&mut self, n: usize) -> usize { (self.next() % (n.max(1) as u64)) as usize }
+}
+
+struct FuzzGen {
+    rng: FuzzRng,
+    ints: Vec<String>,
+    strs: Vec<String>,
+    bools: Vec<String>,
+    lists: Vec<String>,
+    maps: Vec<String>,
+}
+
+impl FuzzGen {
+    fn new(seed: u64) -> FuzzGen {
+        FuzzGen { rng: FuzzRng::new(seed), ints: Vec::new(), strs: Vec::new(), bools: Vec::new(), lists: Vec::new(), maps: Vec::new() }
+    }
+    fn g_int(&mut self, d: usize) -> String {
+        if d == 0 || self.rng.pick(100) < 18 {
+            if !self.ints.is_empty() && self.rng.pick(2) == 0 { return self.ints[self.rng.pick(self.ints.len())].clone(); }
+            return format!("{}", self.rng.pick(9));
+        }
+        match self.rng.pick(13) {
+            0 => { let a = self.g_int(d - 1); let b = self.g_int(d - 1); format!("({a} + {b})") }
+            1 => { let a = self.g_int(d - 1); let b = self.g_int(d - 1); format!("({a} - {b})") }
+            2 => { let a = self.g_int(d - 1); let b = self.g_int(d - 1); format!("(({a} * {b}) % 997)") }
+            3 => { let a = self.g_int(d - 1); let k = 1 + self.rng.pick(7); format!("floor({a} / {k})") }
+            4 => { let a = self.g_int(d - 1); let k = 2 + self.rng.pick(7); format!("({a} % {k})") }
+            5 => { let a = self.g_str(d - 1); format!("len({a})") }
+            6 => { let a = self.g_list(d - 1); format!("sum({a})") }
+            7 => {
+                let sub = self.g_int(d - 1); let a = self.g_int(d - 1); let b = self.g_int(d - 1); let c = self.g_int(d - 1);
+                format!("when {sub} {{ 0 => {a}, 1 => {b}, v if v > 5 => v - 1, _ => {c} + 1 }}")
+            }
+            8 => { let a = self.g_int(d - 1); let b = self.g_int(d - 1); format!("(let t = {a} in t + {b})") }
+            9 => { let a = self.g_int(d - 1); format!("loop_while(0, fn(i) => i < 3, fn(i) => i + 1 + (abs({a}) % 5))") }
+            10 => "fold_while(range(0, 4), 0, fn(acc, x) => when x { 3 => stop(acc + 1), _ => continue(acc + x) })".to_string(),
+            11 => { let l = self.g_list(d - 1); let a = self.g_int(d - 1); format!("sum(map({l}, fn(x: number) => x + ({a} % 3)))") }
+            _ => { let l = self.g_list(d - 1); format!("sum(filter({l}, fn(x) => x % 2 == 0))") }
+        }
+    }
+    fn g_str(&mut self, d: usize) -> String {
+        if d == 0 || self.rng.pick(100) < 22 {
+            if !self.strs.is_empty() && self.rng.pick(2) == 0 { return self.strs[self.rng.pick(self.strs.len())].clone(); }
+            return ["\"a\"", "\"bc\"", "\" hello \"", "\"x,y\""][self.rng.pick(4)].to_string();
+        }
+        match self.rng.pick(8) {
+            0 => { let a = self.g_str(d - 1); format!("upper({a})") }
+            1 => { let a = self.g_str(d - 1); format!("lower({a})") }
+            2 => { let a = self.g_str(d - 1); format!("trim({a})") }
+            3 => { let a = self.g_str(d - 1); let b = self.g_str(d - 1); format!("({a} + {b})") }
+            4 => { let a = self.g_int(d - 1); format!("str({a})") }
+            5 => { let a = self.g_str(d - 1); format!("replace({a}, \"a\", \"z\")") }
+            6 => { let a = self.g_int(d - 1); format!("join(\"-\", [\"p\", {a}])") }
+            _ => { let sub = self.g_str(d - 1); let b = self.g_str(d - 1); format!("when {sub} {{ \"a\" => \"A\", \"bc\" => \"B\", _ => {b} }}") }
+        }
+    }
+    fn g_bool(&mut self, d: usize) -> String {
+        if d == 0 {
+            let a = self.g_int(0); let b = self.g_int(0);
+            return format!("({a} < {b})");
+        }
+        match self.rng.pick(6) {
+            0 => { let a = self.g_int(d - 1); let b = self.g_int(d - 1); format!("({a} == {b})") }
+            1 => { let a = self.g_int(d - 1); let b = self.g_int(d - 1); format!("({a} < {b})") }
+            2 => { let a = self.g_bool(d - 1); let b = self.g_bool(d - 1); format!("({a} and {b})") }
+            3 => { let a = self.g_bool(d - 1); let b = self.g_bool(d - 1); format!("({a} or {b})") }
+            4 => { let a = self.g_str(d - 1); format!("startswith({a}, \"a\")") }
+            _ => { let a = self.g_str(d - 1); format!("contains({a}, \"b\")") }
+        }
+    }
+    fn g_list(&mut self, d: usize) -> String {
+        if d == 0 || self.rng.pick(100) < 30 {
+            if !self.lists.is_empty() && self.rng.pick(2) == 0 { return self.lists[self.rng.pick(self.lists.len())].clone(); }
+            let k = 2 + self.rng.pick(3); let add = self.rng.pick(4);
+            return format!("map(range(0, {k}), fn(x) => x + {add})");
+        }
+        match self.rng.pick(9) {
+            0 => { let l = self.g_list(d - 1); let a = self.g_int(d - 1); format!("map({l}, fn(x) => x * 2 + ({a} % 3))") }
+            1 => { let l = self.g_list(d - 1); format!("filter({l}, fn(x) => x % 2 == 0)") }
+            2 => { let l = self.g_list(d - 1); format!("sort({l})") }
+            3 => { let l = self.g_list(d - 1); format!("uniq({l})") }
+            4 => { let l = self.g_list(d - 1); format!("rev({l})") }
+            5 => { let l = self.g_list(d - 1); format!("slice({l}, 0, 2)") }
+            6 => { let a = self.g_list(d - 1); let b = self.g_list(d - 1); format!("flat_map([{a}, {b}], fn(x) => x)") }
+            7 => { let l = self.g_list(d - 1); let a = self.g_int(d - 1); format!("map({l}, fn(x) => x + ({a} % 4))") }
+            _ => { let a = self.g_int(d - 1); let b = self.g_int(d - 1); let c = self.g_int(d - 1); format!("[{a}, {b}, {c}]") }
+        }
+    }
+    fn g_map(&mut self, d: usize) -> String {
+        if d == 0 || self.rng.pick(100) < 40 {
+            if !self.maps.is_empty() && self.rng.pick(2) == 0 { return self.maps[self.rng.pick(self.maps.len())].clone(); }
+            let a = self.g_int(0); let b = self.g_int(0);
+            return format!("{{\"a\": {a}, \"b\": {b}}}");
+        }
+        match self.rng.pick(4) {
+            0 => { let m = self.g_map(d - 1); let a = self.g_int(d - 1); format!("put({m}, \"c\", {a})") }
+            1 => { let m = self.g_map(d - 1); let a = self.g_int(d - 1); format!("put({m}, \"a\", {a})") }
+            2 => { let m = self.g_map(d - 1); let a = self.g_int(d - 1); format!("merge({m}, {{\"z\": {a}}})") }
+            _ => { let k = self.rng.pick(9); let a = self.g_int(d - 1); let b = self.g_int(d - 1); format!("{{\"k{k}\": {a}, \"k2\": {b}}}") }
+        }
+    }
+    fn gen_plan(seed: u64) -> String {
+        let mut g = FuzzGen::new(seed);
+        let mut lines: Vec<String> = Vec::new();
+        let n = 6 + g.rng.pick(3);
+        let mut last_kind = 0usize;
+        for i in 0..n {
+            let kind = if i < 2 { g.rng.pick(2) } else { g.rng.pick(5) };
+            let dep = 2 + g.rng.pick(2);
+            let (name, expr) = match kind {
+                0 => { let e = g.g_int(dep); let nm = format!("v{i}"); g.ints.push(nm.clone()); (nm, e) }
+                1 => { let e = g.g_str(dep); let nm = format!("v{i}"); g.strs.push(nm.clone()); (nm, e) }
+                2 => { let e = g.g_bool(2); let nm = format!("v{i}"); g.bools.push(nm.clone()); (nm, e) }
+                3 => { let e = g.g_list(dep); let nm = format!("v{i}"); g.lists.push(nm.clone()); (nm, e) }
+                _ => { let e = g.g_map(dep); let nm = format!("v{i}"); g.maps.push(nm.clone()); (nm, e) }
+            };
+            last_kind = kind;
+            lines.push(format!("{name} = {expr}"));
+        }
+        let last = match last_kind {
+            0 => g.ints.last().cloned().unwrap(),
+            1 => g.strs.last().cloned().unwrap(),
+            2 => g.bools.last().cloned().unwrap(),
+            3 => g.lists.last().cloned().unwrap(),
+            _ => g.maps.last().cloned().unwrap(),
+        };
+        lines.push(format!("print(\"fz\", json({last}))"));
+        lines.join("\n") + "\n"
+    }
+}
+
+#[test]
+fn aot_compiler_fuzz_random_plans_match_interp() {
+    let dir = tmp_dir("aotfuzz");
+    for seed in 1u64..=64 {
+        let src = FuzzGen::gen_plan(seed);
+        let plan = write_plan(&dir, &src);
+        let (ic, io, ie) = run(&["run", plan.to_str().unwrap()]);
+        assert_eq!(ic, 0, "fuzz seed {seed} interp failed: {ie}\n{src}");
+        assert!(io.contains("fz"), "fuzz seed {seed} interp stdout: {io}\n{src}");
+        let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+        assert_eq!(bc, 0, "fuzz seed {seed} AOT build failed: {be}\n{src}");
+        let out = Command::new(&aot_bin).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "fuzz seed {seed} AOT run failed: {}\n{src}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), io, "fuzz seed {seed} interp/AOT output mismatch\n{src}");
+    }
+}
+
 #[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
