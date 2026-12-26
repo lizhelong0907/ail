@@ -2,6 +2,13 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Tooling — `ail2 profile` + `docs/BNF.md`
+- `ail2 profile <trace.jsonl> [-n N] [--json]`: per-node aggregation of `--trace` / `AIL2_TRACE` JSONL
+  (total/max/avg ms, calls, contract failures), sorted by total time; JSON mode for tools. Test
+  `profile_summarizes_trace_and_flags_bad_lines`.
+- `docs/BNF.md`: normative EBNF for the parser (plan items, types/contracts, full expression precedence,
+  `when` patterns/guards, `let ... in`, hole syntax, lexical rules and contextual keywords).
+
 ### Performance (v4) — side-effect hot builtin calls inside AOT `loop_while` register loops
 - AOT register loop now compiles a body made of pure int expressions plus exactly one
   `when <hot builtin>(args) { _ => expr }` (`vec_push`/`vec_set`/`dict_set`/others in `hot_builtin_arity`,

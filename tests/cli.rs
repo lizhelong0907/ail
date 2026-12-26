@@ -239,6 +239,31 @@ fn trace_records_provenance() {
 }
 
 #[test]
+fn profile_summarizes_trace_and_flags_bad_lines() {
+    let dir = tmp_dir("profile");
+    let plan = write_plan(&dir, "slow = when sleep_ms(30) { _ => 1 }\nfast = 1\ntotal = slow + fast\n");
+    let trace = dir.join("trace.jsonl");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap(), "--trace", trace.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, out, err) = run(&["profile", trace.to_str().unwrap()]);
+    assert_eq!(code, 0, "profile stderr: {err}");
+    assert!(out.contains("profile ") && out.contains("total_ms") && out.contains("slow"), "stdout: {out}");
+    let slow_line = out.lines().find(|l| l.trim_end().ends_with("slow")).unwrap_or("");
+    assert!(slow_line.trim_start().starts_with("30"), "slow should be top by total ms: {out}");
+    let (code, out, err) = run(&["profile", trace.to_str().unwrap(), "--json", "-n", "1"]);
+    assert_eq!(code, 0, "profile json stderr: {err}");
+    assert!(out.contains("\"node\":\"slow\"") && out.contains("\"calls\":1") && out.contains("\"contract_failures\":0") && !out.contains("\"node\":\"fast\""), "json: {out}");
+    let (code, _, err) = run(&["profile", dir.join("missing.jsonl").to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("E_IO"), "stderr: {err}");
+    let bad = dir.join("bad.jsonl");
+    fs::write(&bad, "{\"node\":\"x\",\"ms\":1}\n{not json}\n").unwrap();
+    let (code, _, err) = run(&["profile", bad.to_str().unwrap()]);
+    assert_eq!(code, 13, "stderr: {err}");
+    assert!(err.contains("E_PARSE") && err.contains("bad.jsonl:2"), "stderr: {err}");
+}
+
+#[test]
 fn parse_and_runtime_errors_are_json() {
     let dir = tmp_dir("errors");
     let p = write_plan(&dir, "x = = 1\n");

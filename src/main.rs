@@ -24,6 +24,7 @@ fn usage() -> ! {
     eprintln!("  ail2 test <file-or-dir>...            run plans, print JSON summary");
     eprintln!("  ail2 fmt [--write|-w] [--check] <file.ail2>");
     eprintln!("  ail2 repl                             interactive/pipe expression + assignment REPL");
+    eprintln!("  ail2 profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL2_TRACE");
     eprintln!("  ail2 add <alias> <file-or-dir>        vendor module under ./vendor and record in ail2.json");
     eprintln!("  ail2 --version");
     exit(2);
@@ -341,6 +342,79 @@ fn main() {
                 println!("{{\"ok\":false,\"diagnostics\":[{}]}}", items.join(","));
                 exit(15);
             }
+        }
+        "profile" => {
+            if args.len() < 3 { usage(); }
+            let path = args[2].clone();
+            let mut top_n: usize = 20;
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-n" | "--top" => { i += 1; if i >= args.len() { usage(); } top_n = args[i].parse().unwrap_or(20); }
+                    "--json" => as_json = true,
+                    other => { eprintln!("unknown option: {other}"); usage(); }
+                }
+                i += 1;
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => fail(&AilError::new("E_IO", format!("cannot read profile {path}: {e}"))),
+            };
+            // node -> (total_ms, max_ms, calls, contract_failures)
+            let mut stats: BTreeMap<String, (u128, u128, u64, u64)> = BTreeMap::new();
+            for (ln, line) in text.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() { continue; }
+                let v = match parse_json(t) { Ok(v) => v, Err(e) => fail(&AilError::new("E_PARSE", format!("{path}:{}: bad JSON: {e}", ln + 1))) };
+                let m = match v.as_map_ref() { Some(m) => m, None => fail(&AilError::new("E_PARSE", format!("{path}:{}: trace line must be an object", ln + 1))) };
+                let node = match m.get("node").and_then(|x| x.as_str_ref()) { Some(s) => s.to_string(), None => fail(&AilError::new("E_PARSE", format!("{path}:{}: trace line missing \"node\"", ln + 1))) };
+                let ms: u128 = match m.get("ms") {
+                    Some(x) => if let Some(i) = x.as_int() { i.max(0) as u128 } else if let Some(f) = x.as_num() { f.max(0.0) as u128 } else { 0 },
+                    None => 0,
+                };
+                let cfail = m.get("contract").and_then(|x| x.as_bool()) == Some(false);
+                let e = stats.entry(node).or_insert((0, 0, 0, 0));
+                e.0 += ms;
+                if ms > e.1 { e.1 = ms; }
+                e.2 += 1;
+                if cfail { e.3 += 1; }
+            }
+            if stats.is_empty() { fail(&AilError::new("E_PARSE", format!("no trace entries in {path}"))); }
+            let mut rows: Vec<(String, u128, u128, u64, u64)> = stats.into_iter().map(|(n, (tot, mx, c, f))| (n, tot, mx, c, f)).collect();
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let calls_total: i64 = rows.iter().map(|r| r.3 as i64).sum();
+            let grand: u128 = rows.iter().map(|r| r.1).sum();
+            if as_json {
+                let items: Vec<Value> = rows.iter().take(top_n).map(|(n, tot, mx, c, f)| {
+                    let mut m = BTreeMap::new();
+                    m.insert("node".to_string(), Value::str(n.clone()));
+                    m.insert("total_ms".to_string(), Value::Int(*tot as i64));
+                    m.insert("max_ms".to_string(), Value::Int(*mx as i64));
+                    m.insert("calls".to_string(), Value::Int(*c as i64));
+                    m.insert("avg_ms".to_string(), Value::Num(if *c > 0 { *tot as f64 / *c as f64 } else { 0.0 }));
+                    m.insert("contract_failures".to_string(), Value::Int(*f as i64));
+                    Value::map(m)
+                }).collect();
+                let mut out = BTreeMap::new();
+                out.insert("trace".to_string(), Value::str(path.clone()));
+                out.insert("entries".to_string(), Value::Int(calls_total));
+                out.insert("nodes".to_string(), Value::Int(rows.len() as i64));
+                out.insert("total_node_ms".to_string(), Value::Int(grand as i64));
+                out.insert("top".to_string(), Value::list(items));
+                println!("{}", Value::map(out).to_json().unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!("profile {path}: {calls_total} entries, {} nodes, {grand} ms total node time", rows.len());
+                println!("{:>10} {:>8} {:>9} {:>9} {:>6}  {}", "total_ms", "share", "avg_ms", "max_ms", "calls", "node");
+                for (n, tot, mx, c, f) in rows.iter().take(top_n) {
+                    let share = if grand > 0 { *tot as f64 * 100.0 / grand as f64 } else { 0.0 };
+                    let avg = if *c > 0 { *tot as f64 / *c as f64 } else { 0.0 };
+                    let fail_note = if *f > 0 { format!("  [contract fail x{f}]") } else { String::new() };
+                    println!("{tot:>10} {share:>7.1}% {avg:>9.1} {mx:>9} {c:>6}  {n}{fail_note}");
+                }
+                if rows.len() > top_n { println!("... {} more nodes (use -n {} or --json)", rows.len() - top_n, rows.len()); }
+            }
+            exit(0);
         }
         "build" => {
             if args.len() < 4 { usage(); }

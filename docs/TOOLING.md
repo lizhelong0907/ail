@@ -60,3 +60,22 @@ Running an AOT binary with `AIL2_TRACE=/path/trace.jsonl` writes one JSON object
 per executed node: `{"node":"a","deps":[],"ms":0}`. Interpreter tracing remains
 `ail2 run plan --trace trace.jsonl`. Generated AOT errors carry `deps` just like
 the interpreter.
+
+## `ail2 profile <trace.jsonl> [-n N] [--json]`
+
+Summarizes a trace file written by `ail2 run --trace trace.jsonl` or an AOT binary with
+`AIL2_TRACE=trace.jsonl`. Rows are aggregated per node (node bodies can run once or many times when
+inside lambdas/loops) and sorted by total inclusive `ms`:
+
+```
+$ ail2 profile trace.jsonl
+profile trace.jsonl: 3 entries, 3 nodes, 30 ms total node time
+  total_ms    share    avg_ms    max_ms  calls  node
+        30   100.0%      30.0        30      1  slow
+         0     0.0%       0.0         0      1  fast
+         0     0.0%       0.0         0      1  total
+```
+
+`--json` emits `{trace, entries, nodes, total_node_ms, top: [{node, total_ms, max_ms, calls, avg_ms,
+contract_failures}]}` (`-n N` limits `top`, default 20). Lines with `"contract": false` are counted as
+`contract_failures` and flagged in the text table. Bad JSON / missing file are `E_PARSE` / `E_IO` (exit 13).
