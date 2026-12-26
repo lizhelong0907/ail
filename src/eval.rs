@@ -4786,7 +4786,125 @@ fn try_loop_while_fast(args: &[Value], node: &str, holes: &HashMap<String, Value
     }
 }
 
+
+fn lf_str_pieces_outer(c: &mut LfComp, e: &Expr, pieces: &mut Vec<LfStrPiece>, binds: &mut Vec<(String, u32, LfKind)>) -> Option<()> {
+    match e {
+        Expr::Str(t) => { pieces.push(LfStrPiece::Lit(t.clone())); Some(()) }
+        Expr::Ident(n) => {
+            if is_builtin(n) || n == c.param { return None; }
+            let v = lookup(n, &c.lam.globals, &c.frame)?;
+            if let Some(t) = v.as_str_ref() { pieces.push(LfStrPiece::Lit(t.to_string())); return Some(()); }
+            None
+        }
+        Expr::Binary(op, a, b) if op == "+" => {
+            lf_str_pieces_outer(c, a, pieces, binds)?;
+            lf_str_pieces_outer(c, b, pieces, binds)
+        }
+        Expr::Call(callee, cargs) if cargs.len() == 1 => {
+            if let Expr::Ident(n) = &**callee {
+                if n == "str" && n != c.param {
+                    let mut ops = Vec::new();
+                    let k = lf_compile(c, &cargs[0], &mut ops, binds, None)?;
+                    pieces.push(LfStrPiece::Num(ops, k));
+                    return Some(());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// String-accumulator loop fast path: `loop_while(s0, s => len(s) <|<= B, s => s + <outer-only str>)`.
+/// The appended chunk depends only on loop-invariant outer values, so the iteration count is
+/// computed arithmetically and the result is built in one growing buffer (O(n) instead of the
+/// generic O(n^2) copy-per-iteration). Pure: any bailout (non-string init, erroring bound,
+/// cancellation, >1 GiB result) returns None and the generic loop handles it.
+fn try_lw_fast_string(args: &[Value]) -> Option<LwOutcome> {
+    let cl = args[1].as_lambda()?;
+    let bl = args[2].as_lambda()?;
+    if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
+    let init_s = args[0].as_str_ref()?.to_string();
+    let (is_lt, bound_expr) = match &cl.body {
+        Expr::Binary(op, a, b) if op == "<" || op == "<=" => {
+            let ok = matches!(&**a, Expr::Call(callee, cargs)
+                if matches!(&**callee, Expr::Ident(n) if n == "len")
+                && cargs.len() == 1
+                && matches!(&cargs[0], Expr::Ident(p) if *p == cl.params[0]));
+            if !ok { return None; }
+            (op == "<", &**b)
+        }
+        _ => return None,
+    };
+    let mut bvals: Vec<i128> = Vec::new();
+    let mut bops: Vec<LOp> = Vec::new();
+    {
+        let mut bc = LfComp {
+            param: "\u{0}", param_kind: LfKind::Int, scalar: true, state_n: 0, base: 0, lam: &cl,
+            frame: cl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+            outer: Vec::new(), scratch: 0,
+        };
+        let mut binds: Vec<(String, u32, LfKind)> = Vec::new();
+        lf_compile(&mut bc, bound_expr, &mut bops, &mut binds, Some(LfKind::Int))?;
+        if !binds.is_empty() { return None; }
+        for (_, raw, _) in &bc.outer { bvals.push(*raw); }
+    }
+    let mut out = [0i128; 8];
+    if lexec(&bops, &bvals, &mut out) != Some(1) { return None; }
+    let bound = out[0];
+    let bp = bl.params[0].as_str();
+    let rhs = match &bl.body {
+        Expr::Binary(op, a, b) if op == "+" && matches!(&**a, Expr::Ident(p) if *p == bp) => &**b,
+        _ => return None,
+    };
+    let mut vals: Vec<i128> = Vec::new();
+    let mut pieces: Vec<LfStrPiece> = Vec::new();
+    {
+        let mut bc = LfComp {
+            param: "\u{0}", param_kind: LfKind::Int, scalar: true, state_n: 0, base: 0, lam: &bl,
+            frame: bl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+            outer: Vec::new(), scratch: 0,
+        };
+        let mut binds: Vec<(String, u32, LfKind)> = Vec::new();
+        lf_str_pieces_outer(&mut bc, rhs, &mut pieces, &mut binds)?;
+        if !binds.is_empty() { return None; }
+        for (_, raw, _) in &bc.outer { vals.push(*raw); }
+    }
+    let mut chunk = String::new();
+    for p in &pieces {
+        match p {
+            LfStrPiece::Lit(t) => chunk.push_str(t),
+            LfStrPiece::Num(ops, k) => {
+                if lexec(ops, &vals, &mut out) != Some(1) { return None; }
+                if *k == LfKind::Bool { chunk.push_str(if out[0] != 0 { "true" } else { "false" }); }
+                else { chunk.push_str(&out[0].to_string()); }
+            }
+        }
+    }
+    let init_len = init_s.len() as i128;
+    let clen = chunk.len() as i128;
+    let cond = |len: i128| if is_lt { len < bound } else { len <= bound };
+    if clen == 0 {
+        if !cond(init_len) { return Some(LwOutcome::Done(Value::str(init_s))); }
+        return None; // forever-loop: let the generic loop spin and honour cancellation
+    }
+    let k: i128 = if is_lt {
+        if init_len >= bound { 0 } else { (bound - init_len + clen - 1) / clen }
+    } else if init_len > bound { 0 } else { (bound - init_len) / clen + 1 };
+    let k = k.max(0) as usize;
+    let total = (init_s.len() as u128).checked_add((k as u128).checked_mul(clen as u128)?)?;
+    if total > (1u128 << 30) { return None; }
+    let mut s = String::with_capacity(total as usize);
+    s.push_str(&init_s);
+    for j in 0..k {
+        if j > 0 && (j & 0xff) == 0 && crate::stdlib::task_cancelled() { return None; }
+        s.push_str(&chunk);
+    }
+    Some(LwOutcome::Done(Value::str(s)))
+}
+
 fn try_lw_fast_inner(args: &[Value]) -> Option<LwOutcome> {
+    if let Some(r) = try_lw_fast_string(args) { return Some(r); }
     let cl = args[1].as_lambda()?;
     let bl = args[2].as_lambda()?;
     if cl.params.len() != 1 || bl.params.len() != 1 { return None; }

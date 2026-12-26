@@ -738,6 +738,52 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 let generic = format!(
                                     "{{ let mut {st} = __lw_init; let {nlv} = loop {{ if eval::rt::task_cancelled() {{ return Err(eval::rt::cancel_error({node_lit})); }} let {sp1} = {st}.clone(); let __lwc = ({condc})?; if !__lwc.truthy() {{ break {st}; }} let {sp2} = {st}.clone(); let __lwb = ({bodyc})?; if let Some(__lwm) = __lwb.as_map_ref() {{ if __lwm.len() == 1 {{ if let Some(__lws) = __lwm.get(\"__ail2_stop__\") {{ break __lws.clone(); }} if let Some(__lwc2) = __lwm.get(\"__ail2_continue__\") {{ {st} = __lwc2.clone(); continue; }} }} }} if __lwb.is_nil() {{ break {st}; }} {st} = __lwb; }}; Ok({nlv}) }}"
                                 );
+                                // String-accumulator fast path: `s => s + <outer-only str>` grows a single
+                                // String buffer (O(n) instead of one copy per iteration); the iteration
+                                // count follows from the length bound. Any runtime mismatch falls back.
+                                if let Some((is_lt, bound_expr, chunk_expr)) = string_loop_shape(cparams, cbody, bparams, bbody, scope) {
+                                    let boundc = expr_code(g, bound_expr, scope, node)?;
+                                    let chunkc = expr_code(g, chunk_expr, scope, node)?;
+                                    let tmpl = r#"{ let __lw_init = (__LINIT__)?; let __lw_fast: Option<Value> = (|| -> Option<Value> {
+    let __lw_s0 = __lw_init.as_str_ref()?.to_string();
+    let __lw_bound = match (|| -> Result<Value, eval::AilError> { (__LBOUND__) })().ok().and_then(|v| v.as_int()) { Some(__b) => __b as i128, None => return None };
+    let __lw_chunk_v = match (|| -> Result<Value, eval::AilError> { (__LCHUNK__) })().ok() { Some(__v) => __v, None => return None };
+    let __lw_chunk = __lw_chunk_v.as_str_ref()?.to_string();
+    let __lw_len = __lw_s0.len() as i128;
+    let __lw_clen = __lw_chunk.len() as i128;
+    let __lw_lt: bool = __ISLT__;
+    let __lw_cond = |l: i128| if __lw_lt { l < __lw_bound } else { l <= __lw_bound };
+    if __lw_clen == 0 {
+        if !__lw_cond(__lw_len) { return Some(__lw_init.clone()); }
+        let mut __lw_t: u32 = 0;
+        loop {
+            __lw_t = __lw_t.wrapping_add(1);
+            if (__lw_t & 0xff) == 0 && eval::rt::task_cancelled() { return None; }
+        }
+    }
+    let __lw_k: i128 = if __lw_lt {
+        if __lw_len >= __lw_bound { 0 } else { (__lw_bound - __lw_len + __lw_clen - 1) / __lw_clen }
+    } else if __lw_len > __lw_bound { 0 } else { (__lw_bound - __lw_len) / __lw_clen + 1 };
+    let __lw_k = if __lw_k < 0 { 0usize } else { __lw_k as usize };
+    let __lw_total = (__lw_s0.len() as u128).checked_add((__lw_k as u128).checked_mul(__lw_clen as u128)?)?;
+    if __lw_total > (1u128 << 30) { return None; }
+    let mut __lw_out = String::with_capacity(__lw_total as usize);
+    __lw_out.push_str(&__lw_s0);
+    for __lw_j in 0..__lw_k {
+        if __lw_j > 0 && (__lw_j & 0xff) == 0 && eval::rt::task_cancelled() { return None; }
+        __lw_out.push_str(&__lw_chunk);
+    }
+    Some(Value::str(__lw_out))
+})();
+match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
+                                    let code = tmpl
+                                        .replace("__LINIT__", &initc)
+                                        .replace("__LBOUND__", &boundc)
+                                        .replace("__LCHUNK__", &chunkc)
+                                        .replace("__ISLT__", if is_lt { "true" } else { "false" })
+                                        .replace("__LGENERIC__", &generic);
+                                    return Ok(code);
+                                }
                                 // Numeric fast path: pure-int cond/body lambdas run as an i128 register loop.
                                 let mut scx = StCtx { params: cparams, tuple_n: None, scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
                                 if let Some(cb) = st_bool(cbody, &mut scx) {
@@ -1271,6 +1317,86 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
             code
         }
     })
+}
+
+
+fn expr_mentions(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Ident(n) => n == name,
+        Expr::List(xs) => xs.iter().any(|x| expr_mentions(x, name)),
+        Expr::Map(entries) => entries.iter().any(|(_, x)| expr_mentions(x, name)),
+        Expr::Call(c, args) => expr_mentions(c, name) || args.iter().any(|a| expr_mentions(a, name)),
+        Expr::Index(a, b) => expr_mentions(a, name) || expr_mentions(b, name),
+        Expr::Unary(_, a) => expr_mentions(a, name),
+        Expr::Binary(_, a, b) => expr_mentions(a, name) || expr_mentions(b, name),
+        Expr::Lambda { params, body } => !params.iter().any(|p| p == name) && expr_mentions(body, name),
+        Expr::When { subject, arms } => expr_mentions(subject, name) || arms.iter().any(|arm| {
+            let mut bound = Vec::new();
+            fn binds(p: &Pattern, out: &mut Vec<String>) {
+                match p {
+                    Pattern::Bind(n, _) => out.push(n.clone()),
+                    Pattern::List(xs) => xs.iter().for_each(|x| binds(x, out)),
+                    Pattern::Map(es) => es.iter().for_each(|(_, x)| binds(x, out)),
+                    _ => {}
+                }
+            }
+            binds(&arm.pattern, &mut bound);
+            if bound.iter().any(|b| b == name) { return false; }
+            arm.guard.as_ref().map(|g| expr_mentions(g, name)).unwrap_or(false) || expr_mentions(&arm.body, name)
+        }),
+        Expr::Let(n, val, body) => expr_mentions(val, name) || (n != name && expr_mentions(body, name)),
+        _ => false,
+    }
+}
+
+fn aot_pure_int(e: &Expr, scope: &HashMap<String, String>) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Ident(n) => scope.contains_key(n),
+        Expr::Unary(op, x) if op == "-" => aot_pure_int(x, scope),
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "%") => aot_pure_int(a, scope) && aot_pure_int(b, scope),
+        _ => false,
+    }
+}
+
+fn aot_pure_str(e: &Expr, scope: &HashMap<String, String>) -> bool {
+    match e {
+        Expr::Str(_) => true,
+        Expr::Ident(n) => scope.contains_key(n),
+        Expr::Binary(op, a, b) if op == "+" => aot_pure_str(a, scope) && aot_pure_str(b, scope),
+        Expr::Call(callee, args) if args.len() == 1 => {
+            matches!(&**callee, Expr::Ident(n) if n == "str") && aot_pure_int(&args[0], scope)
+        }
+        _ => false,
+    }
+}
+
+/// Matches `loop_while(<str>, s => len(s) <|<= <pure int>, s => s + <pure str>)` where the
+/// bound and the appended chunk only depend on loop-invariant outer values.
+fn string_loop_shape<'a>(
+    cparams: &[String], cbody: &'a Expr, bparams: &[String], bbody: &'a Expr,
+    scope: &HashMap<String, String>,
+) -> Option<(bool, &'a Expr, &'a Expr)> {
+    let cname = &cparams[0];
+    let (is_lt, bound) = match cbody {
+        Expr::Binary(op, a, b) if op == "<" || op == "<=" => {
+            let ok = matches!(&**a, Expr::Call(callee, cargs)
+                if matches!(&**callee, Expr::Ident(n) if n == "len")
+                && cargs.len() == 1
+                && matches!(&cargs[0], Expr::Ident(p) if p == cname));
+            if !ok { return None; }
+            (op == "<", &**b)
+        }
+        _ => return None,
+    };
+    if expr_mentions(bound, cname) || !aot_pure_int(bound, scope) { return None; }
+    let bname = &bparams[0];
+    let chunk = match bbody {
+        Expr::Binary(op, a, b) if op == "+" && matches!(&**a, Expr::Ident(p) if p == bname) => &**b,
+        _ => return None,
+    };
+    if expr_mentions(chunk, bname) || expr_mentions(chunk, cname) || !aot_pure_str(chunk, scope) { return None; }
+    Some((is_lt, bound, chunk))
 }
 
 fn is_recursive_lambda(node: &crate::ast::Node) -> bool {

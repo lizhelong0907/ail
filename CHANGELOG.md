@@ -2,6 +2,31 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance: string-accumulator loop fast path (interpreter + AOT)
+- `loop_while(s0, s => len(s) <|<= B, s => s + <chunk>)` where `B` and `<chunk>` depend only on
+  loop-invariant outer values: the iteration count is computed arithmetically
+  (`ceil/floor((B - len)/chunk_len)`) and the result is assembled in a single pre-sized `String`
+  buffer, replacing the generic one-copy-per-iteration O(n²) behaviour with O(n).
+- Interpreter: `try_lw_fast_string` at the head of `try_lw_fast_inner` (before the int/bool register
+  path); outer-only pieces via `lf_str_pieces_outer` (string literals, outer string idents, `str(<int
+  outer expr>)`, `+` concat). Bound compiled with the state parameter deliberately unmatchable, so a
+  bound referencing the state falls back to the generic loop. Cancellation is checked every 256
+  appends; on cancel the fast path returns `None` (pure, so replay is exact) and the generic loop
+  raises `E_CANCELLED`. Results > 1 GiB fall back.
+- AOT (`codegen.rs`): `string_loop_shape` + a template that evaluates init/bound/chunk once (chunk in
+  a `Result` closure so nested `?` compiles), computes `k`, builds the string with the same cancel
+  ticks; any runtime mismatch (non-string init/chunk, non-int bound) returns `None` and the generic
+  `loop_while` code runs.
+- Semantics for `<=` counts the iteration whose start length equals the bound; `"" + ...` chunk with
+  a true condition delegates to the generic (possibly infinite) loop; prepend (`"z" + s`), state-
+  dependent chunks and non-string states keep the generic path.
+- Benchmark: 5M appends of `"x"` → **13 ms** (~380 MB/s) in both interpreter and AOT; previously
+  100k appends alone took 545 ms (interp) / 723 ms (AOT) and 5M would extrapolate to >25 s.
+- Test `string_accumulator_loop_fast_path_matches_generic` (interp + AOT parity): `<`/`<=`, already-
+  false init, outer string chunk, prepend, `str(int)` chunk, outer int bound, 50k-append build, and
+  cancellation of an infinite string loop inside a task (`E_CANCELLED`, bound > 1 GiB forces the
+  generic path).
+
 ### Performance: AES-NI + PCLMULQDQ for AES-GCM / AES-CBC (TLS record layer + builtins)
 - New `src/aesni.rs` (x86_64 only, runtime detected via `is_x86_feature_detected!`, cached in a
   `OnceLock`; `AIL2_NO_AESNI=1` forces the software fallback; other targets compile to stubs).

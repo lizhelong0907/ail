@@ -4873,6 +4873,44 @@ fn plan_graph_debugger_steps_breaks_and_inspects() {
 }
 
 #[test]
+fn string_accumulator_loop_fast_path_matches_generic() {
+    let dir = tmp_dir("strloop");
+    let src = r#"suffix = "yz"
+a = loop_while("", fn(s) => len(s) < 7, fn(s) => s + "ab")
+b = loop_while("", fn(s) => len(s) <= 7, fn(s) => s + "ab")
+c = loop_while("hello", fn(s) => len(s) < 3, fn(s) => s + "!")
+d = loop_while("", fn(s) => len(s) < 6, fn(s) => s + suffix)
+e = loop_while("", fn(s) => len(s) < 7, fn(s) => "z" + s)
+f = loop_while("", fn(s) => len(s) < 9, fn(s) => s + str(1 + 2))
+lim = 5
+h = loop_while("", fn(s) => len(s) < lim, fn(s) => s + str(len(s)))
+big = loop_while("", fn(s) => len(s) < 50000, fn(s) => s + "ab")
+ok = verify(
+  a == "abababab" and b == "abababab" and c == "hello" and d == "yzyzyz" and
+  e == "zzzzzzz" and f == "333333333" and h == "01234" and len(big) == 50000 and
+  startswith(big, "ab"),
+  "string accumulator loop fast path")
+t = task(fn() => seq([fn() => loop_while("", fn(s) => len(s) < 2000000000, fn(s) => s + "xy")]))
+cl = seq([
+  fn() => sleep_ms(30),
+  fn() => cancel(t),
+  fn() => attempt(fn() => await(t), e => e["code"])
+])
+cok = verify(cl[2] == "E_CANCELLED", "string loop honours cancellation")
+print("strloop-ok", ok, cok, len(big))
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "strloop interp stderr: {ierr}");
+    assert!(iout.contains("strloop-oktruetrue50000"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "strloop build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "strloop aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

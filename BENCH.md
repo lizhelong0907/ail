@@ -80,6 +80,8 @@ Median of 7 runs, process-inclusive ms, 1e6 iterations.
 | `when` in loop body: bool literal `when true { true => …, _ => … }` (200k) | 16–18 ms (VM) | **<1 ms** | 50–57 ms |
 | `when` with `vec_push` side effect (200k) | 59 ms (VM) | **9–10 ms** (single hot builtin call compiled into the register loop; pure parts pre-evaluated, fallback resumes from current state so side effects never replay) | **19–21 ms** (was 66–74 ms; same side-call fast path in the interpreter, generic continuation from the current state on bailout) |
 | interpreter `loop_while` pure-int/mini-`when` loops (200k) | — | — | **4–11 ms** (was 50–74 ms; same register-program fast path as AOT, generic fallback on overflow/`% 0`/unsupported shapes) |
+| string-accumulator loop `loop_while("", s => len(s) < 5e6, s => s + "x")` | O(n²) generic path: 545 ms for just 100k appends (extrapolates to >25 s at 5M) | **13 ms** for 5M appends (~380 MB/s; interp and AOT identical, iteration count computed from the length bound into one growing buffer) | **13 ms** (was 723 ms for 100k appends) |
+| `loop_while("", s => len(s) < 100k, s => s + str(len(s) * 0 + 1))` (generic path, state-dependent chunk) | — | — | 545 ms (interp) / 723 ms (AOT) — still O(n²), use `buf_new`/`buf_push` handles or an outer-only chunk for linear time |
 | `when dict_set(d, "k" + str(i), v)` (100k) | — | **35–38 ms** vs 58 ms VM (string-expr + pure-int arg compiled into the call; arg failures bail to the state at iteration start) | **36 ms** vs 79 ms VM (same fast path in the interpreter: `LfArg::Str` pieces) |
 
 AOT inlines literal-lambda `loop_while` into a native Rust `loop`; pure-int cond/body shapes run as an i128
