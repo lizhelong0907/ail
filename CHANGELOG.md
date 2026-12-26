@@ -2,6 +2,26 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Non-Linux main paths: Windows/macOS cross-compile fixes, portable file-watch fallback, CI cross-check
+- `cargo check` now passes for `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` and
+  `aarch64-apple-darwin` (previously Windows failed with 19 errors: Linux-only inotify watcher
+  helpers/consts were not cfg-gated and leaked into non-Linux builds).
+- Portable polling file watcher (`PollWatchEntry`, `POLL_WATCH_TABLE`): used on non-Linux
+  platforms (and forced on Linux by `AIL2_WATCH_POLL=1` for tests); snapshots the directory tree
+  every 40 ms and emits `create`/`modify`/`delete` (plus recursively scanned descendants) with
+  handle IDs offset by `POLL_WATCH_BASE`; Linux still uses inotify by default (mask event names,
+  recursive dynamic watches unchanged). `watch_dir`/`watch_next`/`watch_close` now share one
+  dispatcher for both backends.
+- Cross-platform fixes: `sb_expand_home` understands `USERPROFILE` and `~\` on Windows;
+  `basename`/`extension` split on both `/` and `\`; `pid_alive` uses `OpenProcess` +
+  `GetExitCodeProcess` (`STILL_ACTIVE`) on Windows instead of returning E_IO.
+- CI: new `cross-check` job runs the three cargo check targets on ubuntu.
+- Remaining non-Linux gaps: signals, `daemonize`, raw sockets, poller (epoll/poll), raw Unix
+  sockets and watch_dir inotify event granularity stay Linux/Unix-only (clear E_NOTIMPL/E_NET/E_IO
+  errors); Windows/macOS binaries are compile-verified, not runtime-tested here.
+- Test `portable_polling_watch_fallback_works` (AIL2_WATCH_POLL=1, create/modify/delete, interp +
+  AOT parity) → integration 141.
+
 ### ECDSA P-521 (secp521r1): certificates, TLS 1.2/1.3 signing/verification, ECDHE, `ecdsa_p521_verify`
 - New curve arithmetic in `src/stdlib.rs`: P-521 Montgomery field (17×u32 limbs), Jacobian point
   double/add, 521-bit scalar multiplication, on-curve check, ECDSA sign/verify, public key derivation,

@@ -82,10 +82,12 @@ fn sb_lexical_norm(p: &str) -> String {
 }
 
 fn sb_expand_home(p: &str) -> String {
-    if p == "~" || p.starts_with("~/") {
-        if let Ok(home) = std::env::var("HOME") {
+    if p == "~" || p.starts_with("~/") || p.starts_with("~\\") {
+        let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok());
+        if let Some(home) = home {
             if p == "~" { return home; }
-            return format!("{}/{}", home.trim_end_matches('/'), &p[2..]);
+            let sep = if cfg!(windows) { "\\" } else { "/" };
+            return format!("{}{}{}", home.trim_end_matches(['/', '\\']), sep, &p[2..]);
         }
     }
     p.to_string()
@@ -1733,15 +1735,15 @@ fn b_math_e(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_basename(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("basename", args, 1, 1, node)?;
     let p = sarg("basename", args, 0, node)?;
-    let trimmed = p.trim_end_matches('/');
+    let trimmed = p.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() { return Ok(Value::str("")); }
-    let base = trimmed.rsplit('/').next().unwrap_or("");
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
     Ok(Value::str(base))
 }
 fn b_extension(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("extension", args, 1, 1, node)?;
     let p = sarg("extension", args, 0, node)?;
-    let base = p.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let base = p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
     match std::path::Path::new(base).extension().and_then(|e| e.to_str()) {
         Some(e) => Ok(Value::str(format!(".{e}"))),
         None => Ok(Value::str("")),
@@ -20356,7 +20358,22 @@ fn b_pid_alive(args: &[Value], node: &str) -> Result<Value, AilError> {
         // EPERM (1) means the process exists but belongs to another user.
         Ok(Value::Bool(e == 1))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+            fn GetExitCodeProcess(h: *mut core::ffi::c_void, code: *mut u32) -> i32;
+            fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+        }
+        let h = unsafe { OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, p as u32) };
+        if h.is_null() { return Ok(Value::Bool(false)); }
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        unsafe { CloseHandle(h); }
+        Ok(Value::Bool(ok != 0 && code == 259 /* STILL_ACTIVE */))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = p;
         Err(err("E_IO", "pid_alive: not supported on this platform", node))
@@ -20537,11 +20554,114 @@ fn watch_add_watch(fd: i32, path: &str, recursive: bool, wd_paths: &mut HashMap<
     Ok(())
 }
 
+// Portable polling watcher: used when inotify is unavailable (non-Linux) or when
+// AIL2_WATCH_POLL=1 forces it (tests on Linux). Handles are offset by POLL_WATCH_BASE.
+const POLL_WATCH_BASE: i64 = 1_000_000_000;
+
+struct PollWatchEntry {
+    root: String,
+    recursive: bool,
+    snapshot: HashMap<String, (u64, u64, bool)>,
+    pending: std::collections::VecDeque<Value>,
+    last_scan: Option<std::time::Instant>,
+}
+
+static POLL_WATCH_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<PollWatchEntry>>>>>> = OnceLock::new();
+fn poll_watch_table() -> &'static std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<PollWatchEntry>>>>> {
+    POLL_WATCH_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn poll_watch_scan(root: &str, recursive: bool, out: &mut HashMap<String, (u64, u64, bool)>) {
+    let Ok(rd) = std::fs::read_dir(root) else { return; };
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.metadata() else { continue; };
+        let is_dir = meta.is_dir();
+        let p = entry.path().to_string_lossy().to_string();
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        out.insert(p.clone(), (mtime, meta.len(), is_dir));
+        if is_dir && recursive { poll_watch_scan(&p, recursive, out); }
+    }
+}
+
+fn poll_watch_new(path: &str, recursive: bool, node: &str) -> Result<Value, AilError> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| err("E_IO", format!("watch_dir {path}: {e}"), node))?;
+    let root = canonical.to_str().ok_or_else(|| err("E_IO", "watch_dir: non-UTF-8 path", node))?.to_string();
+    let mut snap = HashMap::new();
+    poll_watch_scan(&root, recursive, &mut snap);
+    let e = PollWatchEntry { root, recursive, snapshot: snap, pending: std::collections::VecDeque::new(), last_scan: None };
+    let mut t = poll_watch_table().lock().unwrap();
+    t.push(Some(Arc::new(std::sync::Mutex::new(e))));
+    Ok(Value::Int(POLL_WATCH_BASE + (t.len() - 1) as i64))
+}
+
+fn poll_watch_handle(name: &str, id: i64, node: &str) -> Result<Arc<std::sync::Mutex<PollWatchEntry>>, AilError> {
+    let idx = (id - POLL_WATCH_BASE) as usize;
+    let t = poll_watch_table().lock().unwrap();
+    match t.get(idx).and_then(|e| e.clone()) {
+        Some(w) => Ok(w),
+        None => Err(err("E_IO", format!("{name}: unknown or closed watch handle {id}"), node)),
+    }
+}
+
+fn poll_watch_next_impl(id: i64, timeout: i32, node: &str) -> Result<Value, AilError> {
+    let w = poll_watch_handle("watch_next", id, node)?;
+    let deadline = if timeout < 0 { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64)) };
+    loop {
+        {
+            let mut g = w.lock().map_err(|_| err("E_IO", "watch_next: watch lock poisoned", node))?;
+            if let Some(ev) = g.pending.pop_front() { return Ok(ev); }
+            let due = g.last_scan.map(|t| t.elapsed() >= std::time::Duration::from_millis(40)).unwrap_or(true);
+            if due {
+                let mut cur = HashMap::new();
+                poll_watch_scan(&g.root, g.recursive, &mut cur);
+                let mut events: Vec<(String, Vec<Value>)> = Vec::new();
+                for (p, meta) in cur.iter() {
+                    match g.snapshot.get(p) {
+                        None => events.push((p.clone(), vec![Value::str("create")])),
+                        Some(old) if old.0 != meta.0 || old.1 != meta.1 => events.push((p.clone(), vec![Value::str("modify")])),
+                        _ => {}
+                    }
+                }
+                for p in g.snapshot.keys() {
+                    if !cur.contains_key(p) { events.push((p.clone(), vec![Value::str("delete")])); }
+                }
+                events.sort_by(|a, b| a.0.cmp(&b.0));
+                for (p, evs) in events {
+                    g.pending.push_back(Value::record(vec![
+                        (Arc::new("path".to_string()), Value::str(p)),
+                        (Arc::new("events".to_string()), Value::list(evs)),
+                    ]));
+                }
+                g.snapshot = cur;
+                g.last_scan = Some(std::time::Instant::now());
+                if let Some(ev) = g.pending.pop_front() { return Ok(ev); }
+            }
+        }
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl { return Ok(Value::Nil); }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn poll_watch_close_impl(id: i64) -> bool {
+    let idx = (id - POLL_WATCH_BASE) as usize;
+    let mut t = poll_watch_table().lock().unwrap();
+    match t.get_mut(idx).and_then(|e| e.take()) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
 fn b_watch_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("watch_dir", args, 1, 2, node)?;
     let path = sarg("watch_dir", args, 0, node)?.to_string();
     sandbox_check_read(&path, node)?;
     let recursive = args.get(1).and_then(|v| v.as_map_ref()).and_then(|m| m.get("recursive")).map(|v| v.truthy()).unwrap_or(false);
+    let force_poll = std::env::var("AIL2_WATCH_POLL").map(|v| v == "1").unwrap_or(false);
+    if cfg!(not(target_os = "linux")) || force_poll {
+        return poll_watch_new(&path, recursive, node);
+    }
     #[cfg(target_os = "linux")]
     {
         let canonical = std::fs::canonicalize(&path).map_err(|e| err("E_IO", format!("watch_dir {path}: {e}"), node))?;
@@ -20560,12 +20680,10 @@ fn b_watch_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
         Ok(Value::Int((t.len() - 1) as i64))
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (path, recursive);
-        Err(err("E_IO", "watch_dir: file watching requires Linux inotify on this build", node))
-    }
+    { unreachable!() }
 }
 
+#[cfg(target_os = "linux")]
 fn watch_handle(name: &str, args: &[Value], node: &str) -> Result<Arc<std::sync::Mutex<WatchEntry>>, AilError> {
     let id = match args.get(0).and_then(|v| v.as_int()) {
         Some(i) if i >= 0 => i as usize,
@@ -20578,6 +20696,7 @@ fn watch_handle(name: &str, args: &[Value], node: &str) -> Result<Arc<std::sync:
     }
 }
 
+#[cfg(target_os = "linux")]
 fn watch_event_names(mask: u32) -> Vec<Value> {
     let mut ev = Vec::with_capacity(4);
     if mask & IN_CREATE != 0 { ev.push(Value::str("create")); }
@@ -20594,7 +20713,10 @@ fn watch_event_names(mask: u32) -> Vec<Value> {
 
 fn b_watch_next(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("watch_next", args, 1, 2, node)?;
-    let w = watch_handle("watch_next", args, node)?;
+    let id = match args.get(0).and_then(|v| v.as_int()) {
+        Some(i) if i >= 0 => i,
+        _ => return Err(err("E_TYPE", "watch_next: handle must be an integer from watch_dir()", node)),
+    };
     let timeout: i32 = match args.get(1) {
         None => -1,
         Some(v) if v.is_nil() => -1,
@@ -20603,72 +20725,82 @@ fn b_watch_next(args: &[Value], node: &str) -> Result<Value, AilError> {
             None => return Err(err("E_TYPE", "watch_next: timeout_ms must be an integer (or -1/nil to block)", node)),
         },
     };
-    let mut g = w.lock().map_err(|_| err("E_IO", "watch_next: watch lock poisoned", node))?;
-    if let Some(ev) = g.pending.pop_front() { return Ok(ev); }
-    loop {
-        let mut pfd = PollFd { fd: g.fd, events: 1, revents: 0 };
-        let rc = unsafe { poll(&mut pfd, 1, timeout) };
-        if rc < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted { continue; }
-            return Err(err("E_IO", format!("watch_next: poll failed: {e}"), node));
-        }
-        if rc == 0 { return Ok(Value::Nil); }
-        let mut buf = [0u8; 16384];
-        let n = unsafe { read(g.fd, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len()) };
-        if n <= 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted { continue; }
-            return Err(err("E_IO", format!("watch_next: read failed: {e}"), node));
-        }
-        let n = n as usize;
-        let mut off = 0usize;
-        while off + 16 <= n {
-            let wd = i32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
-            let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
-            let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
-            off += 16;
-            if off + len > n { break; }
-            let raw_name = &buf[off..off + len];
-            let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
-            let name = String::from_utf8_lossy(&raw_name[..name_len]).to_string();
-            let dir = g.wd_paths.get(&wd).cloned().unwrap_or_default();
-            let path = if name.is_empty() { dir.clone() } else if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
-            // Recursive watch: a new directory created/moved in gets watched immediately.
-            if g.recursive && mask & IN_ISDIR != 0 && (mask & (IN_CREATE | IN_MOVED_TO) != 0) && !path.is_empty() {
-                let mut wd_paths = std::mem::take(&mut g.wd_paths);
-                let r = watch_add_watch(g.fd, &path, true, &mut wd_paths);
-                let _ = r;
-                g.wd_paths = wd_paths;
-            }
-            let ev = watch_event_names(mask);
-            if !ev.is_empty() {
-                g.pending.push_back(Value::record(vec![
-                    (Arc::new("path".to_string()), Value::str(path)),
-                    (Arc::new("events".to_string()), Value::list(ev)),
-                ]));
-            }
-            off += len;
-        }
+    if id >= POLL_WATCH_BASE { return poll_watch_next_impl(id, timeout, node); }
+    #[cfg(target_os = "linux")]
+    {
+        let w = watch_handle("watch_next", args, node)?;
+        let mut g = w.lock().map_err(|_| err("E_IO", "watch_next: watch lock poisoned", node))?;
         if let Some(ev) = g.pending.pop_front() { return Ok(ev); }
+        loop {
+            let mut pfd = PollFd { fd: g.fd, events: 1, revents: 0 };
+            let rc = unsafe { poll(&mut pfd, 1, timeout) };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted { continue; }
+                return Err(err("E_IO", format!("watch_next: poll failed: {e}"), node));
+            }
+            if rc == 0 { return Ok(Value::Nil); }
+            let mut buf = [0u8; 16384];
+            let n = unsafe { read(g.fd, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len()) };
+            if n <= 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted { continue; }
+                return Err(err("E_IO", format!("watch_next: read failed: {e}"), node));
+            }
+            let n = n as usize;
+            let mut off = 0usize;
+            while off + 16 <= n {
+                let wd = i32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+                let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+                let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+                off += 16;
+                if off + len > n { break; }
+                let raw_name = &buf[off..off + len];
+                let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+                let name = String::from_utf8_lossy(&raw_name[..name_len]).to_string();
+                let dir = g.wd_paths.get(&wd).cloned().unwrap_or_default();
+                let path = if name.is_empty() { dir.clone() } else if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
+                // Recursive watch: a new directory created/moved in gets watched immediately.
+                if g.recursive && mask & IN_ISDIR != 0 && (mask & (IN_CREATE | IN_MOVED_TO) != 0) && !path.is_empty() {
+                    let mut wd_paths = std::mem::take(&mut g.wd_paths);
+                    let r = watch_add_watch(g.fd, &path, true, &mut wd_paths);
+                    let _ = r;
+                    g.wd_paths = wd_paths;
+                }
+                let ev = watch_event_names(mask);
+                if !ev.is_empty() {
+                    g.pending.push_back(Value::record(vec![
+                        (Arc::new("path".to_string()), Value::str(path)),
+                        (Arc::new("events".to_string()), Value::list(ev)),
+                    ]));
+                }
+                off += len;
+            }
+            if let Some(ev) = g.pending.pop_front() { return Ok(ev); }
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    { Err(err("E_IO", format!("watch_next: unknown watch handle {id}"), node)) }
 }
 
 fn b_watch_close(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("watch_close", args, 1, 1, node)?;
-    let id = match args[0].as_int() { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "watch_close: handle must be an integer from watch_dir()", node)) };
-    let entry = { let mut t = watch_table().lock().unwrap(); t.get_mut(id).and_then(|e| e.take()) };
-    match entry {
-        #[cfg(target_os = "linux")]
-        Some(e) => {
-            let fd = e.lock().map_err(|_| err("E_IO", "watch_close: watch lock poisoned", node))?.fd;
-            unsafe { close(fd); }
-            Ok(Value::Bool(true))
+    let id = match args[0].as_int() { Some(i) if i >= 0 => i, _ => return Err(err("E_TYPE", "watch_close: handle must be an integer from watch_dir()", node)) };
+    if id >= POLL_WATCH_BASE { return Ok(Value::Bool(poll_watch_close_impl(id))); }
+    #[cfg(target_os = "linux")]
+    {
+        let entry = { let mut t = watch_table().lock().unwrap(); t.get_mut(id as usize).and_then(|e| e.take()) };
+        match entry {
+            Some(e) => {
+                let fd = e.lock().map_err(|_| err("E_IO", "watch_close: watch lock poisoned", node))?.fd;
+                unsafe { close(fd); }
+                Ok(Value::Bool(true))
+            }
+            None => Ok(Value::Bool(false)),
         }
-        #[cfg(not(target_os = "linux"))]
-        Some(_) => Ok(Value::Bool(true)),
-        None => Ok(Value::Bool(false)),
     }
+    #[cfg(not(target_os = "linux"))]
+    { Ok(Value::Bool(false)) }
 }
 
 fn b_net_local(args: &[Value], node: &str) -> Result<Value, AilError> {

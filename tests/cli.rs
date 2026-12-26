@@ -7940,3 +7940,43 @@ print("p521-ok", v_ok, v_no, v_arg, v1, v2, v3, v4)
     assert_eq!(aout.status.code(), Some(0), "p521 AOT stderr: {}", String::from_utf8_lossy(&aout.stderr));
     assert_eq!(String::from_utf8_lossy(&aout.stdout), out, "p521 interp/AOT parity");
 }
+
+#[test]
+fn portable_polling_watch_fallback_works() {
+    let dir = tmp_dir("pollwatch");
+    let wdir = dir.join("w");
+    fs::create_dir_all(&wdir).unwrap();
+    let w = wdir.to_str().unwrap().to_string();
+    let src = r#"wh = watch_dir("__DIR__", {recursive: true})
+hits = dict_new()
+writer = task(fn() => seq([
+  fn() => sleep_ms(60),
+  fn() => write_file("__DIR__/a.txt", "one"),
+  fn() => sleep_ms(200),
+  fn() => write_file("__DIR__/a.txt", "one two"),
+  fn() => sleep_ms(200),
+  fn() => remove_file("__DIR__/a.txt"),
+  fn() => sleep_ms(100)
+]))
+loopv = when writer { _ => loop_while(0, fn(n) => n < 40, fn(n) => when watch_next(wh, 350) {
+  nil => stop(n),
+  ev => when fold_while(ev["events"], n, fn(acc, e) => when dict_set(hits, ev["path"] + ":" + e, true) { _ => acc + 1 }) {
+    n2 => n2
+  }
+}) }
+closed = when loopv { _ => watch_close(wh) }
+d = "__DIR__/a.txt"
+ok = verify(closed == true and dict_has(hits, d + ":create") and dict_has(hits, d + ":modify") and dict_has(hits, d + ":delete"), "polling watch create/modify/delete")
+print("pollwatch-ok", ok)
+"#.replace("__DIR__", &w);
+    let plan = write_plan(&dir, &src);
+    let o1 = Command::new(bin()).env("AIL2_WATCH_POLL", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
+    assert_eq!(o1.status.code(), Some(0), "pollwatch interp stderr: {}", String::from_utf8_lossy(&o1.stderr));
+    let out1 = String::from_utf8_lossy(&o1.stdout).to_string();
+    assert!(out1.contains("pollwatch-oktrue"), "pollwatch stdout: {out1}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "pollwatch AOT build failed: {berr}");
+    let o2 = Command::new(&aot_bin).env("AIL2_WATCH_POLL", "1").output().unwrap();
+    assert_eq!(o2.status.code(), Some(0), "pollwatch AOT stderr: {}", String::from_utf8_lossy(&o2.stderr));
+    assert_eq!(String::from_utf8_lossy(&o2.stdout), out1, "pollwatch interp/AOT parity");
+}

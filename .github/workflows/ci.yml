@@ -23,3 +23,18 @@ jobs:
           echo 'verify(a == 3, "smoke")' >> /tmp/smoke.ail2
           ./target/release/ail2 check /tmp/smoke.ail2
           ./target/release/ail2 run /tmp/smoke.ail2
+
+  cross-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add cross targets
+        run: rustup target add x86_64-pc-windows-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
+      - name: Check Windows (GNU)
+        run: cargo check --target x86_64-pc-windows-gnu
+      - name: Check Windows (MSVC)
+        run: cargo check --target x86_64-pc-windows-msvc
+      - name: Check macOS (aarch64)
+        run: cargo check --target aarch64-apple-darwin

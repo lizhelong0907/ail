@@ -1031,10 +1031,12 @@ r = await(t)
   `-1`/`nil`/omitted = forever) and consumes one pending signal, returning its canonical name
   (`SIGUSR1`, `SIGTERM`, ...); `nil` on timeout. `signal_send(sig, pid?) -> bool` sends a signal (default
   target: the current process) and raises `E_IO` if `kill` fails.
-- File watching (Linux inotify; `E_IO` on other platforms): `watch_dir(path, {recursive: true}) -> handle`
-  watches a directory for `create`, `modify`, `close_write`, `attrib`, `delete`, `moved_from`, `moved_to`,
-  `delete_self` and `move_self`; with `recursive: true` every existing subdirectory is watched and new
-  subdirectories are added when a directory `create`/`moved_to` event is processed. `watch_next(handle,
+- File watching: `watch_dir(path, {recursive: true}) -> handle` watches a directory. On Linux it uses
+  inotify (`create`, `modify`, `close_write`, `attrib`, `delete`, `moved_from`, `moved_to`,
+  `delete_self`, `move_self`; with `recursive: true` every existing subdirectory is watched and new
+  subdirectories are added when a directory `create`/`moved_to` event is processed). On non-Linux
+  platforms (and on Linux when `AIL2_WATCH_POLL=1` forces it) a portable 40 ms polling snapshot
+  watcher reports `create`/`modify`/`delete` for recursively scanned paths. `watch_next(handle,
   timeout_ms?) -> {path, events: [...]} | nil` returns one event record per call (`path` is absolute,
   `events` is a list such as `["create"]` or `["modify", "close_write"]`), `nil` on timeout (`-1`/`nil`
   blocks); events already read from the kernel are queued so none are lost between calls.
