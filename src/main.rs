@@ -144,10 +144,10 @@ fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collectio
         return Err(AilError::new("E_IMPORT", format!("use cycle at {}", path.display())));
     }
     if visited.contains(&canon) && stack.is_empty() {
-        return Ok(ast::Plan { uses: Vec::new(), nodes: Vec::new() });
+        return Ok(ast::Plan { uses: Vec::new(), nodes: Vec::new(), types: Vec::new() });
     }
     if visited.contains(&canon) {
-        return Ok(ast::Plan { uses: Vec::new(), nodes: Vec::new() });
+        return Ok(ast::Plan { uses: Vec::new(), nodes: Vec::new(), types: Vec::new() });
     }
     let src = std::fs::read_to_string(path)
         .map_err(|e| AilError::new("E_IO", format!("cannot read {}: {e}", path.display())))?;
@@ -155,6 +155,7 @@ fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collectio
         .map_err(|msg| AilError::new("E_PARSE", format!("{}: {msg}", path.display())))?;
     stack.push(canon.clone());
     let mut nodes = Vec::new();
+    let mut types: Vec<ast::TypeDecl> = Vec::new();
     for (rel, line, alias) in &plan.uses {
         let target = resolve_import(path, rel);
         if let Some(al) = alias {
@@ -162,6 +163,7 @@ fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collectio
             let sub = load_plan(&target, stack, &mut sub_visited).map_err(|e| e.with_line(*line))?;
             let names: std::collections::BTreeSet<String> = sub.nodes.iter().map(|n| n.name.clone()).collect();
             let map: HashMap<String, String> = names.iter().map(|n| (n.clone(), format!("{al}::{n}"))).collect();
+            types.extend(sub.types);
             for mut n in sub.nodes {
                 let orig = n.name.clone();
                 n.expr = rename_expr(&n.expr, &map, &mut Vec::new());
@@ -170,13 +172,105 @@ fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collectio
             }
         } else {
             let sub = load_plan(&target, stack, visited).map_err(|e| e.with_line(*line))?;
+            types.extend(sub.types);
             nodes.extend(sub.nodes);
         }
     }
     stack.pop();
     nodes.extend(plan.nodes);
+    types.extend(plan.types);
     visited.insert(canon);
-    Ok(ast::Plan { uses: Vec::new(), nodes })
+    let mut out = ast::Plan { uses: Vec::new(), nodes, types };
+    if stack.is_empty() {
+        resolve_plan_types(&mut out)?;
+    }
+    Ok(out)
+}
+
+/// Expand named type aliases (`type Point = record{...}`) everywhere in the plan.
+fn resolve_type_expr(ty: &ast::TypeExpr, defs: &std::collections::BTreeMap<String, ast::TypeExpr>, active: &mut Vec<String>) -> Result<ast::TypeExpr, String> {
+    use ast::TypeExpr as T;
+    Ok(match ty {
+        T::Named(n) => {
+            if active.iter().any(|a| a == n) {
+                return Err(format!("cyclic type alias: {} -> {}", active.join(" -> "), n));
+            }
+            let def = defs.get(n).ok_or_else(|| format!("unknown type name: {n}"))?;
+            active.push(n.clone());
+            let out = resolve_type_expr(def, defs, active)?;
+            active.pop();
+            out
+        }
+        T::List(x) => T::List(match x { Some(t) => Some(Box::new(resolve_type_expr(t, defs, active)?)), None => None }),
+        T::Map(x) => T::Map(match x {
+            Some((k, v)) => Some((Box::new(resolve_type_expr(k, defs, active)?), Box::new(resolve_type_expr(v, defs, active)?))),
+            None => None,
+        }),
+        T::Record(fs) => T::Record(fs.iter().map(|(k, t)| Ok((k.clone(), resolve_type_expr(t, defs, active)?))).collect::<Result<Vec<_>, String>>()?),
+        T::Union(ts) => T::Union(ts.iter().map(|t| resolve_type_expr(t, defs, active)).collect::<Result<Vec<_>, String>>()?),
+        T::Optional(t) => T::Optional(Box::new(resolve_type_expr(t, defs, active)?)),
+        other => other.clone(),
+    })
+}
+
+fn resolve_pattern_types(p: &mut ast::Pattern, defs: &std::collections::BTreeMap<String, ast::TypeExpr>, active: &mut Vec<String>) -> Result<(), String> {
+    match p {
+        ast::Pattern::Bind(_, ty) => { if let Some(t) = ty { *t = resolve_type_expr(t, defs, active)?; } }
+        ast::Pattern::List(ps) => { for q in ps { resolve_pattern_types(q, defs, active)?; } }
+        ast::Pattern::Map(fs) => { for (_, q) in fs { resolve_pattern_types(q, defs, active)?; } }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_expr_types(e: &mut ast::Expr, defs: &std::collections::BTreeMap<String, ast::TypeExpr>, active: &mut Vec<String>) -> Result<(), String> {
+    match e {
+        ast::Expr::Hole { contract, must, .. } => {
+            *contract = resolve_type_expr(contract, defs, active)?;
+            if let Some(m) = must { resolve_expr_types(m, defs, active)?; }
+        }
+        ast::Expr::List(xs) => { for x in xs { resolve_expr_types(x, defs, active)?; } }
+        ast::Expr::Map(kvs) => { for (_, v) in kvs { resolve_expr_types(v, defs, active)?; } }
+        ast::Expr::Call(c, args) => { resolve_expr_types(c, defs, active)?; for a in args { resolve_expr_types(a, defs, active)?; } }
+        ast::Expr::Index(a, b) => { resolve_expr_types(a, defs, active)?; resolve_expr_types(b, defs, active)?; }
+        ast::Expr::Unary(_, x) => resolve_expr_types(x, defs, active)?,
+        ast::Expr::Binary(_, a, b) => { resolve_expr_types(a, defs, active)?; resolve_expr_types(b, defs, active)?; }
+        ast::Expr::Lambda { body, .. } => resolve_expr_types(body, defs, active)?,
+        ast::Expr::When { subject, arms } => {
+            resolve_expr_types(subject, defs, active)?;
+            for arm in arms.iter_mut() {
+                resolve_pattern_types(&mut arm.pattern, defs, active)?;
+                if let Some(g) = &mut arm.guard { resolve_expr_types(g, defs, active)?; }
+                resolve_expr_types(&mut arm.body, defs, active)?;
+            }
+        }
+        ast::Expr::Let(_, v, body) => { resolve_expr_types(v, defs, active)?; resolve_expr_types(body, defs, active)?; }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_plan_types(plan: &mut ast::Plan) -> Result<(), AilError> {
+    let mut defs: std::collections::BTreeMap<String, ast::TypeExpr> = std::collections::BTreeMap::new();
+    for t in &plan.types {
+        if let Some(prev) = defs.get(&t.name) {
+            if prev != &t.ty {
+                return Err(AilError::new("E_STATIC", format!("type {} is declared twice with different definitions", t.name)).with_line(t.line));
+            }
+        } else {
+            defs.insert(t.name.clone(), t.ty.clone());
+        }
+    }
+    for n in plan.nodes.iter_mut() {
+        let line = n.line;
+        let name = n.name.clone();
+        let wrap = |m: String| AilError::new("E_STATIC", format!("node {name}: {m}")).with_node(&name).with_line(line);
+        if let Some(c) = &mut n.contract {
+            *c = resolve_type_expr(c, &defs, &mut Vec::new()).map_err(wrap)?;
+        }
+        resolve_expr_types(&mut n.expr, &defs, &mut Vec::new()).map_err(wrap)?;
+    }
+    Ok(())
 }
 
 fn fail(err: &AilError) -> ! {

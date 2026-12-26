@@ -52,6 +52,7 @@ pub enum TypeExpr {
     Record(Vec<(String, TypeExpr)>),
     Union(Vec<TypeExpr>),
     Optional(Box<TypeExpr>),
+    Named(String),
 }
 
 impl TypeExpr {
@@ -74,6 +75,7 @@ impl TypeExpr {
             }
             TypeExpr::Union(ts) => ts.iter().map(|t| t.show()).collect::<Vec<_>>().join(" | "),
             TypeExpr::Optional(t) => format!("{}?", t.show()),
+            TypeExpr::Named(n) => n.clone(),
         }
     }
 }
@@ -87,9 +89,17 @@ pub struct Node {
 }
 
 #[derive(Debug, Clone)]
+pub struct TypeDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct Plan {
     pub uses: Vec<(String, usize, Option<String>)>,
     pub nodes: Vec<Node>,
+    pub types: Vec<TypeDecl>,
 }
 
 fn fmt_quote(s: &str) -> String {
@@ -177,6 +187,9 @@ pub fn format_plan(plan: &Plan) -> String {
             Some(a) => out.push_str(&format!("use {} as {}\n", fmt_quote(rel), a)),
             None => out.push_str(&format!("use {}\n", fmt_quote(rel))),
         }
+    }
+    for t in &plan.types {
+        out.push_str(&format!("type {} = {}\n", t.name, t.ty.show()));
     }
     for n in &plan.nodes {
         match &n.contract {

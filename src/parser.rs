@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use crate::ast::{Arm, Expr, Node, Pattern, Plan, TypeExpr};
+use crate::ast::{Arm, Expr, Node, Pattern, Plan, TypeDecl, TypeExpr};
 use crate::lexer::Tok;
 
 pub struct Parser {
@@ -68,6 +68,7 @@ impl Parser {
     pub fn parse_plan(&mut self) -> Result<Plan, String> {
         let mut nodes = Vec::new();
         let mut uses = Vec::new();
+        let mut types: Vec<TypeDecl> = Vec::new();
         loop {
             while matches!(self.peek(), Tok::Newline) { self.pos += 1; }
             if matches!(self.peek(), Tok::Eof) { break; }
@@ -88,6 +89,22 @@ impl Parser {
                 }
                 continue;
             }
+            if matches!(self.peek(), Tok::Ident(k) if k == "type")
+                && matches!(self.peek_at(1), Tok::Ident(_))
+                && matches!(self.peek_at(2), Tok::Eq)
+            {
+                self.pos += 1;
+                let name = self.ident()?;
+                self.expect(&Tok::Eq)?;
+                let ty = self.parse_type()?;
+                types.push(TypeDecl { name, ty, line });
+                match self.peek() {
+                    Tok::Newline => { self.pos += 1; }
+                    Tok::Eof => break,
+                    other => return Err(format!("expected end of line after type declaration, got {:?}", other)),
+                }
+                continue;
+            }
             let node = if matches!(self.peek_at(1), Tok::Eq | Tok::Colon) {
                 self.parse_node(line)?
             } else {
@@ -102,7 +119,7 @@ impl Parser {
                 other => return Err(format!("expected end of line, got {:?}", other)),
             }
         }
-        Ok(Plan { uses, nodes })
+        Ok(Plan { uses, nodes, types })
     }
 
     fn parse_node(&mut self, line: usize) -> Result<Node, String> {
@@ -169,7 +186,7 @@ impl Parser {
                 self.expect(&Tok::RBrace)?;
                 TypeExpr::Record(fields)
             }
-            other => return Err(format!("unknown type name: {other}")),
+            other => TypeExpr::Named(other.to_string()),
         };
         // optional suffix(es): T?
         while matches!(self.peek(), Tok::Question) {

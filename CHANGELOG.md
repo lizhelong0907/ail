@@ -2,6 +2,16 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M5 — named types (`type Name = <type>`)
+- Top-level declarative type aliases (`type Point = record{x: number, y: number}`, unions, optionals,
+  `list<T>`/`map<K,V>`/`record{...}` nesting). Usable in node contracts, `when` pattern bindings (`q: Point`)
+  and hole contracts. `TypeExpr::Named` + `Plan.types`; aliases are expanded after `use` merging (a module's
+  types reach its importers); unknown name / cyclic alias / conflicting duplicate is `E_STATIC` (exit 15),
+  contract violations stay `E_CONTRACT` (exit 10). No generics, no nominal distinct types, no methods
+  (deliberately not OOP). `ail2 fmt` round-trips `type` lines.
+- Test: `named_types_work_in_contracts_patterns_imports_and_errors` (interp + AOT, imported alias, nested
+  alias in patterns, union/optional, error paths). Total **2 unit + 68 integration**.
+
 ### AI CORE perf — loop_while AOT fusion (literal lambdas)
 - AOT codegen now inlines `loop_while(init, fn(s) => cond, fn(s) => body)` when both callbacks are literal
   lambdas: emits a real Rust `loop` (no per-iteration closure/Value dispatch; `stop(v)`/`continue(v)` markers

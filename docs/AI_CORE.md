@@ -49,7 +49,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M2 | **Mutable buffer** | in-place work: parsers, state machines, hash maps, encoders | **Done (v1)** — `buffer` type + `buf_*` builtins, FFI `buffer` arg |
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH` | **Done (v1)** — TCO not done (`loop_while` is the loop) |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
-| M5 | **User-defined types** | struct with layout, interfaces, generics | todo |
+| M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
 | M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | todo |
 
 M1–M5 are the precondition for M6: you cannot write an AIL stdlib without loops, mutable state,
@@ -149,6 +149,30 @@ r = await(t)                        # joins the task; errors raised inside a tas
 - Performance: task spawn is an OS thread (reuse threads via your own worker loop over a channel); channel
   is `std::sync::mpsc` (no extra copying; `Value` is 8 bytes). Numeric hot paths are unchanged — the depth
   guard adds one thread-local increment per lambda call only on non-inlined paths.
+
+## M5: Named types — implemented (v1)
+
+Declarative type aliases — no classes, no inheritance, no methods:
+
+```
+type Point = record{x: number, y: number}
+type Points = list<Point>
+type MaybePoint = Point?
+type Shape = record{kind: string, at: Point} | record{kind: string, r: number}
+
+p: Point = {x: 1, y: 2}                    # contract on a node
+o: MaybePoint = nil
+sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern binding
+```
+
+- Top-level `type Name = <type>` lines; names may be used in node contracts, `when` pattern bindings and
+  hole contracts (`?{Point}`), nested inside `list<...>`/`map<K,V>`/`record{...}`/unions/`T?`.
+- Aliases resolve after all `use` imports are merged (a module's `type` is visible to importers); an
+  unknown name or a cyclic alias (`type A = list<B>; type B = list<A>`) is `E_STATIC` (exit 15) with the
+  offending node/line; conflicting duplicate declarations are `E_STATIC`.
+- A value that fails an aliased contract is still `E_CONTRACT` (exit 10). `ail2 fmt` round-trips type lines.
+- v1 limits (deliberately not OOP): aliases only — no generic type parameters (`Pair<A, B>`), no nominal
+  distinct types (an alias is structural: a bare `{x: 1, y: 2}` map matches `Point`), no methods.
 
 ## Acceptance for the program
 

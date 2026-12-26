@@ -961,6 +961,7 @@ impl TypeExpr {
             TypeExpr::String => v.as_str_ref().is_some(),
             TypeExpr::Bytes => v.as_bytes_ref().is_some(),
             TypeExpr::Buffer => v.as_buf_ref().is_some(),
+            TypeExpr::Named(_) => false, // aliases are expanded at load time; unresolved names never match
             TypeExpr::Bool => v.as_bool().is_some(),
             TypeExpr::Nil => v.is_nil(),
             TypeExpr::List(None) => v.is_list(),

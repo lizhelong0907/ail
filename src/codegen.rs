@@ -80,6 +80,7 @@ fn type_code(t: &TypeExpr) -> String {
         TypeExpr::String => "ast::TypeExpr::String".into(),
         TypeExpr::Bytes => "ast::TypeExpr::Bytes".into(),
         TypeExpr::Buffer => "ast::TypeExpr::Buffer".into(),
+        TypeExpr::Named(n) => format!("ast::TypeExpr::Named({}.to_string())", rust_str(n)),
         TypeExpr::Bool => "ast::TypeExpr::Bool".into(),
         TypeExpr::Nil => "ast::TypeExpr::Nil".into(),
         TypeExpr::List(None) => "ast::TypeExpr::List(None)".into(),

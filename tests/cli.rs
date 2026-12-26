@@ -2688,3 +2688,65 @@ v2 = verify(soft > 4.4 && soft < 4.6, "range float fallback path")
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn named_types_work_in_contracts_patterns_imports_and_errors() {
+    let dir = tmp_dir("types");
+    let lib = dir.join("lib.ail2");
+    fs::write(&lib, "type Pair = record{a: number, b: number}\n").unwrap();
+    let src = r#"
+use "lib.ail2"
+type Point = record{x: number, y: number}
+type Points = list<Point>
+type MaybePoint = Point?
+type Shape = record{kind: string, at: Point} | record{kind: string, r: number}
+
+p: Point = {x: 1, y: 2}
+ps: Points = [{x: 0, y: 0}, {x: 3, y: 4}]
+opt: MaybePoint = nil
+s1: Shape = {kind: "dot", at: {x: 1, y: 2}}
+s2: Shape = {kind: "circle", r: 5}
+pair: Pair = {a: 10, b: 20}
+sq = map(ps, fn(q) => when q { q: Point => q["x"] * q["x"] + q["y"] * q["y"], _ => -1 })
+verify(sq == [0, 25] && p["x"] + p["y"] == 3 && pair["a"] + pair["b"] == 30, "named contracts, nested alias, imported type")
+verify(s1["kind"] == "dot" && s1["at"]["x"] == 1 && s2["r"] == 5 && opt == nil, "union + optional aliases")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "types interp stderr: {err}");
+    let out = dir.join("types_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "types build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "types aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+
+    // contract violation through an alias is still E_CONTRACT (exit 10)
+    let bad = dir.join("bad.ail2");
+    fs::write(&bad, "type Point = record{x: number, y: number}\np: Point = {x: 1}\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 10, "contract alias violation should be exit 10, stderr: {err}");
+    assert!(err.contains("E_CONTRACT"), "stderr: {err}");
+
+    // unknown type name -> E_STATIC (exit 15)
+    let unk = dir.join("unknown.ail2");
+    fs::write(&unk, "x: Nope = 1\n").unwrap();
+    let (code, _, err) = run(&["check", unk.to_str().unwrap()]);
+    assert_eq!(code, 15, "unknown type should be exit 15, stderr: {err}");
+    assert!(err.contains("E_STATIC") && err.contains("unknown type name: Nope"), "stderr: {err}");
+
+    // cyclic alias -> E_STATIC
+    let cyc = dir.join("cycle.ail2");
+    fs::write(&cyc, "type A = list<B>\ntype B = list<A>\nx: A = []\n").unwrap();
+    let (code, _, err) = run(&["check", cyc.to_str().unwrap()]);
+    assert_eq!(code, 15, "cyclic type should be exit 15, stderr: {err}");
+    assert!(err.contains("E_STATIC") && err.contains("cyclic type alias"), "stderr: {err}");
+
+    // conflicting duplicate declaration -> E_STATIC
+    let dup = dir.join("dup.ail2");
+    fs::write(&dup, "type A = number\ntype A = string\nx: A = 1\n").unwrap();
+    let (code, _, err) = run(&["check", dup.to_str().unwrap()]);
+    assert_eq!(code, 15, "duplicate type should be exit 15, stderr: {err}");
+    assert!(err.contains("declared twice"), "stderr: {err}");
+}

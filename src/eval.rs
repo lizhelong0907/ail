@@ -682,7 +682,7 @@ pub fn inline_literal_ranges(plan: &Plan) -> Plan {
         for r in node_dep_refs(n) { still_referenced.insert(r); }
     }
     new_nodes.retain(|n| !(ranges.contains_key(&n.name) && hit.contains(&n.name) && !still_referenced.contains(&n.name)));
-    Plan { uses: plan.uses.clone(), nodes: new_nodes }
+    Plan { uses: plan.uses.clone(), nodes: new_nodes, types: plan.types.clone() }
 }
 
 fn is_ident_call(e: &Expr, name: &str) -> bool {
@@ -899,7 +899,7 @@ pub fn optimize_plan(plan: &Plan) -> Plan {
     if candidate.is_empty() && all_maps.is_empty() {
         let mut ctr = 0usize;
         let nodes = ranged.nodes.iter().map(|n| { let mut nn = n.clone(); nn.expr = fuse_fold_map(&n.expr, &mut ctr); nn }).collect();
-        return Plan { uses: ranged.uses.clone(), nodes };
+        return Plan { uses: ranged.uses.clone(), nodes, types: ranged.types.clone() };
     }
     // substitute single-use candidates into other nodes, and inline multi-use map nodes into fold(...) arguments
     let mut new_nodes = Vec::with_capacity(ranged.nodes.len());
@@ -920,7 +920,7 @@ pub fn optimize_plan(plan: &Plan) -> Plan {
     new_nodes.retain(|n| !((candidate.contains_key(&n.name) || all_maps.contains_key(&n.name)) && !still.contains(&n.name)));
     let mut ctr = 0usize;
     for n in new_nodes.iter_mut() { n.expr = fuse_fold_map(&n.expr, &mut ctr); }
-    Plan { uses: ranged.uses.clone(), nodes: new_nodes }
+    Plan { uses: ranged.uses.clone(), nodes: new_nodes, types: ranged.types.clone() }
 }
 
 fn replace_idents(e: &Expr, subs: &HashMap<String, Expr>) -> Expr {

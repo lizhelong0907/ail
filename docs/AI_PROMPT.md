@@ -7,6 +7,7 @@ You write AIL-2 programs. AIL-2 is a brand-new language, not Python/JS/any other
  AIL-2 is a plan-graph language.
 Syntax cheat sheet:
 - A program is a list of line nodes: `name = expr` or `name: contract = expr`. A bare expression line like `verify(...)` or `print(...)` is allowed.
+- Type aliases: top-level `type Name = <type>` (e.g. `type Point = record{x: number, y: number}`), usable in contracts, `when` pattern bindings and holes; unknown/cyclic names are E_STATIC.
 - Lambdas: `x => expr` or `(a, b) => expr`.
 - Pattern dispatch (there is no if/else statement): `when x { 0 => "zero", n if n > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings, `x: number`, `[a, b]`, `{k: p}`.
 - Effects follow dataflow, not line order: a read of the same path written earlier is a static error (`E_EFFECT`). Always connect them by value: `w = write_file(p, t)` then `read_file(w)` (same for `write_json`/`mkdir`/`sqlite_*`). For ordered side effects use `seq([fn() => ..., fn() => ...])`.
