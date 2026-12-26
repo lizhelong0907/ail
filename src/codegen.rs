@@ -546,6 +546,25 @@ fn literal_slot_kinds(e: &Expr) -> Option<Vec<NK>> {
 struct NcCtx<'a> {
     param: &'a str,
     kinds: &'a [NK],
+    nested: Option<(usize, usize)>,
+}
+
+fn nested_slot_kinds(e: &Expr) -> Option<(Vec<NK>, usize, usize)> {
+    let rows_e = match e { Expr::List(rs) => rs, _ => return None };
+    let rows = rows_e.len();
+    if rows == 0 || rows > 4 { return None; }
+    let mut ks: Vec<NK> = Vec::new();
+    let mut cols: Option<usize> = None;
+    for r in rows_e {
+        let ck = literal_slot_kinds(r)?;
+        if ck.is_empty() || ck.len() > 4 { return None; }
+        if ck.iter().any(|k| *k != NK::Int) { return None; }
+        match cols { None => cols = Some(ck.len()), Some(c) if c == ck.len() => {}, _ => return None }
+        ks.extend_from_slice(&ck);
+    }
+    let cols = cols?;
+    if rows * cols > 12 { return None; }
+    Some((ks, rows, cols))
 }
 
 /// Typed expression compiler for mixed int/float/bool tuple loop state. Mirrors `eval_binary`:
@@ -559,6 +578,16 @@ fn nc_num(e: &Expr, cx: &NcCtx) -> Option<(String, NK)> {
         Expr::Num(n) => Some((format!("({:?}f64)", n), NK::Float)),
         Expr::Bool(b) => Some((b.to_string(), NK::Bool)),
         Expr::Index(base, idx) => {
+            if let Some((rows, cols)) = cx.nested {
+                if let Expr::Index(inner, cidx) = &**base {
+                    if let (Expr::Ident(n), Expr::Int(r), Expr::Int(c)) = (&**inner, &**cidx, &**idx) {
+                        if n == cx.param && *r >= 0 && *c >= 0 && (*r as usize) < rows && (*c as usize) < cols {
+                            let kk = (*r as usize) * cols + (*c as usize);
+                            return Some((format!("(__lwv{kk})"), cx.kinds[kk]));
+                        }
+                    }
+                }
+            }
             if let (Expr::Ident(n), Expr::Int(k)) = (&**base, &**idx) {
                 if n == cx.param && *k >= 0 && (*k as usize) < cx.kinds.len() {
                     let kk = *k as usize;
@@ -1104,6 +1133,70 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                         }
                                     }
                                 }
+                                // Nested fixed-shape int list state `[[a, b], [c, d]]` unboxed into
+                                // `__lwv0..` i128 registers (no nested list allocation per iteration).
+                                if let Some((ks, rows, cols)) = nested_slot_kinds(&args[0]) {
+                                    if let Expr::List(rows_e) = &**bbody {
+                                        if rows_e.len() == rows {
+                                            let ccx = NcCtx { param: cparams[0].as_str(), kinds: &ks, nested: Some((rows, cols)) };
+                                            let bcx = NcCtx { param: bparams[0].as_str(), kinds: &ks, nested: Some((rows, cols)) };
+                                            if let Some(cb) = nc_bool(cbody, &ccx) {
+                                                let mut cells: Vec<String> = Vec::new();
+                                                let mut bok = true;
+                                                for r in rows_e.iter() {
+                                                    // Row alias `s[k]` copies that row's slots.
+                                                    if let Expr::Index(a, b) = r {
+                                                        if let (Expr::Ident(p), Expr::Int(k)) = (&**a, &**b) {
+                                                            let kk = *k;
+                                                            if p.as_str() == bparams[0].as_str() && kk >= 0 && (kk as usize) < rows {
+                                                                let base = (kk as usize) * cols;
+                                                                for c in 0..cols { cells.push(format!("__lwv{}", base + c)); }
+                                                                continue;
+                                                            }
+                                                        }
+                                                    }
+                                                    match r {
+                                                        Expr::List(cs) if cs.len() == cols => {
+                                                            for c in cs {
+                                                                match nc_num(c, &bcx) {
+                                                                    Some((code, NK::Int)) => cells.push(code),
+                                                                    _ => { bok = false; break; }
+                                                                }
+                                                            }
+                                                        }
+                                                        _ => { bok = false; }
+                                                    }
+                                                    if !bok { break; }
+                                                }
+                                                if bok && cells.len() == rows * cols {
+                                                    let n = rows * cols;
+                                                    let mut decls = String::new();
+                                                    for r in 0..rows {
+                                                        decls.push_str(&format!("if eval::rt::lw_len(&eval::rt::lw_slot(&__lw_init, {r})?)? != {cols} {{ return None; }} "));
+                                                    }
+                                                    for r in 0..rows {
+                                                        for c in 0..cols {
+                                                            let k = r * cols + c;
+                                                            decls.push_str(&format!("let mut __lwv{k}: i128 = match eval::rt::lw_slot(&eval::rt::lw_slot(&__lw_init, {r})?, {c}).and_then(|__v| __v.as_int()) {{ Some(__x) => __x as i128, None => return None }}; "));
+                                                        }
+                                                    }
+                                                    let ty = format!("({})", vec!["i128"; n].join(", "));
+                                                    let lhs: String = (0..n).map(|k| format!("__lwv{k}")).collect::<Vec<_>>().join(", ");
+                                                    let arr: String = cells.join(", ");
+                                                    let mut row_outs: Vec<String> = Vec::new();
+                                                    for r in 0..rows {
+                                                        let cs: Vec<String> = (0..cols).map(|c| format!("Value::Int(__lwv{} as i64)", r * cols + c)).collect();
+                                                        row_outs.push(format!("Value::list(vec![{}])", cs.join(", ")));
+                                                    }
+                                                    let ret = format!("Value::list(vec![{}])", row_outs.join(", "));
+                                                    return Ok(format!(
+                                                        "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ if eval::rt::lw_len(&__lw_init)? != {rows} {{ return None; }} {decls} let mut __lw_t: u32 = 0; loop {{ __lw_t = __lw_t.wrapping_add(1); if (__lw_t & 0xff) == 0 && eval::rt::task_cancelled() {{ return None; }} let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} let __lw_next: {ty} = (|| -> Option<{ty}> {{ Some(({arr})) }})()?; ({lhs}) = __lw_next; }} Some({ret}) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 // Mixed numeric/bool tuple fast path: literal list state `[1.5, 0]`
                                 // unboxed into per-slot i128 / f64 / bool registers. Only literal
                                 // initial lists (kinds known statically) with at least one int or bool
@@ -1113,8 +1206,8 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                     if (2..=8).contains(&n) {
                                         if let Some(ks) = literal_slot_kinds(&args[0]) {
                                             if ks.len() == n && !ks.iter().all(|k| *k == NK::Float) {
-                                                let ccx = NcCtx { param: cparams[0].as_str(), kinds: &ks };
-                                                let bcx = NcCtx { param: bparams[0].as_str(), kinds: &ks };
+                                                let ccx = NcCtx { param: cparams[0].as_str(), kinds: &ks, nested: None };
+                                                let bcx = NcCtx { param: bparams[0].as_str(), kinds: &ks, nested: None };
                                                 let cb = nc_bool(cbody, &ccx);
                                                 let mut barr: Vec<String> = Vec::new();
                                                 let mut bok = cb.is_some();

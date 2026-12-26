@@ -20227,73 +20227,115 @@ fn tls_derive_secret(h: TlsHash, secret: &[u8], label: &str, transcript_hash: &[
 
 // ---- X25519 (curve25519 scalar multiplication, RFC 7748) ----
 
-type XGf = [i64; 16];
-
-fn x_car25519(o: &mut XGf) {
-    for i in 0..16 {
-        o[i] += 1 << 16;
-        let c = o[i] >> 16;
-        if i < 15 { o[i + 1] += c - 1; } else { o[0] += 38 * (c - 1); }
-        o[i] -= c << 16;
-    }
-}
+// Field element modulo 2^255-19 as 5 little-endian 51-bit limbs (loose reduction; u128 products).
+type XGf = [u64; 5];
+const XMASK51: u64 = (1u64 << 51) - 1;
 
 fn x_sel25519(p: &mut XGf, q: &mut XGf, b: i64) {
-    let c = !(b - 1);
-    for i in 0..16 {
-        let t = c & (p[i] ^ q[i]);
+    let mask = 0u64.wrapping_sub(b as u64); // b == 1 -> all ones (swap), b == 0 -> 0
+    for i in 0..5 {
+        let t = mask & (p[i] ^ q[i]);
         p[i] ^= t;
         q[i] ^= t;
     }
 }
 
 fn x_pack25519(n: &XGf) -> [u8; 32] {
-    let mut t = *n;
-    x_car25519(&mut t); x_car25519(&mut t); x_car25519(&mut t);
-    let mut m: XGf = [0; 16];
-    for _ in 0..2 {
-        m[0] = t[0] - 0xffed;
-        for i in 1..15 {
-            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
-            m[i - 1] &= 0xffff;
-        }
-        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
-        let b = (m[15] >> 16) & 1;
-        m[14] &= 0xffff;
-        x_sel25519(&mut t, &mut m, 1 - b);
+    let mut h = *n;
+    let mut c = h[0] >> 51; h[0] &= XMASK51;
+    for i in 1..5 { h[i] += c; c = h[i] >> 51; h[i] &= XMASK51; }
+    h[0] += c * 19; c = h[0] >> 51; h[0] &= XMASK51; h[1] += c;
+    // Conditional subtraction of p = 2^255 - 19: q = 1 iff h >= p.
+    let mut q = (h[0] + 19) >> 51;
+    q = (h[1] + q) >> 51;
+    q = (h[2] + q) >> 51;
+    q = (h[3] + q) >> 51;
+    q = (h[4] + q) >> 51;
+    h[0] += 19 * q;
+    c = h[0] >> 51; h[0] &= XMASK51; h[1] += c;
+    c = h[1] >> 51; h[1] &= XMASK51; h[2] += c;
+    c = h[2] >> 51; h[2] &= XMASK51; h[3] += c;
+    c = h[3] >> 51; h[3] &= XMASK51; h[4] += c; h[4] &= XMASK51;
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let bit = i * 8;
+        let limb = bit / 51;
+        let off = bit % 51;
+        let mut v = h[limb] >> off;
+        if off > 43 && limb < 4 { v |= h[limb + 1] << (51 - off); }
+        out[i] = (v & 0xff) as u8;
     }
-    let mut o = [0u8; 32];
-    for i in 0..16 {
-        o[2 * i] = (t[i] & 0xff) as u8;
-        o[2 * i + 1] = ((t[i] >> 8) & 0xff) as u8;
-    }
-    o
+    out
 }
 
 fn x_unpack25519(n: &[u8; 32]) -> XGf {
-    let mut o: XGf = [0; 16];
-    for i in 0..16 { o[i] = n[2 * i] as i64 + ((n[2 * i + 1] as i64) << 8); }
-    o[15] &= 0x7fff;
-    o
+    let ld = |o: usize| -> u64 {
+        u64::from_le_bytes([n[o], n[o + 1], n[o + 2], n[o + 3], n[o + 4], n[o + 5], n[o + 6], n[o + 7]])
+    };
+    [
+        ld(0) & XMASK51,
+        (ld(6) >> 3) & XMASK51,
+        (ld(12) >> 6) & XMASK51,
+        (ld(19) >> 1) & XMASK51,
+        (ld(24) >> 12) & XMASK51,
+    ]
 }
 
-fn x_add(a: &XGf, b: &XGf) -> XGf { let mut o: XGf = [0; 16]; for i in 0..16 { o[i] = a[i] + b[i]; } o }
-fn x_sub(a: &XGf, b: &XGf) -> XGf { let mut o: XGf = [0; 16]; for i in 0..16 { o[i] = a[i] - b[i]; } o }
+fn x_add(a: &XGf, b: &XGf) -> XGf { [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]] }
 
+fn x_sub(a: &XGf, b: &XGf) -> XGf {
+    // Add 2p (limbs 2^52-38, 2^52-2, ...) so limbs stay non-negative; loose reduction is fine.
+    [
+        a[0] + 0x000f_ffff_ffff_ffda - b[0],
+        a[1] + 0x000f_ffff_ffff_fffe - b[1],
+        a[2] + 0x000f_ffff_ffff_fffe - b[2],
+        a[3] + 0x000f_ffff_ffff_fffe - b[3],
+        a[4] + 0x000f_ffff_ffff_fffe - b[4],
+    ]
+}
+
+#[inline]
 fn x_mul(a: &XGf, b: &XGf) -> XGf {
-    let mut t = [0i64; 31];
-    for i in 0..16 {
-        for j in 0..16 { t[i + j] += a[i] * b[j]; }
-    }
-    for i in 0..15 { t[i] += 38 * t[i + 16]; }
-    let mut r: XGf = [0; 16];
-    r.copy_from_slice(&t[..16]);
-    x_car25519(&mut r);
-    x_car25519(&mut r);
-    r
+    let (a0, a1, a2, a3, a4) = (a[0] as u128, a[1] as u128, a[2] as u128, a[3] as u128, a[4] as u128);
+    let (b0, b1, b2, b3, b4) = (b[0] as u128, b[1] as u128, b[2] as u128, b[3] as u128, b[4] as u128);
+    let (b1_19, b2_19, b3_19, b4_19) = (b1 * 19, b2 * 19, b3 * 19, b4 * 19);
+    let mut c0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
+    let mut c1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
+    let mut c2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
+    let mut c3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
+    let mut c4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+    let mask = XMASK51 as u128;
+    c1 += c0 >> 51; c0 &= mask;
+    c2 += c1 >> 51; c1 &= mask;
+    c3 += c2 >> 51; c2 &= mask;
+    c4 += c3 >> 51; c3 &= mask;
+    let carry = (c4 >> 51) as u64;
+    c4 &= mask;
+    c0 += (carry as u128) * 19;
+    c1 += c0 >> 51; c0 &= mask;
+    [c0 as u64, c1 as u64, c2 as u64, c3 as u64, c4 as u64]
 }
 
-fn x_sq(a: &XGf) -> XGf { x_mul(a, a) }
+#[inline]
+fn x_sq(a: &XGf) -> XGf {
+    let (a0, a1, a2, a3, a4) = (a[0] as u128, a[1] as u128, a[2] as u128, a[3] as u128, a[4] as u128);
+    let mut c0 = a0 * a0 + 38 * a1 * a4 + 38 * a2 * a3;
+    let mut c1 = 2 * a0 * a1 + 38 * a2 * a4 + 19 * a3 * a3;
+    let mut c2 = 2 * a0 * a2 + a1 * a1 + 38 * a3 * a4;
+    let mut c3 = 2 * a0 * a3 + 2 * a1 * a2 + 19 * a4 * a4;
+    let mut c4 = 2 * a0 * a4 + 2 * a1 * a3 + a2 * a2;
+    let mask = XMASK51 as u128;
+    c1 += c0 >> 51; c0 &= mask;
+    c2 += c1 >> 51; c1 &= mask;
+    c3 += c2 >> 51; c2 &= mask;
+    c4 += c3 >> 51; c3 &= mask;
+    let carry = (c4 >> 51) as u64;
+    c4 &= mask;
+    c0 += (carry as u128) * 19;
+    c1 += c0 >> 51; c0 &= mask;
+    [c0 as u64, c1 as u64, c2 as u64, c3 as u64, c4 as u64]
+}
+
 
 fn x_inv(i: &XGf) -> XGf {
     let mut c = *i;
@@ -20309,11 +20351,11 @@ fn x25519_scalarmult(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     z[31] = (z[31] & 127) | 64;
     z[0] &= 248;
     let x = x_unpack25519(u);
-    let mut a: XGf = [0; 16]; a[0] = 1;
+    let mut a: XGf = [1, 0, 0, 0, 0];
     let mut b = x;
-    let mut c: XGf = [0; 16];
-    let mut d: XGf = [0; 16]; d[0] = 1;
-    let a24: XGf = [0xdb41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut c: XGf = [0; 5];
+    let mut d: XGf = [1, 0, 0, 0, 0];
+    let a24: XGf = [121665, 0, 0, 0, 0];
     for i in (0..=254).rev() {
         let r = ((z[i >> 3] >> (i & 7)) & 1) as i64;
         x_sel25519(&mut a, &mut b, r);
@@ -20386,8 +20428,7 @@ fn ecdsa_p384_sign(d: &[u32], digest: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Strin
 // ---- Ed25519 (RFC 8032) signature verification ----
 
 fn x_pow25519(a: &XGf, exp_le: &[u8; 32]) -> XGf {
-    let mut r: XGf = [0; 16];
-    r[0] = 1;
+    let mut r: XGf = [1, 0, 0, 0, 0];
     for i in (0..256).rev() {
         r = x_sq(&r);
         if (exp_le[i / 8] >> (i % 8)) & 1 == 1 { r = x_mul(&r, a); }
@@ -20407,14 +20448,14 @@ fn ed_sqrt_m1() -> XGf {
     x_unpack25519(&b)
 }
 
-fn ed_fe_one() -> XGf { let mut a: XGf = [0; 16]; a[0] = 1; a }
-fn ed_fe_two() -> XGf { let mut a: XGf = [0; 16]; a[0] = 2; a }
+fn ed_fe_one() -> XGf { [1, 0, 0, 0, 0] }
+fn ed_fe_two() -> XGf { [2, 0, 0, 0, 0] }
 fn ed_fe_eq(a: &XGf, b: &XGf) -> bool { x_pack25519(a) == x_pack25519(b) }
 
 #[derive(Clone)]
 struct EdPoint { x: XGf, y: XGf, z: XGf, t: XGf }
 
-fn ed_identity() -> EdPoint { EdPoint { x: [0; 16], y: ed_fe_one(), z: ed_fe_one(), t: [0; 16] } }
+fn ed_identity() -> EdPoint { EdPoint { x: [0; 5], y: ed_fe_one(), z: ed_fe_one(), t: [0; 5] } }
 
 fn ed_add(p: &EdPoint, q: &EdPoint) -> EdPoint {
     let a = x_mul(&x_sub(&p.y, &p.x), &x_sub(&q.y, &q.x));
@@ -20478,7 +20519,7 @@ fn ed_decompress(b: &[u8; 32]) -> Option<EdPoint> {
     let xb = x_pack25519(&x);
     if (xb[0] & 1) != sign {
         if xb.iter().all(|&v| v == 0) { return None; }
-        x = x_sub(&[0; 16], &x);
+        x = x_sub(&[0; 5], &x);
     }
     Some(EdPoint { t: x_mul(&x, &y), x, y, z: ed_fe_one() })
 }

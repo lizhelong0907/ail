@@ -2,6 +2,33 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### loop_while register fast paths: scalar affine + fixed-shape nested int lists
+- Interpreter `try_lw_fast_tight` (eval.rs): scalar affine int loops (`i < B`, `i ± K`, `% m`) run as a
+  direct predicate + checked-affine tight loop; flat int-list slots and fixed-shape nested int list
+  states (`[[a,b],[c,d]]`, 1..4 rows × 1..4 cols, ≤12 slots, body nested literals or row aliases `s[k]`)
+  are flattened into i128 registers via `FOp` stack programs with zero per-iteration allocation.
+  Bool-condition compiler mirrors `compile_bool_into` (only bool-valued expressions; bare numeric
+  conditions keep the existing truthiness paths); pure so overflow / `% 0` / cancellation bail out and
+  the generic loop replays from the initial state with identical semantics/errors.
+- AOT (`codegen.rs`): `NcCtx` gains nested indexing and a fixed-shape nested int list fast path
+  (`nested_slot_kinds`), flattening nested list states into `__lwv0..` i128 registers with row-alias
+  support and result reconstruction as nested lists; overflow/`%0`/non-int shape falls back to the
+  generic loop.
+- Measured: scalar 1e6 interp 27 ms → ~2–3 ms (AOT 1–2 ms); tuple 1e6 interp 270 → 23 ms (AOT 7 ms);
+  nested 2×2 state 200k interp 77 → 5–6 ms, AOT 36 → 2–4 ms.
+- New test `loop_while_nested_and_affine_register_fast_paths` (interp + AOT parity, forced-generic
+  comparisons, row alias, dynamic init, float/bool fallbacks, overflow-to-f64 and `% 0` errors) →
+  integration 135.
+
+### X25519 / Ed25519 field arithmetic (5×51-bit limbs)
+- Replaced the TweetNaCl-style `XGf = [i64; 16]` field with five 51-bit limbs (`[u64; 5]`, `XMASK51`,
+  `u128` products, loose reduction) in `src/stdlib.rs`; rewrote `x_sel25519`/`x_pack25519`/
+  `x_unpack25519`/`x_add`/`x_sub`/`x_mul`/`x_sq`/`x_inv` and updated all X25519/Ed25519 callers
+  (constants `a24`, `2p` limbs, subtraction/mask fixes).
+- RFC 7748 X25519 and RFC 8032 Ed25519 vectors still pass (interp + AOT). Perf (interpreter):
+  x25519 500 calls 138.5 s → 18.5 s (7.5×, 37 ms/call); ed25519_verify 100 calls 105.1 s → 18.1 s
+  (5.8×, 181 ms/call).
+
 ### systemd unit generation (`systemd_unit` builtin, `ail2 service` CLI)
 - New builtin `systemd_unit(opts) -> string` (count 354 → 355): builds a `.service` unit from
   `plan` (`ExecStart="<ail2>" run "<plan>"`), `binary`, or raw `command`; supports `args`

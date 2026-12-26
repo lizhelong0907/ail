@@ -5750,7 +5750,232 @@ fn try_lw_fast_string(args: &[Value]) -> Option<LwOutcome> {
     Some(LwOutcome::Done(Value::str(s)))
 }
 
+#[derive(Clone, Copy)]
+enum TightState { Scalar, Flat(usize), Nested { rows: usize, cols: usize } }
+
+fn tight_leaf(e: &Expr, param: &str, shape: TightState) -> Option<FOp> {
+    match shape {
+        TightState::Scalar => {
+            if matches!(e, Expr::Ident(n) if n == param) { Some(FOp::Param(0)) } else { None }
+        }
+        TightState::Flat(n) => {
+            if let Expr::Index(a, b) = e {
+                if matches!(&**a, Expr::Ident(p) if p == param) {
+                    if let Expr::Int(k) = &**b {
+                        if *k >= 0 && (*k as usize) < n { return Some(FOp::Param(*k as u8)); }
+                    }
+                }
+            }
+            None
+        }
+        TightState::Nested { rows, cols } => {
+            if let Expr::Index(a, b) = e {
+                if let Expr::Index(aa, bb) = &**a {
+                    if matches!(&**aa, Expr::Ident(p) if p == param) {
+                        if let (Expr::Int(r), Expr::Int(c)) = (&**bb, &**b) {
+                            if *r >= 0 && *c >= 0 && (*r as usize) < rows && (*c as usize) < cols {
+                                return Some(FOp::Param(((*r as usize) * cols + *c as usize) as u8));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+fn tight_compile_num(e: &Expr, param: &str, shape: TightState, out: &mut Vec<FOp>) -> Option<()> {
+    if let Some(op) = tight_leaf(e, param, shape) { out.push(op); return Some(()); }
+    match e {
+        Expr::Int(i) => { out.push(FOp::Const(*i as i128)); Some(()) }
+        Expr::Unary(op, x) if op == "-" => { tight_compile_num(x, param, shape, out)?; out.push(FOp::Neg); Some(()) }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "%") => {
+            let inst = match op.as_str() { "+" => FOp::Add, "-" => FOp::Sub, "*" => FOp::Mul, _ => FOp::Rem };
+            tight_compile_num(a, param, shape, out)?;
+            tight_compile_num(b, param, shape, out)?;
+            out.push(inst);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn tight_compile_bool(e: &Expr, param: &str, shape: TightState, out: &mut Vec<FOp>) -> Option<()> {
+    match e {
+        Expr::Bool(b) => { out.push(FOp::Const(if *b { 1 } else { 0 })); Some(()) }
+        Expr::Unary(op, x) if op == "!" => { tight_compile_bool(x, param, shape, out)?; out.push(FOp::Not); Some(()) }
+        Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
+            tight_compile_bool(a, param, shape, out)?;
+            tight_compile_bool(b, param, shape, out)?;
+            out.push(if op == "&&" { FOp::And } else { FOp::Or });
+            Some(())
+        }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+            let inst = match op.as_str() {
+                "==" => FOp::Eq, "!=" => FOp::Ne, "<" => FOp::Lt, "<=" => FOp::Le, ">" => FOp::Gt, _ => FOp::Ge,
+            };
+            tight_compile_num(a, param, shape, out)?;
+            tight_compile_num(b, param, shape, out)?;
+            out.push(inst);
+            Some(())
+        }
+        // Bare numeric conditions (any number is truthy in AIL, including 0) fall through
+        // to the existing NVal/f64 fast paths and the generic loop.
+        _ => None,
+    }
+}
+
+/// Tight register loop for pure-int scalar, flat-int-list and fixed-shape nested-int-list
+/// `loop_while` states: expressions compile once to `FOp` stacks over i128 registers and the
+/// loop runs without per-iteration list/value allocations. Pure, so any bailout (overflow,
+/// `% 0`, cancellation, unsupported shape) returns None and the generic path replays from the
+/// initial state with identical semantics/errors.
+fn try_lw_fast_tight(args: &[Value]) -> Option<Value> {
+    let cl = args[1].as_lambda()?;
+    let bl = args[2].as_lambda()?;
+    if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
+    let init = &args[0];
+    let (mut vals, shape): (Vec<i64>, TightState) = if let Some(i) = init.as_int() {
+        (vec![i], TightState::Scalar)
+    } else if let Some(xs) = init.as_ints_ref() {
+        let n = xs.len();
+        if n == 0 || n > 8 { return None; }
+        (xs.to_vec(), TightState::Flat(n))
+    } else if let Some(xs) = init.as_list_ref() {
+        let n = xs.len();
+        if n == 0 || n > 8 { return None; }
+        let mut v = Vec::with_capacity(n);
+        let mut flat = true;
+        for x in xs.iter() {
+            if let Some(i) = x.as_int() { v.push(i); } else { flat = false; break; }
+        }
+        if flat {
+            (v, TightState::Flat(n))
+        } else {
+            // Nested fixed-shape list of ints: [[a,b],[c,d],...]
+            let mut rows_v: Vec<Vec<i64>> = Vec::new();
+            let mut cols: Option<usize> = None;
+            for row in xs.iter() {
+                let row_i: Vec<i64> = if let Some(r) = row.as_ints_ref() { r.to_vec() }
+                    else if let Some(r) = row.as_list_ref() {
+                        let mut rv = Vec::with_capacity(r.len());
+                        for x in r.iter() { rv.push(x.as_int()?); }
+                        rv
+                    } else { return None; };
+                if row_i.is_empty() || row_i.len() > 4 { return None; }
+                match cols { None => cols = Some(row_i.len()), Some(c) if c == row_i.len() => {}, _ => return None }
+                rows_v.push(row_i);
+                if rows_v.len() > 4 { return None; }
+            }
+            let cols = cols?;
+            if rows_v.len() * cols > 12 { return None; }
+            let mut v = Vec::with_capacity(rows_v.len() * cols);
+            for r in &rows_v { v.extend_from_slice(r); }
+            (v, TightState::Nested { rows: rows_v.len(), cols })
+        }
+    } else { return None; };
+    let p = &cl.params[0];
+    let mut cops: Vec<FOp> = Vec::new();
+    tight_compile_bool(&cl.body, p, shape, &mut cops)?;
+    if !valid_prog(&cops) { return None; }
+    let mut bops: Vec<Vec<FOp>> = Vec::new();
+    {
+        let bp = &bl.params[0];
+        match shape {
+            TightState::Scalar => {
+                let mut ops = Vec::new();
+                tight_compile_num(&bl.body, bp, shape, &mut ops)?;
+                if !valid_prog(&ops) { return None; }
+                bops.push(ops);
+            }
+            TightState::Flat(n) => {
+                let items = match &bl.body { Expr::List(items) if items.len() == n => items, _ => return None };
+                for it in items {
+                    let mut ops = Vec::new();
+                    tight_compile_num(it, bp, shape, &mut ops)?;
+                    if !valid_prog(&ops) { return None; }
+                    bops.push(ops);
+                }
+            }
+            TightState::Nested { rows, cols } => {
+                let rows_e = match &bl.body { Expr::List(rs) if rs.len() == rows => rs, _ => return None };
+                for (ri, r) in rows_e.iter().enumerate() {
+                    // Row alias: `s[ri]` copies that row's slots unchanged.
+                    if let Expr::Index(a, b) = r {
+                        if matches!(&**a, Expr::Ident(p) if p == bp) {
+                            if let Expr::Int(k) = &**b {
+                                if *k >= 0 && (*k as usize) < rows {
+                                    let base = (*k as usize) * cols;
+                                    for c in 0..cols {
+                                        bops.push(vec![FOp::Param((base + c) as u8)]);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let _ = ri;
+                    let cols_e = match r { Expr::List(cs) if cs.len() == cols => cs, _ => return None };
+                    for c in cols_e {
+                        let mut ops = Vec::new();
+                        tight_compile_num(c, bp, shape, &mut ops)?;
+                        if !valid_prog(&ops) { return None; }
+                        bops.push(ops);
+                    }
+                }
+            }
+        }
+    }
+    let mut i128vals: [i128; 12] = [0; 12];
+    for (k, v) in vals.iter().enumerate() { i128vals[k] = *v as i128; }
+    let nslots = vals.len();
+    if let TightState::Scalar = shape {
+        if let Some(aff) = affine_from_expr(&bl.body, &bl.params[0]) {
+            if let Some(pred) = pred_from_expr(&cl.body, &cl.params[0]) {
+                let mut x = vals[0];
+                let mut tick: u32 = 0;
+                loop {
+                    tick = tick.wrapping_add(1);
+                    if (tick & 0xff) == 0 && crate::stdlib::task_cancelled() { return None; }
+                    if !pred_eval(&pred, x)? { break; }
+                    let nx = aff.0.checked_mul(x)?.checked_add(aff.1)?;
+                    x = nx;
+                }
+                return Some(Value::Int(x));
+            }
+        }
+    }
+    let mut tick: u32 = 0;
+    loop {
+        tick = tick.wrapping_add(1);
+        if (tick & 0xff) == 0 && crate::stdlib::task_cancelled() { return None; }
+        let c = eval_num_expr(&cops, &i128vals[..nslots])?;
+        if c == 0 { break; }
+        let mut next: [i128; 12] = [0; 12];
+        for k in 0..nslots {
+            let v = eval_num_expr(&bops[k], &i128vals[..nslots])?;
+            if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
+            next[k] = v;
+        }
+        i128vals[..nslots].copy_from_slice(&next[..nslots]);
+    }
+    Some(match shape {
+        TightState::Scalar => Value::Int(i128vals[0] as i64),
+        TightState::Flat(_) => Value::ints(i128vals[..nslots].iter().map(|v| *v as i64).collect()),
+        TightState::Nested { rows, cols } => {
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let row: Vec<Value> = (0..cols).map(|c| Value::Int(i128vals[r * cols + c] as i64)).collect();
+                out.push(Value::list(row));
+            }
+            Value::list(out)
+        }
+    })
+}
+
 fn try_lw_fast_inner(args: &[Value]) -> Option<LwOutcome> {
+    if let Some(v) = try_lw_fast_tight(args) { return Some(LwOutcome::Done(v)); }
     if let Some(r) = try_lw_fast_string(args) { return Some(r); }
     if let Some(r) = try_lw_fast_float(args) { return Some(r); }
     let cl = args[1].as_lambda()?;

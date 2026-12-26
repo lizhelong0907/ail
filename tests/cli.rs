@@ -3463,6 +3463,52 @@ print(b1, bs, lp, gr, ov)
 }
 
 #[test]
+fn loop_while_nested_and_affine_register_fast_paths() {
+    let dir = tmp_dir("nestedloop");
+    let src = r#"
+s1 = loop_while(0, fn(i) => i < 1000000, fn(i) => i + 1)
+s2 = loop_while(0, fn(i) => i != 21, fn(i) => i + 3)
+s3 = loop_while(10, fn(i) => i > 0, fn(i) => i - 1)
+t1 = loop_while([0, 0], fn(s) => s[1] < 1000, fn(s) => [(s[0] + s[1]) % 13, s[1] + 1])
+n1 = loop_while([[0, 1], [2, 3]], fn(s) => s[0][0] < 500, fn(s) => [[s[0][0] + 1, (s[0][1] + s[0][0]) % 7], s[1]])
+n2 = loop_while([[0, 1], [2, 3]], fn(s) => s[0][0] < 300 && s[1][1] < 1000, fn(s) => [[s[0][0] + 1, s[0][1] + 2], [s[1][0], s[1][1] + 1]])
+init = [[1, 2], [3, 4]]
+n3 = loop_while(init, fn(s) => s[0][1] < 40, fn(s) => [[s[0][0], s[0][1] + s[0][0]], s[1]])
+g1 = loop_while(0, fn(i) => (let q = i < 1000000 in q), fn(i) => (let q = i + 1 in q))
+gn1 = loop_while([[0, 1], [2, 3]], fn(s) => (let q = s[0][0] < 500 in q), fn(s) => (let q = [[s[0][0] + 1, (s[0][1] + s[0][0]) % 7], s[1]] in q))
+f1 = loop_while([[0.5, 1.5], [2.5, 3.5]], fn(s) => s[0][0] < 5.0, fn(s) => [[s[0][0] + 1.0, s[0][1]], s[1]])
+tr = loop_while(0, fn(i) => i && i < 2, fn(i) => i + 1)
+ov = loop_while([[1, 0]], fn(s) => s[0][1] < 4, fn(s) => [[s[0][0] * 2147483647, s[0][1] + 1]])
+ok = verify(s1 == g1 and n1 == gn1, "fast register loops match forced-generic loops")
+print(json([s1, s2, s3, t1, n1, n2, n3, f1, tr, ov, ok]))
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "nested loop interp stderr: {ierr}");
+    let out = dir.join("nestedloop_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "nested loop build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "nested loop aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert_eq!(iout.trim(), aout, "AOT nested/affine loop fast path must match interp");
+    assert!(aout.starts_with("[1000000,21,0,[1,1000],[[500,4],[2,3]],[[300,601],[2,303]],[[1,40],[3,4]],[[5.5,1.5],[2.5,3.5]],2,[[21267647892944573000000000000000000000,4]],true]"), "unexpected output: {aout}");
+    // `% 0` inside a nested fast-path loop must fall back and raise the same E_TYPE error
+    let bad = dir.join("nested_rem0.ail2");
+    fs::write(&bad, "x = loop_while([[0, 0]], fn(s) => s[0][1] < 3, fn(s) => [[s[0][0] % s[0][1], s[0][1] + 1]])\nprint(x)\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 13, "nested modulo by zero should be E_TYPE, stderr: {err}");
+    assert!(err.contains("E_TYPE") && err.contains("division by zero"), "stderr: {err}");
+    let badout = dir.join("nested_rem0_bin");
+    let (code, _, err) = run(&["build", bad.to_str().unwrap(), "-o", badout.to_str().unwrap()]);
+    assert_eq!(code, 0, "nested rem0 build stderr: {err}");
+    let bo = Command::new(&badout).output().unwrap();
+    assert_eq!(bo.status.code().unwrap_or(-1), 13, "aot nested modulo by zero should be E_TYPE");
+    let berr = String::from_utf8_lossy(&bo.stderr);
+    assert!(berr.contains("E_TYPE") && berr.contains("division by zero"), "aot stderr: {berr}");
+}
+
+#[test]
 fn raw_tcp_udp_unix_sockets_and_dns_work_in_interp_and_aot() {
     let dir = tmp_dir("netraw");
     let src = r#"# --- TCP echo (IPv4, ephemeral port) ---

@@ -933,6 +933,11 @@ found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => s
 Nested calls are capped at 1000 (`E_DEPTH`, catchable with `attempt`) — deep recursion is an error, not a
 crash; use `loop_while` for long iterations.
 
+Performance: scalar affine int states, fixed-length int/float/mixed tuple states, and fixed-shape nested
+int list states (`[[a,b],[c,d]]`, including row aliases `s[k]`) run as register loops in both interpreter
+and AOT (no per-iteration list allocation); overflow, `% 0`, non-int elements, dynamic shapes and bodies
+using unsupported forms fall back to the generic loop with identical results and errors — see `BENCH.md`.
+
 ## Concurrency (`task`, `channel`, `cell`)
 
 - `task(fn) -> handle`: run a zero-arg thunk (`fn() => expr`) on an OS thread (8 MiB stack). `await(h)`
