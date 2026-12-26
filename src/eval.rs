@@ -137,6 +137,14 @@ pub fn builtin_arg_accepts(name: &str, idx: usize) -> Option<&'static [&'static 
         ("merge", _) => Some(&["map"]),
         ("range", 0) | ("range", 1) => Some(&["number"]),
         ("abs" | "floor" | "ceil" | "round" | "sqrt", 0) => Some(&["number"]),
+        ("ln" | "log2" | "log10" | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "is_nan" | "is_inf", 0) => Some(&["number"]),
+        ("pow" | "log_base" | "atan2" | "hypot", 0) | ("pow" | "log_base" | "atan2" | "hypot", 1) => Some(&["number"]),
+        ("len", 0) => Some(&["string", "list", "map", "bytes"]),
+        ("startswith" | "endswith", 0) | ("startswith" | "endswith", 1) => Some(&["string"]),
+        ("zip", 0) | ("zip", 1) => Some(&["list"]),
+        ("flat_map" | "uniq" | "rev" | "sort_by" | "count", 0) => Some(&["list"]),
+        ("slice", 0) => Some(&["list", "string"]),
+        ("slice", 1) | ("slice", 2) => Some(&["number"]),
         _ => None,
     }
 }
@@ -666,6 +674,28 @@ fn literal_subject(e: &Expr) -> Option<(LitVal, String)> {
 }
 
 fn check_when_static(subject: &Expr, arms: &[crate::ast::Arm], node: &str, line: usize, contracts: &BTreeMap<String, Option<TypeExpr>>, errors: &mut Vec<AilError>) {
+    // Dead-arm check runs regardless of a catch-all arm: a literal/list/map pattern whose shape
+    // cannot match the subject's statically known kind is unreachable even with `_ =>` present.
+    if let Some(kind) = infer_kind(subject, contracts) {
+        for (i, arm) in arms.iter().enumerate() {
+            let compat = match (&arm.pattern, kind) {
+                (Pattern::Wild, _) | (Pattern::Bind(_, None), _) => true,
+                // typed binds are runtime type tests: a non-matching type falls through to the next arm
+                (Pattern::Bind(_, Some(_)), _) => true,
+                (Pattern::Bool(_), "bool") => true,
+                (Pattern::Num(_), "number") => true,
+                (Pattern::Str(_), "string") => true,
+                (Pattern::Nil, "nil") => true,
+                (Pattern::List(_), "list") => true,
+                (Pattern::Map(_), "map") => true,
+                _ => false,
+            };
+            if !compat {
+                errors.push(AilError::new("E_STATIC", format!("node `{node}`: when arm {} can never match: subject is {kind}, pattern is incompatible", i + 1)).with_node(node).with_line(line));
+                return;
+            }
+        }
+    }
     let catchall = arms.iter().any(|a| matches!(a.pattern, Pattern::Wild) || matches!(&a.pattern, Pattern::Bind(_, None)));
     if catchall { return; }
     if let Some((lit, desc)) = literal_subject(subject) {
@@ -793,9 +823,24 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
     // Conservative static contract check: primitive kinds plus literal list/map shapes against
     // nested record / list / map / union / optional contracts.
     let contract_map: BTreeMap<String, Option<TypeExpr>> = plan.nodes.iter().map(|n| (n.name.clone(), n.contract.clone())).collect();
+    // Propagate sound inferred types to contract-less nodes (literals, builtins with fixed kinds,
+    // container element kinds) so downstream contract and `when` checks can use them. Declared
+    // contracts always win; a few fixpoint passes follow chains like xs = [...] -> filter(xs, f).
+    let mut check_map: BTreeMap<String, Option<TypeExpr>> = contract_map.clone();
+    for _ in 0..4 {
+        let mut changed = false;
+        for n in &plan.nodes {
+            if !matches!(check_map.get(&n.name), None | Some(None)) { continue; }
+            if let Some(t) = infer_type_of(&n.expr, &check_map) {
+                check_map.insert(n.name.clone(), Some(t));
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
     for n in &plan.nodes {
         if let Some(ct) = &n.contract {
-            if let ShapeRes::Bad(msg) = contract_shape_check(ct, &n.expr, &contract_map) {
+            if let ShapeRes::Bad(msg) = contract_shape_check(ct, &n.expr, &check_map) {
                 errors.push(AilError::new(
                     "E_STATIC",
                     format!("node `{}`: {msg}", n.name),
@@ -810,7 +855,7 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
     }).collect();
     for n in &plan.nodes {
         let mut bound_names: Vec<String> = Vec::new();
-        check_expr_static(&n.expr, &n.name, n.line, &fn_arity, &contract_map, &mut bound_names, &mut errors);
+        check_expr_static(&n.expr, &n.name, n.line, &fn_arity, &check_map, &mut bound_names, &mut errors);
     }
     // Effect-conflict check: two nodes writing the same literal path with no ordering path between them.
     let mut deps_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1067,7 +1112,16 @@ fn contract_shape_check(ct: &TypeExpr, expr: &Expr, contracts: &BTreeMap<String,
                 return ShapeRes::Ok;
             }
             match infer_kind(expr, contracts) {
-                Some("list") => ShapeRes::Ok,
+                Some("list") => {
+                    if let Some(et) = elem.as_deref() {
+                        if let (Some(want), Some(got)) = (simple_kind(et), infer_elem_kind(expr, contracts)) {
+                            if want != got {
+                                return ShapeRes::Bad(format!("contract {} wants list of {want}, expression yields list of {got}", ct.show()));
+                            }
+                        }
+                    }
+                    ShapeRes::Ok
+                }
                 Some(got) => ShapeRes::Bad(format!("contract {} wants list, expression is {got}", ct.show())),
                 None => ShapeRes::Unknown,
             }
@@ -1087,7 +1141,16 @@ fn contract_shape_check(ct: &TypeExpr, expr: &Expr, contracts: &BTreeMap<String,
                 return ShapeRes::Ok;
             }
             match infer_kind(expr, contracts) {
-                Some("map") => ShapeRes::Ok,
+                Some("map") => {
+                    if let Some((_, vt)) = kv {
+                        if let (Some(want), Some(got)) = (simple_kind(vt), infer_map_val_kind(expr, contracts)) {
+                            if want != got {
+                                return ShapeRes::Bad(format!("contract {} wants map values of {want}, expression yields map values of {got}", ct.show()));
+                            }
+                        }
+                    }
+                    ShapeRes::Ok
+                }
                 Some(got) => ShapeRes::Bad(format!("contract {} wants map, expression is {got}", ct.show())),
                 None => ShapeRes::Unknown,
             }
@@ -1154,10 +1217,112 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
             Expr::Ident(n) if matches!(n.as_str(), "str" | "json" | "type" | "upper" | "lower" | "trim" | "replace" | "join" | "read_file" | "b64_encode" | "hex_encode" | "url_encode") => Some("string"),
             Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines") => Some("number"),
             Expr::Ident(n) if matches!(n.as_str(), "split" | "lines" | "keys" | "entries" | "values" | "range" | "sort" | "map" | "filter" | "glob" | "args" | "uniq" | "rev" | "flat_map") => Some("list"),
-            Expr::Ident(n) if matches!(n.as_str(), "put" | "merge") => Some("map"),
+            Expr::Ident(n) if matches!(n.as_str(), "put" | "merge" | "parse_query" | "parse_url" | "date_parts" | "dict_to_map") => Some("map"),
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Element kind of a list-valued expression when it can be inferred statically
+/// (literals, list contracts, and builtins whose result element kind is fixed or inherited).
+fn infer_elem_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<&'static str> {
+    match expr {
+        Expr::List(items) => {
+            let mut k: Option<&'static str> = None;
+            for it in items {
+                let ik = infer_kind(it, contracts)?;
+                match k {
+                    None => k = Some(ik),
+                    Some(prev) if prev == ik => {}
+                    _ => return None,
+                }
+            }
+            k
+        }
+        Expr::Ident(n) => match contracts.get(n).and_then(|c| c.as_ref()) {
+            Some(TypeExpr::List(Some(et))) => simple_kind(et),
+            _ => None,
+        },
+        Expr::Call(callee, args) => {
+            if let Expr::Ident(f) = &**callee {
+                match f.as_str() {
+                    "split" | "lines" | "keys" | "args" | "glob" => Some("string"),
+                    "range" | "bytes_to_ints" => Some("number"),
+                    "filter" | "sort" | "uniq" | "rev" | "slice" => infer_elem_kind(args.first()?, contracts),
+                    "values" => match args.first() {
+                        Some(Expr::Ident(n)) => match contracts.get(n).and_then(|c| c.as_ref()) {
+                            Some(TypeExpr::Map(Some((_, vt)))) => simple_kind(vt),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Value kind of a map-valued expression when statically known.
+fn infer_map_val_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<&'static str> {
+    match expr {
+        Expr::Map(fields) => {
+            let mut k: Option<&'static str> = None;
+            for (_, v) in fields {
+                let vk = infer_kind(v, contracts)?;
+                match k {
+                    None => k = Some(vk),
+                    Some(prev) if prev == vk => {}
+                    _ => return None,
+                }
+            }
+            k
+        }
+        Expr::Ident(n) => match contracts.get(n).and_then(|c| c.as_ref()) {
+            Some(TypeExpr::Map(Some((_, vt)))) => simple_kind(vt),
+            _ => None,
+        },
+        Expr::Call(callee, args) => {
+            if let Expr::Ident(f) = &**callee {
+                match f.as_str() {
+                    "parse_query" | "parse_url" => Some("string"),
+                    "date_parts" => Some("number"),
+                    "put" if args.len() == 3 => infer_kind(&args[2], contracts),
+                    _ => None,
+                }
+            } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn kind_to_texpr(k: &str) -> Option<TypeExpr> {
+    match k {
+        "string" => Some(TypeExpr::String),
+        "number" => Some(TypeExpr::Number),
+        "bool" => Some(TypeExpr::Bool),
+        "bytes" => Some(TypeExpr::Bytes),
+        "buffer" => Some(TypeExpr::Buffer),
+        "nil" => Some(TypeExpr::Nil),
+        _ => None,
+    }
+}
+
+/// Sound type of an expression for static propagation to contract-less nodes.
+fn infer_type_of(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<TypeExpr> {
+    match infer_kind(expr, contracts)? {
+        "list" => {
+            let elem = infer_elem_kind(expr, contracts).and_then(kind_to_texpr).map(Box::new);
+            Some(TypeExpr::List(elem))
+        }
+        "map" => {
+            let kv = infer_map_val_kind(expr, contracts).and_then(kind_to_texpr)
+                .map(|vt| (Box::new(TypeExpr::String), Box::new(vt)));
+            Some(TypeExpr::Map(kv))
+        }
+        k => kind_to_texpr(k),
     }
 }
 

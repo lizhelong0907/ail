@@ -3762,6 +3762,55 @@ print("http-pol-ok", ok, c1[0]["status"], c1[3]["status"], c2[1]["status"], c2[2
 }
 
 #[test]
+fn static_checks_v5_elem_kinds_map_values_and_dead_when_arms() {
+    let dir = tmp_dir("staticv5");
+    let cases: &[(&str, &str)] = &[
+        ("a: list<number> = split(\"a,b\", \",\")\n", "wants list of number"),
+        ("xs = [\"a\", \"b\"]\nys: list<number> = filter(xs, fn(x) => true)\n", "wants list of number"),
+        ("q: map<string, number> = parse_query(\"a=1\")\n", "wants map values of number"),
+        ("s = \"x\"\nv = when s { 1 => \"a\", _ => \"b\" }\n", "can never match"),
+        ("n = 5\nv = when n { \"a\" => 1, _ => 2 }\n", "can never match"),
+        ("xs = [1, 2]\nv = when xs { \"a\" => 1, _ => 2 }\n", "can never match"),
+        ("v = len(5)\n", "`len` argument 1 expects"),
+        ("v = startswith(5, \"a\")\n", "`startswith` argument 1 expects"),
+        ("v = sum(\"abc\")\n", "`sum` argument 1 expects list"),
+        ("v = pow(\"a\", 2)\n", "`pow` argument 1 expects number"),
+    ];
+    for (i, (src, needle)) in cases.iter().enumerate() {
+        let f = dir.join(format!("bad{i}.ail2"));
+        fs::write(&f, src).unwrap();
+        let (code, out, err) = run(&["check", f.to_str().unwrap()]);
+        assert_eq!(code, 15, "case {i} should fail static check: out={out} err={err}");
+        let combined = format!("{out}{err}");
+        assert!(combined.contains("E_STATIC") && combined.contains(needle), "case {i}: expected {needle:?} in {combined}");
+    }
+    let good = r#"csv = "a,b,c"
+parts: list<string> = split(csv, ",")
+ns: list<number> = range(0, 3)
+nums = [1, 2, 3]
+ys: list<number> = filter(nums, fn(x) => x > 1)
+m: map<string, string> = {k: "v"}
+vals: list<string> = values(m)
+q: map<string, string> = parse_query("a=1&b=2")
+dp: map<string, number> = date_parts(0)
+flag = len(parts) > 0
+s = "a"
+name = when s { "a" => "A", _ => "other" }
+plen = when parts { [] => 0, _ => len(parts) }
+kind = when flag { true => 1, false => 0 }
+num = when 5 { 1 => "a", _ => "b" }
+pair = when [1, 2] { [a, b] => a + b, _ => 0 }
+o: map<string, number> = {a: 1}
+o2: map<string, number> = put(o, "b", 2)
+fallthrough = when "x" { n: number => n, t: string => "str:" + t, _ => "other" }
+"#;
+    let f = dir.join("good.ail2");
+    fs::write(&f, good).unwrap();
+    let (code, out, err) = run(&["check", f.to_str().unwrap()]);
+    assert_eq!(code, 0, "good plan should pass check: out={out} err={err}");
+}
+
+#[test]
 fn self_hosted_protobuf_and_grpc_modules_work() {
     let dir = tmp_dir("grpc");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

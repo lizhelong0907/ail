@@ -64,15 +64,16 @@ rx_p_atom = (bs, i, ncaps, named) => when bs[i] {
 
 rx_p_group = (bs, i, ncaps, named) => when i + 1 < len(bs) and bs[i + 1] == 63 {
   true => when i + 2 < len(bs) {
-    0 => fail("regex: invalid group syntax", "regex"),
-    _ => when bs[i + 2] {
+    true => when bs[i + 2] {
+      0 => fail("regex: invalid group syntax", "regex"),
       58 => when rx_p_alt(bs, i + 3, ncaps, named) { r => when r[1] < len(bs) and bs[r[1]] == 41 { true => [["grp", 0, r[0]], r[1] + 1, r[2], r[3]], _ => fail("regex: unclosed group", "regex") } },
       80 => rx_p_named(bs, i, i + 4, ncaps, named),
       60 => when i + 3 < len(bs) and (bs[i + 3] == 61 or bs[i + 3] == 33) { true => fail("regex: lookbehind is not supported by std/regex (use the builtin re_*)", "regex"), _ => rx_p_named(bs, i, i + 3, ncaps, named) },
       61 => fail("regex: lookahead is not supported by std/regex (use the builtin re_*)", "regex"),
       33 => fail("regex: lookahead is not supported by std/regex (use the builtin re_*)", "regex"),
       _ => fail("regex: unsupported group syntax (?...)", "regex")
-    }
+    },
+    _ => fail("regex: invalid group syntax", "regex")
   },
   _ => when rx_p_alt(bs, i + 1, ncaps + 1, named) { r => when r[1] < len(bs) and bs[r[1]] == 41 { true => [["grp", ncaps + 1, r[0]], r[1] + 1, r[2], r[3]], _ => fail("regex: unclosed group", "regex") } }
 }

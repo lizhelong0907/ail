@@ -2,6 +2,33 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Static checks v5: container element/value kinds, inferred node types, dead `when` arms
+- `infer_elem_kind` / `infer_map_val_kind`: element kind of list expressions (list literals with a
+  uniform element kind, `list<T>` contracts, `split`/`lines`/`keys`/`args`/`glob` → string,
+  `range`/`bytes_to_ints` → number, `filter`/`sort`/`uniq`/`rev`/`slice` inherit from their input,
+  `values(map<K,V>)` → V) and map value kind (`parse_query`/`parse_url` → string, `date_parts` →
+  number, `put(m, k, v)` → kind of v, map literals with uniform values). Contract checks now report
+  `contract list<number> wants list of number, expression yields list of string` and
+  `contract map<string, number> wants map values of number, expression yields map values of string`.
+- Node types are propagated for contract-less nodes (`infer_type_of` + up to 4 fixpoint passes over
+  `check_map`; declared contracts always win), so `xs = ["a"]` followed by
+  `ys: list<number> = filter(xs, ...)` or `when xs { 1 => ... }` is caught statically. `parse_query`,
+  `parse_url`, `date_parts`, `dict_to_map` added to the map-producing builtin kinds.
+- `when` dead-arm diagnostic: an arm whose pattern shape can never match the subject's known kind
+  (number/string/bool/literal list/map) is `E_STATIC` (`when arm N can never match: subject is
+  string, pattern is incompatible`), even when a `_ =>` catch-all is present. Typed binds
+  (`n: number =>`) are runtime type tests with fallthrough semantics and stay allowed. Found and fixed
+  a real dead arm in `std/regex.ail2` (`rx_p_group` had `0 => fail(...)` inside a `when <bool>`; the
+  NUL-byte check moved into the `when bs[i+2]` dispatch).
+- `builtin_arg_accepts` extended: `len` (string/list/map/bytes), `startswith`/`endswith`
+  (string, string), `zip` (list, list), `flat_map`/`uniq`/`rev`/`sort_by`/`count` (list), `slice`
+  (list|string, number, number), math functions (`ln log2 log10 exp sin cos tan asin acos atan
+  is_nan is_inf` number; `pow log_base atan2 hypot` number, number).
+- Test `static_checks_v5_elem_kinds_map_values_and_dead_when_arms`: 10 bad plans (element/value
+  kind mismatches, dead when arms, builtin arg kinds) must fail `ail2 check` with exit 15 and the
+  expected diagnostic text; a good plan exercising typed-bind fallthrough and inferred containers
+  must pass.
+
 ### gRPC + protobuf: `std/protobuf`, `std/grpc`, HTTP/2 trailers, f32 byte builtins
 - `bytes_from_f32(x)` / `bytes_to_f32(b)` builtins (4-byte little-endian IEEE-754 binary32, int or
   float input) next to the f64 pair; builtin inventory 318 → 320.
