@@ -2,6 +2,16 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance (v2) — cached AOT runtime rlib + hot-builtin direct calls
+- AOT builds no longer recompile the ~24k-line embedded runtime every time: `codegen::runtime_source()` emits it as
+  crate `ail2rt`, compiled once per runtime hash into a cached rlib (`librt_<hash>.rlib` in `$XDG_CACHE_HOME/ail2`,
+  `~/.cache/ail2` or `AIL2_CACHE_DIR`; temp-file + atomic rename). Generated programs are ~50 lines referencing
+  `extern crate ail2rt`. `ail2 build`: **20.9 s cold → 0.67 s warm**; AOT runtime identical; full suite 350 s → 120 s.
+- AOT codegen emits direct stack-slice calls (`eval::rt::hot1/2/3`) for fixed-arity hot stdlib builtins
+  (`vec_*`, `dict_*`, `buf_*`, `net_read*`, `net_write`, `net_close`, `net_peer`, `net_local`), bypassing the
+  generic `Vec<Value>` + `call_builtin` dispatch.
+- Test ports: all integration tests use disjoint port windows (fixed flaky parallel overlap in the TLS mTLS test).
+
 ### Ecosystem (v1, part 3) — TLS over raw sockets, self-hosted Redis/SMTP/MQTT, property+fuzz tests
 - `net_tls_connect(h, host, opts)` / `net_tls_accept(h, cert, key, {client_ca})`: upgrade an existing TCP
   `net_*` handle to pure-Rust TLS 1.3 in place (new `NetHandle::Tls` variant; read/write/read_exact/

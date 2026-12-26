@@ -4805,6 +4805,20 @@ fn glob_match(pattern: &str, path: &str) -> bool {
 
 /// Public runtime facade used by AOT-generated code.
 pub mod rt {
+    /// Direct call into the embedded stdlib dispatch for hot builtins (no call_builtin tag
+    /// probes, no Vec allocation): the codegen only emits these for fixed-arity stdlib names.
+    fn hot_call(name: &str, args: &[super::Value], node: &str) -> Result<super::Value, super::AilError> {
+        match crate::stdlib::dispatch(name, args, node, &std::collections::HashMap::new()) {
+            Some(r) => r,
+            None => super::call_builtin(name, args.to_vec(), node, &std::collections::HashMap::new()),
+        }
+    }
+    #[inline]
+    pub fn hot1(name: &str, a: super::Value, node: &str) -> Result<super::Value, super::AilError> { hot_call(name, &[a], node) }
+    #[inline]
+    pub fn hot2(name: &str, a: super::Value, b: super::Value, node: &str) -> Result<super::Value, super::AilError> { hot_call(name, &[a, b], node) }
+    #[inline]
+    pub fn hot3(name: &str, a: super::Value, b: super::Value, c: super::Value, node: &str) -> Result<super::Value, super::AilError> { hot_call(name, &[a, b, c], node) }
     pub fn fast_keep(v: Option<i128>) -> Option<i128> {
         v.filter(|x| *x >= i64::MIN as i128 && *x <= i64::MAX as i128)
     }

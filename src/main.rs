@@ -376,12 +376,48 @@ fn main() {
                 Ok(s) => s,
                 Err(e) => fail(&e),
             };
+            let rustc = std::env::var("AIL2_RUSTC").unwrap_or_else(|_| "rustc".to_string());
+            // Runtime rlib: compiled once per runtime hash into a cache dir, then linked.
+            let cache_dir = std::env::var("AIL2_CACHE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+                std::env::var("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ail2"))
+                    .or_else(|_| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".cache").join("ail2")))
+                    .unwrap_or_else(|_| std::env::temp_dir().join("ail2-cache"))
+            });
+            if let Err(e) = std::fs::create_dir_all(&cache_dir) { fail(&AilError::new("E_AOT", format!("cannot create cache dir {}: {e}", cache_dir.display()))); }
+            let rt_src = codegen::runtime_source();
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in rt_src.as_bytes() { hash ^= *b as u64; hash = hash.wrapping_mul(0x100000001b3); }
+            let rlib = cache_dir.join(format!("librt_{hash:016x}.rlib"));
+            if !rlib.exists() {
+                let pid = std::process::id();
+                let rsrc = cache_dir.join(format!("rt_{hash:016x}_{pid}.rs"));
+                let rlib_tmp = cache_dir.join(format!("librt_{hash:016x}_{pid}.rlib.tmp"));
+                if let Err(e) = std::fs::write(&rsrc, &rt_src) { fail(&AilError::new("E_AOT", format!("cannot write runtime source: {e}"))); }
+                let ro = match Command::new(&rustc)
+                    .arg("-O").arg("--edition").arg("2021").arg("--crate-type").arg("rlib").arg("--crate-name").arg("ail2rt")
+                    .arg(&rsrc).arg("-o").arg(&rlib_tmp).output()
+                {
+                    Ok(o) => o,
+                    Err(e) => { let _ = std::fs::remove_file(&rsrc); fail(&AilError::new("E_AOT", format!("cannot run {rustc}: {e}"))); }
+                };
+                let _ = std::fs::remove_file(&rsrc);
+                if !ro.status.success() {
+                    let _ = std::fs::remove_file(&rlib_tmp);
+                    fail(&AilError::new("E_AOT", format!("runtime compile failed: {}", String::from_utf8_lossy(&ro.stderr).chars().take(2000).collect::<String>())));
+                }
+                if let Err(e) = std::fs::rename(&rlib_tmp, &rlib) {
+                    let _ = std::fs::remove_file(&rlib_tmp);
+                    if !rlib.exists() { fail(&AilError::new("E_AOT", format!("cannot install runtime rlib: {e}"))); }
+                }
+            }
             let mut tmp = std::env::temp_dir();
             tmp.push(format!("ail2_aot_{}_{}.rs", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
             if let Err(e) = std::fs::write(&tmp, &src) { fail(&AilError::new("E_AOT", format!("cannot write temp source: {e}"))); }
-            let rustc = std::env::var("AIL2_RUSTC").unwrap_or_else(|_| "rustc".to_string());
             let output = match Command::new(&rustc)
-                .arg("-O").arg("--edition").arg("2021").arg(&tmp).arg("-o").arg(&out_path)
+                .arg("-O").arg("--edition").arg("2021").arg(&tmp)
+                .arg("--extern").arg(format!("ail2rt={}", rlib.display()))
+                .arg("-L").arg(format!("dependency={}", cache_dir.display()))
+                .arg("-o").arg(&out_path)
                 .output()
             {
                 Ok(o) => o,

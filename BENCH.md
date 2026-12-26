@@ -18,7 +18,7 @@ Native baselines in `bench/native/native.c` (gcc -O2) and `bench/native/native.r
 | same but `xs = range(...)` in a separate node (inlined by plan optimizer) | 1.78 ms | **0.82 ms** | — | — |
 | 200 txt files → JSON report | 2.5 ms | **2.0 ms** | — | — |
 | 2× `sleep_ms(200)` via `gather` | 0.20 s | 0.20 s | — | — |
-| AOT compile (`rustc -O --edition 2021`, embedded stdlib) | — | ~4.5 s | — | — |
+| AOT compile (`rustc -O --edition 2021`, cached runtime rlib) | — | ~0.7 s warm / ~21 s once (cold cache) | — | — |
 
 What this shows:
 - **AOT fused numeric paths are at or within ~1.3–1.9× of C/Rust** (sum 0.56 vs 0.58 Rust; squares 1.07 vs 0.54–0.78; map+filter **0.87 ms = Rust 0.87**, 1.26× C 0.69).
@@ -30,6 +30,8 @@ What this shows:
 
 - `Value::List`/`Value::Map` are `Arc`-shared, so node-to-node handoff and identifier reads clone a pointer instead of deep-copying lists (range-node plan: 51 → 18 ms; fold over list node: 72 → 20 ms).
 - Interpreter fast loops for pure numeric/boolean lambdas in `map/filter/fold/all/any/find/find_index` (with fallback on non-int, overflow, `% 0`); direct closed-form `sum(range)` and direct range loops for `fold/map/filter/all/any/find/find_index(range(...))` without materializing the list.
+- **AOT runtime is a cached rlib** (`~/.cache/ail2/librt_<hash>.rlib`, override dir with `AIL2_CACHE_DIR`): the 24k-line embedded runtime is compiled once per runtime hash, then each `ail2 build` only compiles the generated program (~0.7 s vs ~21 s cold). Full 83-test suite time dropped 350 s → 120 s with no runtime difference.
+- **Hot builtins in AOT** (`vec_*`/`dict_*`/`buf_*`/`net_read*`/`net_write`) emit `eval::rt::hot1/2/3(name, args…)` — direct stdlib dispatch over a stack array, no `Vec<Value>` allocation.
 - AOT compiles pure numeric/boolean lambda bodies to raw `i128` expressions with checked range fallback, and fuses `map(filter(range/list,...),...)`.
 - All fast paths fall back to the generic path on overflow / non-int / divide-by-zero, verified by `numeric_fast_paths_preserve_interpreter_semantics_and_fall_back` and the unboxed-list and table parity tests (51 tests total).
 

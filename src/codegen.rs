@@ -435,6 +435,21 @@ fn range_call_args<'a>(e: &'a Expr) -> Option<&'a [Expr]> {
     None
 }
 
+/// Fixed-arity hot stdlib builtins that get a stack-slice direct call in AOT codegen
+/// (avoids per-call `Vec<Value>` allocation and the generic call_builtin dispatch).
+fn hot_builtin_arity(name: &str) -> Option<(usize, usize)> {
+    Some(match name {
+        "vec_len" | "vec_pop" | "vec_to_list" | "vec_clear" | "vec_from" | "dict_len" | "dict_keys"
+        | "dict_to_map" | "dict_clear" | "dict_from" | "buf_to_bytes" | "buf_len" | "net_close"
+        | "net_peer" | "net_local" => (1, 1),
+        "vec_push" | "vec_get" | "dict_get" | "dict_has" | "dict_del" | "buf_push" => (2, 2),
+        "vec_set" | "dict_set" | "vec_slice" => (3, 3),
+        "net_read" | "net_read_exact" | "net_write" => (2, 3),
+        "net_read_all" | "net_accept" => (1, 2),
+        _ => return None,
+    })
+}
+
 fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &str) -> Result<String, AilError> {
     Ok(match expr {
         Expr::Nil => "Ok(Value::Nil)".into(),
@@ -879,6 +894,14 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
             let args_vec = format!("vec![{}]", arg_parts.join(", "));
             if let Expr::Ident(name) = &**callee {
                 if !scope.contains_key(name) && is_builtin(name) {
+                    if let Some((lo, hi)) = hot_builtin_arity(name) {
+                        if args.len() >= lo && args.len() <= hi && (1..=3).contains(&args.len()) {
+                            return Ok(format!(
+                                "eval::rt::hot{}({}, {}, {})",
+                                args.len(), rust_str(name), arg_parts.join(", "), rust_str(node)
+                            ));
+                        }
+                    }
                     format!("eval::rt::builtin({}, {}, {})", rust_str(name), args_vec, rust_str(node))
                 } else {
                     let fv = expr_code(g, callee, scope, node)?;
@@ -1119,6 +1142,19 @@ fn topo_layers(plan: &Plan, groups: &HashMap<String, Vec<String>>) -> Result<Vec
     Ok(layers)
 }
 
+/// The embedded runtime (ast/value/eval/stdlib) as a standalone rlib crate source.
+/// Compiled once per runtime hash and cached by `ail2 build`; generated programs link
+/// against it instead of recompiling ~24k lines of runtime on every build.
+pub fn runtime_source() -> String {
+    let mut out = String::new();
+    out.push_str("#![allow(dead_code, unused_variables, unused_mut, unused_imports, unused_parens, non_snake_case)]\n");
+    out.push_str(&format!("pub mod ast {{\n{RUNTIME_AST}\n}}\n"));
+    out.push_str(&format!("pub mod value {{\n{RUNTIME_VALUE}\n}}\n"));
+    out.push_str(&format!("pub mod eval {{\n{RUNTIME_EVAL}\n}}\n"));
+    out.push_str(&format!("pub mod stdlib {{\n{RUNTIME_STDLIB}\n}}\n"));
+    out
+}
+
 pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, AilError> {
     let effective_plan = crate::eval::optimize_plan(plan);
     let plan = &effective_plan;
@@ -1263,11 +1299,7 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
 
     let mut out = String::new();
     out.push_str("#![allow(dead_code, unused_variables, unused_mut, unused_imports, unused_parens, non_snake_case)]\n");
-    out.push_str(&format!("mod ast {{\n{RUNTIME_AST}\n}}\n"));
-    out.push_str(&format!("mod value {{\n{RUNTIME_VALUE}\n}}\n"));
-    out.push_str(&format!("mod eval {{\n{RUNTIME_EVAL}\n}}\n"));
-    out.push_str(&format!("mod stdlib {{\n{RUNTIME_STDLIB}\n}}\n"));
-    out.push_str("use value::Value;\n\n");
+    out.push_str("extern crate ail2rt;\nuse ail2rt::{ast, eval, stdlib, value};\nuse ail2rt::value::Value;\n\n");
     out.push_str(&format!(
         "fn run() -> Result<(), eval::AilError> {{\n    let holes = {holes_init};\n    let mut __trace: Vec<String> = Vec::new();\n{body_code}    if let Ok(tp) = std::env::var(\"AIL2_TRACE\") {{\n        if let Ok(mut f) = std::fs::File::create(tp) {{\n            use std::io::Write;\n            for line in &__trace {{ let _ = writeln!(f, \"{{}}\", line); }}\n        }}\n    }}\n    Ok(())\n}}\n\n"
     ));

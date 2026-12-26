@@ -1926,7 +1926,7 @@ srv = http_serve(__PORT__, req => when req["path"] {
 }, {max_requests: 6, timeout_ms: 5000, tls_cert: cert, tls_key: key})
 srv2 = http_serve(__PORT2__, req => {status: 200, body: "mtls ok"}, {max_requests: 1, timeout_ms: 5000, tls_cert: cert, tls_key: key, tls_client_ca: cert})
 cl = seq([
-  fn() => let _ = sleep_ms(800) in attempt(fn() => http_request("https://127.0.0.1:__PORT__/hello"), (e) => e["code"]),
+  fn() => let _ = sleep_ms(2500) in attempt(fn() => http_request("https://127.0.0.1:__PORT__/hello"), (e) => e["code"]),
   fn() => http_request("https://127.0.0.1:__PORT__/hello", {ca_file: cert}),
   fn() => http_request("https://localhost:__PORT__/hello", {ca_file: cert}),
   fn() => http_request("https://127.0.0.1:__PORT__/bin", {ca_file: cert}),
@@ -1941,10 +1941,10 @@ v3 = verify(cl[3]["body_bytes"] == bytes_from_ints([0, 1, 2, 255]), "https serve
 v4 = verify(cl[4]["status"] == 200 && parse_json(cl[4]["body"])["msg"] == "hi tls" && cl[4]["url"] == "https://127.0.0.1:__PORT__/hello", "https server redirect")
 v5 = verify(cl[5]["status"] == 200 && parse_json(cl[5]["body"])["method"] == "POST", "https server post")
 cl2 = seq([
-  fn() => let _ = sleep_ms(800) in attempt(fn() => http_request("https://127.0.0.1:__PORT2__/x", {ca_file: cert}), (e) => e["code"]),
+  fn() => let _ = sleep_ms(2500) in attempt(fn() => http_request("https://127.0.0.1:__PORT2__/x", {ca_file: cert}), (e) => e["code"]),
   fn() => http_request("https://127.0.0.1:__PORT2__/x", {ca_file: cert, cert_file: cert, key_file: key})
 ])
-v6 = verify(cl2[0] == "E_TLS", "mtls rejects missing client cert")
+v6 = verify(cl2[0] == "E_TLS", "mtls rejects missing client cert (got " + str(cl2[0]) + ")")
 v7 = verify(cl2[1]["status"] == 200 && cl2[1]["body"] == "mtls ok", "mtls client cert succeeds")
 "#.replace("__CERT__", cert.to_str().unwrap())
    .replace("__KEY__", key.to_str().unwrap())
