@@ -3762,6 +3762,113 @@ print("http-pol-ok", ok, c1[0]["status"], c1[3]["status"], c2[1]["status"], c2[2
 }
 
 #[test]
+fn self_hosted_protobuf_and_grpc_modules_work() {
+    let dir = tmp_dir("grpc");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let (ca, srvpem, srvkey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"));
+    let pp = alloc_ports(2);
+    let (p1, p2) = (pp[0], pp[1]);
+    let src = r#"use "std/protobuf" as pb
+use "std/grpc" as g
+# ---- protobuf wire format (reference bytes computed independently) ----
+inner = pb::pb_encode([{f: 1, t: "string", v: "nested"}, {f: 2, t: "varint", v: 7}])
+msg = pb::pb_encode([
+  {f: 1, t: "string", v: "hi"},
+  {f: 2, t: "sint", v: -5},
+  {f: 3, t: "int64", v: -1},
+  {f: 4, t: "double", v: 1.5},
+  {f: 5, t: "fixed32", v: 305419896},
+  {f: 6, t: "bool", v: true},
+  {f: 7, t: "float", v: 2.5},
+  {f: 8, t: "sfixed64", v: -2},
+  {f: 9, t: "msg", v: inner},
+  {f: 10, t: "bytes", v: bytes_from_ints([1, 2, 3])},
+  {f: 11, t: "sint64", v: 1234567890123},
+  {f: 12, t: "string", v: nil}
+])
+pb1 = verify(hex_encode(msg) == "0a026869100918ffffffffffffffffff0121000000000000f83f2d7856341230013d0000204041feffffffffffffff4a0a0a066e657374656410075203010203589693d89fee47", "protobuf encode matches reference")
+spec = [
+  {f: 1, t: "string", name: "name"}, {f: 2, t: "sint", name: "delta"}, {f: 3, t: "int64", name: "neg"},
+  {f: 4, t: "double", name: "d"}, {f: 5, t: "fixed32", name: "fx"}, {f: 6, t: "bool", name: "flag"},
+  {f: 7, t: "float", name: "fl"}, {f: 8, t: "sfixed64", name: "s64"}, {f: 9, t: "msg", name: "inner"},
+  {f: 10, t: "bytes", name: "raw"}, {f: 11, t: "sint64", name: "big"}
+]
+dec = pb::pb_decode(msg, spec)
+nested = pb::pb_decode(dec["inner"], [{f: 1, t: "string", name: "n"}, {f: 2, t: "varint", name: "k"}])
+pb2 = verify(
+  dec["name"] == "hi" and dec["delta"] == -5 and dec["neg"] == -1 and abs(dec["d"] - 1.5) < 1e-9 and
+  dec["fx"] == 305419896 and dec["flag"] == true and abs(dec["fl"] - 2.5) < 1e-6 and dec["s64"] == -2 and
+  dec["raw"] == bytes_from_ints([1, 2, 3]) and dec["big"] == 1234567890123 and
+  nested["n"] == "nested" and nested["k"] == 7 and not has(dec, "missing"),
+  "protobuf decode roundtrip")
+rep = pb::pb_encode([{f: 1, t: "varint", v: 10}, {f: 2, t: "string", v: "a"}, {f: 1, t: "varint", v: 20}, {f: 2, t: "string", v: "b"}])
+rd = pb::pb_decode(rep, [{f: 1, t: "varint", name: "xs", rep: true}, {f: 2, t: "string", name: "ss", rep: true}])
+fl = pb::pb_fields(rep)
+pb3 = verify(
+  rd["xs"] == [10, 20] and rd["ss"] == ["a", "b"] and len(fl) == 4 and pb::pb_get(fl, 1) == 10 and
+  pb::pb_all(fl, 1) == [10, 20] and fl[1]["w"] == 2 and
+  pb::pb_read_varint(bytes_from_ints([172, 2]), 0)["v"] == 300 and
+  pb::pb_read_varint(bytes_from_ints([255, 255, 255, 255, 255, 255, 255, 255, 255, 1]), 0)["v"] == -1 and
+  pb::pb_read_varint(bytes_from_ints([128, 128, 128, 128, 128, 128, 128, 128, 128, 1]), 0)["v"] == -9223372036854775807 - 1,
+  "protobuf repeated/fields/varint edges")
+# ---- gRPC unary over h2c ----
+items = [{f: 1, t: "string", name: "text"}, {f: 2, t: "sint", name: "n"}]
+echo = req => when req["path"] {
+  "/test.Echo/Echo" => when pb::pb_decode(g::grpc_unframe(req["body_bytes"]), items) {
+    m => when m["n"] < 0 {
+      true => g::grpc_error(3, "n must be >= 0"),
+      _ => g::grpc_reply(pb::pb_encode([{f: 1, t: "string", v: upper(m["text"])}, {f: 2, t: "sint", v: m["n"] * 2}]))
+    }
+  },
+  _ => g::grpc_error(12, "no such method /test.Echo/Nope")
+}
+srv = task(fn() => http_serve(__P1__, echo, {max_requests: 4, timeout_ms: 4000}))
+try_call = cfg => loop_while(0, fn(i) => i < 80, fn(i) => when attempt(fn() => g::grpc_call(cfg), e => nil) {
+  nil => when sleep_ms(20) { _ => continue(i + 1) },
+  r => stop(r)
+})
+try_raw = cfg => loop_while(0, fn(i) => i < 80, fn(i) => when attempt(fn() => g::grpc_call_raw(cfg), e => nil) {
+  nil => when sleep_ms(20) { _ => continue(i + 1) },
+  r => stop(r)
+})
+base = {url: "http://127.0.0.1:__P1__", method: "/test.Echo/Echo"}
+calls = when srv { _ => seq([
+  fn() => try_call(merge(base, {request: pb::pb_encode([{f: 1, t: "string", v: "hello"}, {f: 2, t: "sint", v: 21}])})),
+  fn() => try_raw(merge(base, {request: pb::pb_encode([{f: 1, t: "string", v: "bad"}, {f: 2, t: "sint", v: -1}])})),
+  fn() => try_raw({url: "http://127.0.0.1:__P1__", method: "/test.Echo/Nope", request: bytes_from_text("")}),
+  fn() => attempt(fn() => g::grpc_call(merge(base, {request: pb::pb_encode([{f: 1, t: "string", v: "x"}, {f: 2, t: "sint", v: -5}])})), e => e["code"])
+]) }
+d1 = when calls { _ => await(srv) }
+resp1 = when calls { _ => pb::pb_decode(calls[0]["body"], items) }
+gr1 = when resp1 { _ => verify(
+  calls[0]["status"] == 0 and resp1["text"] == "HELLO" and resp1["n"] == 42 and
+  calls[1]["status"] == 3 and calls[1]["message"] == "n must be >= 0" and calls[1]["http_status"] == 200 and
+  calls[2]["status"] == 12 and contains(calls[2]["message"], "no such method") and
+  calls[3] == "E_GRPC" and d1["served"] == 4,
+  "grpc unary echo over h2c") }
+# ---- gRPC over TLS (h2 ALPN) ----
+tls_echo = req => g::grpc_reply(pb::pb_encode([{f: 1, t: "string", v: upper(pb::pb_decode(g::grpc_unframe(req["body_bytes"]), [{f: 1, t: "string", name: "text"}])["text"])}]))
+srv2 = task(fn() => http_serve(__P2__, tls_echo, {max_requests: 1, timeout_ms: 4000, tls_cert: "__CERT__", tls_key: "__KEY__"}))
+tcall = when srv2 { _ => seq([fn() => try_call({url: "https://localhost:__P2__", method: "/pkg.Svc/M", request: pb::pb_encode([{f: 1, t: "string", v: "tls grpc"}]), ca_file: "__CA__"})]) }
+td = when tcall { _ => await(srv2) }
+tout = when tcall { _ => pb::pb_decode(tcall[0]["body"], [{f: 1, t: "string", name: "text"}]) }
+gr2 = when tout { _ => verify(tcall[0]["status"] == 0 and tout["text"] == "TLS GRPC" and td["served"] == 1 and td["tls"] == true, "grpc over TLS") }
+print("grpc-mod-ok", pb1 and pb2 and pb3 and gr1 and gr2)
+"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string())
+   .replace("__CERT__", &srvpem).replace("__KEY__", &srvkey).replace("__CA__", &ca);
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "protobuf/grpc interp stderr: {ierr}");
+    assert!(iout.contains("grpc-mod-oktrue"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "protobuf/grpc build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "protobuf/grpc aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert!(String::from_utf8_lossy(&aout.stdout).contains("grpc-mod-oktrue"), "aot stdout: {}", String::from_utf8_lossy(&aout.stdout));
+}
+
+#[test]
 fn self_hosted_ftp_pop3_imap_modules_interoperate() {
     let dir = tmp_dir("proto2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

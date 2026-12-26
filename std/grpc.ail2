@@ -1,0 +1,63 @@
+# std/grpc.ail2 — self-hosted gRPC unary client + server helpers (HTTP/2 + length-prefixed frames).
+#   use "std/grpc" as g
+#   g::grpc_call({url: "http://127.0.0.1:50051", method: "/pkg.Svc/Method", request: bytes|string,
+#                 metadata?: {...}, bearer_token?: "...", timeout_s?: 30, ca_file?, verify_tls?, cert_file?, key_file?})
+#     -> {status, message, body: bytes, headers, http_status}   (raises E_GRPC when grpc-status != 0)
+#   g::grpc_call_raw(cfg) -> same map without raising
+#   server (http_serve): handler returns g::grpc_reply(msg_bytes) or g::grpc_error(code, "message")
+#   g::grpc_frame(msg) -> bytes,  g::grpc_unframe(bytes) -> bytes
+#   g::grpc_status_name(n) -> "OK" | "INVALID_ARGUMENT" | ... ; g::grpc_percent / g::grpc_unpercent
+# Errors: fail(..., "grpc") -> E_GRPC.
+
+grpc_hexchars = "0123456789ABCDEF"
+
+grpc_hexchar = i => bytes_to_text(bytes_slice(bytes_from_text(grpc_hexchars), i, i + 1))
+
+grpc_unreserved = c => (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 or c == 46 or c == 95 or c == 126
+
+grpc_percent = text => join("", map(bytes_to_ints(bytes_from_text(str(text))), fn(c) => when grpc_unreserved(c) {
+  true => bytes_to_text(bytes_from_ints([c])),
+  _ => "%" + grpc_hexchar(floor(c / 16)) + grpc_hexchar(c % 16)
+}))
+
+grpc_hexval = c => when c >= 48 and c <= 57 { true => c - 48, _ => when c >= 65 and c <= 70 { true => c - 55, _ => c - 87 } }
+
+grpc_unpercent = text => let bs = bytes_from_text(str(text)) in let st = loop_while({i: 0, out: buf_new(0)}, fn(s) => s["i"] < len(bs), fn(s) => when bs[s["i"]] == 37 {
+  true => {i: s["i"] + 3, out: buf_push(s["out"], grpc_hexval(bs[s["i"] + 1]) * 16 + grpc_hexval(bs[s["i"] + 2]))},
+  _ => {i: s["i"] + 1, out: buf_push(s["out"], bs[s["i"]])}
+}) in bytes_to_text_lossy(buf_to_bytes(st["out"]))
+
+grpc_frame = msg => let bs = when type(msg) { "bytes" => msg, _ => bytes_from_text(str(msg)) } in let n = len(bs) in bytes_concat(bytes_from_ints([0, floor(n / 16777216) % 256, floor(n / 65536) % 256, floor(n / 256) % 256, n % 256]), bs)
+
+grpc_unframe = bs => when len(bs) < 5 {
+  true => fail("grpc: response frame shorter than 5 bytes", "grpc"),
+  _ => when bs[0] == 0 {
+    true => bytes_slice(bs, 5, len(bs)),
+    _ => fail("grpc: compressed response frames are not supported (flag " + str(bs[0]) + ")", "grpc")
+  }
+}
+
+grpc_status_name = n => when n {
+  0 => "OK", 1 => "CANCELLED", 2 => "UNKNOWN", 3 => "INVALID_ARGUMENT", 4 => "DEADLINE_EXCEEDED",
+  5 => "NOT_FOUND", 6 => "ALREADY_EXISTS", 7 => "PERMISSION_DENIED", 8 => "RESOURCE_EXHAUSTED",
+  9 => "FAILED_PRECONDITION", 10 => "ABORTED", 11 => "OUT_OF_RANGE", 12 => "UNIMPLEMENTED",
+  13 => "INTERNAL", 14 => "UNAVAILABLE", 15 => "DATA_LOSS", 16 => "UNAUTHENTICATED",
+  _ => "STATUS_" + str(n)
+}
+
+grpc_infer_status = http_status => when http_status {
+  400 => 3, 401 => 16, 403 => 7, 404 => 12, 429 => 8, 502 => 14, 503 => 14, 504 => 14, 200 => 2, _ => 2
+}
+
+grpc_tls_opts = cfg => fold(["ca_file", "ca_path", "verify_tls", "cert_file", "key_file"], {}, fn(acc, k) => when has(cfg, k) { true => put(acc, k, cfg[k]), _ => acc })
+
+grpc_call_raw = cfg => let url = cfg["url"] in let method = cfg["method"] in let md = get_or(cfg, "metadata", {}) in let base = {"content-type": "application/grpc", "te": "trailers", "grpc-accept-encoding": "identity", "user-agent": "ail2-grpc/1.0"} in let h0 = merge(base, md) in let h1 = when has(cfg, "bearer_token") { true => put(h0, "authorization", "Bearer " + cfg["bearer_token"]), _ => h0 } in let msg = get_or(cfg, "request", bytes_from_text("")) in let frame = grpc_frame(msg) in let base_opts = {method: "POST", headers: h1, body: frame, http2: true, timeout_s: get_or(cfg, "timeout_s", 30), follow_redirects: false} in let opts = merge(base_opts, grpc_tls_opts(cfg)) in let resp = http_request(url + method, opts) in let hs = resp["headers"] in let http_status = resp["status"] in let gs_raw = get(hs, "grpc-status") in let gs = when gs_raw { nil => grpc_infer_status(http_status), _ => attempt(fn() => int(trim(gs_raw)), e => grpc_infer_status(http_status)) } in let gmsg = grpc_unpercent(get_or(hs, "grpc-message", "")) in let body = when len(resp["body_bytes"]) >= 5 { true => grpc_unframe(resp["body_bytes"]), _ => bytes_from_text("") } in {http_status: http_status, status: gs, message: gmsg, body: body, headers: hs}
+
+grpc_call = cfg => let r = grpc_call_raw(cfg) in when r["status"] == 0 {
+  true => r,
+  _ => fail("grpc: status " + str(r["status"]) + " (" + grpc_status_name(r["status"]) + "): " + r["message"], "grpc")
+}
+
+grpc_reply = msg => {status: 200, headers: {"content-type": "application/grpc", "grpc-accept-encoding": "identity"}, body: grpc_frame(msg), trailers: {"grpc-status": "0"}}
+
+grpc_error = (code, message) => {status: 200, headers: {"content-type": "application/grpc"}, body: bytes_from_text(""), trailers: {"grpc-status": str(code), "grpc-message": grpc_percent(message)}}

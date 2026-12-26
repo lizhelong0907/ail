@@ -102,6 +102,8 @@ const STD_ASYNC: &str = include_str!("../std/async.ail2");
 const STD_POP3: &str = include_str!("../std/pop3.ail2");
 const STD_FTP: &str = include_str!("../std/ftp.ail2");
 const STD_IMAP: &str = include_str!("../std/imap.ail2");
+const STD_PROTOBUF: &str = include_str!("../std/protobuf.ail2");
+const STD_GRPC: &str = include_str!("../std/grpc.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -120,6 +122,8 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "pop3" => Some(STD_POP3),
         "ftp" => Some(STD_FTP),
         "imap" => Some(STD_IMAP),
+        "protobuf" => Some(STD_PROTOBUF),
+        "grpc" => Some(STD_GRPC),
         _ => None,
     }
 }

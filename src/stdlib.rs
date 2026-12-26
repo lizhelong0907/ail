@@ -124,6 +124,8 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "bytes_from_ints" => Some(b_bytes_from_ints(args, node)),
         "bytes_from_f64" => Some(b_bytes_from_f64(args, node)),
         "bytes_to_f64" => Some(b_bytes_to_f64(args, node)),
+        "bytes_from_f32" => Some(b_bytes_from_f32(args, node)),
+        "bytes_to_f32" => Some(b_bytes_to_f32(args, node)),
         "bytes_to_ints" => Some(b_bytes_to_ints(args, node)),
         "bytes_slice" => Some(b_bytes_slice(args, node)),
         "bytes_concat" => Some(b_bytes_concat(args, node)),
@@ -765,6 +767,24 @@ fn b_bytes_from_f64(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 /// bytes_to_f64(b) -> number decoded from exactly 8 little-endian IEEE-754 binary64 bytes.
+/// bytes_from_f32(x) -> 4-byte little-endian IEEE-754 binary32 (accepts int or float).
+fn b_bytes_from_f32(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_from_f32", args, 1, 1, node)?;
+    let x = match args[0].as_int() {
+        Some(i) => i as f32,
+        None => args[0].as_num().ok_or_else(|| err("E_TYPE", format!("bytes_from_f32: expects a number, got {}", args[0].type_name()), node))? as f32,
+    };
+    Ok(Value::bytes(x.to_le_bytes().to_vec()))
+}
+
+/// bytes_to_f32(b) -> float decoded from 4 little-endian bytes.
+fn b_bytes_to_f32(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_to_f32", args, 1, 1, node)?;
+    let b = bytes_only_arg("bytes_to_f32", args, 0, node)?;
+    if b.len() != 4 { return Err(err("E_TYPE", format!("bytes_to_f32: expects exactly 4 bytes, got {}", b.len()), node)); }
+    Ok(Value::Num(f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64))
+}
+
 fn b_bytes_to_f64(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("bytes_to_f64", args, 1, 1, node)?;
     let b = bytes_only_arg("bytes_to_f64", args, 0, node)?;
@@ -1008,6 +1028,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some("csv") => "E_CSV", Some("ini") => "E_INI", Some("date") => "E_DATE", Some("regex") => "E_REGEX",
         Some("smtp") => "E_SMTP", Some("redis") => "E_REDIS", Some("mqtt") => "E_MQTT", Some("net") => "E_NET",
         Some("ftp") => "E_FTP", Some("pop3") => "E_POP3", Some("imap") => "E_IMAP",
+        Some("protobuf") => "E_PROTOBUF", Some("grpc") => "E_GRPC",
         Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL", Some("mongo") => "E_MONGO",
         Some(_) => "E_USER",
     };
@@ -5343,10 +5364,18 @@ fn h2_client_request<S: std::io::Read + std::io::Write + ?Sized>(stream: &mut S,
                                 hs.entry(k).and_modify(|old: &mut String| { old.push_str(", "); old.push_str(&v); }).or_insert(v);
                             }
                         }
-                        let st = st.ok_or_else(|| "HTTP/2: response missing :status".to_string())?;
-                        if (100..200).contains(&st) && st != 101 {
+                        if let Some(st) = st {
+                            if (100..200).contains(&st) && st != 101 {
+                            } else {
+                                status = st; resp_headers = hs; got_headers = true;
+                            }
+                        } else if got_headers {
+                            // trailing HEADERS (gRPC grpc-status / grpc-message, HTTP trailers)
+                            for (k, v) in hs {
+                                resp_headers.entry(k).and_modify(|old: &mut String| { old.push_str(", "); old.push_str(&v); }).or_insert(v);
+                            }
                         } else {
-                            status = st; resp_headers = hs; got_headers = true;
+                            return Err("HTTP/2: response missing :status".into());
                         }
                     }
                 }
@@ -5365,10 +5394,18 @@ fn h2_client_request<S: std::io::Read + std::io::Write + ?Sized>(stream: &mut S,
                                 hs.entry(k).and_modify(|old: &mut String| { old.push_str(", "); old.push_str(&v); }).or_insert(v);
                             }
                         }
-                        let st = st.ok_or_else(|| "HTTP/2: response missing :status".to_string())?;
-                        if (100..200).contains(&st) && st != 101 {
+                        if let Some(st) = st {
+                            if (100..200).contains(&st) && st != 101 {
+                            } else {
+                                status = st; resp_headers = hs; got_headers = true;
+                            }
+                        } else if got_headers {
+                            // trailing HEADERS (gRPC grpc-status / grpc-message, HTTP trailers)
+                            for (k, v) in hs {
+                                resp_headers.entry(k).and_modify(|old: &mut String| { old.push_str(", "); old.push_str(&v); }).or_insert(v);
+                            }
                         } else {
-                            status = st; resp_headers = hs; got_headers = true;
+                            return Err("HTTP/2: response missing :status".into());
                         }
                     }
                 }
@@ -5466,6 +5503,7 @@ fn h2_send_server_response<S: std::io::Read + std::io::Write + ?Sized>(
     stream: &mut S, stream_id: u32, status: u16, headers: &[(String, String)], body: &[u8],
     peer: &H2PeerSettings, conn_window: &mut i64,
     deferred: &mut std::collections::VecDeque<H2Frame>, aborted: &mut bool,
+    trailers: Option<&[(String, String)]>,
 ) -> Result<(), String> {
     let mut hlist: Vec<(String, String)> = Vec::new();
     hlist.push((":status".to_string(), status.to_string()));
@@ -5480,11 +5518,26 @@ fn h2_send_server_response<S: std::io::Read + std::io::Write + ?Sized>(
     if !has_cl && !no_body_status {
         hlist.push(("content-length".to_string(), body.len().to_string()));
     }
+    let trailers = trailers.filter(|t| !t.is_empty() && !no_body_status);
     let block = hpack_encode_headers(&hlist);
     let mut hf = H2_END_HEADERS;
-    if body.is_empty() || no_body_status { hf |= H2_END_STREAM; }
+    if (body.is_empty() || no_body_status) && trailers.is_none() { hf |= H2_END_STREAM; }
     h2_write_frame(stream, H2_HEADERS, hf, stream_id, &block)?;
-    if body.is_empty() || no_body_status { return Ok(()); }
+    if body.is_empty() || no_body_status {
+        if let Some(ts) = trailers {
+            let mut tlist: Vec<(String, String)> = Vec::new();
+            for (k, v) in ts {
+                let lk = k.to_ascii_lowercase();
+                if lk.starts_with(':') || matches!(lk.as_str(), "connection" | "keep-alive" | "transfer-encoding" | "upgrade") { continue; }
+                tlist.push((lk, v.clone()));
+            }
+            if !tlist.is_empty() {
+                let tb = hpack_encode_headers(&tlist);
+                h2_write_frame(stream, H2_HEADERS, H2_END_HEADERS | H2_END_STREAM, stream_id, &tb)?;
+            }
+        }
+        return Ok(());
+    }
     let mut stream_window = peer.initial_window;
     let mut off = 0usize;
     while off < body.len() {
@@ -5516,8 +5569,21 @@ fn h2_send_server_response<S: std::io::Read + std::io::Write + ?Sized>(
         }
         let chunk = (body.len() - off).min(avail as usize).min(peer.max_frame_size);
         let last = off + chunk == body.len();
-        h2_write_frame(stream, H2_DATA, if last { H2_END_STREAM } else { 0 }, stream_id, &body[off..off + chunk])?;
+        let end = last && trailers.is_none();
+        h2_write_frame(stream, H2_DATA, if end { H2_END_STREAM } else { 0 }, stream_id, &body[off..off + chunk])?;
         off += chunk; stream_window -= chunk as i64; *conn_window -= chunk as i64;
+    }
+    if let Some(ts) = trailers {
+        let mut tlist: Vec<(String, String)> = Vec::new();
+        for (k, v) in ts {
+            let lk = k.to_ascii_lowercase();
+            if lk.starts_with(':') || matches!(lk.as_str(), "connection" | "keep-alive" | "transfer-encoding" | "upgrade") { continue; }
+            tlist.push((lk, v.clone()));
+        }
+        if !tlist.is_empty() {
+            let tb = hpack_encode_headers(&tlist);
+            h2_write_frame(stream, H2_HEADERS, H2_END_HEADERS | H2_END_STREAM, stream_id, &tb)?;
+        }
     }
     Ok(())
 }
@@ -5614,28 +5680,35 @@ fn http2_serve_stream<S: std::io::Read + std::io::Write + ?Sized>(
                 let body = b"too many requests";
                 let hs = vec![("Content-Type".to_string(), "text/plain".to_string())];
                 let mut aborted = false;
-                let _ = h2_send_server_response(stream, sid, 503, &hs, body, &peer, &mut conn_window, &mut deferred, &mut aborted);
+                let _ = h2_send_server_response(stream, sid, 503, &hs, body, &peer, &mut conn_window, &mut deferred, &mut aborted, None);
                 break;
             }
             let req_val = http_req_with_remote(h2_server_build_req(&st, tls_on), remote, client_ip);
             if let Some(p) = policy {
                 if let Some((rej_st, rej_hs, rej_body)) = p.check(&req_val, client_ip, node, holes) {
                     let mut aborted = false;
-                    h2_send_server_response(stream, sid, rej_st, &rej_hs, &rej_body, &peer, &mut conn_window, &mut deferred, &mut aborted)?;
+                    h2_send_server_response(stream, sid, rej_st, &rej_hs, &rej_body, &peer, &mut conn_window, &mut deferred, &mut aborted, None)?;
                     if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { break; }
                     continue;
                 }
             }
             let result = crate::eval::rt::apply_holes(handler, &[req_val], node, holes);
-            let (status, headers, body, body_file) = match result {
+            let (status, headers, body, body_file, resp_trailers_val) = match result {
                 Ok(v) => {
                     let bf = v.as_map_ref().and_then(|m| m.get("body_file")).and_then(|x| x.as_str_ref()).map(|s| s.to_string());
+                    let mut tv: Vec<(String, String)> = Vec::new();
+                    if let Some(tm) = v.as_map_ref().and_then(|m| m.get("trailers")).and_then(|x| x.as_map_ref()) {
+                        for (k, hv) in tm.iter() {
+                            let sval = hv.as_str_ref().map(|s| s.to_string()).unwrap_or_else(|| hv.display());
+                            tv.push((k.as_str().to_string(), sval));
+                        }
+                    }
                     let (stt, hs, b) = http_build_response(&v);
-                    (stt, hs, b, bf)
+                    (stt, hs, b, bf, tv)
                 }
                 Err(e) => {
                     let body = e.to_json().into_bytes();
-                    (500u16, vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())], body, None)
+                    (500u16, vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())], body, None, Vec::new())
                 }
             };
             let final_body: Vec<u8>;
@@ -5647,13 +5720,14 @@ fn http2_serve_stream<S: std::io::Read + std::io::Write + ?Sized>(
                         final_body = msg.into_bytes();
                         let hs = vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())];
                         let mut aborted = false;
-                        h2_send_server_response(stream, sid, 500, &hs, &final_body, &peer, &mut conn_window, &mut deferred, &mut aborted)?;
+                        h2_send_server_response(stream, sid, 500, &hs, &final_body, &peer, &mut conn_window, &mut deferred, &mut aborted, None)?;
                         continue;
                     }
                 }
             } else { &body };
             let mut aborted = false;
-            h2_send_server_response(stream, sid, status, &headers, body_slice, &peer, &mut conn_window, &mut deferred, &mut aborted)?;
+            let resp_trailers: Vec<(String, String)> = resp_trailers_val.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            h2_send_server_response(stream, sid, status, &headers, body_slice, &peer, &mut conn_window, &mut deferred, &mut aborted, if resp_trailers.is_empty() { None } else { Some(&resp_trailers) })?;
             if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { break; }
         }
     }

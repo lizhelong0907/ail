@@ -2,6 +2,30 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### gRPC + protobuf: `std/protobuf`, `std/grpc`, HTTP/2 trailers, f32 byte builtins
+- `bytes_from_f32(x)` / `bytes_to_f32(b)` builtins (4-byte little-endian IEEE-754 binary32, int or
+  float input) next to the f64 pair; builtin inventory 318 → 320.
+- HTTP/2 trailers: `http_serve` handler responses accept `trailers: {...}` — sent as a trailing
+  HEADERS frame with END_STREAM after the body (HTTP/2 only; `h2_send_server_response` gained a
+  `trailers` parameter, body frames drop END_STREAM when trailers follow, empty-body responses skip
+  the DATA phase). The HTTP/2 client merges trailing HEADERS (no `:status`) into `resp_headers`
+  instead of failing with "missing :status" (both HEADERS and CONTINUATION paths).
+- `std/protobuf.ail2`: pure AIL wire codec — varint encode/decode (incl. 10-byte two's-complement
+  varints and `i64::MIN`), zigzag, `pb_encode([{f, t, v}])` (varint/int32/int64/uint32/uint64/enum,
+  sint*, bool, string/bytes/msg, double/float, fixed32/sfixed32/fixed64/sfixed64; nil skipped),
+  `pb_fields(bs) -> [{f, w, v?, raw}]` (wire 0/1/2/5), `pb_decode(bs, spec)` with names/repeated,
+  `pb_get`/`pb_all`; little-endian signed decoding exact for 8-byte values without f64 round trips.
+- `std/grpc.ail2`: unary gRPC client (`grpc_call` raising `E_GRPC` on non-zero status,
+  `grpc_call_raw` returning the status map), 5-byte length-prefixed framing (`grpc_frame` /
+  `grpc_unframe`), gRPC percent-encoding for `grpc-message`, status-name table, HTTP-status→grpc
+  status inference, and server helpers `grpc_reply(msg)` / `grpc_error(code, msg)` using trailers.
+- `fail` codes: `"protobuf"` → `E_PROTOBUF`, `"grpc"` → `E_GRPC`.
+- Test `self_hosted_protobuf_and_grpc_modules_work` (interp + AOT): protobuf reference byte match
+  (11 wire-type fields incl. nested message/bytes/negative int64/sint64/fixed/sfixed/float/double),
+  decode roundtrip, repeated fields + `pb_fields` accessors + varint edges; gRPC unary echo over
+  h2c (`task(fn() => http_serve(...))` server, protobuf request/response, custom `grpc_error(3, ...)`,
+  unknown method → 12, `grpc_call` raising `E_GRPC`, `served == 4`) and over TLS with h2 ALPN.
+
 ### Security: `http_serve` policy — rate limiting, bearer token, auth callback
 - New `HttpPolicy` enforced in both the HTTP/1.1 keep-alive loop and the HTTP/2 stream path
   (shared `check(&req, client_ip, ...) -> Option<(status, headers, body)>`), before the handler:
