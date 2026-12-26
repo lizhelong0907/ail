@@ -2,6 +2,17 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Baseline JPEG encoder in `std/image` (pure AIL)
+- `jpeg_encode(im) -> bytes`: baseline 4:4:4 JPEG writer — SOI/DQT (quant=1, quality ~lossless)/
+  DHT (standard Annex-K DC and AC tables embedded and canonical symbol→(code,len) maps built at runtime)/
+  SOF0/SOS/EOI; 8-bit YCbCr conversion, forward 2D DCT (precomputed cosine matrix, separable), rounding,
+  zigzag reorder, DC difference + category amplitude coding, AC run-length with ZRL/EOB, MSB-first bit
+  packing, byte stuffing, edge replication padding to 8×8 MCU grid. Output decodes with PIL/libjpeg
+  (verified on 16×16 quadrant and 32×24 gradient: max diff ≤2, mean error ~0.3) and with our decoder.
+- `image_encode` accepts `"jpeg"`/`"jpg"`; header docs/STDLIB/AI_PROMPT updated. Integration test
+  `image_linalg_stats_ml_modules_work_in_interp_and_aot` encodes the 16×16 quadrant image, checks magic,
+  round-trip max diff ≤3, decoder consistency interp + AOT.
+
 ### PNG palette / low-bit / 16-bit / Adam7 interlaced decoding
 - Extended `png_decode` in `std/image.ail2`: color types 0 gray (bit depth 1/2/4/8/16, bit unpacking and
   0..255 scaling for <8-bit, 16-bit high-byte downconversion, `tRNS` transparent gray), 2 RGB (8/16),

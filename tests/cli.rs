@@ -7722,7 +7722,16 @@ pngv_ok = verify(
   and attempt(fn() => img::png_decode(bytes_from_text("bad")), e => e["code"]) == "E_IMAGE",
   "png variants"
 )
-print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, pngv_ok, lin_ok, st_ok, ml_ok)
+jpg_enc = img::image_encode(jpg_orig, "jpeg")
+jpg_rt = img::image_decode(jpg_enc)
+jpg_enc_ok = verify(
+  bytes_to_ints(bytes_slice(jpg_enc, 0, 3)) == [255, 216, 255]
+  and jpg_rt["w"] == 16 and jpg_rt["h"] == 16 and img::image_diff(jpg_rt, jpg_orig) <= 3
+  and img::image_diff(img::jpeg_decode(jpg_enc), jpg_rt) == 0
+  and bytes_to_ints(bytes_slice(img::image_encode(jpg_orig, "jpg"), 0, 2)) == [255, 216],
+  "jpeg encode"
+)
+print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, pngv_ok, lin_ok, st_ok, ml_ok)
 "##;
     let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let src = src
@@ -7734,7 +7743,7 @@ print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, pngv_ok, lin_ok, st_ok, ml_ok)
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "dsml interp failed: {ierr}");
-    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 8, "dsml stdout: {iout}");
+    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 9, "dsml stdout: {iout}");
     let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "dsml AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();
