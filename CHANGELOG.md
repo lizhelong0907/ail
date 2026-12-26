@@ -2,6 +2,16 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance (v3) — `when` pattern fast paths (VM, interpreter, AOT register loop)
+- VM `Op::Pattern` and interpreter `Expr::When` skip `BTreeMap` allocation for wildcard / untyped bind /
+  literal (nil/bool/num/str) arms; AOT emits allocation-free inline pattern tests (`eval::rt::pat_*`).
+- AOT `loop_while` i128 register fast path now compiles `when` expressions (wildcard, untyped bind, literal
+  arms, guards, nested `when`) straight into register code; 200k-iteration `when` bodies: 18–20 ms → <1 ms.
+- Interpreter defers the local-frame copy until a pattern arm actually matches (no regression on failed
+  literal arms): 300k-iteration literal-`when` loop 98–99 ms → 92–99 ms; bind/guard loops 10% faster.
+- Test `aot_loop_while_when_register_fast_path_matches_interp` (interp vs AOT parity + fallback for typed bind
+  and i64 overflow).
+
 ### Static checks (v2) — builtin arity, strict argument kinds, return-kind inference
 - `builtin_arity(name) -> Option<(min, max)>` for all 290 builtins, derived mechanically from the runtime
   `need`/`need_args` checks (10 manual entries: `print` 0..n, `merge` 2..n, `stop`/`continue` 1, `fold_while` 3-4,

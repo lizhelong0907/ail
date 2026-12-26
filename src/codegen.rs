@@ -205,23 +205,35 @@ fn compile_bool2(e: &Expr, params: &[String], vars: &[&str]) -> Option<String> {
 /// Numeric/bool expression compiler for inlined `loop_while` state: scalar state is a single i128
 /// register (`__lwv`), tuple state is fixed list state `[a, b, ...]` unboxed into `__lwv0..` registers
 /// (index `st[k]` reads `__lwvK`), so multi-variable loops never allocate a list per iteration.
+#[derive(Clone)]
 struct StCtx<'a> {
     params: &'a [String],
     tuple_n: Option<usize>,
     scope: &'a HashMap<String, String>,
     ext: Vec<(String, String)>,
+    /// `when` pattern bindings currently in scope: AIL name -> generated i128 / bool expression.
+    ilocs: Vec<(String, String)>,
+    blocs: Vec<(String, String)>,
+    tmp: usize,
+}
+
+impl<'a> StCtx<'a> {
+    fn fresh(&mut self, tag: &str) -> String { let n = self.tmp; self.tmp += 1; format!("__{tag}{n}") }
 }
 
 fn st_num(e: &Expr, cx: &mut StCtx) -> Option<String> {
     match e {
         Expr::Int(i) => Some(format!("({i}i128)")),
         Expr::Ident(n) => {
+            if let Some((_, e)) = cx.ilocs.iter().rev().find(|(k, _)| k == n) { return Some(format!("({e})")); }
             if cx.tuple_n.is_none() && cx.params.len() == 1 && &cx.params[0] == n { return Some("(__lwv)".to_string()); }
             if cx.params.iter().any(|p| p == n) { return None; }
             if n.starts_with("__") { return None; }
             let src = cx.scope.get(n)?;
-            let reg = format!("__lwe{}", cx.ext.len());
-            cx.ext.push((reg.clone(), src.clone()));
+            let reg = match cx.ext.iter().find(|(_, sr)| sr == src) {
+                Some((r, _)) => r.clone(),
+                None => { let r = cx.fresh("lwe"); cx.ext.push((r.clone(), src.clone())); r }
+            };
             Some(format!("({reg})"))
         }
         Expr::Index(base, idx) => {
@@ -240,6 +252,7 @@ fn st_num(e: &Expr, cx: &mut StCtx) -> Option<String> {
             let bv = st_num(b, cx)?;
             Some(format!("eval::rt::fast_{fname}(({av}), ({bv}))?"))
         }
+        Expr::When { .. } => st_when(e, cx, false),
         _ => None,
     }
 }
@@ -258,8 +271,61 @@ fn st_bool(e: &Expr, cx: &mut StCtx) -> Option<String> {
             let bv = st_num(b, cx)?;
             Some(format!("(({av}) {op} ({bv}))"))
         }
+        Expr::Ident(n) => {
+            if let Some((_, e)) = cx.blocs.iter().rev().find(|(k, _)| k == n) { return Some(format!("({e})")); }
+            None
+        }
+        Expr::When { .. } => st_when(e, cx, true),
         _ => None,
     }
+}
+
+/// Compile a `when` expression whose subject and arm bodies are register values (i128/bool).
+/// Only wildcard / untyped bind / literal arms are handled; anything else returns None so the
+/// caller falls back to the generic VM path (identical semantics, slower).
+fn st_when(e: &Expr, cx: &mut StCtx, want_bool: bool) -> Option<String> {
+    let (subject, arms) = match e { Expr::When { subject, arms } => (subject, arms), _ => return None };
+    let (sub_bool, sv) = {
+        let mut prow = cx.clone();
+        if let Some(b) = st_bool(subject, &mut prow) {
+            cx.tmp = prow.tmp;
+            cx.ext = prow.ext;
+            (true, b)
+        } else {
+            (false, st_num(subject, cx)?)
+        }
+    };
+    let ts = cx.fresh("wt");
+    let tr = cx.fresh("wr");
+    let mut code = String::new();
+    for arm in arms {
+        let mut child = cx.clone();
+        let cond = match (&arm.pattern, sub_bool) {
+            (Pattern::Wild, _) => "true".to_string(),
+            (Pattern::Bool(b), true) => format!("({ts} == {b})"),
+            (Pattern::Bool(_), false) => "false".to_string(),
+            (Pattern::Num(n), false) => format!("(({ts} as f64) == {}f64)", float_lit(*n)),
+            (Pattern::Num(_), true) => "false".to_string(),
+            (Pattern::Nil, _) | (Pattern::Str(_), _) => "false".to_string(),
+            (Pattern::Bind(name, None), false) => { child.ilocs.push((name.clone(), ts.clone())); "true".to_string() }
+            (Pattern::Bind(name, None), true) => { child.blocs.push((name.clone(), ts.clone())); "true".to_string() }
+            _ => return None,
+        };
+        let guard = match &arm.guard { Some(g) => Some(st_bool(g, &mut child)?), None => None };
+        let body = if want_bool { st_bool(&arm.body, &mut child)? } else { st_num(&arm.body, &mut child)? };
+        cx.ext = child.ext;
+        cx.tmp = child.tmp;
+        code.push_str(&format!("if {tr}.is_none() && ({cond}) {{ "));
+        if let Some(gc) = guard {
+            code.push_str(&format!("if ({gc}) {{ {tr} = Some(({body})); }} "));
+        } else {
+            code.push_str(&format!("{tr} = Some(({body})); "));
+        }
+        code.push_str("} ");
+    }
+    let res_ty = if want_bool { "bool" } else { "i128" };
+    let sub_ty = if sub_bool { "bool" } else { "i128" };
+    Some(format!("{{ let {ts}: {sub_ty} = ({sv}); let mut {tr}: Option<{res_ty}> = None; {code} ({tr})? }}"))
 }
 
 fn st_ext_decls(ext: &[(String, String)]) -> String {
@@ -580,7 +646,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     "{{ let mut {st} = __lw_init; let {nlv} = loop {{ let {sp1} = {st}.clone(); let __lwc = ({condc})?; if !__lwc.truthy() {{ break {st}; }} let {sp2} = {st}.clone(); let __lwb = ({bodyc})?; if let Some(__lwm) = __lwb.as_map_ref() {{ if __lwm.len() == 1 {{ if let Some(__lws) = __lwm.get(\"__ail2_stop__\") {{ break __lws.clone(); }} if let Some(__lwc2) = __lwm.get(\"__ail2_continue__\") {{ {st} = __lwc2.clone(); continue; }} }} }} if __lwb.is_nil() {{ break {st}; }} {st} = __lwb; }}; Ok({nlv}) }}"
                                 );
                                 // Numeric fast path: pure-int cond/body lambdas run as an i128 register loop.
-                                let mut scx = StCtx { params: cparams, tuple_n: None, scope, ext: Vec::new() };
+                                let mut scx = StCtx { params: cparams, tuple_n: None, scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
                                 if let Some(cb) = st_bool(cbody, &mut scx) {
                                     scx.params = bparams;
                                     if let Some(nb) = st_num(bbody, &mut scx) {
@@ -595,7 +661,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 if let Expr::List(items) = &**bbody {
                                     let n = items.len();
                                     if (1..=8).contains(&n) {
-                                        let mut tcx = StCtx { params: cparams, tuple_n: Some(n), scope, ext: Vec::new() };
+                                        let mut tcx = StCtx { params: cparams, tuple_n: Some(n), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
                                         if let Some(cb) = st_bool(cbody, &mut tcx) {
                                             let mut bexprs = Vec::new();
                                             let mut ok = true;

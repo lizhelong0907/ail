@@ -3165,6 +3165,37 @@ print(a[0], a[1], t3, f, o, st, br, nx, ob, ob2)
 }
 
 #[test]
+fn aot_loop_while_when_register_fast_path_matches_interp() {
+    let dir = tmp_dir("whenloop");
+    let src = r#"
+n = 1000
+b1 = loop_while([0, 0], fn(s) => s[1] < n, fn(s) => [s[0] + s[1], when s[1] + 1 { j => j }])
+lit = loop_while([0, 0], fn(s) => s[1] < n, fn(s) => [s[0] + when s[1] % 3 { 0 => 10, 1 => 20, k => 30 }, s[1] + 1])
+boo = loop_while([0, 0], fn(s) => s[1] < n, fn(s) => [s[0] + when true { true => s[1] % 2, _ => 100 }, s[1] + 1])
+grd = loop_while([0, 0], fn(s) => s[1] < n, fn(s) => [s[0] + when s[1] { x if x % 5 == 0 => x, k => 1 }, s[1] + 1])
+strp = loop_while([0, 0], fn(s) => s[1] < 10, fn(s) => [s[0] + when s[1] { "x" => 100, nil => 50, _ => 1 }, s[1] + 1])
+nest = loop_while([0, 0], fn(s) => s[1] < 10, fn(s) => [s[0] + when true { true => when s[1] % 2 { 0 => 1, _ => 2 }, _ => 0 }, s[1] + 1])
+typ = loop_while([0, 0], fn(s) => s[1] < 5, fn(s) => [s[0] + when s[1] { x: number => x, _ => 0 }, s[1] + 1])
+ov = loop_while([9223372036854775800, 0], fn(s) => s[1] < 4, fn(s) => [s[0] + when s[1] { 0 => 1000, _ => 1000 }, s[1] + 1])
+# guard fails on first arm then matches the wildcard arm
+gf = loop_while([0, 0], fn(s) => s[1] < 6, fn(s) => [s[0] * 10 + when s[1] { x if x > 100 => 9, v => v }, s[1] + 1])
+print(b1, lit, boo, grd, strp, nest, typ, ov, gf)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "when loop interp stderr: {ierr}");
+    let out = dir.join("whenloop_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "when loop build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "when loop aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert_eq!(iout.trim(), aout, "AOT when-register fast path must match interp");
+    // b1 = sum(0..999), 1000
+    assert!(aout.starts_with("[499500, 1000]"), "unexpected output: {aout}");
+}
+
+#[test]
 fn raw_tcp_udp_unix_sockets_and_dns_work_in_interp_and_aot() {
     let dir = tmp_dir("netraw");
     let src = r#"# --- TCP echo (IPv4, ephemeral port) ---
