@@ -187,6 +187,9 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "ct_equal" => Some(b_ct_equal(args, node)),
         "aes_gcm_encrypt" => Some(b_aes_gcm_encrypt(args, node)),
         "aes_gcm_decrypt" => Some(b_aes_gcm_decrypt(args, node)),
+        "chacha20_xor" => Some(b_chacha20_xor(args, node)),
+        "chacha20_poly1305_encrypt" => Some(b_chacha20_poly1305_encrypt(args, node)),
+        "chacha20_poly1305_decrypt" => Some(b_chacha20_poly1305_decrypt(args, node)),
         "aes_cbc_encrypt" => Some(b_aes_cbc_encrypt(args, node)),
         "aes_cbc_decrypt" => Some(b_aes_cbc_decrypt(args, node)),
         "zlib_compress" => Some(b_zlib_compress(args, node)),
@@ -2018,6 +2021,102 @@ fn b_aes_gcm_decrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
         else { return Err(err("E_TYPE", "aes_gcm_decrypt: aad must be bytes or string", node)); }
     } else { Vec::new() };
     let pt = aes_gcm_decrypt_raw(key, nonce, ct, tag, &aad).map_err(|e| err("E_CRYPTO", e, node))?;
+    Ok(Value::bytes(pt))
+}
+
+// ---------------- ChaCha20 / Poly1305 (RFC 8439) ----------------
+
+fn chacha20_poly1305_tag(otk: &[u8; 32], aad: &[u8], ct: &[u8]) -> [u8; 16] {
+    let mut mac = Vec::with_capacity(aad.len() + ct.len() + 48);
+    mac.extend_from_slice(aad);
+    while mac.len() % 16 != 0 { mac.push(0); }
+    mac.extend_from_slice(ct);
+    while mac.len() % 16 != 0 { mac.push(0); }
+    mac.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    mac.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+    crate::chacha::poly1305(otk, &mac)
+}
+
+fn chacha20_poly1305_encrypt_raw(key: &[u8], plaintext: &[u8], aad: &[u8], nonce: &[u8]) -> Result<(Vec<u8>, [u8; 16]), String> {
+    if key.len() != 32 { return Err("chacha20_poly1305: key must be 32 bytes".into()); }
+    if nonce.len() != 12 { return Err("chacha20_poly1305: nonce must be 12 bytes".into()); }
+    let blk = crate::chacha::chacha20_block(key, nonce, 0).ok_or_else(|| "chacha20_poly1305: invalid key/nonce".to_string())?;
+    let otk: [u8; 32] = blk[..32].try_into().unwrap();
+    let ct = crate::chacha::chacha20_xor(key, nonce, 1, plaintext).ok_or_else(|| "chacha20_poly1305: invalid key/nonce".to_string())?;
+    let tag = chacha20_poly1305_tag(&otk, aad, &ct);
+    Ok((ct, tag))
+}
+
+fn chacha20_poly1305_decrypt_raw(key: &[u8], nonce: &[u8], ciphertext: &[u8], tag: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+    if key.len() != 32 { return Err("chacha20_poly1305: key must be 32 bytes".into()); }
+    if nonce.len() != 12 { return Err("chacha20_poly1305: nonce must be 12 bytes".into()); }
+    if tag.len() != 16 { return Err("chacha20_poly1305: tag must be 16 bytes".into()); }
+    let blk = crate::chacha::chacha20_block(key, nonce, 0).ok_or_else(|| "chacha20_poly1305: invalid key/nonce".to_string())?;
+    let otk: [u8; 32] = blk[..32].try_into().unwrap();
+    let expected = chacha20_poly1305_tag(&otk, aad, ciphertext);
+    if !ct_equal_raw(&expected, tag) { return Err("chacha20_poly1305: authentication failed".into()); }
+    crate::chacha::chacha20_xor(key, nonce, 1, ciphertext).ok_or_else(|| "chacha20_poly1305: invalid key/nonce".to_string())
+}
+
+fn b_chacha20_xor(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("chacha20_xor", args, 3, 4, node)?;
+    let key = bytes_only_arg("chacha20_xor", args, 0, node)?;
+    let nonce = bytes_only_arg("chacha20_xor", args, 1, node)?;
+    let data = bytes_arg("chacha20_xor", args, 2, node)?;
+    let counter: u32 = match args.get(3) {
+        None => 0,
+        Some(v) if v.is_nil() => 0,
+        Some(v) => match v.as_int() {
+            Some(i) if i >= 0 && i <= u32::MAX as i64 => i as u32,
+            _ => return Err(err("E_ARGS", "chacha20_xor: counter must be an integer in 0..2^32-1", node)),
+        },
+    };
+    if key.len() != 32 { return Err(err("E_CRYPTO", "chacha20_xor: key must be 32 bytes", node)); }
+    if nonce.len() != 12 { return Err(err("E_CRYPTO", "chacha20_xor: nonce must be 12 bytes", node)); }
+    let out = crate::chacha::chacha20_xor(key, nonce, counter, data)
+        .ok_or_else(|| err("E_CRYPTO", "chacha20_xor: invalid key/nonce", node))?;
+    Ok(Value::bytes(out))
+}
+
+fn b_chacha20_poly1305_encrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("chacha20_poly1305_encrypt", args, 2, 3, node)?;
+    let key = bytes_only_arg("chacha20_poly1305_encrypt", args, 0, node)?;
+    let pt = bytes_arg("chacha20_poly1305_encrypt", args, 1, node)?;
+    let opts = args.get(2).and_then(|v| v.as_map_ref());
+    let aad: Vec<u8> = match opts.and_then(|m| m.get("aad")) {
+        Some(v) if v.as_bytes_ref().is_some() => v.as_bytes_ref().unwrap().to_vec(),
+        Some(v) if v.as_str_ref().is_some() => v.as_str_ref().unwrap().as_bytes().to_vec(),
+        Some(v) if v.is_nil() => Vec::new(),
+        Some(_) => return Err(err("E_TYPE", "chacha20_poly1305_encrypt: opts.aad must be bytes or string", node)),
+        None => Vec::new(),
+    };
+    let nonce: Vec<u8> = match opts.and_then(|m| m.get("nonce")) {
+        Some(v) if v.as_bytes_ref().is_some() => v.as_bytes_ref().unwrap().to_vec(),
+        Some(v) if v.is_nil() => random_bytes_raw(12).map_err(|e| err("E_CRYPTO", e, node))?,
+        Some(_) => return Err(err("E_TYPE", "chacha20_poly1305_encrypt: opts.nonce must be bytes", node)),
+        None => random_bytes_raw(12).map_err(|e| err("E_CRYPTO", e, node))?,
+    };
+    let (ct, tag) = chacha20_poly1305_encrypt_raw(key, pt, &aad, &nonce).map_err(|e| err("E_CRYPTO", e, node))?;
+    Ok(map_of(vec![
+        ("nonce", Value::bytes(nonce)),
+        ("ciphertext", Value::bytes(ct)),
+        ("tag", Value::bytes(tag.to_vec())),
+    ]))
+}
+
+fn b_chacha20_poly1305_decrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("chacha20_poly1305_decrypt", args, 4, 5, node)?;
+    let key = bytes_only_arg("chacha20_poly1305_decrypt", args, 0, node)?;
+    let nonce = bytes_only_arg("chacha20_poly1305_decrypt", args, 1, node)?;
+    let ct = bytes_only_arg("chacha20_poly1305_decrypt", args, 2, node)?;
+    let tag = bytes_only_arg("chacha20_poly1305_decrypt", args, 3, node)?;
+    let aad: Vec<u8> = if args.len() == 5 {
+        if args[4].is_nil() { Vec::new() }
+        else if args[4].as_bytes_ref().is_some() { args[4].as_bytes_ref().unwrap().to_vec() }
+        else if args[4].as_str_ref().is_some() { args[4].as_str_ref().unwrap().as_bytes().to_vec() }
+        else { return Err(err("E_TYPE", "chacha20_poly1305_decrypt: aad must be bytes or string", node)); }
+    } else { Vec::new() };
+    let pt = chacha20_poly1305_decrypt_raw(key, nonce, ct, tag, &aad).map_err(|e| err("E_CRYPTO", e, node))?;
     Ok(Value::bytes(pt))
 }
 

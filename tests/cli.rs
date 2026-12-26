@@ -5357,6 +5357,52 @@ print("sha", a, b, c, d, len(e))
 }
 
 #[test]
+fn chacha20_poly1305_builtins_and_avx2_match_software() {
+    let dir = tmp_dir("chacha");
+    let src = r#"key = bytes_from_text("0123456789abcdef0123456789abcdef")
+nonce = bytes_from_text("0123456789ab")
+x = chacha20_xor(key, nonce, "hello world", 1)
+e = chacha20_poly1305_encrypt(key, "attack at dawn", {nonce: nonce, aad: "hdr"})
+d = chacha20_poly1305_decrypt(key, nonce, e["ciphertext"], e["tag"], "hdr")
+badtag = attempt(fn() => chacha20_poly1305_decrypt(key, nonce, e["ciphertext"], bytes_from_text("0123456789abcdef"), "hdr"), er => er["code"])
+badaad = attempt(fn() => chacha20_poly1305_decrypt(key, nonce, e["ciphertext"], e["tag"], "hdx"), er => er["code"])
+auto = chacha20_poly1305_encrypt(key, "roundtrip")
+auto_d = chacha20_poly1305_decrypt(key, auto["nonce"], auto["ciphertext"], auto["tag"])
+badkey = attempt(fn() => chacha20_xor(bytes_from_text("short"), nonce, "x"), er => er["code"])
+badctr = attempt(fn() => chacha20_xor(key, nonce, "x", -1), er => er["code"])
+big = fold(range(4096), "", fn(acc, i) => acc + "abcdefghijklmnop")
+bc = chacha20_xor(key, nonce, big, 1)
+bp = chacha20_xor(key, nonce, bc, 1)
+p_ok = verify(bytes_to_text(bp) == big, "xor roundtrip big")
+print("chacha", hex_encode(x), hex_encode(e["ciphertext"]), hex_encode(e["tag"]), bytes_to_text(d),
+      badtag, badaad, len(auto["nonce"]), bytes_to_text(auto_d), badkey, badctr, p_ok, len(bc), sha256(bc))
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "chacha interp stderr: {ierr}");
+    for needle in [
+        "2cae4afa1234ee9f8e5dbd",
+        "25bf52f71e7fb9918811bd1d01ce",
+        "ebd17dbe40504ebdbd396a14df2f4c02",
+        "attack at dawn",
+        "E_CRYPTOE_CRYPTO12roundtripE_CRYPTOE_ARGS",
+    ] {
+        assert!(iout.contains(needle), "interp out missing {needle:?}: {iout}");
+    }
+    assert!(iout.contains("true65536"), "big roundtrip: {iout}");
+    let sw = Command::new(bin()).env("AIL2_NO_CHACHA_AVX2", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
+    assert_eq!(sw.status.code(), Some(0), "sw interp stderr: {}", String::from_utf8_lossy(&sw.stderr));
+    assert_eq!(String::from_utf8_lossy(&sw.stdout).trim(), iout.trim(), "interp avx2/scalar parity");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "chacha build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
+    let asw = Command::new(&aot_bin).env("AIL2_NO_CHACHA_AVX2", "1").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&asw.stdout).trim(), iout.trim(), "AOT avx2/scalar parity");
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

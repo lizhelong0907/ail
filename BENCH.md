@@ -189,3 +189,19 @@ through `sha256_bytes`, so TLS handshake throughput improves too. Correctness:
 `sha256ni_matches_software_sha256` cross-checks 33 lengths (0..200 000 bytes) plus NIST CAVS
 vectors; `sha256_ni_hardware_path_matches_software_vectors` checks builtin/HMAC outputs in
 interpreter and AOT with and without `AIL2_NO_SHANI=1`.
+
+## ChaCha20 / Poly1305 (x86 AVX2)
+
+Portable scalar ChaCha20 vs the AVX2 path (`src/chacha.rs`: 8 blocks in parallel, 16 ymm state
+vectors, byte-shuffle rot16/rot8, scalar lane scatter), switched with `AIL2_NO_CHACHA_AVX2=1`.
+1 MiB payload (`read_bytes`), same binary:
+
+| benchmark | scalar | AVX2 | speedup |
+|---|---|---|---|
+| raw `chacha20_xor`, 256 × 1 MiB (interp & AOT) | 0.46 s (~570 MB/s) | **0.11 s (~3.1 GB/s)** | ~5× (net of ~30 ms startup: 5.4×) |
+| `chacha20_poly1305` encrypt+decrypt roundtrip, 64 × 1 MiB | 0.29–0.31 s | **0.12–0.13 s** | 2.4× |
+
+Poly1305 itself is scalar donna64 (44-bit limbs); the AEAD roundtrip is now Poly1305-bound.
+Correctness: RFC 8439 §2.3.2 block, §2.4.2 encryption, §2.5.2 Poly1305 and §2.8.2 AEAD vectors in
+`chacha::tests::rfc8439_vectors`, plus `chacha20_avx2_matches_scalar` across lengths 0..20 000
+(crossing the 512-byte batch boundary and u32 counter wrap).

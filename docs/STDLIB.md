@@ -574,6 +574,14 @@ entities decoded) both return a document node:
     authentication failure is `E_CRYPTO`.
   - `aes_cbc_encrypt(key, iv, plaintext) -> bytes` / `aes_cbc_decrypt(key, iv, ciphertext) -> bytes`
     (16-byte IV, PKCS#7 padding; bad padding/key is `E_CRYPTO`).
+- ChaCha20 / Poly1305 (RFC 8439, pure Rust; ChaCha20 uses AVX2 8-block parallelism when the
+  CPU supports it, ~3 GB/s, `AIL2_NO_CHACHA_AVX2=1` forces scalar):
+  - `chacha20_xor(key, nonce, data, counter?) -> bytes` — raw stream XOR; key 32 bytes, nonce
+    12 bytes, `counter` block counter (int `0..2^32-1`, default 0); `data` string or bytes.
+  - `chacha20_poly1305_encrypt(key, plaintext, opts?) -> {nonce, ciphertext, tag}`; opts
+    `{nonce?: bytes(12), aad?: bytes|string}` (random 12-byte nonce when omitted; 16-byte tag).
+    `chacha20_poly1305_decrypt(key, nonce, ciphertext, tag, aad?) -> bytes`; wrong key/tag/aad or
+    bad sizes is `E_CRYPTO` (tag compare constant-time).
 - `url_encode(s)`, `url_decode(s)` (form `+` -> space),
   `url_build_query(map) -> string` (sorted keys, percent-encoded, nil -> empty),
   `parse_query(q) -> map` (round-trips with `url_build_query`),
