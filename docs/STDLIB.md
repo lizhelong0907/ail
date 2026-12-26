@@ -186,13 +186,13 @@ entities decoded) both return a document node:
   installed at runtime, `https://` falls back to `curl` (if available).
   Options: `verify_tls: false` disables verification (explicit opt-in for
   self-signed/local endpoints); `ca_file: path`, `ca_path: dir` select custom CA
-  trust locations (e.g. test certs or internal CAs). `http_download` supports
-  the same TLS options and native HTTPS streaming/redirects.
-  (The language's own `http_serve` server is still plain HTTP only; put it
-  behind a reverse proxy or OpenSSL `s_server` for TLS termination.)
+  trust locations (e.g. test certs or internal CAs); `cert_file` + `key_file`
+  present a client certificate for mutual TLS. `http_download` supports the
+  same TLS options and native HTTPS streaming/redirects.
 - `http_request(url, opts?) -> {status, body, body_bytes, headers, url}`; opts
   `{method: "GET", headers: {...}, body: ..., timeout_s: 30,
-  follow_redirects: true, max_redirects: 5, verify_tls: true, ca_file?, ca_path?}`
+  follow_redirects: true, max_redirects: 5, verify_tls: true, ca_file?, ca_path?,
+  cert_file?, key_file?}`
   (`body` string/bytes is sent raw, map/list/number/bool is JSON-serialized;
   header CR/LF rejected). Both `http://` and `https://` are native std HTTP/1.1
   clients (no curl, no external process) when OpenSSL is available:
@@ -204,14 +204,20 @@ entities decoded) both return a document node:
   native `http://` and `https://` via built-in OpenSSL TLS when available, curl
   otherwise); opts are the same as `http_request` (`method`, `headers`, `body`,
   `timeout_s`, `follow_redirects`, `max_redirects`, `verify_tls`, `ca_file`,
-  `ca_path`). Creates parent directories. Redirects keep the final URL.
+  `ca_path`, `cert_file`, `key_file`). Creates parent directories. Redirects
+  keep the final URL.
 - `http_serve(port, handler, opts?)` blocks accepting connections:
-  opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000}`.
+  opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000,
+  tls_cert?: path, tls_key?: path, tls_client_ca?: path}`.
   Thread-per-connection HTTP/1.1 server with keep-alive (honors
   `Connection: close`, HTTP/1.0 defaults), pipelined request buffering,
   chunked request bodies (extensions + trailers), concurrent connections, idle
-  timeout `timeout_ms`, body cap 16 MB. Handler receives `req = {method, path,
-  query, raw_path, version, headers: {...lowercase}, body, body_bytes}` and
+  timeout `timeout_ms`, body cap 16 MB. If `tls_cert` + `tls_key` (PEM) are
+  given the listener speaks HTTPS via the same dynamic OpenSSL backend (server
+  handshake `SSL_accept`, shared `SSL_CTX`); adding `tls_client_ca` (PEM CA)
+  enables mutual TLS requiring a client certificate (`E_TLS` on TLS setup
+  failure). Handler receives `req = {method, path, query, raw_path, version,
+  tls, headers: {...lowercase}, body, body_bytes}` (`tls` is a bool) and
   returns:
   - map `{status?: 200, headers?: {...}, body?: ..., body_file?: path}` — if
     `body_file` is a string path, the response streams that file (chunked copy,
@@ -223,7 +229,7 @@ entities decoded) both return a document node:
     `nil` body empty;
   - string -> 200 `text/plain`; `nil` -> 404 `not found`.
   Handler errors are caught and sent as HTTP 500 JSON error; malformed request
-  -> 400. Returns `{port, served, host}` when `max_requests` is reached.
+  -> 400. Returns `{port, served, host, tls}` when `max_requests` is reached.
   Server responses always use `Content-Length` (keep-alive friendly).
 
 ## Binary data (`bytes`)

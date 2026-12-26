@@ -1894,3 +1894,56 @@ v11 = verify(attempt(fn() => http_request(u + "/hello", {ca_file: "__KEY__"}), (
     let _ = srv2.wait();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "tls aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn builtin_tls_server_and_mutual_tls_work() {
+    let dir = tmp_dir("tls_server");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cert = manifest.join("tests/fixtures/tls_cert.pem");
+    let key = manifest.join("tests/fixtures/tls_key.pem");
+    let port: u16 = 33000 + (std::process::id() % 10000) as u16;
+    let port2 = port + 1;
+    let src = r#"cert = "__CERT__"
+key = "__KEY__"
+srv = http_serve(__PORT__, req => when req["path"] {
+  "/hello" => {status: 200, headers: {"Content-Type": "application/json"}, body: {msg: "hi tls", tls: req["tls"], method: req["method"]}},
+  "/bin" => {status: 200, body: bytes_from_ints([0, 1, 2, 255])},
+  "/redirect" => {status: 302, headers: {"Location": "/hello"}, body: ""},
+  _ => nil
+}, {max_requests: 6, timeout_ms: 5000, tls_cert: cert, tls_key: key})
+srv2 = http_serve(__PORT2__, req => {status: 200, body: "mtls ok"}, {max_requests: 1, timeout_ms: 5000, tls_cert: cert, tls_key: key, tls_client_ca: cert})
+cl = seq([
+  fn() => let _ = sleep_ms(800) in attempt(fn() => http_request("https://127.0.0.1:__PORT__/hello"), (e) => e["code"]),
+  fn() => http_request("https://127.0.0.1:__PORT__/hello", {ca_file: cert}),
+  fn() => http_request("https://localhost:__PORT__/hello", {ca_file: cert}),
+  fn() => http_request("https://127.0.0.1:__PORT__/bin", {ca_file: cert}),
+  fn() => http_request("https://127.0.0.1:__PORT__/redirect", {ca_file: cert}),
+  fn() => http_post("https://127.0.0.1:__PORT__/hello", "x", {ca_file: cert})
+])
+v0 = verify(cl[0] == "E_TLS", "https server rejects untrusted")
+j1 = parse_json(cl[1]["body"])
+v1 = verify(cl[1]["status"] == 200 && j1["msg"] == "hi tls" && j1["tls"] == true && j1["method"] == "GET", "https server ca_file")
+v2 = verify(cl[2]["status"] == 200 && parse_json(cl[2]["body"])["msg"] == "hi tls", "https server localhost")
+v3 = verify(cl[3]["body_bytes"] == bytes_from_ints([0, 1, 2, 255]), "https server binary")
+v4 = verify(cl[4]["status"] == 200 && parse_json(cl[4]["body"])["msg"] == "hi tls" && cl[4]["url"] == "https://127.0.0.1:__PORT__/hello", "https server redirect")
+v5 = verify(cl[5]["status"] == 200 && parse_json(cl[5]["body"])["method"] == "POST", "https server post")
+cl2 = seq([
+  fn() => let _ = sleep_ms(800) in attempt(fn() => http_request("https://127.0.0.1:__PORT2__/x", {ca_file: cert}), (e) => e["code"]),
+  fn() => http_request("https://127.0.0.1:__PORT2__/x", {ca_file: cert, cert_file: cert, key_file: key})
+])
+v6 = verify(cl2[0] == "E_TLS", "mtls rejects missing client cert")
+v7 = verify(cl2[1]["status"] == 200 && cl2[1]["body"] == "mtls ok", "mtls client cert succeeds")
+"#.replace("__CERT__", cert.to_str().unwrap())
+   .replace("__KEY__", key.to_str().unwrap())
+   .replace("__PORT__", &port.to_string())
+   .replace("__PORT2__", &port2.to_string());
+    let plan = dir.join("tls_server.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "tls server interp stderr: {err}");
+    let bin_path = dir.join("tls_server_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "tls server build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "tls server aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

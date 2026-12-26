@@ -1780,6 +1780,11 @@ fn b_html_links(args: &[Value], node: &str) -> Result<Value, AilError> {
 
 struct OpenSslApi {
     client_method: unsafe extern "C" fn() -> *const std::ffi::c_void,
+    server_method: Option<unsafe extern "C" fn() -> *const std::ffi::c_void>,
+    use_certificate_file: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, std::ffi::c_int) -> std::ffi::c_int>,
+    use_privatekey_file: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, std::ffi::c_int) -> std::ffi::c_int>,
+    check_privatekey: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int>,
+    accept: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int>,
     ctx_new: unsafe extern "C" fn(*const std::ffi::c_void) -> *mut std::ffi::c_void,
     ctx_free: unsafe extern "C" fn(*mut std::ffi::c_void),
     ctx_set_verify: unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_void),
@@ -1836,6 +1841,11 @@ fn load_openssl_api() -> Option<OpenSslApi> {
             .or_else(|| sym_any(ssl_h, crypto_h, "SSLv23_client_method"))?;
         Some(OpenSslApi {
             client_method,
+            server_method: sym_any(ssl_h, crypto_h, "TLS_server_method"),
+            use_certificate_file: sym(ssl_h, "SSL_CTX_use_certificate_file"),
+            use_privatekey_file: sym(ssl_h, "SSL_CTX_use_PrivateKey_file"),
+            check_privatekey: sym(ssl_h, "SSL_CTX_check_private_key"),
+            accept: sym(ssl_h, "SSL_accept"),
             ctx_new: sym(ssl_h, "SSL_CTX_new")?,
             ctx_free: sym(ssl_h, "SSL_CTX_free")?,
             ctx_set_verify: sym(ssl_h, "SSL_CTX_set_verify")?,
@@ -1881,12 +1891,40 @@ fn tls_error_detail(api: &OpenSslApi, prefix: &str) -> String {
     if msgs.is_empty() { prefix.to_string() } else { format!("{prefix}: {}", msgs.join("; ")) }
 }
 
+#[derive(Clone)]
+struct TlsOptions {
+    verify: bool,
+    ca_file: Option<String>,
+    ca_path: Option<String>,
+    cert_file: Option<String>,
+    key_file: Option<String>,
+}
+
+impl Default for TlsOptions {
+    fn default() -> Self { TlsOptions { verify: true, ca_file: None, ca_path: None, cert_file: None, key_file: None } }
+}
+
+fn tls_opts_from(m: Option<&crate::value::MapData>) -> TlsOptions {
+    let verify = m.and_then(|m| m.get("verify_tls")).and_then(|v| v.as_bool()).unwrap_or(true);
+    let get = |k: &str| -> Option<String> { m.and_then(|m| m.get(k)).and_then(|v| v.as_str_ref()).map(|s| s.to_string()) };
+    TlsOptions { verify, ca_file: get("ca_file"), ca_path: get("ca_path"), cert_file: get("cert_file"), key_file: get("key_file") }
+}
+
 struct TlsStream {
     ssl: *mut std::ffi::c_void,
     ctx: *mut std::ffi::c_void,
+    owns_ctx: bool,
     _tcp: std::net::TcpStream,
     api: &'static OpenSslApi,
     timeout: std::time::Duration,
+}
+
+impl TlsStream {
+    fn set_poll_timeout(&mut self, d: std::time::Duration) {
+        self.timeout = d;
+        let _ = self._tcp.set_read_timeout(Some(d));
+        let _ = self._tcp.set_write_timeout(Some(d));
+    }
 }
 
 impl Drop for TlsStream {
@@ -1894,18 +1932,42 @@ impl Drop for TlsStream {
         unsafe {
             if let Some(sd) = self.api.shutdown { let _ = sd(self.ssl); }
             (self.api.ssl_free)(self.ssl);
-            (self.api.ctx_free)(self.ctx);
+            if self.owns_ctx && !self.ctx.is_null() { (self.api.ctx_free)(self.ctx); }
         }
     }
 }
 
-fn tls_connect(tcp: std::net::TcpStream, host: &str, verify: bool, ca_file: Option<&str>, ca_path: Option<&str>, timeout_s: i64) -> Result<TlsStream, String> {
+fn tls_load_cert_key(api: &OpenSslApi, ctx: *mut std::ffi::c_void, cert_file: &str, key_file: &str) -> Result<(), String> {
+    use std::ffi::CString;
+    let cf = CString::new(cert_file).map_err(|_| "tls: invalid cert_file path".to_string())?;
+    let kf = CString::new(key_file).map_err(|_| "tls: invalid key_file path".to_string())?;
+    let use_cert = api.use_certificate_file.ok_or_else(|| "tls: SSL_CTX_use_certificate_file unavailable".to_string())?;
+    let use_key = api.use_privatekey_file.ok_or_else(|| "tls: SSL_CTX_use_PrivateKey_file unavailable".to_string())?;
+    let check = api.check_privatekey.ok_or_else(|| "tls: SSL_CTX_check_private_key unavailable".to_string())?;
+    // SSL_FILETYPE_PEM = 1
+    if unsafe { use_cert(ctx, cf.as_ptr(), 1) } != 1 { return Err(tls_error_detail(api, "tls: loading certificate file failed")); }
+    if unsafe { use_key(ctx, kf.as_ptr(), 1) } != 1 { return Err(tls_error_detail(api, "tls: loading private key file failed")); }
+    if unsafe { check(ctx) } != 1 { return Err(tls_error_detail(api, "tls: certificate and private key do not match")); }
+    Ok(())
+}
+
+fn tls_connect(tcp: std::net::TcpStream, host: &str, tls: &TlsOptions, timeout_s: i64) -> Result<TlsStream, String> {
     use std::ffi::{CString, c_void};
     let api = openssl_api().ok_or_else(|| "tls: OpenSSL libssl not found".to_string())?;
+    let verify = tls.verify;
+    let ca_file = tls.ca_file.as_deref();
+    let ca_path = tls.ca_path.as_deref();
     let method = unsafe { (api.client_method)() };
     let ctx = unsafe { (api.ctx_new)(method) };
     if ctx.is_null() { return Err(tls_error_detail(api, "tls: SSL_CTX_new failed")); }
     let cleanup_ctx = |ctx: *mut c_void| { unsafe { (api.ctx_free)(ctx); } };
+    if let Some(cf) = tls.cert_file.as_deref() {
+        let kf = match tls.key_file.as_deref() { Some(k) => k, None => { cleanup_ctx(ctx); return Err("tls: cert_file requires key_file".into()); } };
+        if let Err(e) = tls_load_cert_key(api, ctx, cf, kf) { cleanup_ctx(ctx); return Err(e); }
+    } else if tls.key_file.is_some() {
+        cleanup_ctx(ctx);
+        return Err("tls: key_file requires cert_file".into());
+    }
     if verify {
         unsafe { (api.ctx_set_verify)(ctx, 1, std::ptr::null()); (api.ctx_set_verify_depth)(ctx, 10); }
         let env_set = std::env::var("SSL_CERT_FILE").is_ok() || std::env::var("SSL_CERT_DIR").is_ok();
@@ -2005,7 +2067,61 @@ fn tls_connect(tcp: std::net::TcpStream, host: &str, verify: bool, ca_file: Opti
             return Err(msg);
         }
     }
-    Ok(TlsStream { ssl, ctx, _tcp: tcp, api, timeout: std::time::Duration::from_secs(timeout_s.max(1) as u64) })
+    Ok(TlsStream { ssl, ctx, owns_ctx: true, _tcp: tcp, api, timeout: std::time::Duration::from_secs(timeout_s.max(1) as u64) })
+}
+
+struct TlsServerCtx {
+    ctx: *mut std::ffi::c_void,
+    api: &'static OpenSslApi,
+}
+unsafe impl Send for TlsServerCtx {}
+unsafe impl Sync for TlsServerCtx {}
+impl Drop for TlsServerCtx {
+    fn drop(&mut self) { unsafe { (self.api.ctx_free)(self.ctx); } }
+}
+
+fn tls_server_ctx_create(cert_file: &str, key_file: &str, client_ca: Option<&str>) -> Result<TlsServerCtx, String> {
+    use std::ffi::{CString, c_void};
+    let api = openssl_api().ok_or_else(|| "tls: OpenSSL libssl not found".to_string())?;
+    let method = unsafe { (api.server_method.ok_or_else(|| "tls: TLS_server_method unavailable".to_string())?)() };
+    let ctx = unsafe { (api.ctx_new)(method) };
+    if ctx.is_null() { return Err(tls_error_detail(api, "tls: SSL_CTX_new failed")); }
+    let fail = |e: String| -> Result<TlsServerCtx, String> { unsafe { (api.ctx_free)(ctx); } Err(e) };
+    if let Err(e) = tls_load_cert_key(api, ctx, cert_file, key_file) { return fail(e); }
+    if let Some(ca) = client_ca {
+        unsafe { (api.ctx_set_verify)(ctx, 3 /* PEER | FAIL_IF_NO_PEER_CERT */, std::ptr::null()); (api.ctx_set_verify_depth)(ctx, 10); }
+        let load = match api.ctx_load_verify_locations { Some(f) => f, None => return fail("tls: client CA loading unavailable".into()) };
+        let cf = match CString::new(ca) { Ok(c) => c, Err(_) => return fail("tls: invalid tls_client_ca path".into()) };
+        if unsafe { load(ctx, cf.as_ptr(), std::ptr::null()) } != 1 { return fail(tls_error_detail(api, "tls: loading client CA failed")); }
+    } else {
+        unsafe { (api.ctx_set_verify)(ctx, 0, std::ptr::null()); }
+    }
+    Ok(TlsServerCtx { ctx, api })
+}
+
+fn tls_accept(server: &TlsServerCtx, tcp: std::net::TcpStream, timeout_ms: i64) -> Result<TlsStream, String> {
+    use std::ffi::c_void;
+    let api = server.api;
+    let ssl = unsafe { (api.ssl_new)(server.ctx) };
+    if ssl.is_null() { return Err(tls_error_detail(api, "tls: SSL_new failed")); }
+    #[cfg(unix)]
+    let fd = { use std::os::unix::io::AsRawFd; tcp.as_raw_fd() };
+    #[cfg(windows)]
+    let fd = { use std::os::windows::io::AsRawSocket; tcp.as_raw_socket() as std::ffi::c_int };
+    #[cfg(not(any(unix, windows)))]
+    let fd = -1i32;
+    if unsafe { (api.set_fd)(ssl, fd as std::ffi::c_int) } != 1 {
+        unsafe { (api.ssl_free)(ssl); }
+        return Err(tls_error_detail(api, "tls: SSL_set_fd failed"));
+    }
+    let accept = match api.accept { Some(f) => f, None => { unsafe { (api.ssl_free)(ssl); } return Err("tls: SSL_accept unavailable".into()); } };
+    let rc = unsafe { accept(ssl) };
+    if rc != 1 {
+        let msg = tls_error_detail(api, &format!("tls: server handshake failed (ssl error {})", unsafe { (api.get_error)(ssl, rc) }));
+        unsafe { (api.ssl_free)(ssl); }
+        return Err(msg);
+    }
+    Ok(TlsStream { ssl, ctx: std::ptr::null_mut(), owns_ctx: false, _tcp: tcp, api, timeout: std::time::Duration::from_millis(timeout_ms.max(1) as u64) })
 }
 
 impl std::io::Read for TlsStream {
@@ -2019,12 +2135,16 @@ impl std::io::Read for TlsStream {
             let err = unsafe { (self.api.get_error)(self.ssl, rc) };
             match err {
                 2 | 3 => {
+                    let os = std::io::Error::last_os_error();
+                    if matches!(os.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { return Err(os); }
                     if start.elapsed() >= self.timeout { return Err(Error::new(ErrorKind::TimedOut, "TLS read timed out")); }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 6 => return Ok(0),
                 5 => {
                     if rc == 0 { return Ok(0); }
+                    let os = std::io::Error::last_os_error();
+                    if matches!(os.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { return Err(os); }
                     let msg = tls_error_detail(self.api, "TLS syscall error");
                     return Err(Error::new(ErrorKind::UnexpectedEof, msg));
                 }
@@ -2048,6 +2168,8 @@ impl std::io::Write for TlsStream {
             let err = unsafe { (self.api.get_error)(self.ssl, rc) };
             match err {
                 2 | 3 => {
+                    let os = std::io::Error::last_os_error();
+                    if matches!(os.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { return Err(os); }
                     if start.elapsed() >= self.timeout { return Err(Error::new(ErrorKind::TimedOut, "TLS write timed out")); }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -2212,11 +2334,11 @@ fn http_parse_response_headers(head: &str) -> Result<(u16, BTreeMap<String, Stri
     Ok((status, headers))
 }
 
-fn http_native_once(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, verify_tls: bool, ca_file: Option<&str>, ca_path: Option<&str>) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+fn http_native_once(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
     use std::io::Write;
     let tcp = http_connect_tcp(host, port, timeout_s)?;
     let mut stream = if scheme.eq_ignore_ascii_case("https") {
-        HttpStream::Tls(tls_connect(tcp, host, verify_tls, ca_file, ca_path, timeout_s)?)
+        HttpStream::Tls(tls_connect(tcp, host, tls, timeout_s)?)
     } else {
         HttpStream::Plain(tcp)
     };
@@ -2329,9 +2451,7 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
     let timeout = opt_int(args, 1, "timeout_s", 30).max(1);
     let follow = opts.and_then(|m| m.get("follow_redirects")).and_then(|v| v.as_bool()).unwrap_or(true);
     let max_redirects = opts.and_then(|m| m.get("max_redirects")).and_then(|v| v.as_int()).unwrap_or(5).max(0) as usize;
-    let verify_tls = opts.and_then(|m| m.get("verify_tls")).and_then(|v| v.as_bool()).unwrap_or(true);
-    let ca_file = opts.and_then(|m| m.get("ca_file")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
-    let ca_path = opts.and_then(|m| m.get("ca_path")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let tls = tls_opts_from(opts);
     let mut body: Option<Vec<u8>> = None;
     if let Some(bv) = opts.and_then(|m| m.get("body")) {
         if bv.is_nil() { body = None; }
@@ -2357,18 +2477,18 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
         else { false }
     };
     if !scheme_supported(&url) {
-        return http_curl_request(&url, &method, &headers, body.as_deref(), timeout, verify_tls, ca_file.as_deref(), ca_path.as_deref(), node);
+        return http_curl_request(&url, &method, &headers, body.as_deref(), timeout, &tls, node);
     }
     let mut cur_url = url;
     let mut cur_method = method;
     let mut cur_body = body;
     for hop in 0..=max_redirects {
         if !scheme_supported(&cur_url) {
-            return http_curl_request(&cur_url, &cur_method, &headers, cur_body.as_deref(), timeout, verify_tls, ca_file.as_deref(), ca_path.as_deref(), node);
+            return http_curl_request(&cur_url, &cur_method, &headers, cur_body.as_deref(), timeout, &tls, node);
         }
         let (scheme, host, port, path) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_request: {e}"), node))?;
-        let (status, resp_headers, resp_body) = http_native_once(&host, port, &path, &scheme, &cur_method, &headers, cur_body.as_deref(), timeout, verify_tls, ca_file.as_deref(), ca_path.as_deref())
-            .map_err(|e| if e.starts_with("tls:") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
+        let (status, resp_headers, resp_body) = http_native_once(&host, port, &path, &scheme, &cur_method, &headers, cur_body.as_deref(), timeout, &tls)
+            .map_err(|e| if e.starts_with("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
         let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
         if follow && is_redirect {
             if let Some(loc) = resp_headers.get("location") {
@@ -2389,7 +2509,7 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
     Err(err("E_HTTP", "http_request: redirect loop", node))
 }
 
-fn http_curl_request(url: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, verify_tls: bool, ca_file: Option<&str>, ca_path: Option<&str>, node: &str) -> Result<Value, AilError> {
+fn http_curl_request(url: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, node: &str) -> Result<Value, AilError> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let base = std::env::temp_dir().join(format!("ail2_http_{}_{}", std::process::id(), stamp));
     let hdr_path = base.with_extension("hdr");
@@ -2400,9 +2520,11 @@ fn http_curl_request(url: &str, method: &str, headers: &[(String, String)], body
     }
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["-sS", "-L", "--max-time", &timeout_s.max(1).to_string(), "-X", method, "-D", hdr_path.to_str().unwrap_or(""), "-o", body_path.to_str().unwrap_or(""), "-w", "%{http_code}"]);
-    if !verify_tls { cmd.arg("-k"); }
-    if let Some(cf) = ca_file { cmd.args(["--cacert", cf]); }
-    if let Some(cp) = ca_path { cmd.args(["--capath", cp]); }
+    if !tls.verify { cmd.arg("-k"); }
+    if let Some(cf) = &tls.ca_file { cmd.args(["--cacert", cf]); }
+    if let Some(cp) = &tls.ca_path { cmd.args(["--capath", cp]); }
+    if let Some(cf) = &tls.cert_file { cmd.args(["--cert", cf]); }
+    if let Some(kf) = &tls.key_file { cmd.args(["--key", kf]); }
     for (k, v) in headers { cmd.args(["-H", &format!("{k}: {v}")]); }
     if body.is_some() { cmd.args(["--data-binary", &format!("@{}", in_path.to_string_lossy())]); }
     cmd.arg(url);
@@ -2474,11 +2596,11 @@ fn http_decode_chunked_sink<R: std::io::Read + ?Sized>(stream: &mut R, work: &mu
     Ok(())
 }
 
-fn http_connect_and_head(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, verify_tls: bool, ca_file: Option<&str>, ca_path: Option<&str>) -> Result<(HttpStream, u16, BTreeMap<String, String>, Vec<u8>), String> {
+fn http_connect_and_head(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions) -> Result<(HttpStream, u16, BTreeMap<String, String>, Vec<u8>), String> {
     use std::io::Write;
     let tcp = http_connect_tcp(host, port, timeout_s)?;
     let mut stream = if scheme.eq_ignore_ascii_case("https") {
-        HttpStream::Tls(tls_connect(tcp, host, verify_tls, ca_file, ca_path, timeout_s)?)
+        HttpStream::Tls(tls_connect(tcp, host, tls, timeout_s)?)
     } else {
         HttpStream::Plain(tcp)
     };
@@ -2512,7 +2634,7 @@ fn http_connect_and_head(host: &str, port: u16, path: &str, scheme: &str, method
     Ok((stream, status, resp_headers, buf[header_end + 4..].to_vec()))
 }
 
-fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<Vec<u8>>, timeout_s: i64, follow: bool, max_redirects: usize, verify_tls: bool, ca_file: Option<&str>, ca_path: Option<&str>, node: &str) -> Result<Value, AilError> {
+fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<Vec<u8>>, timeout_s: i64, follow: bool, max_redirects: usize, tls: &TlsOptions, node: &str) -> Result<Value, AilError> {
     use std::io::Write;
     let mut cur_url = url.to_string();
     let mut cur_method = method.to_string();
@@ -2525,11 +2647,11 @@ fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String,
     };
     for hop in 0..=max_redirects {
         if !scheme_supported(&cur_url) {
-            return http_curl_download(&cur_url, path, &cur_method, headers, cur_body.as_deref(), timeout_s, verify_tls, ca_file, ca_path, node);
+            return http_curl_download(&cur_url, path, &cur_method, headers, cur_body.as_deref(), timeout_s, tls, node);
         }
         let (scheme, host, port, upath) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_download: {e}"), node))?;
-        let (mut stream, status, resp_headers, work) = http_connect_and_head(&host, port, &upath, &scheme, &cur_method, headers, cur_body.as_deref(), timeout_s, verify_tls, ca_file, ca_path)
-            .map_err(|e| if e.starts_with("tls:") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
+        let (mut stream, status, resp_headers, work) = http_connect_and_head(&host, port, &upath, &scheme, &cur_method, headers, cur_body.as_deref(), timeout_s, tls)
+            .map_err(|e| if e.starts_with("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
         if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp_headers.get("location") {
                 if hop >= max_redirects { return Err(err("E_HTTP", format!("http_download: too many redirects (max {max_redirects})"), node)); }
@@ -2603,7 +2725,7 @@ fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String,
     Err(err("E_HTTP", "http_download: redirect loop", node))
 }
 
-fn http_curl_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, verify_tls: bool, ca_file: Option<&str>, ca_path: Option<&str>, node: &str) -> Result<Value, AilError> {
+fn http_curl_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, node: &str) -> Result<Value, AilError> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let base = std::env::temp_dir().join(format!("ail2_dl_{}_{}", std::process::id(), stamp));
     let hdr_path = base.with_extension("hdr");
@@ -2614,9 +2736,11 @@ fn http_curl_download(url: &str, path: &str, method: &str, headers: &[(String, S
     if let Some(b) = body { std::fs::write(&in_path, b).map_err(|e| err("E_IO", format!("http_download: temp file: {e}"), node))?; }
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["-sS", "-L", "--max-time", &timeout_s.max(1).to_string(), "-X", method, "-D", hdr_path.to_str().unwrap_or(""), "-o", path, "-w", "%{http_code}"]);
-    if !verify_tls { cmd.arg("-k"); }
-    if let Some(cf) = ca_file { cmd.args(["--cacert", cf]); }
-    if let Some(cp) = ca_path { cmd.args(["--capath", cp]); }
+    if !tls.verify { cmd.arg("-k"); }
+    if let Some(cf) = &tls.ca_file { cmd.args(["--cacert", cf]); }
+    if let Some(cp) = &tls.ca_path { cmd.args(["--capath", cp]); }
+    if let Some(cf) = &tls.cert_file { cmd.args(["--cert", cf]); }
+    if let Some(kf) = &tls.key_file { cmd.args(["--key", kf]); }
     for (k, v) in headers { cmd.args(["-H", &format!("{k}: {v}")]); }
     if body.is_some() { cmd.args(["--data-binary", &format!("@{}", in_path.to_string_lossy())]); }
     cmd.arg(url);
@@ -2660,9 +2784,7 @@ fn b_http_download(args: &[Value], node: &str) -> Result<Value, AilError> {
     let timeout = opt_int(args, 2, "timeout_s", 30).max(1);
     let follow = opts.and_then(|m| m.get("follow_redirects")).and_then(|v| v.as_bool()).unwrap_or(true);
     let max_redirects = opts.and_then(|m| m.get("max_redirects")).and_then(|v| v.as_int()).unwrap_or(5).max(0) as usize;
-    let verify_tls = opts.and_then(|m| m.get("verify_tls")).and_then(|v| v.as_bool()).unwrap_or(true);
-    let ca_file = opts.and_then(|m| m.get("ca_file")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
-    let ca_path = opts.and_then(|m| m.get("ca_path")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let tls = tls_opts_from(opts);
     let mut body: Option<Vec<u8>> = None;
     if let Some(bv) = opts.and_then(|m| m.get("body")) {
         if bv.is_nil() { body = None; }
@@ -2683,9 +2805,9 @@ fn b_http_download(args: &[Value], node: &str) -> Result<Value, AilError> {
     let lower = url.to_ascii_lowercase();
     let native_ok = lower.starts_with("http://") || (lower.starts_with("https://") && openssl_api().is_some());
     if native_ok {
-        http_native_download(&url, &path, &method, &headers, body, timeout, follow, max_redirects, verify_tls, ca_file.as_deref(), ca_path.as_deref(), node)
+        http_native_download(&url, &path, &method, &headers, body, timeout, follow, max_redirects, &tls, node)
     } else {
-        http_curl_download(&url, &path, &method, &headers, body.as_deref(), timeout, verify_tls, ca_file.as_deref(), ca_path.as_deref(), node)
+        http_curl_download(&url, &path, &method, &headers, body.as_deref(), timeout, &tls, node)
     }
 }
 
@@ -4656,12 +4778,31 @@ fn http_find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+enum ServerStream {
+    Plain(std::net::TcpStream),
+    Tls(TlsStream),
+}
+
+impl std::io::Read for ServerStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self { ServerStream::Plain(s) => s.read(buf), ServerStream::Tls(s) => s.read(buf) }
+    }
+}
+impl std::io::Write for ServerStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self { ServerStream::Plain(s) => s.write(buf), ServerStream::Tls(s) => s.write(buf) }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self { ServerStream::Plain(s) => s.flush(), ServerStream::Tls(s) => s.flush() }
+    }
+}
+
 struct HttpConn {
-    stream: std::net::TcpStream,
+    stream: ServerStream,
     buf: Vec<u8>,
 }
 
-fn http_server_read(stream: &mut std::net::TcpStream, buf: &mut Vec<u8>, what: &str, cap: usize, start: std::time::Instant, timeout_ms: i64) -> Result<usize, String> {
+fn http_server_read<R: std::io::Read + ?Sized>(stream: &mut R, buf: &mut Vec<u8>, what: &str, cap: usize, start: std::time::Instant, timeout_ms: i64) -> Result<usize, String> {
     use std::io::Read;
     let mut tmp = [0u8; 8192];
     loop {
@@ -4723,7 +4864,7 @@ fn http_decode_chunked_server(conn: &mut HttpConn, work: &mut Vec<u8>, out: &mut
     Ok(())
 }
 
-fn http_read_request(conn: &mut HttpConn, counter: &std::sync::atomic::AtomicI64, max_requests: i64, timeout_ms: i64) -> Result<Option<(Value, bool)>, String> {
+fn http_read_request(conn: &mut HttpConn, counter: &std::sync::atomic::AtomicI64, max_requests: i64, timeout_ms: i64, tls_on: bool) -> Result<Option<(Value, bool)>, String> {
     use std::sync::atomic::Ordering;
     let start = std::time::Instant::now();
     let header_end;
@@ -4803,6 +4944,7 @@ fn http_read_request(conn: &mut HttpConn, counter: &std::sync::atomic::AtomicI64
     req.insert("raw_path".to_string(), Value::str(raw_path));
     req.insert("query".to_string(), Value::str(query));
     req.insert("version".to_string(), Value::str(version));
+    req.insert("tls".to_string(), Value::Bool(tls_on));
     req.insert("headers".to_string(), Value::map(headers));
     req.insert("body".to_string(), Value::str(String::from_utf8_lossy(&body).into_owned()));
     req.insert("body_bytes".to_string(), Value::bytes(body.clone()));
@@ -4862,7 +5004,7 @@ fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
     (status, headers, body_bytes)
 }
 
-fn http_write_file_response(stream: &mut std::net::TcpStream, status: u16, headers: &[(String, String)], path: &str, keep_alive: bool) -> std::io::Result<u64> {
+fn http_write_file_response<W: std::io::Write + ?Sized>(stream: &mut W, status: u16, headers: &[(String, String)], path: &str, keep_alive: bool) -> std::io::Result<u64> {
     use std::io::{Read, Write};
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
@@ -4887,7 +5029,7 @@ fn http_write_file_response(stream: &mut std::net::TcpStream, status: u16, heade
     Ok(len)
 }
 
-fn http_write_response(stream: &mut std::net::TcpStream, status: u16, headers: &[(String, String)], body: &[u8], keep_alive: bool) -> std::io::Result<()> {
+fn http_write_response<W: std::io::Write + ?Sized>(stream: &mut W, status: u16, headers: &[(String, String)], body: &[u8], keep_alive: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut head = format!("HTTP/1.1 {status} {}\r\n", http_reason(status));
     for (k, v) in headers {
@@ -4901,14 +5043,28 @@ fn http_write_response(stream: &mut std::net::TcpStream, status: u16, headers: &
     stream.flush()
 }
 
-fn http_serve_conn(mut stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, counter: Arc<std::sync::atomic::AtomicI64>, max_requests: i64) {
+fn http_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, counter: Arc<std::sync::atomic::AtomicI64>, max_requests: i64, tls_ctx: Option<Arc<TlsServerCtx>>) {
     use std::sync::atomic::Ordering;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(1).min(200) as u64)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(1) as u64)));
-    let mut conn = HttpConn { stream, buf: Vec::new() };
+    let tmo = timeout_ms.max(1);
+    let tls_on = tls_ctx.is_some();
+    let mut conn = if let Some(ctx) = tls_ctx {
+        let _ = raw_stream.set_read_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
+        let _ = raw_stream.set_write_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
+        match tls_accept(&ctx, raw_stream, tmo) {
+            Ok(mut t) => {
+                t.set_poll_timeout(std::time::Duration::from_millis(tmo.min(200) as u64));
+                HttpConn { stream: ServerStream::Tls(t), buf: Vec::new() }
+            }
+            Err(_) => return,
+        }
+    } else {
+        let _ = raw_stream.set_read_timeout(Some(std::time::Duration::from_millis(tmo.min(200) as u64)));
+        let _ = raw_stream.set_write_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
+        HttpConn { stream: ServerStream::Plain(raw_stream), buf: Vec::new() }
+    };
     loop {
         if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { break; }
-        match http_read_request(&mut conn, &counter, max_requests, timeout_ms) {
+        match http_read_request(&mut conn, &counter, max_requests, timeout_ms, tls_on) {
             Ok(None) => break,
             Err(msg) => {
                 if msg.contains("timed out") { break; }
@@ -4969,6 +5125,20 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
     let max_requests = opt_int(args, 2, "max_requests", 0);
     let timeout_ms = opt_int(args, 2, "timeout_ms", 15_000).max(1);
     if max_requests < 0 { return Err(err("E_HTTP", "http_serve: max_requests must be >= 0", node)); }
+    let opts_map = args.get(2).and_then(|v| v.as_map_ref());
+    let tls_cert = opts_map.and_then(|m| m.get("tls_cert")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let tls_key = opts_map.and_then(|m| m.get("tls_key")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let tls_client_ca = opts_map.and_then(|m| m.get("tls_client_ca")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    if tls_cert.is_some() != tls_key.is_some() {
+        return Err(err("E_TLS", "http_serve: tls_cert and tls_key must be provided together", node));
+    }
+    if tls_client_ca.is_some() && tls_cert.is_none() {
+        return Err(err("E_TLS", "http_serve: tls_client_ca requires tls_cert/tls_key", node));
+    }
+    let tls_ctx: Option<Arc<TlsServerCtx>> = if let Some(cert_path) = &tls_cert {
+        Some(Arc::new(tls_server_ctx_create(cert_path, tls_key.as_deref().unwrap_or(""), tls_client_ca.as_deref()).map_err(|e| err("E_TLS", e, node))?))
+    } else { None };
+    let tls_enabled = tls_ctx.is_some();
     let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
         .map_err(|e| err("E_HTTP", format!("http_serve: bind {host}:{port}: {e}"), node))?;
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
@@ -4985,8 +5155,9 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
                 let n = node.to_string();
                 let hs = holes_shared.clone();
                 let ct = counter.clone();
+                let tc = tls_ctx.clone();
                 match std::thread::Builder::new().name("ail2-http".to_string()).spawn(move || {
-                    http_serve_conn(stream, h, n, hs, timeout_ms, ct, max_requests);
+                    http_serve_conn(stream, h, n, hs, timeout_ms, ct, max_requests, tc);
                 }) {
                     Ok(jh) => handles.push(jh),
                     Err(e) => {
@@ -5011,5 +5182,6 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
         ("port", Value::Int(actual_port as i64)),
         ("served", Value::Int(served)),
         ("host", Value::str(host.as_str())),
+        ("tls", Value::Bool(tls_enabled)),
     ]))
 }
