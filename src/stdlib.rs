@@ -327,6 +327,14 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "ffi_open" => Some(b_ffi_open(args, node)),
         "ffi_call" => Some(b_ffi_call(args, node)),
         "ffi_close" => Some(b_ffi_close(args, node)),
+        "ffi_struct" => Some(b_ffi_struct(args, node)),
+        "ffi_alloc" => Some(b_ffi_alloc(args, node)),
+        "ffi_free" => Some(b_ffi_free(args, node)),
+        "ffi_get" => Some(b_ffi_get(args, node)),
+        "ffi_set" => Some(b_ffi_set(args, node)),
+        "ffi_callback" => Some(b_ffi_callback(args, node)),
+        "ffi_callback_free" => Some(b_ffi_callback_free(args, node)),
+        "ffi_callback_error" => Some(b_ffi_callback_error(args, node)),
         _ => None,
     }
 }
@@ -14364,74 +14372,569 @@ fn b_ffi_close(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::Nil)
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum FfiTy { Void, Int, UInt, Long, ULong, Double, Str, Ptr, Buf }
+#[derive(Clone, Debug, PartialEq)]
+enum Fty {
+    Void, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64, Float, Double,
+    Str, Ptr, Buf, Struct(String), StructPtr(String),
+}
 
-fn parse_ffi_ty(raw: &str, is_return: bool, node: &str) -> Result<FfiTy, AilError> {
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FfiType { size: usize, alignment: u16, ty: u16, elements: *mut *mut FfiType }
+
+#[repr(C)]
+struct FfiCif {
+    abi: u32,
+    nargs: u32,
+    arg_types: *mut *mut FfiType,
+    rtype: *mut FfiType,
+    bytes: u32,
+    flags: u32,
+    _pad: [u64; 8],
+}
+
+const FFI_TYPE_STRUCT: u16 = 13;
+
+type PrepCifFn = unsafe extern "C" fn(*mut FfiCif, u32, u32, *mut FfiType, *mut *mut FfiType) -> u32;
+type PrepCifVarFn = unsafe extern "C" fn(*mut FfiCif, u32, u32, u32, *mut FfiType, *mut *mut FfiType) -> u32;
+type FfiCallFn = unsafe extern "C" fn(*mut FfiCif, *mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void);
+type ClosureFun = unsafe extern "C" fn(*mut FfiCif, *mut core::ffi::c_void, *mut *mut core::ffi::c_void, *mut core::ffi::c_void);
+type PrepClosureFn = unsafe extern "C" fn(*mut core::ffi::c_void, *mut FfiCif, Option<ClosureFun>, *mut core::ffi::c_void, *mut core::ffi::c_void) -> u32;
+
+struct FfiLib {
+    prep_cif: PrepCifFn,
+    prep_cif_var: PrepCifVarFn,
+    call: FfiCallFn,
+    closure_alloc: Option<usize>,
+    prep_closure_loc: Option<PrepClosureFn>,
+    closure_free: Option<usize>,
+    abi: u32,
+    t_void: *mut FfiType,
+    t_i8: *mut FfiType,
+    t_u8: *mut FfiType,
+    t_i16: *mut FfiType,
+    t_u16: *mut FfiType,
+    t_i32: *mut FfiType,
+    t_u32: *mut FfiType,
+    t_i64: *mut FfiType,
+    t_u64: *mut FfiType,
+    t_f32: *mut FfiType,
+    t_f64: *mut FfiType,
+    t_ptr: *mut FfiType,
+}
+unsafe impl Send for FfiLib {}
+unsafe impl Sync for FfiLib {}
+
+static FFI_LIB: OnceLock<Result<FfiLib, String>> = OnceLock::new();
+
+fn ffi_dlsym_opt(lib: usize, name: &str) -> Option<usize> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use core::ffi::c_void;
+        unsafe {
+            let c = CString::new(name).ok()?;
+            let _ = ffi_sys::dlerror();
+            let p = ffi_sys::dlsym(lib as *mut c_void, c.as_ptr());
+            if p.is_null() { None } else { Some(p as usize) }
+        }
+    }
+    #[cfg(not(unix))]
+    { let _ = (lib, name); None }
+}
+
+fn ffi_load_lib() -> Result<FfiLib, String> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let mut handle = 0usize;
+        for name in ["libffi.so.8", "libffi.so.7", "libffi.so", "libffi.dylib"] {
+            let Ok(c) = CString::new(name) else { continue };
+            let h = unsafe { ffi_sys::dlopen(c.as_ptr(), ffi_sys::RTLD_FLAGS) };
+            if !h.is_null() { handle = h as usize; break; }
+        }
+        if handle == 0 {
+            return Err("ffi: libffi runtime library not found (install libffi8 / libffi-dev); needed for ffi_call structs/callbacks/mixed arguments".into());
+        }
+        let need = |n: &str| -> Result<usize, String> {
+            ffi_dlsym_opt(handle, n).ok_or_else(|| format!("ffi: libffi is missing symbol {n}"))
+        };
+        let prep_cif = unsafe { std::mem::transmute::<usize, PrepCifFn>(need("ffi_prep_cif")?) };
+        let prep_cif_var = unsafe { std::mem::transmute::<usize, PrepCifVarFn>(need("ffi_prep_cif_var")?) };
+        let call = unsafe { std::mem::transmute::<usize, FfiCallFn>(need("ffi_call")?) };
+        let ty = |n: &str| -> Result<*mut FfiType, String> { Ok(need(n)? as *mut FfiType) };
+        // Determine the default ABI by asking libffi to accept a trivial signature.
+        let mut abi = 0u32;
+        let mut found = false;
+        for cand in [2u32, 1, 3, 0, 4] {
+            let mut cif = FfiCif { abi: cand, nargs: 0, arg_types: std::ptr::null_mut(), rtype: std::ptr::null_mut(), bytes: 0, flags: 0, _pad: [0; 8] };
+            let rc = unsafe { prep_cif(&mut cif, cand, 0, ty("ffi_type_uint32")?, std::ptr::null_mut()) };
+            if rc == 0 { abi = cand; found = true; break; }
+        }
+        if !found { return Err("ffi: could not determine libffi default ABI".into()); }
+        Ok(FfiLib {
+            prep_cif, prep_cif_var, call,
+            closure_alloc: ffi_dlsym_opt(handle, "ffi_closure_alloc"),
+            prep_closure_loc: ffi_dlsym_opt(handle, "ffi_prep_closure_loc").map(|p| unsafe { std::mem::transmute::<usize, PrepClosureFn>(p) }),
+            closure_free: ffi_dlsym_opt(handle, "ffi_closure_free"),
+            abi,
+            t_void: ty("ffi_type_void")?, t_i8: ty("ffi_type_sint8")?, t_u8: ty("ffi_type_uint8")?,
+            t_i16: ty("ffi_type_sint16")?, t_u16: ty("ffi_type_uint16")?,
+            t_i32: ty("ffi_type_sint32")?, t_u32: ty("ffi_type_uint32")?,
+            t_i64: ty("ffi_type_sint64")?, t_u64: ty("ffi_type_uint64")?,
+            t_f32: ty("ffi_type_float")?, t_f64: ty("ffi_type_double")?, t_ptr: ty("ffi_type_pointer")?,
+        })
+    }
+    #[cfg(not(unix))]
+    { Err("ffi: struct/callback support is not available on this platform".into()) }
+}
+
+fn ffi_lib() -> Result<&'static FfiLib, String> {
+    FFI_LIB.get_or_init(ffi_load_lib).as_ref().map_err(|e| e.clone())
+}
+
+struct FfiField { name: String, ty: Fty, count: Option<usize> }
+struct FfiStruct {
+    fields: Vec<FfiField>,
+    offsets: Vec<usize>,
+    size: usize,
+    align: usize,
+    ffi: *mut FfiType,
+}
+unsafe impl Send for FfiStruct {}
+unsafe impl Sync for FfiStruct {}
+
+static FFI_STRUCTS: OnceLock<std::sync::Mutex<HashMap<String, Arc<FfiStruct>>>> = OnceLock::new();
+fn ffi_structs() -> &'static std::sync::Mutex<HashMap<String, Arc<FfiStruct>>> {
+    FFI_STRUCTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn ffi_round_up(v: usize, a: usize) -> usize {
+    if a <= 1 { v } else { (v + a - 1) / a * a }
+}
+
+fn ffi_ty_size_align(ty: &Fty, regs: &HashMap<String, Arc<FfiStruct>>) -> Result<(usize, usize), String> {
+    Ok(match ty {
+        Fty::Void => (0, 1),
+        Fty::Int8 | Fty::UInt8 => (1, 1),
+        Fty::Int16 | Fty::UInt16 => (2, 2),
+        Fty::Int32 | Fty::UInt32 | Fty::Float => (4, 4),
+        Fty::Int64 | Fty::UInt64 | Fty::Double | Fty::Str | Fty::Ptr | Fty::Buf | Fty::StructPtr(_) => (8, 8),
+        Fty::Struct(name) => {
+            let s = regs.get(name).ok_or_else(|| format!("unknown struct type {name:?} (register it with ffi_struct)"))?;
+            (s.size, s.align)
+        }
+    })
+}
+
+fn ffi_ty_size(ty: &Fty, regs: &HashMap<String, Arc<FfiStruct>>) -> usize {
+    ffi_ty_size_align(ty, regs).map(|(s, _)| s).unwrap_or(8)
+}
+
+/// Build the libffi type object for `ty` (leaks descriptors: one per registered struct/array shape).
+fn ffi_type_of(ty: &Fty, regs: &HashMap<String, Arc<FfiStruct>>) -> Result<*mut FfiType, String> {
+    let lib = ffi_lib()?;
+    Ok(match ty {
+        Fty::Void => lib.t_void,
+        Fty::Int8 => lib.t_i8,
+        Fty::UInt8 => lib.t_u8,
+        Fty::Int16 => lib.t_i16,
+        Fty::UInt16 => lib.t_u16,
+        Fty::Int32 => lib.t_i32,
+        Fty::UInt32 => lib.t_u32,
+        Fty::Int64 => lib.t_i64,
+        Fty::UInt64 => lib.t_u64,
+        Fty::Float => lib.t_f32,
+        Fty::Double => lib.t_f64,
+        Fty::Str | Fty::Ptr | Fty::Buf | Fty::StructPtr(_) => lib.t_ptr,
+        Fty::Struct(name) => {
+            let s = regs.get(name).ok_or_else(|| format!("unknown struct type {name:?} (register it with ffi_struct)"))?;
+            s.ffi
+        }
+    })
+}
+
+/// libffi represents fixed-size arrays as structs of N identical element types.
+fn ffi_leak_struct_type(elem_ptrs: Vec<*mut FfiType>) -> *mut FfiType {
+    let mut elems = elem_ptrs;
+    elems.push(std::ptr::null_mut());
+    let elems_ptr = Box::leak(elems.into_boxed_slice()).as_mut_ptr();
+    let t = FfiType { size: 0, alignment: 0, ty: FFI_TYPE_STRUCT, elements: elems_ptr };
+    Box::into_raw(Box::new(t))
+}
+
+fn ffi_register_struct(name: &str, fields: Vec<(String, Fty, Option<usize>)>) -> Result<Arc<FfiStruct>, String> {
+    let regs: HashMap<String, Arc<FfiStruct>> = { let g = ffi_structs().lock().unwrap(); g.clone() };
+    let mut offsets = Vec::with_capacity(fields.len());
+    let mut cur = 0usize;
+    let mut max_align = 1usize;
+    let mut elem_ptrs: Vec<*mut FfiType> = Vec::with_capacity(fields.len());
+    for (_, ty, count) in &fields {
+        let (es, ea) = ffi_ty_size_align(ty, &regs)?;
+        let (fs, fa) = match count {
+            Some(n) => (es * *n, ea),
+            None => (es, ea),
+        };
+        cur = ffi_round_up(cur, fa);
+        offsets.push(cur);
+        cur += fs;
+        max_align = max_align.max(fa);
+        match count {
+            Some(n) => {
+                let one = ffi_type_of(ty, &regs)?;
+                elem_ptrs.push(ffi_leak_struct_type(vec![one; *n]));
+            }
+            None => elem_ptrs.push(ffi_type_of(ty, &regs)?),
+        }
+    }
+    let size = ffi_round_up(cur, max_align);
+    let ffi = ffi_leak_struct_type(elem_ptrs);
+    let s = Arc::new(FfiStruct {
+        fields: fields.into_iter().map(|(name, ty, count)| FfiField { name, ty, count }).collect(),
+        offsets, size, align: max_align, ffi,
+    });
+    ffi_structs().lock().unwrap().insert(name.to_string(), s.clone());
+    Ok(s)
+}
+
+fn ffi_parse_ty(raw: &str, is_return: bool, node: &str) -> Result<Fty, AilError> {
     let scrubbed = raw.trim().trim_start_matches("const ").trim();
-    let small = scrubbed.replace(' ', "").to_lowercase();
+    let tight = scrubbed.replace(' ', "");
+    let small = tight.to_lowercase();
     let ty = match small.as_str() {
-        "void" => FfiTy::Void,
-        "int" | "i32" | "c_int" | "int32" => FfiTy::Int,
-        "uint" | "u32" | "c_uint" | "uint32" => FfiTy::UInt,
-        "long" | "i64" | "longlong" | "int64" | "isize" => FfiTy::Long,
-        "ulong" | "u64" | "unsignedlong" | "unsignedlonglong" | "uint64" | "size_t" | "usize" => FfiTy::ULong,
-        "double" | "f64" => FfiTy::Double,
-        "string" | "str" | "char*" | "cstr" => FfiTy::Str,
-        "ptr" | "pointer" | "void*" | "handle" => FfiTy::Ptr,
-        "buffer" | "buf" => FfiTy::Buf,
-        _ => return Err(err("E_FFI", format!("ffi_call: unknown C type {scrubbed:?} in signature (v1 supports: void, int, uint, long, ulong, double, string/char*, ptr/void*)"), node)),
+        "void" => Fty::Void,
+        "int" | "i32" | "c_int" | "int32" => Fty::Int32,
+        "uint" | "u32" | "c_uint" | "uint32" => Fty::UInt32,
+        "short" | "int16" | "i16" => Fty::Int16,
+        "ushort" | "uint16" | "u16" => Fty::UInt16,
+        "char" | "int8" | "i8" | "signedchar" => Fty::Int8,
+        "uchar" | "uint8" | "u8" | "unsignedchar" | "byte" => Fty::UInt8,
+        "long" | "i64" | "longlong" | "int64" | "isize" => Fty::Int64,
+        "ulong" | "u64" | "unsignedlong" | "unsignedlonglong" | "uint64" | "size_t" | "usize" => Fty::UInt64,
+        "float" | "f32" => Fty::Float,
+        "double" | "f64" => Fty::Double,
+        "string" | "str" | "char*" | "cstr" => Fty::Str,
+        "ptr" | "pointer" | "void*" | "handle" => Fty::Ptr,
+        "buffer" | "buf" => Fty::Buf,
+        _ => {
+            let regs = ffi_structs().lock().unwrap();
+            if let Some(base) = tight.strip_suffix('*') {
+                let base_lc = base.to_lowercase();
+                if regs.contains_key(base) {
+                    Fty::StructPtr(base.to_string())
+                } else if base_lc == "char" || base_lc == "void" || base_lc == "int" || base_lc == "long" || base_lc == "double" || base_lc == "float" || base_lc == "short" || base_lc == "uint" || base_lc == "ulong" || base_lc == "size_t" || base_lc == "int8" || base_lc == "uint8" || base_lc == "int16" || base_lc == "uint16" || base_lc == "int64" || base_lc == "uint64" {
+                    Fty::Ptr
+                } else {
+                    return Err(err("E_FFI", format!("ffi_call: unknown pointer type {scrubbed:?} in signature (register structs with ffi_struct(name, fields) first)"), node));
+                }
+            } else if regs.contains_key(tight.as_str()) {
+                Fty::Struct(tight)
+            } else {
+                return Err(err("E_FFI", format!("ffi_call: unknown C type {scrubbed:?} in signature (supports void, int/uint, short/ushort, char/int8, int8/uint8, long/ulong/size_t, float, double, string/char*, ptr/void*, buffer, registered struct names and Struct*)"), node));
+            }
+        }
     };
-    if ty == FfiTy::Void && !is_return {
+    if ty == Fty::Void && !is_return {
         return Err(err("E_FFI", "ffi_call: void is only allowed as the return type", node));
     }
-    if ty == FfiTy::Buf && is_return {
+    if ty == Fty::Buf && is_return {
         return Err(err("E_FFI", "ffi_call: buffer is only allowed as an argument type (passes the buffer's data pointer)", node));
     }
     Ok(ty)
 }
 
-fn parse_ffi_sig(sig: &str, node: &str) -> Result<(FfiTy, Vec<FfiTy>), AilError> {
+fn ffi_parse_sig(sig: &str, node: &str) -> Result<(Fty, Vec<Fty>, bool), AilError> {
     let s = sig.trim();
     let lp = s.find('(').ok_or_else(|| err("E_FFI", format!("ffi_call: bad signature {sig:?}; expected e.g. \"long(char*)\""), node))?;
     let rp = s.rfind(')').ok_or_else(|| err("E_FFI", format!("ffi_call: bad signature {sig:?}; missing ')'"), node))?;
     if rp < lp || !s[rp + 1..].trim().is_empty() {
         return Err(err("E_FFI", format!("ffi_call: bad signature {sig:?}; expected e.g. \"long(char*)\""), node));
     }
-    let ret = parse_ffi_ty(&s[..lp], true, node)?;
+    let ret = ffi_parse_ty(&s[..lp], true, node)?;
     let inner = s[lp + 1..rp].trim();
     let mut arg_tys = Vec::new();
+    let mut variadic = false;
     if !inner.is_empty() && inner != "void" {
-        for part in inner.split(',') {
-            arg_tys.push(parse_ffi_ty(part, false, node)?);
-            if arg_tys.len() > 8 {
-                return Err(err("E_FFI", "ffi_call: at most 8 arguments supported", node));
+        let parts: Vec<&str> = inner.split(',').collect();
+        for (i, part) in parts.iter().enumerate() {
+            let p = part.trim();
+            if p == "..." {
+                if i + 1 != parts.len() {
+                    return Err(err("E_FFI", format!("ffi_call: '...' must be the last parameter in {sig:?}"), node));
+                }
+                variadic = true;
+                continue;
+            }
+            arg_tys.push(ffi_parse_ty(p, false, node)?);
+        }
+    }
+    Ok((ret, arg_tys, variadic))
+}
+
+// ---- struct field encoding / decoding (C layout, matching libffi) ----
+
+#[derive(Default)]
+struct MarshalCtx {
+    cstrings: Vec<std::ffi::CString>,
+    blocks: Vec<Box<[u64]>>,
+}
+
+fn put_bytes(buf: &mut [u8], off: usize, bytes: &[u8]) {
+    buf[off..off + bytes.len()].copy_from_slice(bytes);
+}
+
+fn get_bytes<'a>(buf: &'a [u8], off: usize, n: usize) -> &'a [u8] { &buf[off..off + n] }
+
+fn ffi_val_to_i64(v: &Value, fname: &str, ctx_name: &str, node: &str) -> Result<i64, AilError> {
+    match v.as_int().or_else(|| v.as_num().map(|n| n as i64)) {
+        Some(i) => Ok(i),
+        None => Err(err("E_TYPE", format!("{fname}: field {ctx_name} must be an integer, got {}", v.type_name()), node)),
+    }
+}
+
+fn ffi_val_to_f64(v: &Value, fname: &str, ctx_name: &str, node: &str) -> Result<f64, AilError> {
+    match v.as_num().or_else(|| v.as_int().map(|i| i as f64)) {
+        Some(n) => Ok(n),
+        None => Err(err("E_TYPE", format!("{fname}: field {ctx_name} must be a number, got {}", v.type_name()), node)),
+    }
+}
+
+fn ffi_encode(ty: &Fty, v: &Value, buf: &mut [u8], off: usize, regs: &HashMap<String, Arc<FfiStruct>>, ctx: &mut MarshalCtx, fname: &str, node: &str) -> Result<(), AilError> {
+    match ty {
+        Fty::Void => {}
+        Fty::Int8 => { let x = ffi_val_to_i64(v, fname, "value", node)? as i8; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::UInt8 => { let x = ffi_val_to_i64(v, fname, "value", node)? as u8; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::Int16 => { let x = ffi_val_to_i64(v, fname, "value", node)? as i16; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::UInt16 => { let x = ffi_val_to_i64(v, fname, "value", node)? as u16; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::Int32 => { let x = ffi_val_to_i64(v, fname, "value", node)? as i32; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::UInt32 => { let x = ffi_val_to_i64(v, fname, "value", node)? as u32; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::Int64 => { let x = ffi_val_to_i64(v, fname, "value", node)?; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::UInt64 => { let x = ffi_val_to_i64(v, fname, "value", node)? as u64; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::Float => { let x = ffi_val_to_f64(v, fname, "value", node)? as f32; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::Double => { let x = ffi_val_to_f64(v, fname, "value", node)?; put_bytes(buf, off, &x.to_ne_bytes()); }
+        Fty::Str => {
+            let p = if v.is_nil() { 0u64 } else {
+                let s = v.as_str_ref().ok_or_else(|| err("E_TYPE", format!("{fname}: string expected for char*, got {}", v.type_name()), node))?;
+                let c = std::ffi::CString::new(s).map_err(|_| err("E_ARGS", format!("{fname}: string contains NUL byte"), node))?;
+                let ptr = c.as_ptr() as u64;
+                ctx.cstrings.push(c);
+                ptr
+            };
+            put_bytes(buf, off, &p.to_ne_bytes());
+        }
+        Fty::Ptr => {
+            let p = if v.is_nil() { 0u64 } else { ffi_val_to_i64(v, fname, "pointer", node)? as u64 };
+            put_bytes(buf, off, &p.to_ne_bytes());
+        }
+        Fty::Buf => {
+            let a = v.as_buf_ref().ok_or_else(|| err("E_TYPE", format!("{fname}: buffer expected, got {}", v.type_name()), node))?;
+            let g = a.lock().map_err(|_| err("E_RUNTIME", format!("{fname}: buffer lock poisoned"), node))?;
+            let p = g.as_ptr() as u64;
+            drop(g);
+            // The caller keeps the lock guard alive for the duration of the native call.
+            put_bytes(buf, off, &p.to_ne_bytes());
+        }
+        Fty::StructPtr(name) => {
+            let s = regs.get(name).ok_or_else(|| err("E_FFI", format!("{fname}: unknown struct type {name:?}"), node))?;
+            let p = if v.is_nil() { 0u64 }
+                else if let Some(i) = v.as_int() { i as u64 }
+                else if let Some(mp) = v.as_map_ref() {
+                    // Map/record → temporary struct allocated for the duration of the call.
+                    let mut block = vec![0u64; (s.size + 7) / 8].into_boxed_slice();
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(block.as_mut_ptr() as *mut u8, block.len() * 8) };
+                    for (i, f) in s.fields.iter().enumerate() {
+                        let fv = mp.get(&f.name).ok_or_else(|| err("E_ARGS", format!("{fname}: struct {name} missing field {:?}", f.name), node))?;
+                        ffi_encode_field(f, fv, bytes, s.offsets[i], regs, ctx, fname, node)?;
+                    }
+                    let ptr = block.as_ptr() as u64;
+                    ctx.blocks.push(block);
+                    ptr
+                } else if let Some(xs) = v.as_list_ref() {
+                    // Positional list → temporary struct.
+                    let mut block = vec![0u64; (s.size + 7) / 8].into_boxed_slice();
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(block.as_mut_ptr() as *mut u8, block.len() * 8) };
+                    for (i, f) in s.fields.iter().enumerate() {
+                        let fv = xs.iter().nth(i).ok_or_else(|| err("E_ARGS", format!("{fname}: struct {name} needs {} fields, got {}", s.fields.len(), xs.len()), node))?;
+                        ffi_encode_field(f, &fv, bytes, s.offsets[i], regs, ctx, fname, node)?;
+                    }
+                    let ptr = block.as_ptr() as u64;
+                    ctx.blocks.push(block);
+                    ptr
+                } else {
+                    return Err(err("E_TYPE", format!("{fname}: {name}* expects a pointer int, a struct map or nil, got {}", v.type_name()), node));
+                };
+            put_bytes(buf, off, &p.to_ne_bytes());
+        }
+        Fty::Struct(name) => {
+            let s = regs.get(name).ok_or_else(|| err("E_FFI", format!("{fname}: unknown struct type {name:?}"), node))?;
+            let mp = v.as_map_ref().ok_or_else(|| err("E_TYPE", format!("{fname}: struct {name} value must be a map/record like {{x: 1, y: 2}}, got {}", v.type_name()), node))?;
+            for (i, f) in s.fields.iter().enumerate() {
+                let fv = mp.get(&f.name).ok_or_else(|| err("E_ARGS", format!("{fname}: struct {name} missing field {:?} (fields: {})", f.name, s.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")), node))?;
+                ffi_encode_field(f, fv, buf, off + s.offsets[i], regs, ctx, fname, node)?;
             }
         }
     }
-    Ok((ret, arg_tys))
+    Ok(())
 }
 
-fn as_ffi_int(v: &Value, name: &str, idx: usize, node: &str) -> Result<i64, AilError> {
-    match v.as_int().or_else(|| v.as_num().map(|n| n as i64)) {
-        Some(i) => Ok(i),
-        None => Err(err("E_TYPE", format!("{name}: argument {} must be an integer", idx + 1), node)),
-    }
-}
-
-fn ffi_result_word(ret: FfiTy, raw: u64) -> Value {
-    match ret {
-        FfiTy::Void => Value::Nil,
-        FfiTy::Int => Value::Int(((raw as u32) as i32) as i64),
-        FfiTy::UInt => Value::Int((raw as u32) as i64),
-        FfiTy::Long | FfiTy::ULong | FfiTy::Ptr => Value::Int(raw as i64),
-        FfiTy::Str => {
-            if raw == 0 { Value::Nil }
-            else { unsafe { Value::str(std::ffi::CStr::from_ptr(raw as *const core::ffi::c_char).to_string_lossy().into_owned()) } }
+fn ffi_encode_field(f: &FfiField, fv: &Value, buf: &mut [u8], off: usize, regs: &HashMap<String, Arc<FfiStruct>>, ctx: &mut MarshalCtx, fname: &str, node: &str) -> Result<(), AilError> {
+    match f.count {
+        None => ffi_encode(&f.ty, fv, buf, off, regs, ctx, fname, node),
+        Some(n) => {
+            let xs = fv.as_list_ref().ok_or_else(|| err("E_TYPE", format!("{fname}: struct field {:?} needs a list of {n} elements, got {}", f.name, fv.type_name()), node))?;
+            if xs.len() != n {
+                return Err(err("E_ARGS", format!("{fname}: struct field {:?} needs {n} elements, got {}", f.name, xs.len()), node));
+            }
+            let (es, _) = ffi_ty_size_align(&f.ty, regs).map_err(|e| err("E_FFI", e, node))?;
+            for (i, x) in xs.iter().enumerate() {
+                ffi_encode(&f.ty, &x, buf, off + i * es, regs, ctx, fname, node)?;
+            }
+            Ok(())
         }
-        FfiTy::Double => Value::Num(f64::from_bits(raw)),
-        FfiTy::Buf => Value::Nil, // rejected as a return type by parse_ffi_ty
     }
+}
+
+fn ffi_decode(ty: &Fty, buf: &[u8], off: usize, regs: &HashMap<String, Arc<FfiStruct>>) -> Result<Value, AilError> {
+    Ok(match ty {
+        Fty::Void => Value::Nil,
+        Fty::Int8 => Value::Int(i8::from_ne_bytes(get_bytes(buf, off, 1).try_into().unwrap()) as i64),
+        Fty::UInt8 => Value::Int(u8::from_ne_bytes(get_bytes(buf, off, 1).try_into().unwrap()) as i64),
+        Fty::Int16 => Value::Int(i16::from_ne_bytes(get_bytes(buf, off, 2).try_into().unwrap()) as i64),
+        Fty::UInt16 => Value::Int(u16::from_ne_bytes(get_bytes(buf, off, 2).try_into().unwrap()) as i64),
+        Fty::Int32 => Value::Int(i32::from_ne_bytes(get_bytes(buf, off, 4).try_into().unwrap()) as i64),
+        Fty::UInt32 => Value::Int(u32::from_ne_bytes(get_bytes(buf, off, 4).try_into().unwrap()) as i64),
+        Fty::Int64 => Value::Int(i64::from_ne_bytes(get_bytes(buf, off, 8).try_into().unwrap())),
+        Fty::UInt64 => Value::Int(u64::from_ne_bytes(get_bytes(buf, off, 8).try_into().unwrap()) as i64),
+        Fty::Float => Value::Num(f32::from_ne_bytes(get_bytes(buf, off, 4).try_into().unwrap()) as f64),
+        Fty::Double => Value::Num(f64::from_ne_bytes(get_bytes(buf, off, 8).try_into().unwrap())),
+        Fty::Str => {
+            let p = u64::from_ne_bytes(get_bytes(buf, off, 8).try_into().unwrap()) as usize;
+            if p == 0 { Value::Nil } else { unsafe { Value::str(std::ffi::CStr::from_ptr(p as *const core::ffi::c_char).to_string_lossy().into_owned()) } }
+        }
+        Fty::Ptr | Fty::Buf | Fty::StructPtr(_) => {
+            Value::Int(u64::from_ne_bytes(get_bytes(buf, off, 8).try_into().unwrap()) as i64)
+        }
+        Fty::Struct(name) => {
+            let s = regs.get(name).ok_or_else(|| AilError::new("E_FFI", format!("unknown struct type {name:?}")))?;
+            let mut entries: Vec<(Arc<String>, Value)> = Vec::with_capacity(s.fields.len());
+            for (i, f) in s.fields.iter().enumerate() {
+                let v = match f.count {
+                    None => ffi_decode(&f.ty, buf, off + s.offsets[i], regs)?,
+                    Some(n) => {
+                        let (es, _) = ffi_ty_size_align(&f.ty, regs).unwrap_or((8, 8));
+                        let mut items = Vec::with_capacity(n);
+                        for k in 0..n { items.push(ffi_decode(&f.ty, buf, off + s.offsets[i] + k * es, regs)?); }
+                        Value::list(items)
+                    }
+                };
+                entries.push((Arc::new(f.name.clone()), v));
+            }
+            Value::record(entries)
+        }
+    })
+}
+
+
+fn ffi_split_array_type(s: &str, node: &str) -> Result<(String, Option<usize>), AilError> {
+    if let Some(open) = s.find('[') {
+        let close = s.rfind(']').ok_or_else(|| err("E_FFI", format!("ffi_struct: bad array type {s:?}"), node))?;
+        let n: usize = s[open + 1..close].trim().parse().map_err(|_| err("E_FFI", format!("ffi_struct: bad array length in {s:?}"), node))?;
+        Ok((s[..open].trim().to_string(), Some(n)))
+    } else {
+        Ok((s.trim().to_string(), None))
+    }
+}
+
+fn ffi_parse_field_spec(spec: &str, node: &str) -> Result<(String, Fty, Option<usize>), AilError> {
+    let s = spec.trim();
+    let mut it = s.rsplitn(2, char::is_whitespace);
+    let last = it.next().unwrap_or("").trim();
+    let prefix = it.next().unwrap_or("").trim();
+    if prefix.is_empty() {
+        return Err(err("E_FFI", format!("ffi_struct: bad field spec {spec:?}; expected e.g. \"double x\" or \"int values[4]\""), node));
+    }
+    let (fname, count) = if let Some(open) = last.find('[') {
+        let close = last.rfind(']').ok_or_else(|| err("E_FFI", format!("ffi_struct: bad array field {spec:?}"), node))?;
+        let n: usize = last[open + 1..close].trim().parse().map_err(|_| err("E_FFI", format!("ffi_struct: bad array length in {spec:?}"), node))?;
+        (last[..open].to_string(), Some(n))
+    } else {
+        (last.to_string(), None)
+    };
+    if fname.is_empty() || !fname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(err("E_FFI", format!("ffi_struct: bad field name in {spec:?}"), node));
+    }
+    let ty = ffi_parse_ty(prefix, false, node)?;
+    if ty == Fty::Void { return Err(err("E_FFI", format!("ffi_struct: field {fname:?} cannot be void"), node)); }
+    Ok((fname, ty, count))
+}
+
+fn ffi_fields_from_value(v: &Value, node: &str) -> Result<Vec<(String, Fty, Option<usize>)>, AilError> {
+    let mut out: Vec<(String, Fty, Option<usize>)> = Vec::new();
+    if let Some(s) = v.as_str_ref() {
+        for part in s.split(|c| c == ';' || c == '\n') {
+            let p = part.trim();
+            if p.is_empty() { continue; }
+            out.push(ffi_parse_field_spec(p, node)?);
+        }
+        if out.is_empty() { return Err(err("E_FFI", "ffi_struct: field list is empty", node)); }
+        return Ok(out);
+    }
+    if let Some(xs) = v.as_list_ref() {
+        for item in xs.iter() {
+            if let Some(s) = item.as_str_ref() {
+                out.push(ffi_parse_field_spec(s.as_ref(), node)?);
+            } else if let Some(pair) = item.as_list_ref() {
+                if pair.len() != 2 {
+                    return Err(err("E_ARGS", "ffi_struct: list fields must be \"type name\" strings or [name, type] pairs", node));
+                }
+                let items: Vec<Value> = pair.iter().cloned().collect();
+                let fname = items[0].as_str_ref().ok_or_else(|| err("E_TYPE", "ffi_struct: field name must be a string", node))?.to_string();
+                let tystr = items[1].as_str_ref().ok_or_else(|| err("E_TYPE", "ffi_struct: field type must be a string", node))?;
+                let (base, count) = ffi_split_array_type(tystr.as_ref(), node)?;
+                out.push((fname, ffi_parse_ty(&base, false, node)?, count));
+            } else {
+                return Err(err("E_TYPE", format!("ffi_struct: field entries must be strings or [name, type] pairs, got {}", item.type_name()), node));
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(mp) = v.as_map_ref() {
+        for (k, val) in mp.iter() {
+            let tystr = val.as_str_ref().ok_or_else(|| err("E_TYPE", format!("ffi_struct: field type for {k:?} must be a string"), node))?;
+            let (base, count) = ffi_split_array_type(tystr.as_ref(), node)?;
+            out.push((k.to_string(), ffi_parse_ty(&base, false, node)?, count));
+        }
+        return Ok(out);
+    }
+    Err(err("E_TYPE", format!("ffi_struct: fields must be a spec string, a list, or a map {{name: type}}, got {}", v.type_name()), node))
+}
+
+fn b_ffi_struct(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_struct", args, 2, 2, node)?;
+    let name = sarg("ffi_struct", args, 0, node)?.to_string();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(err("E_ARGS", format!("ffi_struct: bad struct name {name:?} (use letters, digits, underscore)"), node));
+    }
+    let fields = ffi_fields_from_value(&args[1], node)?;
+    ffi_register_struct(&name, fields).map_err(|e| err("E_FFI", format!("ffi_struct {name}: {e}"), node))?;
+    Ok(Value::str(name))
+}
+
+fn ffi_infer_variadic(v: &Value, idx: usize, node: &str) -> Result<Fty, AilError> {
+    if v.as_str_ref().is_some() { return Ok(Fty::Str); }
+    if v.as_int().is_some() { return Ok(Fty::Int64); }
+    if v.as_num().is_some() { return Ok(Fty::Double); }
+    if v.as_buf_ref().is_some() { return Ok(Fty::Buf); }
+    if v.is_nil() { return Ok(Fty::Ptr); }
+    Err(err("E_TYPE", format!("ffi_call: variadic argument {} must be an int, number, string, buffer or nil, got {}", idx + 1, v.type_name()), node))
+}
+
+fn ffi_widen_to_64(ty: &Fty) -> Result<usize, String> {
+    Ok(match ty {
+        Fty::Int8 | Fty::UInt8 | Fty::Int16 | Fty::UInt16 | Fty::Int32 | Fty::UInt32 | Fty::Int64 | Fty::UInt64 | Fty::Ptr | Fty::Str | Fty::Buf | Fty::StructPtr(_) | Fty::Double => 8,
+        Fty::Float => 4,
+        Fty::Void | Fty::Struct(_) => 0,
+    })
 }
 
 fn b_ffi_call(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -14439,64 +14942,367 @@ fn b_ffi_call(args: &[Value], node: &str) -> Result<Value, AilError> {
     let handle = ffi_handle_of(&args[0], "ffi_call", node)?;
     let sym_name = sarg("ffi_call", args, 1, node)?;
     let sig = sarg("ffi_call", args, 2, node)?;
-    let (ret, arg_tys) = parse_ffi_sig(sig, node)?;
+    let (ret, fixed_tys, variadic) = ffi_parse_sig(sig, node)?;
     let call_args: Vec<Value> = match args.get(3) {
         None => Vec::new(),
         Some(v) if v.is_nil() => Vec::new(),
         Some(v) => list_of(v).ok_or_else(|| err("E_TYPE", "ffi_call: argument 4 must be a list of arguments", node))?,
     };
-    if call_args.len() != arg_tys.len() {
-        return Err(err("E_ARGS", format!("ffi_call: signature {sig:?} expects {} argument(s), got {}", arg_tys.len(), call_args.len()), node));
+    if variadic {
+        if call_args.len() < fixed_tys.len() {
+            return Err(err("E_ARGS", format!("ffi_call: signature {sig:?} expects at least {} argument(s), got {}", fixed_tys.len(), call_args.len()), node));
+        }
+    } else if call_args.len() != fixed_tys.len() {
+        return Err(err("E_ARGS", format!("ffi_call: signature {sig:?} expects {} argument(s), got {}", fixed_tys.len(), call_args.len()), node));
     }
+    let lib = ffi_lib().map_err(|e| err("E_FFI", e, node))?;
     let addr = ffi_sym_raw(handle, sym_name).map_err(|e| err("E_FFI", e, node))?;
-    let uses_double = arg_tys.iter().any(|t| *t == FfiTy::Double);
-    if uses_double {
-        // v1: all arguments must be double (mixed int/double ABI not supported).
-        if arg_tys.iter().any(|t| *t != FfiTy::Double) || !matches!(ret, FfiTy::Double | FfiTy::Void) {
-            return Err(err("E_FFI", "ffi_call: v1 supports either all-integer/pointer arguments or all-double arguments (and double/void return for the double case)", node));
-        }
-        let mut d = [0f64; 8];
-        for (i, v) in call_args.iter().enumerate() {
-            d[i] = match v.as_int().map(|x| x as f64).or_else(|| v.as_num()) { Some(x) => x, None => return Err(err("E_TYPE", format!("ffi_call: argument {} must be a number", i + 1), node)) };
-        }
-        let f: extern "C" fn(f64, f64, f64, f64, f64, f64, f64, f64) -> f64 = unsafe { std::mem::transmute(addr) };
-        let r = f(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
-        return Ok(if ret == FfiTy::Void { Value::Nil } else { Value::Num(r) });
+    let regs: HashMap<String, Arc<FfiStruct>> = { let g = ffi_structs().lock().unwrap(); g.clone() };
+    let mut all_tys: Vec<Fty> = fixed_tys.clone();
+    for (i, v) in call_args.iter().enumerate().skip(fixed_tys.len()) {
+        all_tys.push(ffi_infer_variadic(v, i, node)?);
     }
-    // integer/pointer/string family: up to 6 register args
-    if arg_tys.len() > 6 {
-        return Err(err("E_FFI", "ffi_call: at most 6 integer/pointer/string arguments supported", node));
+    let mut type_ptrs: Vec<*mut FfiType> = Vec::with_capacity(all_tys.len());
+    for t in &all_tys {
+        type_ptrs.push(ffi_type_of(t, &regs).map_err(|e| err("E_FFI", e, node))?);
     }
-    let mut c_strings: Vec<std::ffi::CString> = Vec::new();
+    let rtype_ptr = ffi_type_of(&ret, &regs).map_err(|e| err("E_FFI", e, node))?;
+    let mut cif = FfiCif { abi: lib.abi, nargs: 0, arg_types: std::ptr::null_mut(), rtype: std::ptr::null_mut(), bytes: 0, flags: 0, _pad: [0; 8] };
+    let rc = unsafe {
+        if variadic {
+            (lib.prep_cif_var)(&mut cif, lib.abi, fixed_tys.len() as u32, all_tys.len() as u32, rtype_ptr, type_ptrs.as_mut_ptr())
+        } else {
+            (lib.prep_cif)(&mut cif, lib.abi, all_tys.len() as u32, rtype_ptr, type_ptrs.as_mut_ptr())
+        }
+    };
+    if rc != 0 {
+        return Err(err("E_FFI", format!("ffi_call: libffi rejected signature {sig:?} (ffi_prep_cif status {rc})"), node));
+    }
+    // Marshal arguments into stable storage.
+    let n = all_tys.len();
+    let mut slots: Vec<u64> = vec![0; n];
+    let mut blocks: Vec<Box<[u64]>> = Vec::new();
+    let mut avalue: Vec<*mut core::ffi::c_void> = vec![std::ptr::null_mut(); n];
+    let mut ctx = MarshalCtx::default();
     let mut buf_guards: Vec<std::sync::MutexGuard<'_, Vec<u8>>> = Vec::new();
-    let mut words = [0u64; 6];
-    for (i, ty) in arg_tys.iter().enumerate() {
+    for (i, ty) in all_tys.iter().enumerate() {
         let v = &call_args[i];
-        words[i] = match ty {
-            FfiTy::Int | FfiTy::UInt | FfiTy::Long | FfiTy::ULong => as_ffi_int(v, "ffi_call", i, node)? as u64,
-            FfiTy::Ptr => match v { x if x.is_nil() => 0, x => as_ffi_int(x, "ffi_call", i, node)? as u64 },
-            FfiTy::Str => {
-                let s = v.as_str_ref().ok_or_else(|| err("E_TYPE", format!("ffi_call: argument {} must be a string for char*", i + 1), node))?;
-                let c = std::ffi::CString::new(s).map_err(|_| err("E_ARGS", "ffi_call: string argument contains NUL", node))?;
-                let p = c.as_ptr() as u64;
-                c_strings.push(c);
-                p
+        match ty {
+            Fty::Struct(name) => {
+                let s = regs.get(name).ok_or_else(|| err("E_FFI", format!("ffi_call: unknown struct type {name:?}"), node))?;
+                let mut block = vec![0u64; (s.size + 7) / 8].into_boxed_slice();
+                {
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(block.as_mut_ptr() as *mut u8, block.len() * 8) };
+                    ffi_encode(ty, v, bytes, 0, &regs, &mut ctx, "ffi_call", node)?;
+                }
+                avalue[i] = block.as_mut_ptr() as *mut core::ffi::c_void;
+                blocks.push(block);
             }
-            FfiTy::Buf => {
+            Fty::Buf => {
                 let a = v.as_buf_ref().ok_or_else(|| err("E_TYPE", format!("ffi_call: argument {} must be a buffer for a buffer parameter", i + 1), node))?;
                 let g = a.lock().map_err(|_| err("E_RUNTIME", "ffi_call: buffer lock poisoned", node))?;
-                let p = g.as_ptr() as u64;
+                slots[i] = g.as_ptr() as u64;
+                avalue[i] = &slots[i] as *const u64 as *mut core::ffi::c_void;
                 buf_guards.push(g);
-                p
             }
-            FfiTy::Double | FfiTy::Void => unreachable!(),
-        };
+            _ => {
+                let sz = ffi_widen_to_64(ty).map_err(|e| err("E_FFI", e, node))?;
+                let mut b = [0u8; 8];
+                ffi_encode(ty, v, &mut b, 0, &regs, &mut ctx, "ffi_call", node)?;
+                let _ = sz;
+                slots[i] = u64::from_ne_bytes(b);
+                avalue[i] = &slots[i] as *const u64 as *mut core::ffi::c_void;
+            }
+        }
     }
-    let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
-    let raw = f(words[0], words[1], words[2], words[3], words[4], words[5]);
-    let _keep = &c_strings; // keep CStrings / buffer guards alive across the call
-    let _keep_bufs = &buf_guards;
-    Ok(ffi_result_word(ret, raw))
+    // Return storage: 8-byte aligned words, big enough for struct returns.
+    let ret_size = ffi_ty_size_align(&ret, &regs).map_err(|e| err("E_FFI", e, node))?.0;
+    let ret_words = (ret_size + 7) / 8;
+    let mut ret_buf: Box<[u64]> = vec![0u64; ret_words.max(1)].into_boxed_slice();
+    let rvalue = if ret == Fty::Void { std::ptr::null_mut() } else { ret_buf.as_mut_ptr() as *mut core::ffi::c_void };
+    unsafe {
+        (lib.call)(&mut cif, addr as *mut core::ffi::c_void, rvalue, avalue.as_mut_ptr());
+    }
+    drop(buf_guards);
+    let _keep = (&ctx, &blocks);
+    if ret == Fty::Void { return Ok(Value::Nil); }
+    let ret_bytes = unsafe { std::slice::from_raw_parts(ret_buf.as_ptr() as *const u8, ret_buf.len() * 8) };
+    match &ret {
+        Fty::Struct(name) => {
+            let s = regs.get(name).ok_or_else(|| err("E_FFI", format!("ffi_call: unknown struct type {name:?}"), node))?;
+            let mut entries: Vec<(Arc<String>, Value)> = Vec::with_capacity(s.fields.len());
+            for (i, f) in s.fields.iter().enumerate() {
+                let v = match f.count {
+                    None => ffi_decode(&f.ty, ret_bytes, s.offsets[i], &regs)?,
+                    Some(k) => {
+                        let (es, _) = ffi_ty_size_align(&f.ty, &regs).map_err(|e| err("E_FFI", e, node))?;
+                        let mut items = Vec::with_capacity(k);
+                        for j in 0..k { items.push(ffi_decode(&f.ty, ret_bytes, s.offsets[i] + j * es, &regs)?); }
+                        Value::list(items)
+                    }
+                };
+                entries.push((Arc::new(f.name.clone()), v));
+            }
+            Ok(Value::record(entries))
+        }
+        _ => ffi_decode(&ret, ret_bytes, 0, &regs),
+    }
+}
+
+// ---- C memory helpers: ffi_alloc / ffi_free / ffi_get / ffi_set ----
+
+struct FfiAlloc { mem: Box<[u64]> }
+static FFI_ALLOCS: OnceLock<std::sync::Mutex<HashMap<usize, FfiAlloc>>> = OnceLock::new();
+fn ffi_allocs() -> &'static std::sync::Mutex<HashMap<usize, FfiAlloc>> {
+    FFI_ALLOCS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+static FFI_INTERN: OnceLock<std::sync::Mutex<(Vec<std::ffi::CString>, Vec<Box<[u64]>>)>> = OnceLock::new();
+fn ffi_intern() -> &'static std::sync::Mutex<(Vec<std::ffi::CString>, Vec<Box<[u64]>>)> {
+    FFI_INTERN.get_or_init(|| std::sync::Mutex::new((Vec::new(), Vec::new())))
+}
+
+fn b_ffi_alloc(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_alloc", args, 1, 2, node)?;
+    let size = if let Some(s) = args[0].as_str_ref() {
+        let known = { ffi_structs().lock().unwrap().get(s).map(|st| st.size) };
+        match known {
+            Some(n) => n,
+            None => {
+                let ty = ffi_parse_ty(s, false, node)?;
+                let regs = { ffi_structs().lock().unwrap().clone() };
+                ffi_ty_size_align(&ty, &regs).map_err(|e| err("E_FFI", e, node))?.0
+            }
+        }
+    } else if let Some(n) = args[0].as_int() {
+        if n < 0 { return Err(err("E_ARGS", "ffi_alloc: size must be >= 0", node)); }
+        n as usize
+    } else {
+        return Err(err("E_TYPE", "ffi_alloc: argument 1 must be a struct/type name or a byte count", node));
+    };
+    let count = if args.len() == 2 { iarg("ffi_alloc", args, 1, node)? } else { 1 };
+    if count < 0 { return Err(err("E_ARGS", "ffi_alloc: count must be >= 0", node)); }
+    let total = size.saturating_mul(count as usize);
+    if total > 256 * 1024 * 1024 { return Err(err("E_ARGS", "ffi_alloc: allocation larger than 256 MB", node)); }
+    let mut mem = vec![0u64; ((total + 7) / 8).max(1)].into_boxed_slice();
+    let ptr = mem.as_mut_ptr() as usize;
+    ffi_allocs().lock().unwrap().insert(ptr, FfiAlloc { mem });
+    Ok(Value::Int(ptr as i64))
+}
+
+fn b_ffi_free(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_free", args, 1, 1, node)?;
+    let ptr = match args[0].as_int() { Some(i) if i > 0 => i as usize, _ => return Ok(Value::Bool(false)) };
+    Ok(Value::Bool(ffi_allocs().lock().unwrap().remove(&ptr).is_some()))
+}
+
+fn b_ffi_get(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_get", args, 2, 2, node)?;
+    let ptr = match args[0].as_int() { Some(i) if i > 0 => i as usize, Some(_) => return Ok(Value::Nil), None => return Err(err("E_TYPE", "ffi_get: argument 1 must be a pointer (int)", node)) };
+    let ty = ffi_parse_ty(sarg("ffi_get", args, 1, node)?, false, node)?;
+    let regs = { ffi_structs().lock().unwrap().clone() };
+    let (size, _) = ffi_ty_size_align(&ty, &regs).map_err(|e| err("E_FFI", e, node))?;
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size.max(1)) };
+    ffi_decode(&ty, bytes, 0, &regs)
+}
+
+fn b_ffi_set(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_set", args, 3, 3, node)?;
+    let ptr = match args[0].as_int() { Some(i) if i > 0 => i as usize, Some(_) => return Err(err("E_FFI", "ffi_set: null pointer", node)), None => return Err(err("E_TYPE", "ffi_set: argument 1 must be a pointer (int)", node)) };
+    let ty = ffi_parse_ty(sarg("ffi_set", args, 1, node)?, false, node)?;
+    if ty == Fty::Void || matches!(ty, Fty::StructPtr(_)) {
+        // StructPtr: store a pointer value directly
+        if let Fty::StructPtr(_) = ty {
+            let v = if args[2].is_nil() { 0i64 } else { ffi_val_to_i64(&args[2], "ffi_set", "value", node)? };
+            unsafe { std::ptr::write(ptr as *mut i64, v); }
+            return Ok(args[0].clone());
+        }
+        return Err(err("E_FFI", "ffi_set: cannot store void", node));
+    }
+    let regs = { ffi_structs().lock().unwrap().clone() };
+    let (size, _) = ffi_ty_size_align(&ty, &regs).map_err(|e| err("E_FFI", e, node))?;
+    let bytes = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, size.max(1)) };
+    let mut ctx = MarshalCtx::default();
+    ffi_encode(&ty, &args[2], bytes, 0, &regs, &mut ctx, "ffi_set", node)?;
+    // Keep any strings / temporary structs written into memory alive for the process lifetime.
+    if !ctx.cstrings.is_empty() || !ctx.blocks.is_empty() {
+        let mut g = ffi_intern().lock().unwrap();
+        g.0.extend(ctx.cstrings);
+        g.1.extend(ctx.blocks);
+    }
+    Ok(args[0].clone())
+}
+
+// ---- callbacks: C function pointers backed by AIL functions (libffi closures) ----
+
+struct CbEntry {
+    func: Value,
+    ret: Fty,
+    args: Vec<Fty>,
+    err: std::sync::Mutex<Option<(String, String)>>,
+    cstrings: std::sync::Mutex<Vec<std::ffi::CString>>,
+    blocks: std::sync::Mutex<Vec<Box<[u64]>>>,
+    closure: usize,
+    cif: usize,
+    arg_types: usize, // leaked Box<[*mut FfiType]> kept alive for the closure's cif
+    calls: std::sync::atomic::AtomicU64,
+}
+unsafe impl Send for CbEntry {}
+unsafe impl Sync for CbEntry {}
+
+static FFI_CALLBACKS: OnceLock<std::sync::Mutex<HashMap<usize, Arc<CbEntry>>>> = OnceLock::new();
+fn ffi_callbacks() -> &'static std::sync::Mutex<HashMap<usize, Arc<CbEntry>>> {
+    FFI_CALLBACKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+unsafe fn ffi_zero_ret(ret: *mut core::ffi::c_void, ty: &Fty, regs: &HashMap<String, Arc<FfiStruct>>) {
+    if ret.is_null() || *ty == Fty::Void { return; }
+    let sz = ffi_ty_size(ty, regs);
+    if sz > 0 { std::ptr::write_bytes(ret as *mut u8, 0, sz); }
+}
+
+unsafe fn ffi_write_ret(ret: *mut core::ffi::c_void, ty: &Fty, v: &Value, regs: &HashMap<String, Arc<FfiStruct>>, ctx: &mut MarshalCtx) -> Result<(), String> {
+    if *ty == Fty::Void { return Ok(()); }
+    if ret.is_null() { return Err("callback: null return pointer".into()); }
+    let sz = ffi_ty_size(ty, regs);
+    let buf = std::slice::from_raw_parts_mut(ret as *mut u8, sz.max(8));
+    ffi_encode(ty, v, buf, 0, regs, ctx, "ffi_callback", "ffi_callback").map_err(|e| e.msg)
+}
+
+unsafe extern "C" fn ffi_closure_trampoline(_cif: *mut FfiCif, ret: *mut core::ffi::c_void, args: *mut *mut core::ffi::c_void, user_data: *mut core::ffi::c_void) {
+    let entry = std::mem::ManuallyDrop::new(Arc::from_raw(user_data as *const CbEntry));
+    entry.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let regs: HashMap<String, Arc<FfiStruct>> = { ffi_structs().lock().unwrap().clone() };
+    let mut vals: Vec<Value> = Vec::with_capacity(entry.args.len());
+    for (i, ty) in entry.args.iter().enumerate() {
+        let p = *args.add(i);
+        if p.is_null() { vals.push(Value::Nil); continue; }
+        let sz = ffi_ty_size(ty, &regs).max(1);
+        let slice = std::slice::from_raw_parts(p as *const u8, sz);
+        match ffi_decode(ty, slice, 0, &regs) {
+            Ok(v) => vals.push(v),
+            Err(e) => {
+                *entry.err.lock().unwrap() = Some((e.code.to_string(), e.msg.clone()));
+                ffi_zero_ret(ret, &entry.ret, &regs);
+                return;
+            }
+        }
+    }
+    let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::eval::rt::apply_holes(&entry.func, &vals, "ffi_callback", &std::collections::HashMap::new())
+    }));
+    match call {
+        Ok(Ok(v)) => {
+            let mut ctx = MarshalCtx::default();
+            if let Err(msg) = ffi_write_ret(ret, &entry.ret, &v, &regs, &mut ctx) {
+                *entry.err.lock().unwrap() = Some(("E_FFI".to_string(), msg));
+                ffi_zero_ret(ret, &entry.ret, &regs);
+            }
+            if !ctx.cstrings.is_empty() { entry.cstrings.lock().unwrap().extend(ctx.cstrings); }
+            if !ctx.blocks.is_empty() { entry.blocks.lock().unwrap().extend(ctx.blocks); }
+        }
+        Ok(Err(e)) => {
+            *entry.err.lock().unwrap() = Some((e.code.to_string(), e.msg.clone()));
+            ffi_zero_ret(ret, &entry.ret, &regs);
+        }
+        Err(_) => {
+            *entry.err.lock().unwrap() = Some(("E_FFI".to_string(), "callback panicked".to_string()));
+            ffi_zero_ret(ret, &entry.ret, &regs);
+        }
+    }
+}
+
+fn b_ffi_callback(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_callback", args, 2, 2, node)?;
+    let sig = sarg("ffi_callback", args, 0, node)?;
+    let func = &args[1];
+    if func.as_lambda().is_none() && func.as_native().is_none() && func.as_builtin().is_none() {
+        return Err(err("E_TYPE", format!("ffi_callback: argument 2 must be a function like (a, b) => ..., got {}", func.type_name()), node));
+    }
+    let (ret, arg_tys, variadic) = ffi_parse_sig(sig, node)?;
+    if variadic { return Err(err("E_FFI", "ffi_callback: variadic callbacks are not supported", node)); }
+    let lib = ffi_lib().map_err(|e| err("E_FFI", e, node))?;
+    let (Some(alloc_addr), Some(prep_closure), Some(_free_addr)) = (lib.closure_alloc, lib.prep_closure_loc, lib.closure_free) else {
+        return Err(err("E_FFI", "ffi_callback: this libffi build has no closure support", node));
+    };
+    let regs: HashMap<String, Arc<FfiStruct>> = { ffi_structs().lock().unwrap().clone() };
+    let mut type_ptrs: Vec<*mut FfiType> = Vec::with_capacity(arg_tys.len());
+    for t in &arg_tys { type_ptrs.push(ffi_type_of(t, &regs).map_err(|e| err("E_FFI", e, node))?); }
+    let rtype_ptr = ffi_type_of(&ret, &regs).map_err(|e| err("E_FFI", e, node))?;
+    // The cif keeps a raw pointer to the argument-type array, so the array must outlive the callback.
+    let mut arg_types_box: Box<[*mut FfiType]> = type_ptrs.into_boxed_slice();
+    let mut cif = Box::new(FfiCif { abi: lib.abi, nargs: 0, arg_types: std::ptr::null_mut(), rtype: std::ptr::null_mut(), bytes: 0, flags: 0, _pad: [0; 8] });
+    let rc = unsafe { (lib.prep_cif)(&mut *cif, lib.abi, arg_tys.len() as u32, rtype_ptr, arg_types_box.as_mut_ptr()) };
+    if rc != 0 { return Err(err("E_FFI", format!("ffi_callback: libffi rejected signature {sig:?} (status {rc})"), node)); }
+    let alloc_fn: unsafe extern "C" fn(usize, *mut *mut core::ffi::c_void) -> *mut core::ffi::c_void = unsafe { std::mem::transmute(alloc_addr) };
+    let mut code: *mut core::ffi::c_void = std::ptr::null_mut();
+    let closure = unsafe { alloc_fn(512, &mut code) };
+    if closure.is_null() || code.is_null() {
+        return Err(err("E_FFI", "ffi_callback: libffi could not allocate a closure (out of executable memory)", node));
+    }
+    let arg_types_raw = Box::into_raw(arg_types_box);
+    let cif_ptr = Box::into_raw(cif);
+    let entry = Arc::new(CbEntry {
+        func: func.clone(), ret, args: arg_tys,
+        err: std::sync::Mutex::new(None), cstrings: std::sync::Mutex::new(Vec::new()), blocks: std::sync::Mutex::new(Vec::new()),
+        closure: closure as usize, cif: cif_ptr as usize, arg_types: arg_types_raw as *mut *mut FfiType as usize,
+        calls: std::sync::atomic::AtomicU64::new(0),
+    });
+    // One reference lives in the registry, one strong reference is handed to the trampoline (released in
+    // ffi_callback_free), and the C caller receives the executable code pointer.
+    let user = Arc::into_raw(entry.clone()) as *mut core::ffi::c_void;
+    let rc = unsafe { prep_closure(closure, cif_ptr, Some(ffi_closure_trampoline), user, code) };
+    if rc != 0 {
+        drop(unsafe { Arc::from_raw(user as *const CbEntry) });
+        drop(unsafe { Box::from_raw(cif_ptr) });
+        drop(unsafe { Box::from_raw(arg_types_raw) });
+        let free_fn: unsafe extern "C" fn(*mut core::ffi::c_void) = unsafe { std::mem::transmute(lib.closure_free.unwrap()) };
+        unsafe { free_fn(closure); }
+        return Err(err("E_FFI", format!("ffi_callback: ffi_prep_closure_loc failed (status {rc})"), node));
+    }
+    ffi_callbacks().lock().unwrap().insert(code as usize, entry);
+    Ok(Value::Int(code as usize as i64))
+}
+
+fn b_ffi_callback_free(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_callback_free", args, 1, 1, node)?;
+    let ptr = match args[0].as_int() { Some(i) if i > 0 => i as usize, _ => return Ok(Value::Bool(false)) };
+    let entry = ffi_callbacks().lock().unwrap().remove(&ptr);
+    match entry {
+        Some(e) => {
+            if let Ok(lib) = ffi_lib() {
+                if let Some(free_addr) = lib.closure_free {
+                    let free_fn: unsafe extern "C" fn(*mut core::ffi::c_void) = unsafe { std::mem::transmute(free_addr) };
+                    unsafe { free_fn(e.closure as *mut core::ffi::c_void); }
+                }
+            }
+            if e.cif != 0 { drop(unsafe { Box::from_raw(e.cif as *mut FfiCif) }); }
+            if e.arg_types != 0 {
+                let slice = std::ptr::slice_from_raw_parts_mut(e.arg_types as *mut *mut FfiType, e.args.len());
+                drop(unsafe { Box::from_raw(slice) });
+            }
+            // Release the strong reference handed to the trampoline.
+            drop(unsafe { Arc::from_raw(Arc::as_ptr(&e)) });
+            Ok(Value::Bool(true))
+        }
+        None => Ok(Value::Bool(false)),
+    }
+}
+
+fn b_ffi_callback_error(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_callback_error", args, 1, 1, node)?;
+    let ptr = match args[0].as_int() { Some(i) if i > 0 => i as usize, _ => return Ok(Value::Nil) };
+    let entry = { ffi_callbacks().lock().unwrap().get(&ptr).cloned() };
+    let Some(e) = entry else { return Err(err("E_FFI", "ffi_callback_error: unknown callback pointer", node)); };
+    let err = e.err.lock().unwrap().take();
+    let calls = e.calls.load(std::sync::atomic::Ordering::Relaxed);
+    Ok(match err {
+        None => Value::Nil,
+        Some((code, msg)) => Value::record(vec![
+            (Arc::new("code".to_string()), Value::str(code)),
+            (Arc::new("msg".to_string()), Value::str(msg)),
+            (Arc::new("calls".to_string()), Value::Int(calls as i64)),
+        ]),
+    })
 }
 
 // ---------------- Mutable byte buffer (AI CORE M2) ----------------

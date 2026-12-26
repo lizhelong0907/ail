@@ -2,6 +2,32 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### FFI v2: structs, callbacks, variadic and mixed arguments (libffi at runtime)
+- `ffi_call` now goes through the system libffi (dlopen `libffi.so.8/.so.7/.so`, default ABI probed at
+  load; closures resolved optionally) so arbitrary arg counts, mixed integer/float/pointer kinds,
+  struct-by-value arguments/returns, and variadic functions (`...` with AIL-value-based type inference)
+  all work; the old all-int/all-double limitation is gone. Full C type set: char/int8/uint8, short/int16,
+  int/uint, long/ulong/size_t, float, double, string/char*, ptr/void*, buffer, registered structs and
+  `Struct*`.
+- Structs: `ffi_struct(name, fields) -> name` (spec string / [name, type] pairs / map; `T[N]` arrays,
+  nested structs, pointers) computes the C layout, builds the libffi type tree and enforces the layout on
+  marshal/unmarshal (maps/records in AIL ↔ C structs; arrays as lists; struct pointers from maps are
+  marshalled into temporaries).
+- C memory: `ffi_alloc(type_or_size, count?)`, `ffi_free(ptr)`, `ffi_get(ptr, type)`,
+  `ffi_set(ptr, type, value)`; pointer arithmetic is plain int math. Strings stored via `ffi_set` are
+  interned for the process lifetime.
+- Callbacks: `ffi_callback(signature, fn) -> ptr` builds a libffi closure whose trampoline decodes C
+  arguments to AIL values, applies the AIL function and encodes the return (including structs and
+  `char*`); errors inside callbacks are captured (zero return) and read back with
+  `ffi_callback_error(cb) -> nil | {code, msg, calls}`; `ffi_callback_free(cb)` releases the closure,
+  cif and its argument-type array (the array lifetime was the first segfault: `ffi_prep_cif` keeps a raw
+  pointer to `arg_types`, so it must outlive the cif).
+- Builtin inventory 302 → 310. Test `ffi_v2_structs_callbacks_and_variadics` (interp + AOT parity):
+  ldexp mixed args, div struct return, struct memory roundtrip, qsort with AIL comparator,
+  `snprintf` variadic through a buffer, callback error capture, unknown-struct `E_FFI`, plus a `cc`-built
+  fixture (`tests/fixtures/ffi_testlib.c`): struct-by-value, struct pointer from map, struct with
+  `char*` + `int[3]` roundtrip, nested callbacks, `char*` returns, callback returning `char*`.
+
 ### Event loop: non-blocking sockets + epoll poller
 - `NetSlot` now carries a non-blocking flag next to each socket; `net_tcp_listen`/`net_tcp_connect` accept
   `{nonblocking: true}` (connect uses raw `socket`/`fcntl(O_NONBLOCK)`/`connect` → `EINPROGRESS`, wrapped

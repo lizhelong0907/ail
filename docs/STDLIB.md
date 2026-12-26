@@ -681,23 +681,51 @@ the same layer as the client steps blocks that layer.
 `ffi_open(path?) -> handle`, `ffi_call(handle, symbol, signature, args?) -> value`, `ffi_close(handle)`
 call arbitrary C ABI symbols from shared libraries (libc, system APIs, third-party libraries).
 `ffi_open("")` (or `nil`/omitted) opens the current process, which resolves libc symbols on Unix.
+Calls go through the system `libffi` loaded at runtime (`libffi.so.8`/`.so.7`/`.so` via dlopen, like
+SQLite — no build-time dependency); mixed argument kinds, structs by value and callbacks all work.
 
-- `signature` is `"<ret>(<arg>, ...)"`, C types: `void`, `int`, `uint`, `long`, `ulong`, `double`,
-  `string`/`char*` (NUL-terminated copy; a returned `char*` is copied back as a string, NULL -> `nil`),
-  `ptr`/`void*` (address as `Int`). `const char*` etc. are accepted (spaces stripped, `const` ignored).
-- v1 ABI limits: up to 6 integer/pointer/string arguments **or** all-double arguments (up to 8) and
-  `double`/`void` return in the double case; mixed int+double signatures are `E_FFI`; variadic C
-  functions are not guaranteed.
-- Errors: bad signature/missing symbol/missing library/unknown or closed handle `E_FFI`; argument-count
-  mismatch `E_ARGS`; wrong argument type `E_TYPE`. Handles are small integers; double-close or use after
-  close is `E_FFI`.
-- Ordering: like other effects, there is no implicit statement order — chain nodes by dataflow (or use
-  `seq([...])`) when a close/result must follow a call.
+- `signature` is `"<ret>(<arg>, ...)"`; `const` and spaces are ignored. C types: `void`, `char`/`int8`/
+  `uint8`/`byte`, `short`/`int16`/`ushort`/`uint16`, `int`/`uint`, `long`/`ulong`/`int64`/`uint64`/
+  `size_t`, `float`, `double`, `string`/`char*` (NUL-terminated copy; a returned `char*` is copied back
+  as a string, NULL → `nil`), `ptr`/`void*` (address as `Int`, any `T*` for primitive `T` is also a raw
+  pointer), `buffer` (argument only: passes the buffer's data pointer), any registered struct name
+  (`Point`) or struct pointer (`Point*`), and a trailing `...` for variadic C functions (extra arguments
+  are typed from their AIL value: int → `long`, number → `double`, string → `char*`, nil → pointer).
+  Any number of arguments, any mix of integer/float/pointer/struct kinds.
+- **Structs**: `ffi_struct(name, fields) -> name` registers a C struct layout (C alignment rules; must be
+  registered before use in a signature). `fields` is a spec string `"double x; double y; int arr[3]"`, a
+  list of `[name, type]` pairs, or a map `{x: "double", y: "double"}` (types may carry `[N]` arrays;
+  nested struct names and `T*` pointers are allowed). In AIL a struct value is a map/record keyed by field
+  names: struct-by-value arguments take `{x: 3.0, y: 4.0}`, struct returns produce a record, `Struct*`
+  arguments accept either a pointer int (from `ffi_alloc` / C) or a map (marshalled into a temporary
+  struct for the call), array fields are lists.
+- **C memory**: `ffi_alloc(type_or_size, count?) -> ptr` (zeroed, 8-byte aligned; `type_or_size` is a
+  registered struct name, a type name or a byte count), `ffi_free(ptr) -> bool`, `ffi_get(ptr, type) ->
+  value`, `ffi_set(ptr, type, value) -> ptr`. Pointer arithmetic is plain integer arithmetic on `ptr`
+  (`arr + i * 4`). Strings written into memory by `ffi_set` are interned for the process lifetime.
+- **Callbacks**: `ffi_callback(signature, fn) -> ptr` returns a C function pointer backed by an AIL
+  function via a libffi closure (e.g. `ffi_callback("int(void*, void*)", (a, b) => ...)` for `qsort`,
+  `ffi_callback("char*(int)", x => "n" + str(x))`). The AIL function receives one argument per parameter
+  (structs as records, pointers as ints, strings as text) and its result is converted to the C return
+  type (strings are kept alive). An error raised inside the callback cannot unwind through C: the C
+  caller receives a zero return value and the error is stored on the callback —
+  `ffi_callback_error(cb) -> nil | {code, msg, calls}` (takes and clears it). `ffi_callback_free(cb) ->
+  bool` releases the closure (and its interned strings). Variadic callbacks are not supported.
+- Errors: bad signature/unknown type/missing symbol/missing library/unknown or closed handle `E_FFI`;
+  missing struct field / wrong field list length / array length `E_ARGS`; wrong value type `E_TYPE`.
+  Handles are small integers; double-close or use after close is `E_FFI`. `ffi_call`/`ffi_struct` etc.
+  have no implicit statement order — chain nodes with `seq([...])` or dataflow when registration must
+  precede a call.
 
 ```
 h = ffi_open("")
-pid = ffi_call(h, "getpid", "int()", [])
-n = ffi_call(h, "strlen", "long(char*)", ["hello"])
+ffi_struct("div_t", "int quot; int rem")
+q = ffi_call(h, "div", "div_t(int, int)", [17, 5])          # {quot: 3, rem: 2}
+x = ffi_call(h, "ldexp", "double(double, int)", [2.0, 3])    # 16.0  (mixed int/double)
+n = ffi_call(h, "strlen", "ulong(char*)", ["hello"])
+cmp = ffi_callback("int(void*, void*)", (a, b) => when ffi_get(a, "int") - ffi_get(b, "int") { d => ... })
+buf = buf_new(64)
+ffi_call(h, "snprintf", "int(buffer, ulong, char*, ...)", [buf, 64, "%d-%s", 42, "ok"])
 ffi_close(h)
 ```
 

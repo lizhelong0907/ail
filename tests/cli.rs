@@ -21,7 +21,9 @@ static PORT_NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Allocate `n` consecutive TCP ports from a per-process window (no overlap between tests that run
 /// in parallel in the same test binary, and outside the ranges used by the remaining fixed-port tests).
 fn alloc_ports(n: usize) -> Vec<u16> {
-    let base = 22000usize + (std::process::id() as usize % 500) * 70;
+    // Stay below the Linux ephemeral range (32768-60999): fixtures that bind inside it can lose a
+    // port to an outbound client connection from another test running at the same time.
+    let base = 15000usize + (std::process::id() as usize % 100) * 130;
     let start = PORT_NEXT.fetch_add(n, Ordering::SeqCst);
     (0..n).map(|k| (base + start + k) as u16).collect()
 }
@@ -4458,7 +4460,7 @@ r3 = seq([
 ])
 chb = channel(1)
 sent = send(chb, 1)
-t4 = task(fn() => send(chb, 2))
+t4 = when sent { _ => task(fn() => send(chb, 2)) }
 r4 = seq([
   fn() => sleep_ms(30),
   fn() => cancel(t4),
@@ -4619,6 +4621,138 @@ print("evclient-ok", v, txt)
     assert_eq!(aout.status.code(), Some(0), "aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
     assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
     let _ = p_idle;
+}
+
+#[test]
+fn ffi_v2_structs_callbacks_and_variadics() {
+    let dir = tmp_dir("ffi2");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // Compile the C fixture into a shared library (skipped when no C compiler is present).
+    let so = dir.join("libffitest.so");
+    let cc_ok = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-o", so.to_str().unwrap(), manifest.join("tests/fixtures/ffi_testlib.c").to_str().unwrap(), "-lm"])
+        .status().map(|s| s.success()).unwrap_or(false);
+    let src = r#"h = ffi_open("")
+r = seq([
+  fn() => ffi_struct("div_t", "int quot; int rem"),
+  fn() => ffi_struct("Point", "double x; double y; double z; double w"),
+  fn() => ffi_struct("Mixed", [["a", "int"], ["b", "double"], ["s", "char*"], ["arr", "int[3]"]]),
+  fn() => ffi_struct("CPoint", "double x; double y"),
+  fn() => ffi_call(h, "ldexp", "double(double, int)", [2.0, 3]),
+  fn() => ffi_call(h, "div", "div_t(int, int)", [17, 5]),
+  fn() => ffi_alloc("Point"),
+  fn() => 0,
+  fn() => 0,
+  fn() => 0
+])
+pt = r[6]
+m = seq([
+  fn() => ffi_set(pt, "Point", {x: 1.5, y: -2.5, z: 3.25, w: 4.0}),
+  fn() => ffi_get(pt, "Point"),
+  fn() => ffi_alloc("int", 5),
+  fn() => 0
+])
+arr = m[2]
+q = seq([
+  fn() => fold_while([0, 3, 1, 4, 2], 0, fn(i, v) => when ffi_set(arr + i * 4, "int", v) { _ => i + 1 }),
+  fn() => ffi_callback("int(void*, void*)", fn(a, b) => when ffi_get(a, "int") - ffi_get(b, "int") {
+    d => when d < 0 { true => -1, _ => when d > 0 { true => 1, _ => 0 } }
+  }),
+  fn() => 0,
+  fn() => 0
+])
+cmp = q[1]
+z = seq([
+  fn() => ffi_call(h, "qsort", "void(void*, ulong, ulong, ptr)", [arr, 5, 4, cmp]),
+  fn() => map(range(5), fn(i) => ffi_get(arr + i * 4, "int")),
+  fn() => ffi_free(arr),
+  fn() => ffi_callback_error(cmp),
+  fn() => ffi_callback_free(cmp),
+  fn() => buf_new(64)
+])
+buf = z[5]
+sn = seq([
+  fn() => ffi_call(h, "snprintf", "int(buffer, ulong, char*, ...)", [buf, 64, "%d-%s", 42, "ok"]),
+  fn() => bytes_to_text(buf_to_bytes(buf)),
+  fn() => ffi_callback("int(int)", fn(x) => fail("boom", "user")),
+  fn() => ffi_alloc("int", 2),
+  fn() => 0,
+  fn() => 0
+])
+bad = sn[2]
+q2 = sn[3]
+i2 = seq([fn() => ffi_set(q2, "int", 1), fn() => ffi_set(q2 + 4, "int", 2), fn() => 0])
+e = when i2 {
+  _ => seq([
+    fn() => ffi_call(h, "qsort", "void(void*, ulong, ulong, ptr)", [q2, 2, 4, bad]),
+    fn() => ffi_callback_error(bad),
+    fn() => ffi_callback_free(bad),
+    fn() => ffi_free(q2)
+  ])
+}
+verify(r[4] == 16.0, "mixed double+int args (ldexp)")
+verify(r[5] == {quot: 3, rem: 2}, "struct return div_t")
+verify(m[1] == {x: 1.5, y: -2.5, z: 3.25, w: 4.0}, "struct memory roundtrip")
+verify(z[1] == [0, 1, 2, 3, 4] and z[2] == true and z[3] == nil, "qsort with AIL callback")
+verify(contains(sn[1], "42-ok") and sn[0] == 5, "variadic snprintf through buffer")
+verify(e[1]["code"] == "E_USER" and e[1]["msg"] == "boom", "callback error is captured")
+unknown = attempt(fn() => ffi_call(h, "abs", "int(NoSuchStruct)", []), er => er["code"])
+verify(unknown == "E_FFI", "unknown struct type is E_FFI")
+libpart = when r {
+  _ => seq([
+    fn() => ffi_open("__SO__"),
+    fn() => 0
+  ])
+}
+libmsgs = when libpart[0] {
+  lh => seq([
+    fn() => ffi_call(lh, "point_norm", "double(CPoint)", [{x: 3.0, y: 4.0}]),
+    fn() => ffi_call(lh, "point_shift_norm", "double(CPoint*, double)", [{x: 1.0, y: 2.0}, 2.0]),
+    fn() => ffi_call(lh, "mixed_roundtrip", "Mixed(Mixed)", [{a: 1, b: 2.5, s: "hi", arr: [1, 2, 3]}]),
+    fn() => ffi_callback("int(int)", fn(x) => x * 2),
+    fn() => 0,
+    fn() => 0
+  ])
+}
+cb2 = libmsgs[3]
+lib2 = when libmsgs[4] {
+  _ => seq([
+    fn() => ffi_call(libpart[0], "apply_twice", "int(ptr, int)", [cb2, 5]),
+    fn() => ffi_call(libpart[0], "greet", "char*()", []),
+    fn() => ffi_callback("char*(int)", fn(x) => "n" + str(x)),
+    fn() => 0,
+    fn() => 0
+  ])
+}
+cb3 = lib2[2]
+lib3 = seq([
+  fn() => ffi_call(libpart[0], "call_str", "char*(ptr, int)", [cb3, 7]),
+  fn() => ffi_callback_free(cb2),
+  fn() => ffi_callback_free(cb3),
+  fn() => 0
+])
+verify(libmsgs[0] == 5.0, "struct by value (Point)")
+verify(libmsgs[1] > 3.605 and libmsgs[1] < 3.606, "pointer to struct from map")
+verify(libmsgs[2] == {a: 2, b: 5.0, s: "hi", arr: [1, 12, 3]}, "struct with string + int[3] roundtrip")
+verify(lib2[0] == 20, "nested callbacks (C calls AIL twice)")
+verify(lib2[1] == "hello from C", "char* return")
+verify(lib3[0] == "n7", "callback returning char*")
+print("ffi2-ok")
+"#.replace("__SO__", so.to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "ffi2 interp stderr: {ierr}");
+    if cc_ok {
+        assert!(iout.contains("ffi2-ok"), "stdout: {iout}");
+    } else {
+        // Without a C compiler only the struct-by-value part is unavailable; libc checks still ran.
+        assert!(!ierr.contains("panicked"), "stderr: {ierr}");
+    }
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "ffi2 build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "ffi2 aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
 }
 
 #[test]
