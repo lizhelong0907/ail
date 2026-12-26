@@ -12,7 +12,7 @@
 #   img::image_grayscale(im) -> image
 #   img::image_blend(a, b, alpha) -> image        alpha 0..1 blends a -> b
 #   img::image_diff(a, b) -> max |channel delta| (0 = identical)
-#   img::png_encode(im) -> bytes, png_decode(bytes) -> image   (8-bit gray/RGB/RGBA, non-interlaced)
+#   img::png_encode(im) -> bytes, png_decode(bytes) -> image   (1/2/4/8/16-bit gray/palette/RGB/RGBA, Adam7 interlace)
 #   img::bmp_encode(im) -> bytes, bmp_decode(bytes) -> image   (24/32-bit BI_RGB, top-down/bottom-up)
 #   img::ppm_encode(im) -> bytes, ppm_decode(bytes) -> image   (P6 RGB binary)
 #   img::gif_decode(bytes) -> image               (GIF87a/89a first frame; palette/LZW/transparency/interlace)
@@ -316,13 +316,98 @@ _img_unfilter_row = (cur_ints, prev, r, row_len, bpp, filter) => (
   vec_to_list(v)
 )
 
+_img_png_pixel = (cur, ct, bd, col, plte, trns) => (
+  when ct {
+    3 => (
+      let bp = col * bd in
+      let b = cur[floor(bp / 8)] in
+      let sh = 8 - bd - (bp % 8) in
+      let idx = floor(b / _img_bit(sh)) % _img_pow2(bd) in
+      let o = idx * 3 in
+      when o + 2 < len(plte) {
+        true => [plte[o], plte[o + 1], plte[o + 2], when idx < len(trns) { true => trns[idx], false => 255 }],
+        false => fail("png_decode: palette index out of range", "image")
+      }
+    ),
+    0 => (
+      let raw = when bd >= 8 {
+        true => when bd == 8 { true => cur[col], false => cur[col * 2] * 256 + cur[col * 2 + 1] },
+        false => (
+          let bp = col * bd in
+          let b = cur[floor(bp / 8)] in
+          let sh = 8 - bd - (bp % 8) in
+          floor(b / _img_bit(sh)) % _img_pow2(bd)
+        )
+      } in
+      let sample = when bd >= 8 {
+        true => when bd == 8 { true => raw, false => cur[col * 2] },
+        false => floor(raw * 255 / (_img_pow2(bd) - 1))
+      } in
+      let tr = when len(trns) >= 2 {
+        true => trns[0] * 256 + trns[1],
+        false => -1
+      } in
+      let a = when tr == raw { true => 0, false => 255 } in
+      [sample, sample, sample, a]
+    ),
+    2 => (
+      let o = col * (when bd == 8 { true => 3, false => 6 }) in
+      when bd == 8 {
+        true => [cur[o], cur[o + 1], cur[o + 2], 255],
+        false => [cur[o], cur[o + 2], cur[o + 4], 255]
+      }
+    ),
+    4 => (
+      let o = col * (when bd == 8 { true => 2, false => 4 }) in
+      when bd == 8 {
+        true => (let v = cur[o] in [v, v, v, cur[o + 1]]),
+        false => (let v = cur[o] in [v, v, v, cur[o + 2]])
+      }
+    ),
+    6 => (
+      let o = col * (when bd == 8 { true => 4, false => 8 }) in
+      when bd == 8 {
+        true => [cur[o], cur[o + 1], cur[o + 2], cur[o + 3]],
+        false => [cur[o], cur[o + 2], cur[o + 4], cur[o + 6]]
+      }
+    ),
+    _ => fail("png_decode: unsupported color type " + str(ct), "image")
+  }
+)
+
+_img_png_decode_pass = (ct, bd, pw, ph, x0, dx, y0, dy, raw, start_off, plte, trns, W, out) => (
+  let channels = when ct { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => fail("png_decode: unsupported color type", "image") } in
+  let bits_pp = bd * channels in
+  let filter_bpp = when bits_pp >= 8 { true => floor(bits_pp / 8), false => 1 } in
+  let row_len = floor((pw * bits_pp + 7) / 8) in
+  let st = loop_while({r: 0, off: start_off, prev: flat_map(range(row_len), fn(_) => 0)}, fn(s) => s["r"] < ph, fn(s) => (
+    let base = s["off"] in
+    when base + 1 + row_len > len(raw) {
+      true => fail("png_decode: truncated image data", "image"),
+      false => (
+        let filter = raw[base] in
+        let cur = _img_unfilter_row(slice(raw, base + 1, base + 1 + row_len), s["prev"], s["r"], row_len, filter_bpp, filter) in
+        let y = y0 + s["r"] * dy in
+        let _ = fold(range(pw), nil, fn(_, col) => (
+          let x = x0 + col * dx in
+          let rgba = _img_png_pixel(cur, ct, bd, col, plte, trns) in
+          let _ = _img_gif_set4(out, (y * W + x) * 4, rgba) in
+          nil
+        )) in
+        {r: s["r"] + 1, off: base + 1 + row_len, prev: cur}
+      )
+    }
+  )) in
+  st["off"]
+)
+
 png_decode = data => (
   let bs = bytes_to_ints(data) in
   when len(bs) < 8 or slice(bs, 0, 8) != [137, 80, 78, 71, 13, 10, 26, 10] {
     true => fail("png_decode: bad PNG signature", "image"),
     false => (
       let state = loop_while(
-        {off: 8, w: 0, h: 0, bpp: 0, ct: -1, idat: bytes_from_ints([]), done: false},
+        {off: 8, w: 0, h: 0, bpp: 0, ct: -1, interlace: 0, plte: [], trns: [], idat: bytes_from_ints([]), done: false},
         fn(s) => s["off"] < len(bs) and not s["done"],
         fn(s) => (
           let o = s["off"] in
@@ -341,60 +426,83 @@ png_decode = data => (
                 "IHDR" => (
                   let db = bytes_to_ints(data_bytes) in
                   when len(db) < 13 { true => fail("png_decode: short IHDR", "image"), false => {
-                    off: next_off,
-                    w: (_img_rd_u32be(db, 0))[0],
-                    h: (_img_rd_u32be(db, 4))[0],
-                    bpp: db[8],
-                    ct: db[9],
-                    idat: s["idat"],
-                    done: false
+                    off: next_off, w: (_img_rd_u32be(db, 0))[0], h: (_img_rd_u32be(db, 4))[0],
+                    bpp: db[8], ct: db[9], interlace: db[12], plte: s["plte"], trns: s["trns"], idat: s["idat"], done: false
                   } }
                 ),
-                "IDAT" => {off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], idat: bytes_concat(s["idat"], data_bytes), done: false},
-                "IEND" => {off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], idat: s["idat"], done: true},
-                _ => {off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], idat: s["idat"], done: false}
+                "PLTE" => {
+                  off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], interlace: s["interlace"],
+                  plte: bytes_to_ints(data_bytes), trns: s["trns"], idat: s["idat"], done: false
+                },
+                "tRNS" => {
+                  off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], interlace: s["interlace"],
+                  plte: s["plte"], trns: bytes_to_ints(data_bytes), idat: s["idat"], done: false
+                },
+                "IDAT" => {
+                  off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], interlace: s["interlace"],
+                  plte: s["plte"], trns: s["trns"], idat: bytes_concat(s["idat"], data_bytes), done: false
+                },
+                "IEND" => {
+                  off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], interlace: s["interlace"],
+                  plte: s["plte"], trns: s["trns"], idat: s["idat"], done: true
+                },
+                _ => {
+                  off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], interlace: s["interlace"],
+                  plte: s["plte"], trns: s["trns"], idat: s["idat"], done: false
+                }
               }
             )
           }
         )
       ) in
-      when state["w"] <= 0 or state["h"] <= 0 { true => fail("png_decode: missing IHDR", "image"), false => (
-        when state["bpp"] != 8 or state["ct"] == 3 or state["ct"] > 6 {
-          true => fail("png_decode: only 8-bit gray/RGB/RGBA non-paletted PNG supported", "image"),
+      let W = state["w"] in
+      let H = state["h"] in
+      let ct = state["ct"] in
+      let bd = state["bpp"] in
+      let interlace = state["interlace"] in
+      let valid = when ct {
+        0 => bd == 1 or bd == 2 or bd == 4 or bd == 8 or bd == 16,
+        2 => bd == 8 or bd == 16,
+        3 => (bd == 1 or bd == 2 or bd == 4 or bd == 8) and len(state["plte"]) >= 3,
+        4 => bd == 8 or bd == 16,
+        6 => bd == 8 or bd == 16,
+        _ => false
+      } in
+      when W <= 0 or H <= 0 { true => fail("png_decode: missing IHDR", "image"), false => (
+        when not valid {
+          true => fail("png_decode: unsupported PNG color type/bit depth combination", "image"),
           false => (
-            let W = state["w"] in
-            let H = state["h"] in
-            let ct = state["ct"] in
-            let ch = when ct { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => fail("png_decode: unsupported color type " + str(ct), "image") } in
-            let row_len = W * ch in
             let raw = bytes_to_ints(zlib_decompress_bytes(state["idat"])) in
-            when len(raw) < H * (row_len + 1) { true => fail("png_decode: truncated image data", "image"), false => (
-              let out = vec_new() in
-              let acc = loop_while(
-                {r: 0, prev: flat_map(range(row_len), fn(_) => 0)},
-                fn(s) => s["r"] < H,
-                fn(s) => (
-                  let r = s["r"] in
-                  let base = r * (row_len + 1) in
-                  let filter = raw[base] in
-                  let cur = _img_unfilter_row(slice(raw, base + 1, base + 1 + row_len), s["prev"], r, row_len, ch, filter) in
-                  let row_px = when ct {
-                    6 => cur,
-                    2 => flat_map(range(W), fn(x) => (let o = x * 3 in [cur[o], cur[o + 1], cur[o + 2], 255])),
-                    0 => flat_map(range(W), fn(x) => (let v = cur[x] in [v, v, v, 255])),
-                    4 => flat_map(range(W), fn(x) => (let v = cur[x * 2] in let a = cur[x * 2 + 1] in [v, v, v, a])),
-                    _ => fail("png_decode: unsupported color type", "image")
+            let out = vec_new() in
+            let _ = fold(range(W * H * 4), out, fn(v, _) => (let _ = vec_push(v, 0) in v)) in
+            let _ = when interlace == 0 {
+              true => _img_png_decode_pass(ct, bd, W, H, 0, 1, 0, 1, raw, 0, state["plte"], state["trns"], W, out),
+              false => (
+                let passes = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] in
+                let stp = loop_while({pi: 0, off: 0}, fn(s) => s["pi"] < 7, fn(s) => (
+                  let p = passes[s["pi"]] in
+                  let x0 = p[0] in
+                  let y0 = p[1] in
+                  let dx = p[2] in
+                  let dy = p[3] in
+                  let pw = when W > x0 { true => floor((W - x0 + dx - 1) / dx), false => 0 } in
+                  let ph = when H > y0 { true => floor((H - y0 + dy - 1) / dy), false => 0 } in
+                  let off = when pw == 0 or ph == 0 {
+                    true => s["off"],
+                    false => _img_png_decode_pass(ct, bd, pw, ph, x0, dx, y0, dy, raw, s["off"], state["plte"], state["trns"], W, out)
                   } in
-                  let _ = vec_extend(out, row_px) in
-                  {r: r + 1, prev: cur}
-                )
-              ) in
-              {w: W, h: H, pix: vec_to_list(out)}
-            ) }
-          ) }
-        ) }
+                  {pi: s["pi"] + 1, off: off}
+                )) in
+                nil
+              )
+            } in
+            {w: W, h: H, pix: vec_to_list(out)}
+          )
+        }
       ) }
-  )
+    )
+  }
+)
 
 image_encode = (im, format) => when format {
   f if f == "png" or f == "PNG" => png_encode(im),

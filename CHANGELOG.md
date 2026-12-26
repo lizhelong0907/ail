@@ -2,6 +2,17 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### PNG palette / low-bit / 16-bit / Adam7 interlaced decoding
+- Extended `png_decode` in `std/image.ail2`: color types 0 gray (bit depth 1/2/4/8/16, bit unpacking and
+  0..255 scaling for <8-bit, 16-bit high-byte downconversion, `tRNS` transparent gray), 2 RGB (8/16),
+  3 palette (1/2/4/8-bit palette indices + `PLTE` + per-entry `tRNS` alpha), 4 gray+alpha (8/16),
+  6 RGBA (8/16); `PLTE`/`tRNS` chunk parsing; Adam7 interlace with 7 passes, per-pass row lengths/filter
+  byte strides and pixel placement; row filters 0–4 continue to apply per pass. PNG encoder remains
+  8-bit RGBA non-interlaced.
+- Integration test `image_linalg_stats_ml_modules_work_in_interp_and_aot` now covers palette 8-bit and
+  2-bit, 1-bit/2-bit gray with `tRNS`, 16-bit gray and RGBA, and ImageMagick Adam7-interlaced palette/RGBA
+  fixtures (exact pixel assertions) in interp + AOT.
+
 ### Baseline JPEG decoder in `std/image` (pure AIL)
 - `jpeg_decode(bytes) -> image`: pure-AIL baseline JPEG decoder — marker parser (SOI/APP/DQT/DHT/SOF0/
   SOF1/DRI/SOS/EOI), 8-bit gray or 3-component YCbCr, canonical Huffman decoding (DC predictor + AC
