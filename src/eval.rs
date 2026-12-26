@@ -4003,6 +4003,350 @@ fn try_bytes_builtin(name: &str, args: &[Value], node: &str) -> Option<Result<Va
     }
 }
 
+// ---------- interpreter fast loop_while: fixed-width int/bool state in registers ----------
+// Mirrors the AOT `loop_while` register fast path: pure-int / bool cond+body lambdas over a
+// scalar or fixed-length (<=8) int tuple state run as a small stack program with no lambda
+// calls, no per-iteration state list and no BTreeMap pattern matching. Unsupported shapes
+// (builtin calls, list/map patterns, typed binds, overflow, non-int init) return None and the
+// generic loop runs from scratch — the fast path is side-effect free, so fallback is exact.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LfKind { Int, Bool }
+
+#[derive(Clone, Copy)]
+enum LOp {
+    Const(i128),
+    Val(u8),
+    Scr(u8),
+    PutScr(u8),
+    Neg, Not,
+    Add, Sub, Mul, Rem,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    And, Or,
+    JmpZ(u32),
+    Jmp(u32),
+    Fail,
+}
+
+struct LfComp<'a> {
+    param: &'a str,
+    param_kind: LfKind,
+    scalar: bool,
+    state_n: usize,
+    base: usize,
+    lam: &'a crate::value::Lambda,
+    frame: Vec<(&'a str, Value)>,
+    outer: Vec<(String, i128, LfKind)>,
+    scratch: u32,
+}
+
+fn lf_chk(k: LfKind, want: Option<LfKind>) -> Option<LfKind> {
+    match want { Some(w) if w != k => None, _ => Some(k) }
+}
+
+fn lf_resolve_outer(c: &mut LfComp, name: &str, ops: &mut Vec<LOp>, want: Option<LfKind>) -> Option<LfKind> {
+    if let Some(idx) = c.outer.iter().position(|(k, _, _)| k == name) {
+        let kind = c.outer[idx].2;
+        lf_chk(kind, want)?;
+        let slot = c.base + idx;
+        if slot > 250 { return None; }
+        ops.push(LOp::Val(slot as u8));
+        return Some(kind);
+    }
+    let v = lookup(name, &c.lam.globals, &c.frame)?.clone();
+    let (raw, kind) = if let Some(i) = v.as_int() { (i as i128, LfKind::Int) }
+        else if let Some(b) = v.as_bool() { (if b { 1 } else { 0 }, LfKind::Bool) }
+        else { return None; };
+    lf_chk(kind, want)?;
+    let slot = c.base + c.outer.len();
+    if slot > 250 { return None; }
+    c.outer.push((name.to_string(), raw, kind));
+    ops.push(LOp::Val(slot as u8));
+    Some(kind)
+}
+
+fn lf_compile(c: &mut LfComp, e: &Expr, ops: &mut Vec<LOp>, binds: &mut Vec<(String, u32, LfKind)>, want: Option<LfKind>) -> Option<LfKind> {
+    match e {
+        Expr::Int(i) => { lf_chk(LfKind::Int, want)?; ops.push(LOp::Const(*i as i128)); Some(LfKind::Int) }
+        Expr::Bool(b) => { lf_chk(LfKind::Bool, want)?; ops.push(LOp::Const(if *b { 1 } else { 0 })); Some(LfKind::Bool) }
+        Expr::Ident(n) => {
+            if let Some((_, slot, k)) = binds.iter().rev().find(|(nm, _, _)| nm == n).cloned() {
+                lf_chk(k, want)?;
+                ops.push(LOp::Scr(slot as u8));
+                return Some(k);
+            }
+            if n == c.param {
+                if c.scalar {
+                    lf_chk(c.param_kind, want)?;
+                    ops.push(LOp::Val(0));
+                    return Some(c.param_kind);
+                }
+                return None;
+            }
+            if is_builtin(n) { return None; }
+            lf_resolve_outer(c, n, ops, want)
+        }
+        Expr::Index(base, idx) => {
+            if c.scalar { return None; }
+            if let (Expr::Ident(bn), Expr::Int(k)) = (&**base, &**idx) {
+                if bn == c.param && *k >= 0 && (*k as usize) < c.state_n {
+                    lf_chk(LfKind::Int, want)?;
+                    ops.push(LOp::Val(*k as u8));
+                    return Some(LfKind::Int);
+                }
+            }
+            None
+        }
+        Expr::Unary(op, x) if op == "-" => {
+            lf_chk(LfKind::Int, want)?;
+            lf_compile(c, x, ops, binds, Some(LfKind::Int))?;
+            ops.push(LOp::Neg);
+            Some(LfKind::Int)
+        }
+        Expr::Unary(op, x) if op == "!" => {
+            lf_chk(LfKind::Bool, want)?;
+            lf_compile(c, x, ops, binds, Some(LfKind::Bool))?;
+            ops.push(LOp::Not);
+            Some(LfKind::Bool)
+        }
+        Expr::Binary(op, a, b) => match op.as_str() {
+            "+" | "-" | "*" | "%" => {
+                lf_chk(LfKind::Int, want)?;
+                lf_compile(c, a, ops, binds, Some(LfKind::Int))?;
+                lf_compile(c, b, ops, binds, Some(LfKind::Int))?;
+                ops.push(match op.as_str() { "+" => LOp::Add, "-" => LOp::Sub, "*" => LOp::Mul, _ => LOp::Rem });
+                Some(LfKind::Int)
+            }
+            "&&" | "||" => {
+                lf_chk(LfKind::Bool, want)?;
+                lf_compile(c, a, ops, binds, Some(LfKind::Bool))?;
+                lf_compile(c, b, ops, binds, Some(LfKind::Bool))?;
+                ops.push(if op == "&&" { LOp::And } else { LOp::Or });
+                Some(LfKind::Bool)
+            }
+            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                lf_chk(LfKind::Bool, want)?;
+                let ka = lf_compile(c, a, ops, binds, None)?;
+                lf_compile(c, b, ops, binds, Some(ka))?;
+                if ka == LfKind::Bool && !(op == "==" || op == "!=") { return None; }
+                ops.push(match op.as_str() {
+                    "==" => LOp::Eq, "!=" => LOp::Ne, "<" => LOp::Lt, "<=" => LOp::Le, ">" => LOp::Gt, _ => LOp::Ge,
+                });
+                Some(LfKind::Bool)
+            }
+            _ => None,
+        },
+        Expr::When { subject, arms } => {
+            let sk = lf_compile(c, subject, ops, binds, None)?;
+            let s = c.scratch;
+            if s >= 16 { return None; }
+            c.scratch += 1;
+            ops.push(LOp::PutScr(s as u8));
+            let mut end_jmps: Vec<usize> = Vec::new();
+            let mut arm_kind: Option<LfKind> = None;
+            for arm in arms {
+                let bind_len = binds.len();
+                let mut next_jmps: Vec<usize> = Vec::new();
+                match &arm.pattern {
+                    Pattern::Wild => {}
+                    Pattern::Bind(name, None) => { binds.push((name.clone(), s, sk)); }
+                    Pattern::Bind(_, Some(_)) => return None,
+                    Pattern::Num(n) => {
+                        let ok = sk == LfKind::Int && n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740992.0;
+                        if ok {
+                            ops.push(LOp::Scr(s as u8));
+                            ops.push(LOp::Const(*n as i128));
+                            ops.push(LOp::Eq);
+                        } else {
+                            ops.push(LOp::Const(0));
+                        }
+                        next_jmps.push(ops.len());
+                        ops.push(LOp::JmpZ(0));
+                    }
+                    Pattern::Bool(b) => {
+                        if sk == LfKind::Bool {
+                            ops.push(LOp::Scr(s as u8));
+                            ops.push(LOp::Const(if *b { 1 } else { 0 }));
+                            ops.push(LOp::Eq);
+                        } else {
+                            ops.push(LOp::Const(0));
+                        }
+                        next_jmps.push(ops.len());
+                        ops.push(LOp::JmpZ(0));
+                    }
+                    Pattern::Nil | Pattern::Str(_) => {
+                        ops.push(LOp::Const(0));
+                        next_jmps.push(ops.len());
+                        ops.push(LOp::JmpZ(0));
+                    }
+                    Pattern::List(_) | Pattern::Map(_) => return None,
+                }
+                if let Some(g) = &arm.guard {
+                    lf_compile(c, g, ops, binds, Some(LfKind::Bool))?;
+                    next_jmps.push(ops.len());
+                    ops.push(LOp::JmpZ(0));
+                }
+                let bk = lf_compile(c, &arm.body, ops, binds, want)?;
+                arm_kind = match arm_kind { None => Some(bk), Some(k) if k == bk => Some(k), _ => return None };
+                end_jmps.push(ops.len());
+                ops.push(LOp::Jmp(0));
+                let next_ip = ops.len() as u32;
+                for j in next_jmps {
+                    match &mut ops[j] { LOp::JmpZ(t) => *t = next_ip, _ => return None }
+                }
+                binds.truncate(bind_len);
+            }
+            ops.push(LOp::Fail);
+            let end_ip = ops.len() as u32;
+            for j in end_jmps {
+                match &mut ops[j] { LOp::Jmp(t) => *t = end_ip, _ => return None }
+            }
+            arm_kind
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn lexec(ops: &[LOp], vals: &[i128], out: &mut [i128; 8]) -> Option<usize> {
+    let mut st = [0i128; 32];
+    let mut sp: usize = 0;
+    let mut scr = [0i128; 16];
+    let mut ip: usize = 0;
+    while ip < ops.len() {
+        match ops[ip] {
+            LOp::Const(x) => { if sp >= 32 { return None; } st[sp] = x; sp += 1; }
+            LOp::Val(i) => { if sp >= 32 { return None; } st[sp] = *vals.get(i as usize)?; sp += 1; }
+            LOp::Scr(i) => { if sp >= 32 { return None; } st[sp] = *scr.get(i as usize)?; sp += 1; }
+            LOp::PutScr(i) => { if sp == 0 { return None; } sp -= 1; *scr.get_mut(i as usize)? = st[sp]; }
+            LOp::Neg => {
+                if sp == 0 { return None; }
+                let v = st[sp - 1].checked_neg()?;
+                if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
+                st[sp - 1] = v;
+            }
+            LOp::Not => { if sp == 0 { return None; } st[sp - 1] = if st[sp - 1] == 0 { 1 } else { 0 }; }
+            LOp::Add | LOp::Sub | LOp::Mul | LOp::Rem => {
+                if sp < 2 { return None; }
+                let b = st[sp - 1];
+                let a = st[sp - 2];
+                sp -= 1;
+                let r = match ops[ip] {
+                    LOp::Add => a.checked_add(b),
+                    LOp::Sub => a.checked_sub(b),
+                    LOp::Mul => a.checked_mul(b),
+                    LOp::Rem => if b == 0 { None } else { a.checked_rem(b) },
+                    _ => unreachable!(),
+                }?;
+                if r < i64::MIN as i128 || r > i64::MAX as i128 { return None; }
+                st[sp - 1] = r;
+            }
+            LOp::Eq | LOp::Ne | LOp::Lt | LOp::Le | LOp::Gt | LOp::Ge => {
+                if sp < 2 { return None; }
+                let b = st[sp - 1];
+                let a = st[sp - 2];
+                sp -= 1;
+                let r = match ops[ip] {
+                    LOp::Eq => a == b, LOp::Ne => a != b,
+                    LOp::Lt => a < b, LOp::Le => a <= b,
+                    LOp::Gt => a > b, LOp::Ge => a >= b,
+                    _ => unreachable!(),
+                };
+                st[sp - 1] = if r { 1 } else { 0 };
+            }
+            LOp::And | LOp::Or => {
+                if sp < 2 { return None; }
+                let b = st[sp - 1];
+                let a = st[sp - 2];
+                sp -= 1;
+                let r = if matches!(ops[ip], LOp::And) { a != 0 && b != 0 } else { a != 0 || b != 0 };
+                st[sp - 1] = if r { 1 } else { 0 };
+            }
+            LOp::JmpZ(t) => { if sp == 0 { return None; } sp -= 1; if st[sp] == 0 { ip = t as usize; continue; } }
+            LOp::Jmp(t) => { ip = t as usize; continue; }
+            LOp::Fail => return None,
+        }
+        ip += 1;
+    }
+    if sp > out.len() { return None; }
+    out[..sp].copy_from_slice(&st[..sp]);
+    Some(sp)
+}
+
+fn try_loop_while_fast(args: &[Value]) -> Option<Value> {
+    let cl = args[1].as_lambda()?;
+    let bl = args[2].as_lambda()?;
+    if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
+    let init = &args[0];
+    let (mut vals, state_n, scalar, param_kind): (Vec<i128>, usize, bool, LfKind);
+    if let Some(i) = init.as_int() {
+        vals = vec![i as i128]; state_n = 1; scalar = true; param_kind = LfKind::Int;
+    } else if let Some(b) = init.as_bool() {
+        vals = vec![if b { 1 } else { 0 }]; state_n = 1; scalar = true; param_kind = LfKind::Bool;
+    } else if let Some(xs) = init.as_ints_ref() {
+        let n = xs.len();
+        if n == 0 || n > 8 { return None; }
+        vals = xs.iter().map(|x| *x as i128).collect();
+        state_n = n; scalar = false; param_kind = LfKind::Int;
+    } else if let Some(xs) = init.as_list_ref() {
+        let n = xs.len();
+        if n == 0 || n > 8 { return None; }
+        let mut v = Vec::with_capacity(n);
+        for x in xs.iter() { v.push(x.as_int()? as i128); }
+        vals = v; state_n = n; scalar = false; param_kind = LfKind::Int;
+    } else {
+        return None;
+    }
+    let mut cops: Vec<LOp> = Vec::new();
+    let mut cbinds: Vec<(String, u32, LfKind)> = Vec::new();
+    let cond_outer_len;
+    {
+        let mut cc = LfComp {
+            param: cl.params[0].as_str(), param_kind, scalar, state_n, base: state_n, lam: &cl,
+            frame: cl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+            outer: Vec::new(), scratch: 0,
+        };
+        lf_compile(&mut cc, &cl.body, &mut cops, &mut cbinds, Some(LfKind::Bool))?;
+        for (_, raw, _) in &cc.outer { vals.push(*raw); }
+        cond_outer_len = cc.outer.len();
+    }
+    let mut bops: Vec<LOp> = Vec::new();
+    let mut bbinds: Vec<(String, u32, LfKind)> = Vec::new();
+    {
+        let mut bc = LfComp {
+            param: bl.params[0].as_str(), param_kind, scalar, state_n, base: state_n + cond_outer_len, lam: &bl,
+            frame: bl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+            outer: Vec::new(), scratch: 0,
+        };
+        if scalar {
+            lf_compile(&mut bc, &bl.body, &mut bops, &mut bbinds, Some(param_kind))?;
+        } else {
+            let items = match &bl.body { Expr::List(items) if items.len() == state_n => items, _ => return None };
+            for it in items { lf_compile(&mut bc, it, &mut bops, &mut bbinds, Some(LfKind::Int))?; }
+        }
+        for (_, raw, _) in &bc.outer { vals.push(*raw); }
+    }
+    let mut res = [0i128; 8];
+    loop {
+        let sp = lexec(&cops, &vals, &mut res)?;
+        if sp != 1 { return None; }
+        if res[0] == 0 { break; }
+        let sp = lexec(&bops, &vals, &mut res)?;
+        if sp != state_n { return None; }
+        if !scalar {
+            for k in 0..state_n {
+                if res[k] < i64::MIN as i128 || res[k] > i64::MAX as i128 { return None; }
+            }
+        }
+        for k in 0..state_n { vals[k] = res[k]; }
+    }
+    if scalar {
+        if param_kind == LfKind::Bool { Some(Value::Bool(vals[0] != 0)) } else { Some(Value::Int(vals[0] as i64)) }
+    } else {
+        Some(Value::ints(vals[..state_n].iter().map(|v| *v as i64).collect()))
+    }
+}
+
 fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     if args.get(0).map(|v| v.as_ints_ref().is_some()).unwrap_or(false) {
         if let Some(res) = try_int_list_builtin(name, &args, node, holes) { return res; }
@@ -5024,6 +5368,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         }
         "loop_while" => {
             need_args("loop_while", &args, 3, 3, node)?;
+            if let Some(v) = try_loop_while_fast(&args) { return Ok(v); }
             let mut state = args[0].clone();
             let cond = &args[1];
             let body = &args[2];

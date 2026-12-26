@@ -3196,6 +3196,38 @@ print(b1, lit, boo, grd, strp, nest, typ, ov, gf)
 }
 
 #[test]
+fn interp_loop_while_register_fast_path_and_fallbacks() {
+    let dir = tmp_dir("interploop");
+    let src = r#"
+flag = true
+b1 = loop_while([0, 0], fn(s) => s[1] < 5 && flag, fn(s) => [s[0] + 1, s[1] + 1])
+bs = loop_while(false, fn(b) => !b, fn(b) => !b)
+lp = loop_while([0, [1, 2]], fn(s) => s[0] < 3, fn(s) => [s[0] + 1, when s[1] { [a, b] => [b, a + b] }])
+gr = loop_while([0, 0], fn(s) => s[1] < 100, fn(s) => [s[0] + when s[1] { x if x % 7 == 0 => x, _ => 1 }, s[1] + 1])
+ov = loop_while([9223372036854775800, 0], fn(s) => s[1] < 4, fn(s) => [s[0] * 10, s[1] + 1])
+print(b1, bs, lp, gr, ov)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp loop interp stderr: {ierr}");
+    let out = dir.join("interploop_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp loop build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "interp loop aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert_eq!(iout.trim(), aout, "interp register loop must match AOT");
+    assert!(aout.starts_with("[5, 5]true[3, [5, 8]][820, 100]"), "unexpected output: {aout}");
+    assert!(aout.contains("92233720368547760000000, 4]"), "overflow should fall back to f64 like generic path: {aout}");
+    // `% 0` inside a pure-int loop must fall back and raise the same E_TYPE error as the generic path
+    let bad = dir.join("rem0.ail2");
+    fs::write(&bad, "x = loop_while([0, 0], fn(s) => s[1] < 3, fn(s) => [s[0] + (10 % s[1]), s[1] + 1])\nprint(x)\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 13, "modulo by zero should be E_TYPE, stderr: {err}");
+    assert!(err.contains("E_TYPE") && err.contains("division by zero"), "stderr: {err}");
+}
+
+#[test]
 fn raw_tcp_udp_unix_sockets_and_dns_work_in_interp_and_aot() {
     let dir = tmp_dir("netraw");
     let src = r#"# --- TCP echo (IPv4, ephemeral port) ---

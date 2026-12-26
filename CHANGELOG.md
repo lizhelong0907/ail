@@ -12,6 +12,13 @@
 - Test `aot_loop_while_when_register_fast_path_matches_interp` (interp vs AOT parity + fallback for typed bind
   and i64 overflow).
 
+- Interpreter `loop_while` gets the same register-program fast path as AOT: scalar int/bool state or
+  fixed-length (<=8) int tuple state, pure int/bool conditions and bodies, `when` (wildcard / untyped bind /
+  literal arms + guards + nested), and outer int/bool node snapshots. 200k iterations 50–74 ms → 4–11 ms
+  (~7–10x); any overflow, `% 0`, builtin call, list/map pattern, typed bind or non-int state falls back to
+  the generic loop (side-effect-free, so semantics identical). Test
+  `interp_loop_while_register_fast_path_and_fallbacks`.
+
 ### Static checks (v2) — builtin arity, strict argument kinds, return-kind inference
 - `builtin_arity(name) -> Option<(min, max)>` for all 290 builtins, derived mechanically from the runtime
   `need`/`need_args` checks (10 manual entries: `print` 0..n, `merge` 2..n, `stop`/`continue` 1, `fold_while` 3-4,
