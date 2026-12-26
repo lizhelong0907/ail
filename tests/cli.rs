@@ -3002,3 +3002,47 @@ verify(attempt(fn() => d::date_from_parts({year: 2024, month: 7, day: 15, tz: "A
     let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
     assert_eq!(code, 0, "std/date flat stderr: {err}");
 }
+
+#[test]
+fn self_hosted_std_regex_module_matches_builtins() {
+    let dir = tmp_dir("stdregex");
+    let src = r#"
+use "std/regex" as r
+cases = [
+  ["abc", "xabcx"], ["a|ab", "ab"], ["(ab)+", "ababab"], ["(a(b(c)))", "abc"], ["[a-c]+", "xxabcxx"],
+  ["[^a]+", "aaabbb"], ["[\\d\\s]+", "a12 34b"], ["\\.\\+\\(", "x.+(y"], ["\\bfoo\\b", "a foo b"], ["\\Bfoo", "xfoo"],
+  ["^ab", "abab"], ["ab$", "abab ab"], ["a{2,3}", "aaaa"], ["a{0,2}b", "aaab"], ["a+?b", "aaab"],
+  ["(\\w+)=\\1", "a=ab=bb=bb"], ["(?i)HeLLo", "say hello"], ["[A-Z]+", "abcDEFghi"], ["x*y", "zzy"],
+  ["(?:ab|cd)+e", "xabcdabe"], ["é+", "caféé"], ["a.c", "a\nc"], ["a.c", "abc"], ["(a|b)*c", "bbac"],
+  ["^(a|ab)c$", "abc"], ["\\d+\\.\\d+", "v1.25"], ["(x)?y", "y"], ["(x)?y", "xy"]
+]
+verify(map(cases, fn(c) => r::re_match(c[0], c[1])) == map(cases, fn(c) => re_match(c[0], c[1])), "re_match maps (match/start/end/groups/named) equal to builtin")
+verify(map(cases, fn(c) => r::re_find_all(c[0], c[1])) == map(cases, fn(c) => re_find_all(c[0], c[1])), "re_find_all equal to builtin")
+verify(map(cases, fn(c) => r::re_replace(c[0], c[1], "<$0>")) == map(cases, fn(c) => re_replace(c[0], c[1], "<$0>")), "re_replace with $0 equal to builtin")
+verify(map(cases, fn(c) => r::re_split(c[0], c[1])) == map(cases, fn(c) => re_split(c[0], c[1])), "re_split equal to builtin (non-empty matches)")
+verify(map(cases, fn(c) => r::re_find(c[0], c[1])) == map(cases, fn(c) => re_find(c[0], c[1])), "re_find equal to builtin")
+verify(r::re_replace("(?P<k>\\w+)=(?<v>\\d+)", "a=1 b=2", "${v}:${k}") == re_replace("(?P<k>\\w+)=(?<v>\\d+)", "a=1 b=2", "${v}:${k}"), "named-group replacement")
+verify(r::re_replace("(\\w+)", "x", "${1}${1}$$") == re_replace("(\\w+)", "x", "${1}${1}$$"), "$$ and ${N} escapes")
+verify(r::re_test("é+", "caféé") and r::re_match(".", "é") == re_match(".", "é") and r::re_match(".+", "aé中") == re_match(".+", "aé中"), "unicode code points with byte offsets")
+verify(attempt(fn() => r::re_test("(abc", "x"), e => e["code"]) == "E_REGEX" and attempt(fn() => r::re_test("[abc", "x"), e => e["code"]) == "E_REGEX" and attempt(fn() => r::re_test("a{3,2}", "x"), e => e["code"]) == "E_REGEX", "malformed patterns are catchable E_REGEX")
+verify(attempt(fn() => r::re_test("(?=a)", "a"), e => e["code"]) == "E_REGEX", "lookahead is a documented std/regex limit (builtin supports it)")
+big = fold(range(40), "", fn(acc, i) => acc + "ab12 cd34 ")
+verify(r::re_find_all("\\d+", big) == re_find_all("\\d+", big) and r::re_replace("(\\w)(\\d)", big, "$2$1") == re_replace("(\\w)(\\d)", big, "$2$1"), "bulk find_all and replace")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/regex interp stderr: {err}");
+    let out = dir.join("stdregex_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/regex build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "std/regex aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+
+    // flat import shadows the builtins (same arities)
+    let flat = dir.join("flat.ail2");
+    fs::write(&flat, "use \"std/regex\"\nverify(re_test(\"a+\", \"baaa\") and re_find(\"\\\\d+\", \"x42\") == \"42\" and re_replace(\"(\\\\d+)\", \"n7\", \"[$1]\") == \"n[7]\" and re_split(\",\", \"a,b\") == [\"a\", \"b\"] and re_find_all(\"a\", \"aa\") == [\"a\", \"a\"], \"flat import shadows builtins\")\n").unwrap();
+    let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/regex flat stderr: {err}");
+}

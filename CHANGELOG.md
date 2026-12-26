@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M6 (v5) — self-hosted `std/regex`
+- New `std/regex.ail2` (~350 lines pure AIL): code-point matcher with byte offsets, recursive-descent
+  pattern parser (mutually recursive lambda group), backtracking VM with explicit task/choice stacks and a
+  2M-step budget → `E_REGEX`; `re_test` / `re_find` / `re_match` / `re_find_all` / `re_replace` / `re_split`
+  with the builtin's arities (flat import shadows the builtins). Added `Some("regex") => "E_REGEX"` to
+  `b_fail`.
+- Supported: literals, `.` (not newline), classes incl. `\d \D \w \W \s \S` and ranges/negation,
+  `^ $`, `\b \B`, `(...)` `(?:...)` `(?P<n>...)` `(?<n>...)`, alternation, greedy+lazy quantifiers,
+  `{m} {m,} {m,n}`, backrefs `\1..\9`, `(?i)`. Not supported: lookahead/lookbehind, Unicode property
+  classes, non-ASCII `\w`/case folding (use the builtin).
+- Test: `self_hosted_std_regex_module_matches_builtins` (29-case corpus equal to builtin for
+  match/find_all/replace/find/split, named replacement, `$$`/`${N}`, unicode offsets, malformed-pattern
+  E_REGEX, lookahead-limit assertion, bulk find_all/replace, flat-import shadowing, interp + AOT).
+  Total **2 unit + 75 integration**.
+
 ### AI CORE M6 (v4) — self-hosted `std/date`
 - New `std/date.ail2` (pure AIL, ~180 lines): `date_parse` (ISO 8601 + RFC 2822), `date_parts(_tz)`,
   `date_from_parts` (tz_offset_min + UTC/Z/GMT/UTC±N tz strings), `date_format(_fmt/_tz)` (all specifiers),

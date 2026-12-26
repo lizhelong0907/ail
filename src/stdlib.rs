@@ -917,7 +917,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
     let code: &'static str = match args.get(1).and_then(|v| v.as_str_ref()) {
         Some("io") => "E_IO", Some("type") => "E_TYPE", Some("user") | None => "E_USER",
         Some("args") => "E_ARGS", Some("db") => "E_DB", Some("http") => "E_HTTP",
-        Some("csv") => "E_CSV", Some("ini") => "E_INI", Some("date") => "E_DATE",
+        Some("csv") => "E_CSV", Some("ini") => "E_INI", Some("date") => "E_DATE", Some("regex") => "E_REGEX",
         Some(_) => "E_USER",
     };
     Err(err(code, msg, node))

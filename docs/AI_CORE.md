@@ -52,7 +52,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M3c | **Thicker static checks** | lambda-call arity, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v1)** — types beyond primitive kinds still runtime |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
-| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json`, `std/csv`, `std/ini`, `std/date` ported; embedded module loader done |
+| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json`, `std/csv`, `std/ini`, `std/date`, `std/regex` ported; embedded module loader done |
 
 M1–M5 are the precondition for M6: you cannot write an AIL stdlib without loops, mutable state,
 types and FFI.
@@ -260,9 +260,19 @@ directory (a local `std/json.ail2` next to the plan still wins if present). Unkn
   with `floor`-based integer division for negative timestamps. Verified equal to the builtin `date_*`
   over 30 ISO/RFC strings, 8 timestamps × 4 offsets, 10 format strings, 9 `from_parts` maps, add/diff.
   Limit: **IANA zone names need the builtin** (tzdata lives in Rust); `tz_offset_min` covers fixed offsets.
-- Next for M6: port `regex` the same way (the big one — mutually recursive nodes will carry the
-  backtracking matcher), then have the `json`/`csv`/`ini`/`date` builtins delegate to (or be removed in
-  favour of) the AIL modules once they are the single source of truth.
+- `std/regex.ail2` (M6 v5): full regex engine in pure AIL (~350 lines): UTF-8 decoder to code points +
+  byte offset table; recursive-descent parser for the pattern (mutually recursive group: `rx_p_alt` /
+  `rx_p_seq` / `rx_p_atom` / `rx_p_group` / `rx_p_named` / `rx_p_class` / `rx_p_escape` / `rx_p_quant`);
+  backtracking VM (`rx_step` / `rx_run`) with task stack + choice stack + 2M-step budget; public API
+  `re_test` / `re_find` / `re_match` (groups + named, byte offsets) / `re_find_all` / `re_replace`
+  (`$0..$99`, `${N}`, `${name}`, `$$`) / `re_split`. Verified equal to the builtin `re_*` across a 29-case
+  corpus for match/find_all/replace/find/split (incl. unicode, lazy quantifiers, backrefs, named groups,
+  `(?i)`, `{m,n}`). Limits (documented, builtin still covers them): no lookahead/lookbehind, ASCII-only
+  `\w`/case folding, `re_split` on zero-width patterns uses standard semantics (builtin drops the
+  unmatched tails).
+- Next for M6: have the `json`/`csv`/`ini`/`date`/`regex` builtins delegate to (or be removed in favour
+  of) the AIL modules once they are the single source of truth — the AIL sources are now complete enough
+  to be that source.
 
 ## Acceptance for the program
 

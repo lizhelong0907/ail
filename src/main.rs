@@ -86,6 +86,7 @@ const STD_JSON: &str = include_str!("../std/json.ail2");
 const STD_CSV: &str = include_str!("../std/csv.ail2");
 const STD_INI: &str = include_str!("../std/ini.ail2");
 const STD_DATE: &str = include_str!("../std/date.ail2");
+const STD_REGEX: &str = include_str!("../std/regex.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -93,6 +94,7 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "csv" => Some(STD_CSV),
         "ini" => Some(STD_INI),
         "date" => Some(STD_DATE),
+        "regex" => Some(STD_REGEX),
         _ => None,
     }
 }
