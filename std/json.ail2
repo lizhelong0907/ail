@@ -108,59 +108,63 @@ json_num = (bs, i) => when loop_while(i, fn(j) => j < len(bs) and json_num_char(
 
 json_app = (xs, v) => flat_map([xs, [v]], x => x)
 
-# ---------------- decoder (one self-recursive value parser: AIL allows self-recursion, not mutual) ----------------
+# ---------------- decoder (mutually recursive: json_value / json_arr / json_obj form a lambda group) ----------------
 
-json_p = (bs, i) => when json_skip(bs, i) {
+json_value = (bs, i) => when json_skip(bs, i) {
   j => when json_byte(bs, j) {
     34 => json_dstr(bs, j),
     116 => when json_expect(bs, j, "true") { k => [true, k] },
     102 => when json_expect(bs, j, "false") { k => [false, k] },
     110 => when json_expect(bs, j, "null") { k => [nil, k] },
-    91 => when json_skip(bs, j + 1) {
-      k => when json_byte(bs, k) {
-        93 => [[], k + 1],
-        _ => loop_while([[], k], fn(st) => true, fn(st) => when st {
-          [acc, p] => when json_p(bs, p) {
-            [v, q] => when json_skip(bs, q) {
-              m => when json_byte(bs, m) {
-                44 => [json_app(acc, v), m + 1],
-                93 => stop([json_app(acc, v), m + 1]),
-                c => fail("json: expected , or ] at " + str(m), "json")
-              }
-            }
-          }
-        })
-      }
-    },
-    123 => when json_skip(bs, j + 1) {
-      k => when json_byte(bs, k) {
-        125 => [{}, k + 1],
-        _ => loop_while([{}, k], fn(st) => true, fn(st) => when st {
-          [acc, p] => when json_dstr(bs, p) {
-            [key, q] => when json_skip(bs, q) {
-              m => when json_byte(bs, m) {
-                58 => when json_p(bs, m + 1) {
-                  [v, r] => when json_skip(bs, r) {
-                    n => when json_byte(bs, n) {
-                      44 => [put(acc, key, v), n + 1],
-                      125 => stop([put(acc, key, v), n + 1]),
-                      c => fail("json: expected , or } at " + str(n), "json")
-                    }
-                  }
-                },
-                c => fail("json: expected : at " + str(m), "json")
-              }
-            }
-          }
-        })
-      }
-    },
+    91 => json_arr(bs, j),
+    123 => json_obj(bs, j),
     c if c == 45 or (c >= 48 and c <= 57) => json_num(bs, j),
     c => fail("json: unexpected byte " + str(c) + " at " + str(j), "json")
   }
 }
 
-json_decode = s => let bs = bytes_from_text(s) in when json_p(bs, 0) {
+json_arr = (bs, i) => when json_skip(bs, i + 1) {
+  k => when json_byte(bs, k) {
+    93 => [[], k + 1],
+    _ => loop_while([[], k], fn(st) => true, fn(st) => when st {
+      [acc, p] => when json_value(bs, p) {
+        [v, q] => when json_skip(bs, q) {
+          m => when json_byte(bs, m) {
+            44 => [json_app(acc, v), m + 1],
+            93 => stop([json_app(acc, v), m + 1]),
+            c => fail("json: expected , or ] at " + str(m), "json")
+          }
+        }
+      }
+    })
+  }
+}
+
+json_obj = (bs, i) => when json_skip(bs, i + 1) {
+  k => when json_byte(bs, k) {
+    125 => [{}, k + 1],
+    _ => loop_while([{}, k], fn(st) => true, fn(st) => when st {
+      [acc, p] => when json_dstr(bs, p) {
+        [key, q] => when json_skip(bs, q) {
+          m => when json_byte(bs, m) {
+            58 => when json_value(bs, m + 1) {
+              [v, r] => when json_skip(bs, r) {
+                n => when json_byte(bs, n) {
+                  44 => [put(acc, key, v), n + 1],
+                  125 => stop([put(acc, key, v), n + 1]),
+                  c => fail("json: expected , or } at " + str(n), "json")
+                }
+              }
+            },
+            c => fail("json: expected : at " + str(m), "json")
+          }
+        }
+      }
+    })
+  }
+}
+
+json_decode = s => let bs = bytes_from_text(s) in when json_value(bs, 0) {
   [v, i] => when json_skip(bs, i) {
     j => when j == len(bs) { true => v, _ => fail("json: trailing characters at " + str(j), "json") }
   }

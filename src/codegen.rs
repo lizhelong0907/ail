@@ -1008,6 +1008,51 @@ fn recursive_lambda_code(g: &mut Gen, params: &[String], body: &Expr, scope: &Ha
     ))
 }
 
+fn group_lambda_code(g: &mut Gen, params: &[String], body: &Expr, scope: &HashMap<String, String>, node: &str, cells: &HashMap<String, String>) -> Result<String, AilError> {
+    let mut free = BTreeSet::new();
+    let mut bound: Vec<String> = params.to_vec();
+    collect_refs(body, &mut bound, &mut free);
+    let mut cap_lets: Vec<String> = Vec::new();
+    let mut rec_inner: Vec<String> = Vec::new();
+    let mut inner_scope: HashMap<String, String> = scope.clone();
+    if let Some(h) = scope.get("__holes") {
+        let cap = g.fresh("cap");
+        cap_lets.push(format!("let {cap} = ({h}).clone();"));
+        inner_scope.insert("__holes".into(), cap);
+    }
+    for (mname, cell) in cells {
+        if mname == node || free.contains(mname) {
+            let cap = g.fresh("rcap");
+            cap_lets.push(format!("let {cap} = std::sync::Arc::clone(&{cell});"));
+            let rv = g.fresh("rec");
+            rec_inner.push(format!("let {rv}: Value = {cap}.get().cloned().unwrap_or(Value::Nil);"));
+            inner_scope.insert(mname.clone(), rv);
+        }
+    }
+    for name in &free {
+        if params.contains(name) || cells.contains_key(name) { continue; }
+        if let Some(outer) = scope.get(name) {
+            let cap = g.fresh("cap");
+            cap_lets.push(format!("let {cap} = ({outer}).clone();"));
+            inner_scope.insert(name.clone(), cap);
+        }
+    }
+    let mut param_binds = Vec::new();
+    let mut param_names = Vec::new();
+    for (i, p) in params.iter().enumerate() {
+        let pv = format!("p{i}");
+        inner_scope.insert(p.clone(), pv.clone());
+        param_names.push((pv.clone(), format!("args[{i}].clone()")));
+    }
+    let body_code = expr_code(g, body, &inner_scope, node)?;
+    let n = params.len();
+    for (pv, src) in param_names { param_binds.push(format!("let {pv}: Value = {src};")); }
+    Ok(format!(
+        "{{ {} let __made = Value::native(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} {} {} {body_code} }}); Ok(__made) }}",
+        cap_lets.join(" "), rec_inner.join(" "), param_binds.join(" ")
+    ))
+}
+
 fn node_expr_code(g: &mut Gen, node: &crate::ast::Node, scope: &HashMap<String, String>) -> Result<String, AilError> {
     if is_recursive_lambda(node) {
         if let Expr::Lambda { params, body } = &node.expr {
@@ -1017,24 +1062,62 @@ fn node_expr_code(g: &mut Gen, node: &crate::ast::Node, scope: &HashMap<String, 
     expr_code(g, &node.expr, scope, &node.name)
 }
 
-fn topo_layers(plan: &Plan) -> Result<Vec<Vec<usize>>, AilError> {
+fn topo_layers(plan: &Plan, groups: &HashMap<String, Vec<String>>) -> Result<Vec<Vec<usize>>, AilError> {
     let names: HashMap<&str, usize> = plan.nodes.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
     let mut deps: Vec<BTreeSet<usize>> = Vec::new();
     for n in &plan.nodes {
         let refs = node_dep_refs(n);
         deps.push(refs.iter().filter_map(|r| names.get(r.as_str()).copied()).collect());
     }
-    let mut done = vec![false; plan.nodes.len()];
+    // Units: a single node, or one mutually recursive lambda group (emitted together in a layer).
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    let mut unit_of: Vec<usize> = vec![usize::MAX; plan.nodes.len()];
+    {
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        for (i, n) in plan.nodes.iter().enumerate() {
+            if seen.contains(&i) { continue; }
+            let members: Vec<usize> = match groups.get(&n.name) {
+                Some(ms) => {
+                    let mut v: Vec<usize> = ms.iter().filter_map(|m| names.get(m.as_str()).copied()).collect();
+                    v.sort();
+                    v
+                }
+                None => vec![i],
+            };
+            let u = units.len();
+            for m in &members { seen.insert(*m); unit_of[*m] = u; }
+            units.push(members);
+        }
+    }
+    let mut udeps: Vec<BTreeSet<usize>> = Vec::new();
+    for members in &units {
+        let mut d = BTreeSet::new();
+        for m in members {
+            for dep in &deps[*m] {
+                let du = unit_of[*dep];
+                if du != unit_of[*m] || *dep == *m { d.insert(du); }
+            }
+        }
+        udeps.push(d);
+    }
+    let mut done = vec![false; units.len()];
     let mut layers: Vec<Vec<usize>> = Vec::new();
     let mut total = 0;
-    while total < plan.nodes.len() {
-        let layer: Vec<usize> = (0..plan.nodes.len())
-            .filter(|i| !done[*i] && deps[*i].iter().all(|d| done[*d]))
-            .collect();
-        if layer.is_empty() { return Err(AilError::new("E_CYCLE", "dependency cycle detected in plan")); }
-        for i in &layer { done[*i] = true; }
-        total += layer.len();
-        layers.push(layer);
+    while total < units.len() {
+        let ready: Vec<usize> = (0..units.len()).filter(|u| !done[*u] && udeps[*u].iter().all(|d| done[*d])).collect();
+        if ready.is_empty() {
+            return Err(AilError::new("E_CYCLE", "dependency cycle detected in plan (a mutually recursive cycle may only contain lambda nodes)"));
+        }
+        // a group unit must run in its own layer (shared cells); singles batch in parallel
+        if let Some(gu) = ready.iter().find(|u| units[**u].len() > 1) {
+            let gu = *gu;
+            done[gu] = true;
+            total += 1;
+            layers.push(units[gu].clone());
+        } else {
+            for u in &ready { done[*u] = true; total += 1; }
+            layers.push(ready.iter().flat_map(|u| units[*u].clone()).collect());
+        }
     }
     Ok(layers)
 }
@@ -1042,7 +1125,8 @@ fn topo_layers(plan: &Plan) -> Result<Vec<Vec<usize>>, AilError> {
 pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, AilError> {
     let effective_plan = crate::eval::optimize_plan(plan);
     let plan = &effective_plan;
-    let layers = topo_layers(plan)?;
+    let groups = crate::eval::lambda_groups(plan);
+    let layers = topo_layers(plan, &groups)?;
     let all_names: std::collections::HashSet<String> = plan.nodes.iter().map(|n| n.name.clone()).collect();
     let deps_for = |node: &crate::ast::Node| -> Vec<String> {
         node_dep_refs(node).into_iter().filter(|r| all_names.contains(r)).collect()
@@ -1095,6 +1179,41 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
                 rust_str(&node.name), dlit
             ));
             node_vars.insert(node.name.clone(), var);
+        } else if groups.contains_key(&plan.nodes[layer[0]].name) {
+            // mutually recursive lambda group: shared cells, sequential binding
+            let cells: HashMap<String, String> = layer.iter().map(|i| (plan.nodes[*i].name.clone(), format!("__cell_{i}"))).collect();
+            for i in layer {
+                body_code.push_str(&format!("    let __cell_{i} = std::sync::Arc::new(std::sync::OnceLock::<Value>::new());\n"));
+            }
+            for &idx in layer {
+                let node = &plan.nodes[idx];
+                let mut scope = top_scope.clone();
+                for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
+                let (params, lbody) = match &node.expr {
+                    Expr::Lambda { params, body } => (params, body),
+                    _ => return Err(AilError::new("E_CYCLE", format!("node `{}` is not a lambda; cannot join a mutually recursive group", node.name))),
+                };
+                let ec = group_lambda_code(&mut g, params, lbody, &scope, &node.name, &cells)?;
+                let var = format!("v_{idx}");
+                let line = node.line;
+                let nd = deps_for(node);
+                let dcode = deps_vec_code(&dep_closure(&node.name));
+                let dlit = trace_deps_lit(&nd);
+                body_code.push_str(&format!("    let __t_{idx} = std::time::Instant::now();\n"));
+                body_code.push_str(&format!("    let {var}: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n"));
+                body_code.push_str(&format!("    let _ = __cell_{idx}.set({var}.clone());\n"));
+                if let Some(ct) = &node.contract {
+                    body_code.push_str(&format!(
+                        "    eval::rt::check_contract(&{var}, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n",
+                        type_code(ct), rust_str(&node.name)
+                    ));
+                }
+                body_code.push_str(&format!(
+                    "    __trace.push(format!(\"{{{{\\\"node\\\":\\\"{{}}\\\",\\\"deps\\\":[{{}}],\\\"ms\\\":{{}}}}}}\", {}, {}, __t_{idx}.elapsed().as_millis()));\n",
+                    rust_str(&node.name), dlit
+                ));
+                node_vars.insert(node.name.clone(), var);
+            }
         } else {
             let vars: Vec<String> = layer.iter().map(|i| format!("__r_{i}")).collect();
             let tuple_ty = format!("({})", vec!["(Value, u128)"; vars.len()].join(", "));

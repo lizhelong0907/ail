@@ -11,6 +11,7 @@ pub enum Op {
     Captured(u32),
     Slot(u32),
     SelfRef,
+    Rec(u32), // index into Lambda.group (mutually recursive lambda group)
     Global(u32),
     Builtin(u32),
     List(u32),
@@ -48,6 +49,8 @@ pub struct Lambda {
     pub locals: Vec<(String, Value)>,
     pub proto: Option<Arc<Proto>>,
     pub self_name: Option<String>,
+    /// Mutually recursive lambda group: shared cell holding every member (indexed by Op::Rec).
+    pub group: Option<Arc<std::sync::OnceLock<Vec<(String, Arc<Lambda>)>>>>,
 }
 
 #[derive(Clone)]

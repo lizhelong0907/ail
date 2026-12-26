@@ -2,6 +2,20 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M3b — mutual recursion between lambda nodes
+- Lambda nodes that reference each other now form a **mutually recursive group** (`eval::lambda_groups`,
+  SCC of lambda-to-lambda references), scheduled and evaluated as one unit in both the interpreter
+  (`eval_lambda_group`, shared `Lambda.group: Arc<OnceLock<Vec<(String, Arc<Lambda>)>>>`, `Op::Rec(i)`) and
+  AOT (dedicated layer with one `OnceLock<Value>` cell per member, `codegen::group_lambda_code`).
+  Direct self-recursion keeps the `SelfRef` path; both can be mixed. Nested lambdas inside a group member
+  capture siblings through the call frame.
+- A cycle containing any non-lambda node is still `E_CYCLE` (exit 13), now with an explicit message.
+  Interpreter scheduling moved from node units to unit scheduling (single node or group).
+- `std/json.ail2` decoder refactored from one big self-recursive `json_p` into a proper mutually recursive
+  `json_value` / `json_arr` / `json_obj` group — corpus + error tests unchanged.
+- Test: `mutual_recursion_groups_work_in_interp_and_aot` (2-node, 3-way, nested-lambda capture, mixed
+  self+mutual calls, group value used by other nodes, non-lambda cycle error). Total **2 unit + 70 integration**.
+
 ### AI CORE M6 (v1) — self-hosted stdlib: embedded `std/json` + exponent literals
 - New `std/json.ail2`: JSON encoder + decoder written purely in AIL (`json_encode`/`json_decode`,
   recursive-descent over bytes, buffers, `loop_while`/`stop`; escapes, `\uXXXX` + surrogate pairs,

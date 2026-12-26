@@ -2786,3 +2786,51 @@ verify(1073741824 == 2 * 512 * 1024 * 1024 and 1.5e3 == 1500 and 2e-3 == 0.002, 
     assert_eq!(code, 13, "unknown std module should be exit 13, stderr: {err}");
     assert!(err.contains("E_IMPORT"), "stderr: {err}");
 }
+
+#[test]
+fn mutual_recursion_groups_work_in_interp_and_aot() {
+    let dir = tmp_dir("mutual");
+    let src = r#"
+is_even = n => when n { 0 => true, _ => is_odd(n - 1) }
+is_odd = n => when n { 0 => false, _ => is_even(n - 1) }
+verify(is_even(10) and is_odd(7) and not is_even(3), "two-node mutual recursion")
+a = n => when n { 0 => "a", _ => b(n - 1) }
+b = n => when n { 0 => "b", _ => c(n - 1) }
+c = n => when n { 0 => "c", _ => a(n - 1) }
+verify(a(0) == "a" and a(1) == "b" and a(2) == "c" and a(3) == "a", "three-way group")
+# members referenced from nested lambdas inside the group
+ev = n => when n { 0 => true, _ => len(filter([n - 1], k => od(k))) == 1 }
+od = n => when n { 0 => false, _ => len(filter([n - 1], k => ev(k))) == 1 }
+verify(ev(6) and od(5) and not ev(5), "group members visible inside nested lambdas")
+# group member calling itself directly as well
+ping = n => when n {
+  0 => "ping",
+  _ => when n % 2 { 1 => pong(n - 1), _ => ping(n - 1) }
+}
+pong = n => when n {
+  0 => "pong",
+  _ => when n % 2 { 1 => ping(n - 1), _ => pong(n - 1) }
+}
+verify(ping(4) == "ping" and pong(3) == "pong" and ping(3) == "ping" and pong(4) == "pong", "self and mutual calls mixed")
+# a plain node depending on the group
+parity = map(range(6), is_even)
+verify(parity == [true, false, true, false, true, false], "group value usable as a value elsewhere")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "mutual interp stderr: {err}");
+    let out = dir.join("mutual_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "mutual build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "mutual aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+
+    // a cycle touching a non-lambda node is still E_CYCLE (exit 13)
+    let cyc = dir.join("cyc.ail2");
+    fs::write(&cyc, "x = y + 1\ny = x + 1\n").unwrap();
+    let (code, _, err) = run(&["run", cyc.to_str().unwrap()]);
+    assert_eq!(code, 13, "non-lambda cycle should be exit 13, stderr: {err}");
+    assert!(err.contains("E_CYCLE"), "stderr: {err}");
+}

@@ -1002,6 +1002,89 @@ fn inline_map_in_fold(e: &Expr, maps: &HashMap<String, Expr>) -> Expr {
     }
 }
 
+/// Strongly connected components among lambda nodes: nodes that reference each other (and are all
+/// lambdas) form a mutually recursive group evaluated together. Returns member -> sorted members.
+pub fn lambda_groups(plan: &Plan) -> HashMap<String, Vec<String>> {
+    let lams: BTreeMap<String, &Node> = plan.nodes.iter()
+        .filter(|n| matches!(n.expr, Expr::Lambda { .. }))
+        .map(|n| (n.name.clone(), n))
+        .collect();
+    if lams.len() < 2 { return HashMap::new(); }
+    let names: Vec<String> = lams.keys().cloned().collect();
+    let idx: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+    let mut radj: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+    for (i, n) in names.iter().enumerate() {
+        let node = lams[n];
+        let mut refs = BTreeSet::new();
+        if let Expr::Lambda { params, body } = &node.expr {
+            collect_refs(body, &mut params.clone(), &mut refs);
+        }
+        for r in refs {
+            if let Some(&j) = idx.get(r.as_str()) {
+                adj[i].push(j);
+                radj[j].push(i);
+            }
+        }
+    }
+    let reach = |start: usize, graph: &Vec<Vec<usize>>| -> BTreeSet<usize> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(x) = stack.pop() {
+            for &y in &graph[x] {
+                if seen.insert(y) { stack.push(y); }
+            }
+        }
+        seen
+    };
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut assigned: BTreeSet<usize> = BTreeSet::new();
+    for i in 0..names.len() {
+        if assigned.contains(&i) { continue; }
+        let fwd = reach(i, &adj);
+        let bwd = reach(i, &radj);
+        let mut grp: Vec<usize> = fwd.intersection(&bwd).cloned().collect();
+        grp.push(i);
+        grp.sort();
+        grp.dedup();
+        if grp.len() >= 2 {
+            let ms: Vec<String> = grp.iter().map(|k| names[*k].clone()).collect();
+            for k in &grp { assigned.insert(*k); out.insert(names[*k].clone(), ms.clone()); }
+        } else {
+            assigned.insert(i);
+        }
+    }
+    out
+}
+
+/// Evaluate a mutually recursive group of lambda nodes: every member sees the whole group.
+pub fn eval_lambda_group(nodes: &[Node], globals: &Arc<BTreeMap<String, Value>>, _holes: &HashMap<String, Value>) -> Result<Vec<(String, Value)>, AilError> {
+    let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+    let cell: Arc<std::sync::OnceLock<Vec<(String, Arc<crate::value::Lambda>)>>> = Arc::new(std::sync::OnceLock::new());
+    let mut lams: Vec<(String, Arc<crate::value::Lambda>)> = Vec::new();
+    for n in nodes {
+        let (params, body) = match &n.expr {
+            Expr::Lambda { params, body } => (params, body),
+            _ => return Err(AilError::new("E_CYCLE", format!("node `{}` is not a lambda and cannot join a mutually recursive group", n.name)).with_node(&n.name).with_line(n.line)),
+        };
+        let mut refs = BTreeSet::new();
+        collect_refs(body, &mut params.clone(), &mut refs);
+        let self_name = if refs.contains(&n.name) { Some(n.name.clone()) } else { None };
+        let proto = compile_lambda(params, &[], body, globals, self_name.as_deref(), &names).map(Arc::new);
+        lams.push((n.name.clone(), Arc::new(crate::value::Lambda {
+            params: params.clone(),
+            body: (**body).clone(),
+            globals: Arc::clone(globals),
+            locals: Vec::new(),
+            proto,
+            self_name,
+            group: Some(Arc::clone(&cell)),
+        })));
+    }
+    let _ = cell.set(lams.clone());
+    Ok(lams.into_iter().map(|(n, l)| (n, Value::Lambda(l))).collect())
+}
+
 pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
     let errors = static_check(plan);
     if let Some(e) = errors.into_iter().next() { return Err(e); }
@@ -1013,59 +1096,103 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
     let deps = node_deps(plan, &names);
     let holes = Arc::new(opts.holes.clone());
 
-    let mut remaining: BTreeSet<String> = names.iter().cloned().collect();
-    let mut done: BTreeSet<String> = BTreeSet::new();
+    let groups = lambda_groups(plan);
+    // Units: a single node, or a mutually recursive lambda group evaluated together.
+    let mut units: Vec<Vec<String>> = Vec::new();
+    let mut unit_of: HashMap<String, String> = HashMap::new();
+    {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for n in &plan.nodes {
+            if seen.contains(&n.name) { continue; }
+            let members = groups.get(&n.name).cloned().unwrap_or_else(|| vec![n.name.clone()]);
+            let key = members.join("\u{1}");
+            for m in &members { seen.insert(m.clone()); unit_of.insert(m.clone(), key.clone()); }
+            units.push(members);
+        }
+    }
+    let unit_members: BTreeMap<String, Vec<String>> = units.iter().map(|ms| (ms.join("\u{1}"), ms.clone())).collect();
+    let unit_deps: HashMap<String, BTreeSet<String>> = units.iter().map(|ms| {
+        let mut d: BTreeSet<String> = BTreeSet::new();
+        for m in ms {
+            for dep in &deps[m] {
+                if dep == m {
+                    // non-lambda self reference: keep the self dependency so it stays an E_CYCLE
+                    if let Some(u) = unit_of.get(dep) { d.insert(u.clone()); }
+                } else if !ms.contains(dep) {
+                    if let Some(u) = unit_of.get(dep) { d.insert(u.clone()); }
+                }
+            }
+        }
+        (ms.join("\u{1}"), d)
+    }).collect();
+
+    let mut remaining: BTreeSet<String> = unit_members.keys().cloned().collect();
+    let mut done_units: BTreeSet<String> = BTreeSet::new();
     let mut values: BTreeMap<String, Value> = BTreeMap::new();
     let mut trace: Vec<TraceEntry> = Vec::new();
 
     while !remaining.is_empty() {
         let layer: Vec<String> = remaining.iter()
-            .filter(|n| deps[n.as_str()].iter().all(|d| done.contains(d)))
+            .filter(|u| unit_deps[u.as_str()].iter().all(|d| done_units.contains(d)))
             .cloned().collect();
         if layer.is_empty() {
-            return Err(AilError::new("E_CYCLE", "dependency cycle detected in plan"));
+            return Err(AilError::new("E_CYCLE", "dependency cycle detected in plan (a mutually recursive cycle may only contain lambda nodes)"));
         }
         let base = Arc::new(values.clone());
-        let results: Vec<Result<(String, Value, u128, Option<bool>), (String, AilError)>> = std::thread::scope(|scope| {
+        type Rows = Vec<(String, Value, u128, Option<bool>)>;
+        let by_name_ref = &by_name;
+        let results: Vec<Result<Rows, (String, AilError)>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for name in &layer {
-                let node = by_name[name].clone();
+            for ukey in &layer {
+                let nodes: Vec<Node> = unit_members[ukey].iter().map(|m| by_name[m].clone()).collect();
                 let base = Arc::clone(&base);
                 let holes = Arc::clone(&holes);
-                let deps_for_node = deps[name].clone();
-                handles.push(scope.spawn(move || -> Result<(String, Value, u128, Option<bool>), (String, AilError)> {
-                    let _ = deps_for_node;
+                handles.push(scope.spawn(move || -> Result<Rows, (String, AilError)> {
                     let t0 = Instant::now();
-                    let v = match eval_expr_top(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line)) {
-                        Ok(v) => v,
-                        Err(e) => return Err((node.name.clone(), e)),
+                    let first = nodes[0].name.clone();
+                    let raw: Vec<(String, Value)> = if nodes.len() == 1 {
+                        let node = &nodes[0];
+                        match eval_expr_top(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line)) {
+                            Ok(v) => vec![(node.name.clone(), v)],
+                            Err(e) => return Err((first, e)),
+                        }
+                    } else {
+                        match eval_lambda_group(&nodes, &base, &holes) {
+                            Ok(vs) => vs,
+                            Err(e) => return Err((first, e)),
+                        }
                     };
                     let ms = t0.elapsed().as_millis();
-                    let contract_ok = if let Some(c) = &node.contract {
-                        if !c.matches(&v) {
-                            return Err((node.name.clone(), AilError::new(
-                                "E_CONTRACT",
-                                format!("node `{}` violates contract {} (got {})", node.name, c.show(), v.display()),
-                            ).with_node(&node.name).with_line(node.line)));
-                        }
-                        Some(true)
-                    } else { None };
-                    Ok((node.name.clone(), v, ms, contract_ok))
+                    let mut rows: Rows = Vec::new();
+                    for (name, v) in raw {
+                        let node = &by_name_ref[&name];
+                        let contract_ok = if let Some(c) = &node.contract {
+                            if !c.matches(&v) {
+                                return Err((name.clone(), AilError::new(
+                                    "E_CONTRACT",
+                                    format!("node `{}` violates contract {} (got {})", node.name, c.show(), v.display()),
+                                ).with_node(&name).with_line(node.line)));
+                            }
+                            Some(true)
+                        } else { None };
+                        rows.push((name, v, ms, contract_ok));
+                    }
+                    Ok(rows)
                 }));
             }
             handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
         });
         for r in results {
             match r {
-                Ok((name, v, ms, contract_ok)) => {
-                    let (confidence, source) = match opts.hole_meta.get(&name) {
-                        Some((c, s)) => (Some(*c), Some(s.clone())),
-                        None => (None, None),
-                    };
-                    trace.push(TraceEntry { node: name.clone(), deps: deps[&name].clone(), ms, contract_ok, confidence, source });
-                    values.insert(name.clone(), v);
-                    done.insert(name.clone());
-                    remaining.remove(&name);
+                Ok(rows) => {
+                    for (name, v, ms, contract_ok) in rows {
+                        let (confidence, source) = match opts.hole_meta.get(&name) {
+                            Some((c, s)) => (Some(*c), Some(s.clone())),
+                            None => (None, None),
+                        };
+                        trace.push(TraceEntry { node: name.clone(), deps: deps[&name].clone(), ms, contract_ok, confidence, source });
+                        values.insert(name.clone(), v);
+                    }
                 }
                 Err((failed_node, e)) => {
                     let mut seen = std::collections::BTreeSet::new();
@@ -1078,6 +1205,10 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
                     return Err(e.with_deps(seen.into_iter().collect()));
                 }
             }
+        }
+        for ukey in &layer {
+            done_units.insert(ukey.clone());
+            remaining.remove(ukey);
         }
     }
     Ok(RunResult { values, trace })
@@ -1106,6 +1237,11 @@ fn call_lambda(l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes:
     let mut frame: Vec<(&str, Value)> = l.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     if let Some(sn) = &l.self_name {
         frame.push((sn.as_str(), Value::Lambda(Arc::clone(l))));
+    }
+    if let Some(g) = &l.group {
+        if let Some(ms) = g.get() {
+            for (nm, m) in ms.iter() { frame.push((nm.as_str(), Value::Lambda(Arc::clone(m)))); }
+        }
     }
     for (p, v) in l.params.iter().zip(args.iter()) {
         frame.push((p.as_str(), v.clone()));
@@ -1185,7 +1321,7 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
                 collect_refs(body, &mut params.clone(), &mut refs);
                 if refs.contains(node) { self_name = Some(node.to_string()); }
             }
-            let proto = compile_lambda(params, locals, body, globals, self_name.as_deref()).map(Arc::new);
+            let proto = compile_lambda(params, locals, body, globals, self_name.as_deref(), &[]).map(Arc::new);
             Ok(Value::Lambda(Arc::new(crate::value::Lambda {
                 params: params.clone(),
                 body: (**body).clone(),
@@ -1193,6 +1329,7 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
                 locals: locals.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
                 proto,
                 self_name,
+                group: None,
             })))
         }
         Expr::Hole { contract, hint, must } => match holes.get(node) {
@@ -1616,6 +1753,7 @@ struct Compiler<'a> {
     params: &'a [String],
     locals: &'a [(&'a str, Value)],
     globals: &'a Arc<BTreeMap<String, Value>>,
+    group: &'a [String],
     ops: Vec<Op>,
     consts: Vec<Value>,
     names: Vec<String>,
@@ -1644,6 +1782,9 @@ impl<'a> Compiler<'a> {
         }
         if let Some(sn) = &self.self_name {
             if sn == name { return Some(Op::SelfRef); }
+        }
+        if let Some(i) = self.group.iter().position(|g| g == name) {
+            return Some(Op::Rec(i as u32));
         }
         if let Some(i) = self.locals.iter().rposition(|(k, _)| *k == name) {
             return Some(Op::Captured(i as u32));
@@ -1808,9 +1949,9 @@ fn pattern_bind_names(p: &Pattern, out: &mut Vec<String>) {
     }
 }
 
-fn compile_lambda(params: &[String], locals: &[(&str, Value)], body: &Expr, globals: &Arc<BTreeMap<String, Value>>, self_name: Option<&str>) -> Option<Proto> {
+fn compile_lambda(params: &[String], locals: &[(&str, Value)], body: &Expr, globals: &Arc<BTreeMap<String, Value>>, self_name: Option<&str>, group: &[String]) -> Option<Proto> {
     let mut c = Compiler {
-        params, locals, globals,
+        params, locals, globals, group,
         ops: Vec::new(), consts: Vec::new(), names: Vec::new(),
         patterns: Vec::new(), pattern_vars: Vec::new(), binding_depth: 0,
         self_name: self_name.map(|s| s.to_string()),
@@ -1936,6 +2077,13 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
             Op::Jump(target) => { ip = *target as usize; continue; }
             Op::SelfRef => {
                 stack.push(Value::Lambda(Arc::clone(l)));
+            }
+            Op::Rec(i) => {
+                let lam = l.group.as_ref().and_then(|g| g.get()).and_then(|ms| ms.get(*i as usize)).map(|(_, m)| m.clone());
+                match lam {
+                    Some(m) => stack.push(Value::Lambda(m)),
+                    None => return Err(err("E_UNBOUND", "recursive group member is not initialized", node)),
+                }
             }
             Op::Slot(i) => {
                 let v = bindings.get(*i as usize).cloned().ok_or_else(|| err("E_RUNTIME", "pattern slot out of range", node))?;
