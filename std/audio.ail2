@@ -1,0 +1,350 @@
+# std/audio.ail2 — PCM WAV codec + audio DSP toolkit (pure AIL).
+#
+# Audio value: {rate, channels, samples: [float, ...]} with interleaved samples normalized to [-1, 1].
+#   use "std/audio" as au
+#   au::wav_decode(bytes) -> audio             (PCM 8/16/24/32-bit and IEEE float32)
+#   au::wav_encode(audio, bits) -> bytes       (PCM 8/16/24/32-bit; bits in 8/16/24/32)
+#   au::wav_encode16(audio) -> bytes           (16-bit PCM convenience)
+#   au::audio_from_samples(rate, channels, samples) -> audio
+#   au::audio_silence(rate, channels, seconds) -> audio
+#   au::audio_duration(a) -> seconds (float), audio_frames(a) -> frame count
+#   au::audio_channel(a, ch) -> audio          (mono audio for channel ch)
+#   au::audio_mix(a, b) -> audio               (same rate/channels; sums and clips; zero-pads shorter)
+#   au::audio_gain(a, factor) -> audio         (linear gain)
+#   au::audio_clamp(a) -> audio                (clamp samples to [-1, 1])
+#   au::audio_reverse(a) -> audio
+#   au::audio_trim(a, start_s, end_s) -> audio
+#   au::audio_concat([a, b, ...]) -> audio
+#   au::audio_resample(a, new_rate) -> audio   (linear interpolation)
+#   au::audio_rms(a) -> number, audio_peak(a) -> number
+#   au::audio_fade(a, fade_in_s, fade_out_s) -> audio
+#   au::audio_tone(rate, freq_hz, seconds, amp) -> mono audio
+# Errors: fail(..., "audio") -> E_AUDIO; bad arguments -> E_ARGS/E_TYPE.
+
+_wav_rd_u16le = (bs, off) => bs[off] + bs[off + 1] * 256
+_wav_rd_u32le = (bs, off) => bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 + bs[off + 3] * 16777216
+_wav_rd_i16le = (bs, off) => (let v = bs[off] + bs[off + 1] * 256 in when v >= 32768 { true => v - 65536, false => v })
+_wav_rd_i24le = (bs, off) => (let v = bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 in when v >= 8388608 { true => v - 16777216, false => v })
+_wav_rd_i32le = (bs, off) => (
+  let v = bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 + bs[off + 3] * 16777216 in
+  when v >= 2147483648 { true => v - 4294967296, false => v }
+)
+
+_wav_put_str = (buf, s) => fold(bytes_to_ints(bytes_from_text(s)), buf, fn(bb, b) => (let _ = buf_push(bb, b) in bb))
+_wav_put_u16 = (buf, n) => (let _ = buf_push(buf, n % 256) in buf_push(buf, floor(n / 256) % 256))
+_wav_put_u32 = (buf, n) => (
+  let _ = buf_push(buf, n % 256) in
+  let _ = buf_push(buf, floor(n / 256) % 256) in
+  let _ = buf_push(buf, floor(n / 65536) % 256) in
+  buf_push(buf, floor(n / 16777216) % 256)
+)
+
+_audio_clip = v => when v < -1 { true => -1, false => when v > 1 { true => 1, _ => v } }
+
+_audio_check = (a, who) => when a {
+  m: map => when has(m, "rate") and has(m, "channels") and has(m, "samples") {
+    true => when m["rate"] <= 0 or m["channels"] < 1 {
+      true => fail(who + ": rate > 0 and channels >= 1 required", "audio"),
+      false => a
+    },
+    false => fail(who + ": not an audio map {rate, channels, samples}", "audio")
+  },
+  _ => fail(who + ": not an audio map {rate, channels, samples}", "audio")
+}
+
+_wav_samples = (data, fmt, bits, count) => (
+  let bps = floor(bits / 8) in
+  flat_map(range(count), fn(j) => (
+    let o = j * bps in
+    when fmt {
+      "f32" => bytes_to_f32(bytes_from_ints(slice(data, o, o + 4))),
+      _ => when bits {
+        8 => (data[o] - 128) / 128.0,
+        16 => _wav_rd_i16le(data, o) / 32768.0,
+        24 => _wav_rd_i24le(data, o) / 8388608.0,
+        32 => _wav_rd_i32le(data, o) / 2147483648.0,
+        _ => fail("wav_decode: unsupported bit depth " + str(bits), "audio")
+      }
+    }
+  ))
+)
+
+wav_decode = bytes => (
+  let bs = bytes_to_ints(bytes) in
+  when len(bs) < 12 or bytes_to_text(bytes_slice(bytes, 0, 4)) != "RIFF" or bytes_to_text(bytes_slice(bytes, 8, 12)) != "WAVE" {
+    true => fail("wav_decode: not a RIFF/WAVE file", "audio"),
+    false => (
+      let st = loop_while({off: 12, fmt: nil, data: nil}, fn(s) => s["off"] + 8 <= len(bs), fn(s) => (
+        let off = s["off"] in
+        let id = bytes_to_text(bytes_from_ints(slice(bs, off, off + 4))) in
+        let sz = _wav_rd_u32le(bs, off + 4) in
+        let p = off + 8 in
+        let avail = len(bs) - p in
+        let sz2 = when sz > avail { true => fail("wav_decode: truncated chunk " + id, "audio"), false => sz } in
+        let next = p + sz2 + (when sz2 % 2 == 1 { true => 1, false => 0 }) in
+        when id {
+          "fmt " => (
+            let af = _wav_rd_u16le(bs, p) in
+            let ch = _wav_rd_u16le(bs, p + 2) in
+            let rate = _wav_rd_u32le(bs, p + 4) in
+            let bits = _wav_rd_u16le(bs, p + 14) in
+            let fmt = when af { 1 => "pcm", 3 => "f32", _ => fail("wav_decode: unsupported format tag " + str(af), "audio") } in
+            let okb = when fmt == "f32" { true => bits == 32, false => bits == 8 or bits == 16 or bits == 24 or bits == 32 } in
+            when ch < 1 or rate < 1 or not okb {
+              true => fail("wav_decode: bad channels/rate/bit depth", "audio"),
+              false => {off: next, fmt: {ch: ch, rate: rate, bits: bits, format: fmt}, data: s["data"]}
+            }
+          ),
+          "data" => {off: next, fmt: s["fmt"], data: slice(bs, p, p + sz2)},
+          _ => {off: next, fmt: s["fmt"], data: s["data"]}
+        }
+      )) in
+      when st["fmt"] == nil or st["data"] == nil {
+        true => fail("wav_decode: missing fmt or data chunk", "audio"),
+        false => (
+          let f = st["fmt"] in
+          let ch = f["ch"] in
+          let bits = f["bits"] in
+          let frame_bytes = ch * floor(bits / 8) in
+          let frames = floor(len(st["data"]) / frame_bytes) in
+          when frames < 1 {
+            true => fail("wav_decode: no audio frames", "audio"),
+            false => {
+              rate: f["rate"], channels: ch, bits: bits, format: f["format"],
+              samples: _wav_samples(st["data"], f["format"], bits, frames * ch)
+            }
+          }
+        )
+      }
+    )
+  }
+)
+
+wav_encode = (audio, bits) => (
+  let a = _audio_check(audio, "wav_encode") in
+  let ch = a["channels"] in
+  let rate = a["rate"] in
+  let ss = a["samples"] in
+  when bits != 8 and bits != 16 and bits != 24 and bits != 32 {
+    true => fail("wav_encode: bits must be 8, 16, 24 or 32", "audio"),
+    false => (
+      let bps = floor(bits / 8) in
+      let count = floor(len(ss) / ch) * ch in
+      let data_len = count * bps in
+      let buf = buf_new(0) in
+      let _ = _wav_put_str(buf, "RIFF") in
+      let _ = _wav_put_u32(buf, 36 + data_len) in
+      let _ = _wav_put_str(buf, "WAVE") in
+      let _ = _wav_put_str(buf, "fmt ") in
+      let _ = _wav_put_u32(buf, 16) in
+      let _ = _wav_put_u16(buf, 1) in
+      let _ = _wav_put_u16(buf, ch) in
+      let _ = _wav_put_u32(buf, rate) in
+      let _ = _wav_put_u32(buf, rate * ch * bps) in
+      let _ = _wav_put_u16(buf, ch * bps) in
+      let _ = _wav_put_u16(buf, bits) in
+      let _ = _wav_put_str(buf, "data") in
+      let _ = _wav_put_u32(buf, data_len) in
+      let _ = fold(range(count), buf, fn(bb, i) => (
+        let v = _audio_clip(ss[i]) in
+        when bits {
+          8 => (
+            let q = int(floor(v * 127.0 + 128.5)) in
+            let q2 = when q < 0 { true => 0, false => when q > 255 { true => 255, _ => q } } in
+            let _ = buf_push(bb, q2) in
+            bb
+          ),
+          16 => (
+            let q = int(floor(v * 32767.0 + 0.5)) in
+            let q2 = when q < -32768 { true => -32768, false => when q > 32767 { true => 32767, _ => q } } in
+            let u = when q2 < 0 { true => q2 + 65536, false => q2 } in
+            let _ = buf_push(bb, u % 256) in
+            let _ = buf_push(bb, floor(u / 256) % 256) in
+            bb
+          ),
+          24 => (
+            let q = int(floor(v * 8388607.0 + 0.5)) in
+            let q2 = when q < -8388608 { true => -8388608, false => when q > 8388607 { true => 8388607, _ => q } } in
+            let u = when q2 < 0 { true => q2 + 16777216, false => q2 } in
+            let _ = buf_push(bb, u % 256) in
+            let _ = buf_push(bb, floor(u / 256) % 256) in
+            let _ = buf_push(bb, floor(u / 65536) % 256) in
+            bb
+          ),
+          _ => (
+            let q = int(floor(v * 2147483647.0 + 0.5)) in
+            let q2 = when q < -2147483648 { true => -2147483648, false => when q > 2147483647 { true => 2147483647, _ => q } } in
+            let u = when q2 < 0 { true => q2 + 4294967296, false => q2 } in
+            let _ = buf_push(bb, u % 256) in
+            let _ = buf_push(bb, floor(u / 256) % 256) in
+            let _ = buf_push(bb, floor(u / 65536) % 256) in
+            let _ = buf_push(bb, floor(u / 16777216) % 256) in
+            bb
+          )
+        }
+      )) in
+      buf_to_bytes(buf)
+    )
+  }
+)
+
+wav_encode16 = audio => wav_encode(audio, 16)
+
+audio_from_samples = (rate, channels, samples) => (
+  when rate <= 0 or channels < 1 {
+    true => fail("audio_from_samples: rate > 0 and channels >= 1 required", "audio"),
+    false => {rate: rate, channels: channels, samples: samples}
+  }
+)
+
+audio_silence = (rate, channels, seconds) => (
+  when rate <= 0 or channels < 1 or seconds < 0 {
+    true => fail("audio_silence: invalid rate/channels/seconds", "audio"),
+    false => (let n = int(floor(rate * seconds)) * channels in {rate: rate, channels: channels, samples: flat_map(range(n), fn(_) => 0.0)})
+  }
+)
+
+audio_frames = a => (let au = _audio_check(a, "audio_frames") in floor(len(au["samples"]) / au["channels"]))
+audio_duration = a => (let au = _audio_check(a, "audio_duration") in audio_frames(au) / au["rate"])
+
+audio_channel = (a, ch) => (
+  let au = _audio_check(a, "audio_channel") in
+  let nc = au["channels"] in
+  when ch < 0 or ch >= nc {
+    true => fail("audio_channel: channel out of range", "audio"),
+    false => (
+      let fr = audio_frames(au) in
+      {rate: au["rate"], channels: 1, samples: flat_map(range(fr), fn(i) => au["samples"][i * nc + ch])}
+    )
+  }
+)
+
+audio_mix = (a, b) => (
+  let aa = _audio_check(a, "audio_mix") in
+  let bb = _audio_check(b, "audio_mix") in
+  when aa["rate"] != bb["rate"] or aa["channels"] != bb["channels"] {
+    true => fail("audio_mix: rate/channels must match", "audio"),
+    false => (
+      let sa = aa["samples"] in
+      let sb = bb["samples"] in
+      let n = when len(sa) > len(sb) { true => len(sa), false => len(sb) } in
+      {rate: aa["rate"], channels: aa["channels"], samples: flat_map(range(n), fn(i) => (
+        let va = when i < len(sa) { true => sa[i], false => 0.0 } in
+        let vb = when i < len(sb) { true => sb[i], false => 0.0 } in
+        _audio_clip(va + vb)
+      ))}
+    )
+  }
+)
+
+audio_gain = (a, factor) => (
+  let au = _audio_check(a, "audio_gain") in
+  {rate: au["rate"], channels: au["channels"], samples: map(au["samples"], fn(x) => x * factor)}
+)
+
+audio_clamp = a => (
+  let au = _audio_check(a, "audio_clamp") in
+  {rate: au["rate"], channels: au["channels"], samples: map(au["samples"], fn(x) => _audio_clip(x))}
+)
+
+audio_reverse = a => (
+  let au = _audio_check(a, "audio_reverse") in
+  let nc = au["channels"] in
+  let fr = audio_frames(au) in
+  let ss = au["samples"] in
+  {rate: au["rate"], channels: nc, samples: flat_map(range(fr), fn(i) => slice(ss, (fr - 1 - i) * nc, (fr - i) * nc))}
+)
+
+audio_trim = (a, start_s, end_s) => (
+  let au = _audio_check(a, "audio_trim") in
+  let nc = au["channels"] in
+  let fr = audio_frames(au) in
+  let s0 = int(floor(start_s * au["rate"])) in
+  let s1 = int(floor(end_s * au["rate"])) in
+  let s0c = when s0 < 0 { true => 0, false => when s0 > fr { true => fr, _ => s0 } } in
+  let s1c = when s1 < 0 { true => 0, false => when s1 > fr { true => fr, _ => s1 } } in
+  when s1c <= s0c {
+    true => fail("audio_trim: empty or invalid range", "audio"),
+    false => {rate: au["rate"], channels: nc, samples: slice(au["samples"], s0c * nc, s1c * nc)}
+  }
+)
+
+audio_concat = audios => (
+  when len(audios) == 0 {
+    true => fail("audio_concat: empty list", "audio"),
+    false => (
+      let first = _audio_check(audios[0], "audio_concat") in
+      let ok = all(audios, fn(a) => a["rate"] == first["rate"] and a["channels"] == first["channels"]) in
+      when not ok {
+        true => fail("audio_concat: rate/channels must match", "audio"),
+        false => {
+          rate: first["rate"], channels: first["channels"],
+          samples: flat_map(audios, fn(a) => a["samples"])
+        }
+      }
+    )
+  }
+)
+
+audio_resample = (a, new_rate) => (
+  let au = _audio_check(a, "audio_resample") in
+  when new_rate <= 0 { true => fail("audio_resample: new_rate must be > 0", "audio"), false => (
+    let nc = au["channels"] in
+    let fr = audio_frames(au) in
+    let rate = au["rate"] in
+    when fr < 1 { true => fail("audio_resample: no frames", "audio"), false => (
+      let nf = int(floor(fr * new_rate / rate + 0.5)) in
+      let nf2 = when nf < 1 { true => 1, false => nf } in
+      let ss = au["samples"] in
+      {rate: new_rate, channels: nc, samples: flat_map(range(nf2), fn(i) => (
+        let src = i * rate / new_rate in
+        let i0 = floor(src) in
+        let i1 = when i0 + 1 < fr { true => i0 + 1, false => i0 } in
+        let x0 = when i0 < fr { true => i0, false => fr - 1 } in
+        let frac = src - x0 in
+        flat_map(range(nc), fn(c) => (
+          let v0 = ss[x0 * nc + c] in
+          let v1 = ss[i1 * nc + c] in
+          v0 + (v1 - v0) * frac
+        ))
+      ))}
+    ) }
+  ) }
+)
+
+audio_rms = a => (
+  let au = _audio_check(a, "audio_rms") in
+  let ss = au["samples"] in
+  when len(ss) == 0 { true => fail("audio_rms: empty audio", "audio"), false => sqrt(fold(ss, 0.0, fn(acc, x) => acc + x * x) / len(ss)) }
+)
+
+audio_peak = a => (
+  let au = _audio_check(a, "audio_peak") in
+  when len(au["samples"]) == 0 { true => fail("audio_peak: empty audio", "audio"), false => fold(au["samples"], 0.0, fn(m, x) => (let a2 = abs(x) in when a2 > m { true => a2, false => m })) }
+)
+
+audio_fade = (a, fade_in_s, fade_out_s) => (
+  let au = _audio_check(a, "audio_fade") in
+  let nc = au["channels"] in
+  let fr = audio_frames(au) in
+  let rate = au["rate"] in
+  let fin = int(floor(fade_in_s * rate)) in
+  let fout = int(floor(fade_out_s * rate)) in
+  let ss = au["samples"] in
+  {rate: rate, channels: nc, samples: flat_map(range(fr * nc), fn(idx) => (
+    let f = floor(idx / nc) in
+    let gin = when fin > 0 and f < fin { true => (f + 1) / fin, false => 1.0 } in
+    let gout = when fout > 0 and f >= fr - fout { true => (fr - f) / fout, false => 1.0 } in
+    ss[idx] * gin * gout
+  ))}
+)
+
+audio_tone = (rate, freq, seconds, amp) => (
+  when rate <= 0 or seconds <= 0 {
+    true => fail("audio_tone: rate/seconds must be > 0", "audio"),
+    false => (
+      let frames = int(floor(rate * seconds)) in
+      {rate: rate, channels: 1, samples: flat_map(range(frames), fn(i) => amp * sin(2 * pi() * freq * i / rate))}
+    )
+  }
+)

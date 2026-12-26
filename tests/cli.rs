@@ -8231,3 +8231,91 @@ x = f()
     assert_eq!(dao.status.code(), Some(13), "direct fail AOT exit");
     assert!(daerr.contains("\"code\":\"E_BOOM\"") && daerr.contains("\"data\":{\"a\":1}") && daerr.contains("\"stack\":[\"f @ x\"]"), "direct fail AOT stderr: {daerr}");
 }
+
+#[test]
+fn wav_audio_module_works_in_interp_and_aot() {
+    let dir = tmp_dir("audio");
+    let src = r##"use "std/audio" as au
+m16 = au::wav_decode(read_bytes("__A16__"))
+st16 = au::wav_decode(read_bytes("__AST__"))
+m8 = au::wav_decode(read_bytes("__A8__"))
+m24 = au::wav_decode(read_bytes("__A24__"))
+f32 = au::wav_decode(read_bytes("__AF__"))
+close = (a, b) => abs(a - b) < 0.000001
+close_l = (xs, ys) => len(xs) == len(ys) and all(range(len(xs)), fn(i) => close(xs[i], ys[i]))
+dec_ok = verify(
+  m16["rate"] == 8000 and m16["channels"] == 1 and m16["bits"] == 16 and len(m16["samples"]) == 8
+  and close(m16["samples"][1], 0.124053955078125) and close(m16["samples"][5], 0.3616943359375)
+  and st16["rate"] == 16000 and st16["channels"] == 2 and len(st16["samples"]) == 8
+  and close_l(st16["samples"], [0.030517578125, -0.030517578125, 0.6103515625, -0.6103515625, 0.999969482421875, -1, 0, 0.0152587890625])
+  and m8["bits"] == 8 and close_l(m8["samples"], [-1, -0.5, 0, 0.9921875])
+  and m24["bits"] == 24 and close(m24["samples"][1], 100000 / 8388608) and close(m24["samples"][2], -100000 / 8388608) and close(m24["samples"][3], 8388607 / 8388608)
+  and f32["format"] == "f32" and close_l(f32["samples"], [0.25, -0.5])
+  and attempt(fn() => au::wav_decode(bytes_from_text("RIFFxxxxWAVE")), e => e["code"]) == "E_AUDIO",
+  "wav decode"
+)
+enc8 = au::wav_encode(m16, 8)
+enc16 = au::wav_encode(m16, 16)
+enc24 = au::wav_encode(m16, 24)
+enc32 = au::wav_encode(m16, 32)
+st_enc = au::wav_encode16(st16)
+r16 = au::wav_decode(enc16)
+r24 = au::wav_decode(enc24)
+r32 = au::wav_decode(enc32)
+r8 = au::wav_decode(enc8)
+rst = au::wav_decode(st_enc)
+max_d = (a, b) => fold(range(len(a["samples"])), 0.0, fn(m, i) => (let d = abs(a["samples"][i] - b["samples"][i]) in when d > m { true => d, false => m }))
+enc_ok = verify(
+  bytes_to_text(bytes_slice(enc8, 0, 4)) == "RIFF" and bytes_to_text(bytes_slice(enc8, 8, 12)) == "WAVE"
+  and r8["bits"] == 8 and r16["bits"] == 16 and r24["bits"] == 24 and r32["bits"] == 32
+  and r8["rate"] == 8000 and r8["channels"] == 1 and len(r16["samples"]) == 8
+  and max_d(m16, r16) < 0.0001 and max_d(m16, r24) < 0.000001 and max_d(m16, r32) < 0.000001
+  and max_d(m16, r8) < 0.01 and max_d(st16, rst) < 0.0001
+  and attempt(fn() => au::wav_encode(m16, 12), e => e["code"]) == "E_AUDIO",
+  "wav encode"
+)
+tone = au::audio_tone(8000, 440, 0.05, 0.5)
+tone_rt = au::wav_decode(au::wav_encode16(tone))
+mono1 = au::audio_channel(st16, 1)
+rev = au::audio_reverse(st16)
+tr = au::audio_trim(st16, 0.0, 0.000125)
+mix = au::audio_mix(m16, au::audio_gain(m16, 0.5))
+res = au::audio_resample(tone, 4000)
+cat = au::audio_concat([st16, st16])
+fade = au::audio_fade(st16, 0.000125, 0.000125)
+sil = au::audio_silence(8000, 2, 0.001)
+ops_ok = verify(
+  au::audio_frames(tone) == 400 and abs(au::audio_duration(tone) - 0.05) < 1e-9
+  and abs(au::audio_rms(tone) - 0.35355339059327373) < 0.0001 and abs(au::audio_peak(tone) - 0.5) < 0.0001
+  and max_d(tone, tone_rt) < 0.0001
+  and mono1["channels"] == 1 and close_l(mono1["samples"], [-0.030517578125, -0.6103515625, -1, 0.0152587890625])
+  and close_l(rev["samples"], [0, 0.0152587890625, 0.999969482421875, -1, 0.6103515625, -0.6103515625, 0.030517578125, -0.030517578125])
+  and len(tr["samples"]) == 4 and close(tr["samples"][2], 0.6103515625)
+  and close(mix["samples"][1], 0.1860809326171875) and close(mix["samples"][7], 0.36328125)
+  and res["rate"] == 4000 and len(res["samples"]) == 200 and res["channels"] == 1
+  and len(cat["samples"]) == 16 and close(cat["samples"][8], 0.030517578125)
+  and close(fade["samples"][0], 0.0152587890625) and close(fade["samples"][1], -0.0152587890625) and close(fade["samples"][7], 0.00762939453125)
+  and sil["channels"] == 2 and len(sil["samples"]) == 16 and au::audio_peak(sil) == 0
+  and attempt(fn() => au::audio_channel(st16, 5), e => e["code"]) == "E_AUDIO"
+  and attempt(fn() => au::audio_trim(st16, 0.5, 0.6), e => e["code"]) == "E_AUDIO",
+  "audio ops"
+)
+print("audio-ok", dec_ok, enc_ok, ops_ok)
+"##;
+    let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let src = src
+        .replace("__A16__", fixdir.join("audio_mono16.wav").to_str().unwrap())
+        .replace("__AST__", fixdir.join("audio_stereo16.wav").to_str().unwrap())
+        .replace("__A8__", fixdir.join("audio_mono8.wav").to_str().unwrap())
+        .replace("__A24__", fixdir.join("audio_mono24.wav").to_str().unwrap())
+        .replace("__AF__", fixdir.join("audio_f32.wav").to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "audio interp failed: {ierr}");
+    assert!(iout.contains("audio-oktrue") && iout.matches("true").count() >= 3, "audio stdout: {iout}");
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "audio AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "audio AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "audio interp/AOT mismatch");
+}

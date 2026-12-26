@@ -2,6 +2,20 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### `std/audio` — pure-AIL PCM WAV codec and DSP toolkit
+- New embedded module `std/audio` (`STD_AUDIO`, `use "std/audio" as au`, `fail(..., "audio")` → `E_AUDIO`):
+  audio value `{rate, channels, samples: [float...]}` interleaved normalized [-1, 1].
+- `wav_decode(bytes)`: RIFF/WAVE chunk scanner (`fmt `/`data`/skip with even pad), PCM 8/16/24/32-bit signed/unsigned
+  conversion and IEEE float32 (`format: "f32"`), channel/rate/bit validation with `E_AUDIO`.
+- `wav_encode(audio, bits)` / `wav_encode16(audio)`: 8/16/24/32-bit PCM writer with clipping/rounding,
+  correct RIFF/fmt/data headers and byte rates (verified against Python `wave` fixtures).
+- DSP: `audio_from_samples`, `audio_silence`, `audio_frames`, `audio_duration`, `audio_channel`,
+  `audio_mix` (zero-pad + clip), `audio_gain`, `audio_clamp`, `audio_reverse`, `audio_trim`, `audio_concat`,
+  `audio_resample` (linear interpolation), `audio_rms`, `audio_peak`, `audio_fade`, `audio_tone` (sine).
+- Fixtures `tests/fixtures/audio_mono16.wav`, `audio_stereo16.wav`, `audio_mono8.wav`, `audio_mono24.wav`,
+  `audio_f32.wav`; new integration test `wav_audio_module_works_in_interp_and_aot` (decode/encode/ops,
+  `E_AUDIO` paths, interp + AOT parity) → integration 144.
+
 ### Baseline JPEG encoder in `std/image` (pure AIL)
 - `jpeg_encode(im) -> bytes`: baseline 4:4:4 JPEG writer — SOI/DQT (quant=1, quality ~lossless)/
   DHT (standard Annex-K DC and AC tables embedded and canonical symbol→(code,len) maps built at runtime)/
