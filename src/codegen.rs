@@ -1006,6 +1006,41 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                 "{{ let __when_subject = ({subj})?; let mut __when_result: Option<Value> = None;"
             ));
             for arm in arms {
+                // Fast path: wildcard / untyped bind / literal patterns test the subject
+                // inline without allocating a BTreeMap per arm (hot in `loop_while` bodies).
+                let fast: Option<(Option<String>, Vec<(String, String)>)> = match &arm.pattern {
+                    Pattern::Wild => Some((None, Vec::new())),
+                    Pattern::Bind(n, None) => Some((None, vec![(n.clone(), "__when_subject.clone()".to_string())])),
+                    Pattern::Nil => Some((Some("eval::rt::pat_nil(&__when_subject)".to_string()), Vec::new())),
+                    Pattern::Bool(b) => Some((Some(format!("eval::rt::pat_bool(&__when_subject, {b})")), Vec::new())),
+                    Pattern::Num(n) => Some((Some(format!("eval::rt::pat_num(&__when_subject, {})", float_lit(*n))), Vec::new())),
+                    Pattern::Str(st) => Some((Some(format!("eval::rt::pat_str(&__when_subject, {})", rust_str(st))), Vec::new())),
+                    _ => None,
+                };
+                if let Some((cond, binds_fast)) = fast {
+                    let mut arm_scope = scope.clone();
+                    let mut lets = Vec::new();
+                    for (b, src) in &binds_fast {
+                        let var = g.fresh("b");
+                        lets.push(format!("let {var}: Value = {src};"));
+                        arm_scope.insert(b.clone(), var);
+                    }
+                    let body = expr_code(g, &arm.body, &arm_scope, node)?;
+                    let cond_s = cond.unwrap_or_else(|| "true".to_string());
+                    if let Some(guard) = &arm.guard {
+                        let gc = expr_code(g, guard, &arm_scope, node)?;
+                        code.push_str(&format!(
+                            " if __when_result.is_none() {{ if {cond_s} {{ {} if (({gc})?).truthy() {{ __when_result = Some(({body})?); }} }} }}",
+                            lets.join(" ")
+                        ));
+                    } else {
+                        code.push_str(&format!(
+                            " if __when_result.is_none() {{ if {cond_s} {{ {} __when_result = Some(({body})?); }} }}",
+                            lets.join(" ")
+                        ));
+                    }
+                    continue;
+                }
                 let pat = pattern_code(&arm.pattern);
                 let mut binds: Vec<String> = Vec::new();
                 pattern_binds(&arm.pattern, &mut binds);

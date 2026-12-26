@@ -1864,15 +1864,34 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
         }
         Expr::When { subject, arms } => {
             let sv = eval_expr(subject, globals, locals, node, holes)?;
+            let mut holds: Vec<BTreeMap<String, Value>> = Vec::new();
             for arm in arms {
-                if let Some(binds) = try_match(&arm.pattern, &sv) {
-                    let mut frame: Vec<(&str, Value)> = locals.to_vec();
-                    for (k, v) in binds.iter() { frame.push((k.as_str(), v.clone())); }
-                    if let Some(g) = &arm.guard {
-                        if !eval_expr(g, globals, &frame, node, holes)?.truthy() { continue; }
+                let mut frame: Vec<(&str, Value)> = locals.to_vec();
+                match &arm.pattern {
+                    Pattern::Wild => {}
+                    Pattern::Bind(name, None) => frame.push((name.as_str(), sv.clone())),
+                    Pattern::Nil | Pattern::Bool(_) | Pattern::Num(_) | Pattern::Str(_) => {
+                        let ok = match &arm.pattern {
+                            Pattern::Nil => sv.is_nil(),
+                            Pattern::Bool(b) => sv.as_bool() == Some(*b),
+                            Pattern::Num(n) => if let Some(i) = sv.as_int() { (i as f64) == *n } else { sv.as_num().map(|x| x == *n).unwrap_or(false) },
+                            Pattern::Str(st) => sv.as_str_ref().map(|x| x == st.as_str()).unwrap_or(false),
+                            _ => unreachable!(),
+                        };
+                        if !ok { continue; }
                     }
-                    return eval_expr(&arm.body, globals, &frame, node, holes);
+                    pat => match try_match(pat, &sv) {
+                        Some(binds) => {
+                            holds.push(binds);
+                            for (k, v) in holds.last().unwrap().iter() { frame.push((k.as_str(), v.clone())); }
+                        }
+                        None => continue,
+                    },
                 }
+                if let Some(g) = &arm.guard {
+                    if !eval_expr(g, globals, &frame, node, holes)?.truthy() { continue; }
+                }
+                return eval_expr(&arm.body, globals, &frame, node, holes);
             }
             Err(err("E_MATCH", format!("no pattern arm matched value {}", sv.display()), node))
         }
@@ -2621,14 +2640,34 @@ fn run_proto_stack(proto: &Arc<Proto>, l: &Arc<crate::value::Lambda>, args: &[Va
             }
             Op::Pattern(idx, fail, n) => {
                 let subject = when_stack.last().cloned().unwrap_or(Value::Nil);
-                match try_match(&proto2.patterns[*idx as usize], &subject) {
-                    Some(binds) => {
-                        if binds.len() as u32 != *n {
-                            return Err(err("E_RUNTIME", "internal: pattern binding count mismatch", node));
-                        }
-                        for (_, v) in binds { bindings.push(v); }
+                let pat = &proto2.patterns[*idx as usize];
+                // Hot literal/wildcard/single-bind patterns skip the BTreeMap allocation.
+                let mut fast = true;
+                match pat {
+                    Pattern::Wild if *n == 0 => {}
+                    Pattern::Bind(_, None) if *n == 1 => { bindings.push(subject.clone()); }
+                    Pattern::Nil | Pattern::Bool(_) | Pattern::Num(_) | Pattern::Str(_) if *n == 0 => {
+                        let ok = match pat {
+                            Pattern::Nil => subject.is_nil(),
+                            Pattern::Bool(b) => subject.as_bool() == Some(*b),
+                            Pattern::Num(x) => if let Some(i) = subject.as_int() { (i as f64) == *x } else { subject.as_num().map(|y| y == *x).unwrap_or(false) },
+                            Pattern::Str(st) => subject.as_str_ref().map(|x| x == st.as_str()).unwrap_or(false),
+                            _ => unreachable!(),
+                        };
+                        if !ok { ip = *fail as usize; continue; }
                     }
-                    None => { ip = *fail as usize; continue; }
+                    _ => { fast = false; }
+                }
+                if !fast {
+                    match try_match(pat, &subject) {
+                        Some(binds) => {
+                            if binds.len() as u32 != *n {
+                                return Err(err("E_RUNTIME", "internal: pattern binding count mismatch", node));
+                            }
+                            for (_, v) in binds { bindings.push(v); }
+                        }
+                        None => { ip = *fail as usize; continue; }
+                    }
                 }
             }
             Op::WhenEnd(n) => {
@@ -5329,6 +5368,18 @@ pub mod rt {
     }
 
     pub fn match_pattern(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> { try_match(p, v) }
+    /// Allocation-free literal pattern tests used by AOT `when` fast paths (same semantics
+    /// as the corresponding arms of `try_match`).
+    #[inline]
+    pub fn pat_nil(v: &Value) -> bool { v.is_nil() }
+    #[inline]
+    pub fn pat_bool(v: &Value, b: bool) -> bool { v.as_bool() == Some(b) }
+    #[inline]
+    pub fn pat_num(v: &Value, n: f64) -> bool {
+        if let Some(i) = v.as_int() { (i as f64) == n } else if let Some(x) = v.as_num() { x == n } else { false }
+    }
+    #[inline]
+    pub fn pat_str(v: &Value, s: &str) -> bool { v.as_str_ref().map(|x| x == s).unwrap_or(false) }
 
     pub fn no_match(v: &Value) -> AilError {
         AilError::new("E_MATCH", format!("no pattern arm matched value {}", v.display()))
