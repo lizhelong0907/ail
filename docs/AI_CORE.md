@@ -197,9 +197,12 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 | builtin argument count | `len()`, `get(m)`, `vec_push(v)`, `merge({a: 1})` | `builtin `len` expects 1 arg, got 0` / `builtin `merge` expects at least 2 args, got 1` (table derived from runtime `need`/`need_args`, 290 names, variadic `print`/`merge` handled) |
 | builtin argument kind (strict builtins) | `upper(5)`, `keys([1,2])`, `map(fn(y) => y, xs)`, `join("-", "ab")`, `range("a")`, `int(true)` | `builtin `upper` argument 1 expects string, got number` (`map` swapped-args gives `argument 1 expects list, got fn`) |
 | contract vs builtin return kind | `x: number = upper("a")`, `y: string = len("a")` | `contract number wants number, expression is string` (`str/json/upper/...` → string, `len/sum/int/...` → number, `split/keys/map/...` → list, `put/merge` → map) |
+| contract vs literal list/map/record shape | `p: record{x: number, y: string} = {x: 1, y: 2}` | `contract record{x: number, y: string} at field `y`: contract string wants string, expression is number` (`missing field`, `at item 2`, `at key `b``, `map keys must be strings`, `matches none of the union alternatives`, recursive through aliases) |
+| contract vs node reference with a declared contract | `a: list<number> = [1]; b: list<string> = a`; `p: record{x: number} = {x: 1}; q: record{x: number, y: string} = p`; `m: map<string, number> = p` | `contract list<string> element: …` / `at field `x`: …` / `missing field `y`` / `at key `x`: …` — structural compatibility (list element, map key/value, record fields, optional, union: compatible when any alternative matches; optional/unknown stay conservative) |
 
-Deliberately still runtime (not inferred statically): contracts on non-primitive shapes (records/unions beyond
-the kind), lambda parameter types (there is no fn type annotation), `when` over values of unknown kind
+Deliberately still runtime (not inferred statically): contracts on expressions whose shape is not
+literal or a declared-contract node reference (computed lists/maps from builtins such as `split` /
+`keys`), lambda parameter types (there is no fn type annotation), `when` over values of unknown kind
 (a dynamic subject still raises catchable `E_MATCH` via `attempt`), argument kinds of builtins called with
 unknown-kind values or lexically shadowed names (node contracts do not leak into lambda params/`let` binds).
 

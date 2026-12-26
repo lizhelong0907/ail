@@ -869,12 +869,134 @@ fn suggest_name<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Op
         .map(|(_, c)| c)
 }
 
+/// Structural compatibility between two contract types (for node references whose contract is
+/// already declared): Ok = every value of `other` satisfies `ct`, Bad = definitely incompatible,
+/// Unknown = cannot tell statically (e.g. optional/union/alias).
+fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
+    if matches!(ct, TypeExpr::Any) { return ShapeRes::Ok; }
+    match ct {
+        TypeExpr::Optional(inner) => {
+            if matches!(other, TypeExpr::Nil) { return ShapeRes::Ok; }
+            if let TypeExpr::Optional(o2) = other { return contract_compat(inner, o2); }
+            contract_compat(inner, other)
+        }
+        TypeExpr::Union(parts) => {
+            let mut all_bad = true;
+            for p in parts {
+                match contract_compat(p, other) {
+                    ShapeRes::Ok => return ShapeRes::Ok,
+                    ShapeRes::Unknown => all_bad = false,
+                    ShapeRes::Bad(_) => {}
+                }
+            }
+            if all_bad { ShapeRes::Bad(format!("contract {} matches none of the union alternatives for value of type {}", ct.show(), other.show())) }
+            else { ShapeRes::Unknown }
+        }
+        _ => match other {
+            TypeExpr::Any | TypeExpr::Named(_) => ShapeRes::Unknown,
+            TypeExpr::Optional(o2) => match contract_compat(ct, o2) {
+                ShapeRes::Bad(m) => ShapeRes::Bad(m),
+                _ => ShapeRes::Unknown,
+            },
+            TypeExpr::Union(parts) => {
+                let mut any_ok = false;
+                for p in parts {
+                    match contract_compat(ct, p) {
+                        ShapeRes::Bad(_) => {}
+                        ShapeRes::Ok => { any_ok = true; }
+                        ShapeRes::Unknown => return ShapeRes::Unknown,
+                    }
+                }
+                if any_ok { ShapeRes::Unknown }
+                else { ShapeRes::Bad(format!("contract {} cannot accept a value of type {}", ct.show(), other.show())) }
+            }
+            _ => {
+                if let (Some(want), Some(got)) = (simple_kind(ct), simple_kind(other)) {
+                    if want != got { return ShapeRes::Bad(format!("contract {} wants {want}, expression is {got}", ct.show())); }
+                } else if matches!(other, TypeExpr::Number | TypeExpr::String | TypeExpr::Bytes | TypeExpr::Buffer | TypeExpr::Bool | TypeExpr::Nil) {
+                    return ShapeRes::Bad(format!("contract {} wants {}, expression is {}", ct.show(), ct.show(), other.show()));
+                }
+                match (ct, other) {
+                    (TypeExpr::List(a), TypeExpr::List(b)) => match (a.as_deref(), b.as_deref()) {
+                        (None, _) => ShapeRes::Ok,
+                        (Some(at), Some(bt)) => match contract_compat(at, bt) {
+                            ShapeRes::Bad(m) => ShapeRes::Bad(format!("contract {} element: {m}", ct.show())),
+                            other => other,
+                        },
+                        (Some(_), None) => ShapeRes::Unknown,
+                    },
+                    (TypeExpr::Map(kv), TypeExpr::Map(okv)) => match (kv.as_ref(), okv.as_ref()) {
+                        (None, _) => ShapeRes::Ok,
+                        (Some((_, vt)), Some((okt, ort))) => {
+                            if !kt_is_string(okt) { return ShapeRes::Bad(format!("contract {}: value keys may not be strings ({})", ct.show(), okt.show())); }
+                            match contract_compat(vt, ort) {
+                                ShapeRes::Bad(m) => ShapeRes::Bad(format!("contract {} value: {m}", ct.show())),
+                                other => other,
+                            }
+                        }
+                        (Some(_), None) => ShapeRes::Unknown,
+                    },
+                    (TypeExpr::Record(fields), TypeExpr::Record(ofields)) => {
+                        for (f, fty) in fields {
+                            match ofields.iter().find(|(k, _)| k == f) {
+                                None => return ShapeRes::Bad(format!("contract {}: value is missing field `{}`", ct.show(), f)),
+                                Some((_, ofty)) => {
+                                    if let ShapeRes::Bad(m) = contract_compat(fty, ofty) {
+                                        return ShapeRes::Bad(format!("contract {} at field `{}`: {m}", ct.show(), f));
+                                    }
+                                }
+                            }
+                        }
+                        ShapeRes::Ok
+                    }
+                    (TypeExpr::Record(fields), TypeExpr::Map(kv)) => match kv.as_ref() {
+                        Some((kt, vt)) => {
+                            if !kt_is_string(kt) { return ShapeRes::Bad(format!("contract {}: map keys must be strings", ct.show())); }
+                            for (f, fty) in fields {
+                                if let ShapeRes::Bad(m) = contract_compat(fty, vt) {
+                                    return ShapeRes::Bad(format!("contract {} at field `{}`: {m}", ct.show(), f));
+                                }
+                            }
+                            ShapeRes::Unknown
+                        }
+                        None => ShapeRes::Unknown,
+                    },
+                    (TypeExpr::Map(kv), TypeExpr::Record(ofields)) => match kv.as_ref() {
+                        Some((kt, vt)) => {
+                            if !kt_is_string(kt) { return ShapeRes::Bad(format!("contract {}: map keys must be strings", ct.show())); }
+                            for (f, ofty) in ofields {
+                                if let ShapeRes::Bad(m) = contract_compat(vt, ofty) {
+                                    return ShapeRes::Bad(format!("contract {} at key `{}`: {m}", ct.show(), f));
+                                }
+                            }
+                            ShapeRes::Ok
+                        }
+                        None => ShapeRes::Unknown,
+                    },
+                    _ => ShapeRes::Unknown,
+                }
+            }
+        }
+    }
+}
+
+fn kt_is_string(t: &TypeExpr) -> bool { t.matches(&Value::str("k")) }
+
 enum ShapeRes { Ok, Unknown, Bad(String) }
 
 /// Conservative static shape check of a literal expression against a contract.
 /// Ok = definitely satisfies; Bad(msg) = definitely violates (always E_CONTRACT at runtime);
 /// Unknown = needs runtime values, never reported.
 fn contract_shape_check(ct: &TypeExpr, expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> ShapeRes {
+    if let Expr::Ident(n) = expr {
+        if let Some(ot) = contracts.get(n).and_then(|c| c.as_ref()) {
+            match contract_compat(ct, ot) {
+                ShapeRes::Ok => return ShapeRes::Ok,
+                ShapeRes::Bad(m) => return ShapeRes::Bad(m),
+                ShapeRes::Unknown => {}
+            }
+        }
+    }
     match ct {
         TypeExpr::Any => ShapeRes::Ok,
         TypeExpr::Named(_) => ShapeRes::Unknown,

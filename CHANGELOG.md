@@ -2,6 +2,14 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Static checks (v4) — structural contract compatibility for node references
+- `contract_compat` in `src/eval.rs`: when a node contract is checked against an `Ident` whose node has
+  its own declared contract, compare the shapes structurally (list element, map value with string-key
+  check, record fields incl. missing-field, optional/union conservatively) instead of only primitive
+  kinds. Nested mismatches now fail `ail2 check` with the same "at field / at key / element" paths as
+  literals; compatible references (record → map<string, number>, union alternatives, optionals) still
+  pass. Test `static_checks_contract_shape_through_node_references`.
+
 ### MySQL — connection pool + migrations
 - `mysql_pool(cfg)` (channel-backed, `pool_size` default 4), `mysql_pool_acquire`, `mysql_pool_release`,
   `mysql_pool_with(pool, fn(h) => …)` (releases on success and failure), `mysql_pool_close`.

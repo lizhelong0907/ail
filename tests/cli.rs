@@ -121,6 +121,46 @@ mixed: list<number | string> = [1, "a"]
 }
 
 #[test]
+fn static_checks_contract_shape_through_node_references() {
+    let dir = tmp_dir("shaperefs");
+    let ok = write_plan(&dir, r#"
+type Point = record{x: number, y: number}
+a: list<number> = [1, 2]
+b: list<number> | list<string> = a
+p: record{x: number, y: number} = {x: 1, y: 2}
+m: map<string, number> = p
+o: string? = nil
+r: record{x: string?} = {x: o}
+pt: Point = {x: 1, y: 2}
+pt2: Point? = pt
+print(len(b), len(m), len(r), pt2)
+"#);
+    let (code, _, err) = run(&["check", ok.to_str().unwrap()]);
+    assert_eq!(code, 0, "compatible node references must pass: {err}");
+    let cases: Vec<(&str, &str)> = vec![
+        ("a: list<number> = [1, 2]\nb: list<string> = a\n", "element"),
+        ("p: record{x: number, y: string} = {x: 1, y: \"a\"}\nq: record{x: string, y: string} = p\n", "at field `x`"),
+        ("p: record{x: number} = {x: 1}\nq: record{x: number, y: string} = p\n", "missing field `y`"),
+        ("p: record{x: number, y: string} = {x: 1, y: \"a\"}\nm: map<string, string> = p\n", "at key `x`"),
+        ("m: map<string, number> = {a: 1}\nn: map<string, string> = m\n", "value: contract string wants string, expression is number"),
+        ("a: number | nil = nil\nb: string? = a\n", "cannot accept a value of type number | nil"),
+        ("type P = record{x: number}\np: P = {x: 1}\nq: record{x: string} = p\n", "at field `x`"),
+        ("a: list<number> = [1]\nb: list<string> = a\n", "contract list<string> element"),
+    ];
+    for (i, (src, want)) in cases.iter().enumerate() {
+        let f = dir.join(format!("badref{i}.ail2"));
+        fs::write(&f, src).unwrap();
+        let (code, out, _) = run(&["check", f.to_str().unwrap()]);
+        assert_eq!(code, 15, "case {i} should be E_STATIC: {out}");
+        assert!(out.contains("E_STATIC") && out.contains(want), "case {i} want `{want}`, got: {out}");
+    }
+    // the same errors are caught at run time too (exit 15, before execution)
+    let bad = dir.join("badref0.ail2");
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 15, "run must also reject at check time: {err}");
+}
+
+#[test]
 fn verify_failure_is_exit_10() {
     let dir = tmp_dir("verify");
     let plan = write_plan(&dir, "ok = verify(1 == 2, \"one is not two\")\n");
