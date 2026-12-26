@@ -1864,12 +1864,11 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
         }
         Expr::When { subject, arms } => {
             let sv = eval_expr(subject, globals, locals, node, holes)?;
-            let mut holds: Vec<BTreeMap<String, Value>> = Vec::new();
             for arm in arms {
-                let mut frame: Vec<(&str, Value)> = locals.to_vec();
-                match &arm.pattern {
-                    Pattern::Wild => {}
-                    Pattern::Bind(name, None) => frame.push((name.as_str(), sv.clone())),
+                // Test the pattern before touching `locals`: failed literal arms stay allocation-free.
+                let binds: Option<BTreeMap<String, Value>> = match &arm.pattern {
+                    Pattern::Wild => None,
+                    Pattern::Bind(_, None) => None,
                     Pattern::Nil | Pattern::Bool(_) | Pattern::Num(_) | Pattern::Str(_) => {
                         let ok = match &arm.pattern {
                             Pattern::Nil => sv.is_nil(),
@@ -1879,14 +1878,18 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
                             _ => unreachable!(),
                         };
                         if !ok { continue; }
+                        None
                     }
                     pat => match try_match(pat, &sv) {
-                        Some(binds) => {
-                            holds.push(binds);
-                            for (k, v) in holds.last().unwrap().iter() { frame.push((k.as_str(), v.clone())); }
-                        }
+                        Some(b) => Some(b),
                         None => continue,
                     },
+                };
+                let mut frame: Vec<(&str, Value)> = locals.to_vec();
+                match (&arm.pattern, &binds) {
+                    (Pattern::Bind(name, None), None) => frame.push((name.as_str(), sv.clone())),
+                    (_, Some(b)) => for (k, v) in b.iter() { frame.push((k.as_str(), v.clone())); },
+                    _ => {}
                 }
                 if let Some(g) = &arm.guard {
                     if !eval_expr(g, globals, &frame, node, holes)?.truthy() { continue; }
