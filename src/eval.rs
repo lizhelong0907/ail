@@ -71,7 +71,7 @@ pub const BUILTINS: &[&str] = &[
     "html_parse", "xml_parse", "html_select", "xml_find", "node_text", "node_attr", "html_serialize", "xml_serialize", "http_request",
     "url_encode", "url_decode", "url_build_query", "parse_query", "parse_url",
     "now_ms", "date_parse", "date_format", "date_parts", "date_from_parts", "date_add", "date_diff", "tz_offset",
-    "csv_parse", "csv_records", "csv_write", "toml_parse", "toml_write", "yaml_parse", "yaml_write", "ini_parse", "ini_write",
+    "csv_parse", "csv_records", "csv_write", "toml_parse", "toml_write", "yaml_parse", "yaml_write", "yaml_parse_all", "yaml_write_all", "ini_parse", "ini_write",
     "re_test", "re_find", "re_find_all", "re_match", "re_replace", "re_split",
     "sqlite_query", "sqlite_exec", "sqlite_batch", "seq", "http_serve", "ws_exchange", "ws_serve",
 ];

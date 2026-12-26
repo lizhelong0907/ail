@@ -2239,3 +2239,178 @@ v4 = verify(len(m2) == 2 && m2[0]["data"] == "S:secure" && bytes_to_ints(m2[1]["
     let o = Command::new(&bin_path).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "ws aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+
+#[test]
+fn yaml_anchors_zip64_and_encrypted_zip_work_in_interp_and_aot() {
+    let dir = tmp_dir("yamlzip");
+    let py_z64 = dir.join("py_zip64.zip");
+    let py_f64 = dir.join("py_force64.zip");
+    let our_enc = dir.join("our_enc.zip");
+    let our_z64 = dir.join("our_z64.zip");
+    let out_dir = dir.join("extract");
+    let py_script = format!(
+        "import zipfile\n\
+         with zipfile.ZipFile({:?}, 'w', allowZip64=True) as z:\n\
+         \x20   for i in range(66000): z.writestr(f'f{{i}}.txt', '')\n\
+         with zipfile.ZipFile({:?}, 'w', allowZip64=True) as z:\n\
+         \x20   with z.open('big.txt', 'w', force_zip64=True) as f: f.write(b'hello force64')\n",
+        py_z64.to_str().unwrap(), py_f64.to_str().unwrap());
+    assert!(Command::new("python3").args(["-c", &py_script]).status().unwrap().success(), "python zip64 fixture");
+    let src = r#"
+y = yaml_parse("defaults: &def\n  host: localhost\n  port: 80\nservice:\n  <<: *def\n  port: 8080\ncopy: *def\nforced: !!str 123\nbin: !!binary aGVsbG8=\nflow: [&x 1, *x]\n")
+v1 = verify(y["service"]["host"] == "localhost" && y["service"]["port"] == 8080 && y["copy"]["port"] == 80 && y["forced"] == "123" && y["bin"] == bytes_from_text("hello") && y["flow"] == [1, 1], "yaml anchors/merge/tags")
+docs = yaml_parse_all("---\na: 1\n---\nb: 2\n...\n---\n- x\n- y\n")
+v2 = verify(len(docs) == 3 && docs[0]["a"] == 1 && docs[1]["b"] == 2 && docs[2] == ["x", "y"] && yaml_parse_all(yaml_write_all(docs)) == docs, "yaml multidoc")
+v3 = verify(attempt(fn() => yaml_parse("a: *missing\n"), (e) => e["code"]) == "E_YAML", "yaml bad alias")
+res = seq([
+  fn() => verify(len(zip_list("__PYZ64__")) == 66000, "zip64 read count"),
+  fn() => verify(zip_read("__PYF64__", "big.txt") == bytes_from_text("hello force64"), "zip64 extra"),
+  fn() => let bg = join("", map(range(0, 2000), i => "compressible-")) in zip_create("__OURENC__", {"secret.txt": "hello encrypt", "big.txt": bg}, {password: "pw123"}),
+  fn() => verify(zip_read("__OURENC__", "secret.txt", {password: "pw123"}) == bytes_from_text("hello encrypt"), "encrypted read"),
+  fn() => verify(zip_read("__OURENC__", "big.txt", {password: "pw123"}) == bytes_from_text(join("", map(range(0, 2000), i => "compressible-"))), "encrypted deflate read"),
+  fn() => verify(attempt(fn() => zip_read("__OURENC__", "secret.txt", {password: "bad"}), (e) => e["code"]) == "E_ZIP", "wrong password"),
+  fn() => verify(attempt(fn() => zip_read("__OURENC__", "secret.txt"), (e) => e["code"]) == "E_ZIP", "missing password"),
+  fn() => zip_extract("__OURENC__", "__OUT__", {password: "pw123"}),
+  fn() => verify(read_file("__OUT__/secret.txt") == "hello encrypt", "encrypted extract"),
+  fn() => zip_create("__OURZ64__", map(range(0, 66000), i => {name: "n" + str(i), data: ""})),
+  fn() => verify(len(zip_list("__OURZ64__")) == 66000, "our zip64 count"),
+  fn() => verify(zip_read("__OURZ64__", "n65999") == bytes_from_text(""), "our zip64 read"),
+  fn() => zip_create("__OURAES__", {"secret.txt": "hello aes", "big.txt": "aes-data-payload"}, {password: "pw123", encryption: "aes256"}),
+  fn() => verify(zip_read("__OURAES__", "secret.txt", {password: "pw123"}) == bytes_from_text("hello aes") && attempt(fn() => zip_read("__OURAES__", "secret.txt", {password: "bad"}), (e) => e["code"]) == "E_ZIP", "aes read/wrong pw"),
+  fn() => let l = zip_list("__OURAES__") in verify(l[0]["encrypted"] == true && l[0]["encryption"] == "aes-256", "aes list")
+])
+v4 = verify(len(res) == 15, "zip steps")
+"#.replace("__PYZ64__", py_z64.to_str().unwrap())
+   .replace("__PYF64__", py_f64.to_str().unwrap())
+   .replace("__OURENC__", our_enc.to_str().unwrap())
+   .replace("__OUT__", out_dir.to_str().unwrap())
+   .replace("__OURZ64__", our_z64.to_str().unwrap())
+   .replace("__OURAES__", dir.join("our_aes.zip").to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "yaml/zip interp stderr: {err}");
+    let validate_py = format!(
+        "import zipfile\n\
+         with zipfile.ZipFile({:?}) as z:\n\
+         \x20   assert z.read('secret.txt', pwd=b'pw123') == b'hello encrypt'\n\
+         \x20   assert z.read('big.txt', pwd=b'pw123') == b'compressible-' * 2000\n\
+         \x20   assert all(i.flag_bits & 1 for i in z.infolist())\n\
+         with zipfile.ZipFile({:?}) as z:\n\
+         \x20   n = z.namelist()\n\
+         \x20   assert len(n) == 66000 and n[-1] == 'n65999'\n",
+        our_enc.to_str().unwrap(), our_z64.to_str().unwrap());
+    let bin_path = dir.join("yamlzip_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "yaml/zip build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "yaml/zip aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(Command::new("python3").args(["-c", &validate_py]).status().unwrap().success(), "python validates our encrypted/zip64 archives");
+}
+
+#[test]
+fn websocket_deflate_and_subprotocols_work_in_interp_and_aot() {
+    let dir = tmp_dir("wsdef");
+    let port: u16 = 50000 + (std::process::id() % 4000) as u16;
+    let src = r#"
+srv = ws_serve(__PORT__, msg => when msg["type"] {
+  "binary" => {type: "binary", data: bytes_concat(bytes_from_text("B:"), msg["data"]), protocol: msg["protocol"]},
+  _ => "T:" + msg["data"] + ":" + msg["protocol"]
+}, {max_connections: 3, timeout_ms: 8000, permessage_deflate: true, subprotocols: ["chat", "superchat"]})
+res = seq([
+  fn() => let _ = sleep_ms(500) in let bg = join("", map(range(0, 1000), i => "ws-deflate-")) in ws_exchange("ws://127.0.0.1:__PORT__/x", [bg, bytes_from_ints([1, 2, 3])], {expect: 2, permessage_deflate: true, subprotocols: ["other", "chat"]}),
+  fn() => ws_exchange("ws://127.0.0.1:__PORT__/y", ["second"], {expect: 1, permessage_deflate: true, subprotocols: ["superchat"]}),
+  fn() => attempt(fn() => ws_exchange("ws://127.0.0.1:__PORT__/z", ["bad"], {subprotocols: ["nope"]}), (e) => e["code"])
+])
+r0 = res[0]
+m0 = r0["messages"]
+v1 = verify(r0["protocol"] == "chat" && r0["permessage_deflate"] == true, "ws deflate negotiated")
+v2 = verify(m0[0]["type"] == "text" && startswith(m0[0]["data"], "T:ws-deflate-") && endswith(m0[0]["data"], ":chat") && len(m0[0]["data"]) == 2 + 1000 * 11 + 5, "ws deflate big text")
+v3 = verify(m0[1]["type"] == "binary" && bytes_to_ints(m0[1]["data"]) == [66, 58, 1, 2, 3], "ws deflate binary")
+v4 = verify(res[1]["protocol"] == "superchat" && res[1]["messages"][0]["data"] == "T:second:superchat", "ws subprotocol 2")
+v5 = verify(res[2] == "E_WS", "ws rejects unsupported subprotocol")
+"#.replace("__PORT__", &port.to_string());
+    let plan = write_plan(&dir, &src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "ws deflate interp stderr: {err}");
+    let bin_path = dir.join("wsdef_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "ws deflate build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "ws deflate aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn http2_client_server_tls_alpn_and_curl_interop_work_in_interp_and_aot() {
+    let dir = tmp_dir("h2");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cert = manifest.join("tests/fixtures/tls_cert.pem");
+    let key = manifest.join("tests/fixtures/tls_key.pem");
+    let port: u16 = 55000 + (std::process::id() % 3000) as u16;
+    let curl_port = port + 2;
+    let big_file = dir.join("bigpost.bin");
+    fs::write(&big_file, vec![b'Q'; 70000]).unwrap();
+    let curl_src = r#"
+srv = http_serve(__PORT__, req => when req["path"] {
+  "/c" => req["version"],
+  "/p" => "L=" + str(len(req["body"])),
+  _ => nil
+}, {max_requests: 2, timeout_ms: 8000, tls_cert: "__CERT__", tls_key: "__KEY__"})
+"#.replace("__PORT__", &curl_port.to_string())
+   .replace("__CERT__", cert.to_str().unwrap())
+   .replace("__KEY__", key.to_str().unwrap());
+    let curl_plan = dir.join("curl_h2.ail2");
+    fs::write(&curl_plan, curl_src).unwrap();
+    let curl_has_h2 = Command::new("curl").arg("-V").output().map(|o| String::from_utf8_lossy(&o.stdout).contains("HTTP2")).unwrap_or(false);
+    let mut child = Command::new(bin()).args(["run", curl_plan.to_str().unwrap()]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let out_c = Command::new("curl").args(["-sk", "--http2", "-w", "\nVER=%{http_version}", &format!("https://127.0.0.1:{curl_port}/c")]).output().unwrap();
+    let body_c = String::from_utf8_lossy(&out_c.stdout).to_string();
+    if curl_has_h2 {
+        assert!(body_c.contains("HTTP/2.0") && body_c.contains("VER=2"), "curl h2 GET: {body_c:?} {}", String::from_utf8_lossy(&out_c.stderr));
+    } else {
+        assert!(body_c.contains("HTTP/1.1") && body_c.contains("VER=1.1"), "curl h1 GET: {body_c:?}");
+    }
+    let big_str = big_file.to_str().unwrap().to_string();
+    let out_p = Command::new("curl").args(["-sk", "--http2", "-H", "Expect:", "-H", "X-Test: c", "--data-binary", &format!("@{big_str}"), &format!("https://127.0.0.1:{curl_port}/p")]).output().unwrap();
+    let body_p = String::from_utf8_lossy(&out_p.stdout).to_string();
+    assert_eq!(body_p.trim(), "L=70000", "curl h2 POST large: {body_p:?} {}", String::from_utf8_lossy(&out_p.stderr));
+    let _ = child.wait();
+    let src = r#"
+srv1 = http_serve(__PORT__, req => when req["path"] {
+  "/hello" => {status: 200, headers: {"X-Ver": req["version"], "Content-Type": "text/plain"}, body: "V=" + req["version"] + "|P=" + req["path"] + "|Q=" + req["query"]},
+  "/post" => {status: 200, body: "L=" + str(len(req["body"]))},
+  _ => nil
+}, {max_requests: 2, timeout_ms: 10000})
+srv2 = http_serve(__PORT2__, req => when req["path"] {
+  "/tls" => {status: 200, headers: {"X-Proto": req["version"]}, body: {v: req["version"], h: req["headers"]["x-test"]}},
+  "/big" => join("", map(range(0, 17500), i => "abcd")),
+  "/tls1" => {status: 200, body: {v: req["version"]}},
+  _ => nil
+}, {max_requests: 3, timeout_ms: 10000, tls_cert: "__CERT__", tls_key: "__KEY__"})
+client = seq([
+  fn() => let _ = sleep_ms(700) in http_request("http://127.0.0.1:__PORT__/hello?x=1", {http2: true, timeout_s: 10}),
+  fn() => let bg = join("", map(range(0, 17500), i => "abcd")) in http_request("http://127.0.0.1:__PORT__/post", {method: "POST", http2: true, body: bg, timeout_s: 10}),
+  fn() => http_request("https://127.0.0.1:__PORT2__/tls", {ca_file: "__CERT__", headers: {"X-Test": "h2"}, timeout_s: 10}),
+  fn() => http_request("https://127.0.0.1:__PORT2__/big", {ca_file: "__CERT__", timeout_s: 10}),
+  fn() => http_request("https://127.0.0.1:__PORT2__/tls1", {ca_file: "__CERT__", http2: false, timeout_s: 10})
+])
+v1 = verify(client[0]["status"] == 200 && client[0]["body"] == "V=HTTP/2.0|P=/hello|Q=x=1" && client[0]["headers"]["x-ver"] == "HTTP/2.0", "h2c GET")
+v2 = verify(client[1]["body"] == "L=70000", "h2c POST flow control")
+j = parse_json(client[2]["body"])
+v3 = verify(client[2]["status"] == 200 && j["v"] == "HTTP/2.0" && j["h"] == "h2" && client[2]["headers"]["x-proto"] == "HTTP/2.0", "TLS ALPN h2 GET")
+v4 = verify(len(client[3]["body"]) == 70000 && client[3]["body"] == join("", map(range(0, 17500), i => "abcd")), "TLS h2 big response")
+v5 = verify(parse_json(client[4]["body"])["v"] == "HTTP/1.1", "http2 false forces HTTP/1.1")
+"#.replace("__PORT__", &port.to_string())
+   .replace("__PORT2__", &(port + 1).to_string())
+   .replace("__CERT__", cert.to_str().unwrap())
+   .replace("__KEY__", key.to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "h2 interp stderr: {err}");
+    let bin_path = dir.join("h2_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "h2 build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "h2 aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

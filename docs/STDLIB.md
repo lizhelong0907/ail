@@ -131,13 +131,14 @@ All timestamps are integer milliseconds since Unix epoch (Int).
 - **IANA time zones**: `date_format`, `date_parts`, `date_from_parts` (map field
   `tz`) and `tz_offset(tz, ms)` accept an IANA zone name such as
   `"America/New_York"` or `"Europe/London"` in place of an integer offset.
-  Zones are parsed from the system TZif database (`TZDIR`, then
-  `/usr/share/zoneinfo`, `/usr/share/lib/zoneinfo`, ...); DST transitions are
-  honored. Fixed-offset strings (`"Z"`, `"UTC"`, `"UTC+8"`, `"+08:00"`) are
-  also accepted. `date_parts` reports the active `tz_offset_min`. Missing tzdata
-  or an unknown zone is `E_DATE` (on Windows set `TZDIR` to an extracted tzdata
-  directory or use fixed offsets). `date_parse` understands ISO offsets; the
-  default timezone for formatting without an argument remains UTC.
+  Zones are parsed from TZif files (`TZDIR`, then `/usr/share/zoneinfo`,
+  `/usr/share/lib/zoneinfo`, ...). A compressed tzdata bundle (~499 zones,
+  gzip+base64) is embedded as a fallback, so IANA zones work on Windows and on
+  hosts without system tzdata; `AIL2_TZ_BUILTIN=1` forces the embedded copy.
+  DST transitions are honored. Fixed-offset strings (`"Z"`, `"UTC"`, `"UTC+8"`,
+  `"+08:00"`) are also accepted. `date_parts` reports the active
+  `tz_offset_min`. An unknown zone is `E_DATE`. `date_parse` understands ISO
+  offsets; the default timezone for formatting without an argument remains UTC.
 
 ## CSV, TOML, YAML
 
@@ -168,10 +169,19 @@ All timestamps are integer milliseconds since Unix epoch (Int).
   compact `- key: value` entries, flow `[...]`/`{...}`, quoted/plain scalars,
   null/`~`, booleans (true/false/yes/no/on/off), decimal/hex/octal/binary ints
   and floats (`.inf`/`.nan`), block scalars `|`/`>` with `-`/`+` chomping,
-  comments, single `---` document marker. Duplicate keys and tab indentation
-  are `E_YAML`. Not supported: anchors/aliases (`&`/`*`), tags (`!!str`),
-  multi-document streams, complex keys. `yaml_write` emits deterministic block
-  YAML; `bytes` values are written as base64 strings.
+  comments, document markers. Anchors and aliases (`&name` / `*name`, including
+  in flow collections), merge keys (`<<: *anchor` or a list of mappings; explicit
+  keys win), and standard tags (`!!str`, `!!int`, `!!float`, `!!bool`,
+  `!!null`, `!!binary` base64 -> bytes; unknown tags are ignored) are supported.
+  Duplicate keys and tab indentation are `E_YAML`. Complex keys (`?`) and
+  custom tag semantics are not supported. `yaml_write` emits deterministic block
+  YAML (anchors are resolved, not emitted); `bytes` values are written as base64
+  strings.
+- `yaml_parse_all(text) -> list<value>`, `yaml_write_all(list) -> string`:
+  multi-document YAML streams separated by `---` / terminated by `...`
+  (anchors reset per document). `yaml_parse` returns the first document (or nil
+  for an empty stream); `yaml_write_all` emits `---` separators and round-trips
+  through `yaml_parse_all`.
 - `ini_parse(text) -> map`, `ini_write(map) -> string` (`E_INI`): sections
   `[name]` become nested maps; keys before any section are top-level; `key =
   value` / `key: value`, `;`/`#` comment lines, indented continuation lines;
@@ -180,9 +190,12 @@ All timestamps are integer milliseconds since Unix epoch (Int).
 
 ## SQLite
 
-The runtime dynamically loads `libsqlite3.so.0` / `libsqlite3.dylib` /
-`sqlite3.dll` at first use (no build-time dependency). Errors are `E_DB`;
-missing library reports a clear message.
+SQLite is linked statically into the `ail2` binary and into AOT binaries:
+the vendored amalgamation `vendor/sqlite3.c` (SQLite 3.50.3, public domain) is
+compiled once by `build.rs` (no Cargo dependencies; requires a C compiler such
+as `cc` or the mingw cross compiler), embedded in `ail2`, and written/linked
+into each AOT compile. No system `libsqlite3`/`sqlite3.dll` is needed at
+runtime. Errors are `E_DB`.
 
 - `sqlite_query(path, sql, params?) -> list<map>` (must return columns).
   Column types: INTEGER->Int, FLOAT->Num, TEXT->string, BLOB->base64 string,
@@ -231,11 +244,18 @@ entities decoded) both return a document node:
 - **Built-in TLS for `https://`**: the runtime dynamically loads system OpenSSL
   (`libssl.so.3`/`.so.1.1`/`.so`, `libssl.3.dylib`/`.dylib`, or `libssl-3-x64.dll`/
   `libssl.dll`) via `dlopen`/`LoadLibraryA`; no Cargo dependency and no external
-  process. TLS 1.2+ defaults, SNI for DNS names, certificate-chain verification
-  via system trust store (`SSL_CTX_set_default_verify_paths`, honors
-  `SSL_CERT_FILE`/`SSL_CERT_DIR`), and hostname/IP-SAN verification are enabled
-  by default. Certificate/handshake failures return `E_TLS`. If OpenSSL is not
-  installed at runtime, `https://` falls back to `curl` (if available).
+  process. On Windows, OpenSSL 3 DLLs are bundled in `vendor/windows/` and
+  embedded in `ail2.exe` (extracted to a temp directory at startup) and copied
+  next to AOT outputs by `ail2 build`, so TLS works without any external
+  OpenSSL install; external DLLs are also auto-discovered from the exe
+  directory, `PATH`, `AIL2_DLL_DIR`, `Program Files\Git\mingw64\bin`,
+  MSYS2 (`mingw64`/`ucrt64`/`clang64`), `OpenSSL-Win64\bin`, and
+  `LocalAppData\Programs\Git\mingw64\bin`. TLS 1.2+ defaults, SNI for DNS
+  names, certificate-chain verification via system trust store
+  (`SSL_CTX_set_default_verify_paths`, honors `SSL_CERT_FILE`/`SSL_CERT_DIR`),
+  and hostname/IP-SAN verification are enabled by default.
+  Certificate/handshake failures return `E_TLS`. If OpenSSL is not installed at
+  runtime (Unix), `https://` falls back to `curl` (if available).
   Options: `verify_tls: false` disables verification (explicit opt-in for
   self-signed/local endpoints); `ca_file: path`, `ca_path: dir` select custom CA
   trust locations (e.g. test certs or internal CAs); `cert_file` + `key_file`
@@ -244,16 +264,21 @@ entities decoded) both return a document node:
 - `http_request(url, opts?) -> {status, body, body_bytes, headers, url}`; opts
   `{method: "GET", headers: {...}, body: ..., timeout_s: 30,
   follow_redirects: true, max_redirects: 5, verify_tls: true, ca_file?, ca_path?,
-  cert_file?, key_file?, decompress: false}`
+  cert_file?, key_file?, decompress: false, http2?}`
   (`body` string/bytes is sent raw, map/list/number/bool is JSON-serialized;
   header CR/LF rejected). With `decompress: true` the request advertises
   `Accept-Encoding: gzip` (unless set explicitly) and decodes `gzip`/`deflate`
   response bodies for `body`/`body_bytes` (on decode, `content-encoding` is
   removed and `content-length` updated to the decoded size); `http_get`/`http_post`
-  pass the option through. Both `http://` and `https://` are native std HTTP/1.1
-  clients (no curl, no external process) when OpenSSL is available:
-  Content-Length/chunked responses, binary bodies, case-normalized `headers`,
-  redirect resolution including relative/dot-segment URLs. Response `url` is the
+  pass the option through. Both `http://` and `https://` are native std clients
+  (no curl, no external process) when OpenSSL is available: Content-Length/chunked
+  responses, binary bodies, case-normalized `headers`, redirect resolution
+  including relative/dot-segment URLs. **HTTP/2**: for `https://` the native
+  client offers ALPN `h2, http/1.1` by default and uses HTTP/2 when the server
+  selects `h2` (full HPACK decoding incl. Huffman + dynamic table, flow control,
+  CONTINUATION, PING/SETTINGS/WINDOW_UPDATE/GOAWAY). `http2: false` forces
+  HTTP/1.1; `http2: true` requires `h2` over TLS or uses cleartext prior
+  knowledge (`h2c`) for `http://`. Response `url` is the
   final URL after redirects; `body` is lossy UTF-8 and `body_bytes` is raw.
 - `http_download(url, path, opts?) -> {status, path, bytes, headers, url}` streams
   a response body directly to a file (no full-body buffering; cap 4 GiB;
@@ -275,10 +300,15 @@ entities decoded) both return a document node:
 - `http_serve(port, handler, opts?)` blocks accepting connections:
   opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000,
   tls_cert?: path, tls_key?: path, tls_client_ca?: path}`.
-  Thread-per-connection HTTP/1.1 server with keep-alive (honors
-  `Connection: close`, HTTP/1.0 defaults), pipelined request buffering,
-  chunked request bodies (extensions + trailers), concurrent connections, idle
-  timeout `timeout_ms`, body cap 16 MB. If `tls_cert` + `tls_key` (PEM) are
+  Thread-per-connection HTTP/1.1 + HTTP/2 server. HTTP/2 is negotiated via TLS
+  ALPN (`h2`) or detected as cleartext prior knowledge (`h2c`, connection
+  preface); it supports HPACK decoding (static/dynamic tables + Huffman),
+  request/response header and DATA frames, CONTINUATION, flow control
+  (WINDOW_UPDATE), PING/SETTINGS/GOAWAY/RST_STREAM; server push and priority
+  are ignored. HTTP/1.1 mode has keep-alive (honors `Connection: close`,
+  HTTP/1.0 defaults), pipelined request buffering, chunked request bodies
+  (extensions + trailers), concurrent connections, idle timeout `timeout_ms`,
+  body cap 16 MB. If `tls_cert` + `tls_key` (PEM) are
   given the listener speaks HTTPS via the same dynamic OpenSSL backend (server
   handshake `SSL_accept`, shared `SSL_CTX`); adding `tls_client_ca` (PEM CA)
   enables mutual TLS requiring a client certificate (`E_TLS` on TLS setup
@@ -298,19 +328,27 @@ entities decoded) both return a document node:
   -> 400. Returns `{port, served, host, tls}` when `max_requests` is reached.
   Server responses always use `Content-Length` (keep-alive friendly).
   `timeout_ms` is the per-connection idle timeout; with `max_requests > 0` the
-  call returns once that many requests have been handled.
+  call returns once that many requests have been handled. Returns
+  `{port, served, host, tls, http2: true}`.
 
 
 ## WebSocket (`ws_exchange`, `ws_serve`)
 
-- `ws_exchange(url, messages, opts?) -> {messages, closed, close_code, close_reason, url}`
+- `ws_exchange(url, messages, opts?) -> {messages, closed, close_code, close_reason, protocol, permessage_deflate, url}`
   connects to `ws://` or `wss://` (TLS via the built-in dynamic OpenSSL
   backend, same `verify_tls`/`ca_file`/`ca_path`/`cert_file`/`key_file` options
   as `http_request`), performs the HTTP/1.1 upgrade, sends `messages`, then
   reads responses. Each input message is a string (text frame), `bytes`
   (binary frame), or map `{type: "text"|"binary"|"ping"|"close", data?, code?,
   reason?}`. opts: `{expect: N, timeout_s: 30, headers: {...}, verify_tls,
-  ca_file, ca_path, cert_file, key_file}`. `expect` defaults to the number of
+  ca_file, ca_path, cert_file, key_file, subprotocols?: [string],
+  subprotocol?: string, permessage_deflate?: bool}`. `subprotocols` requests
+  `Sec-WebSocket-Protocol`; the selected protocol is returned in `protocol`
+  (nil if none) and a server selecting an unrequested protocol is `E_WS`.
+  `permessage_deflate: true` offers RFC 7692 `permessage-deflate` with
+  `client_no_context_takeover`/`server_no_context_takeover`; `permessage_deflate`
+  in the result is true when negotiated. Server responses selecting unsupported
+  extensions or context takeover are `E_WS`. `expect` defaults to the number of
   text/binary messages sent; `expect: 0` reads until the peer closes. Returned
   messages are `{type: "text"|"binary", data: string|bytes}`. Incoming pings are
   answered with pongs automatically (ping/pong frames are not included in
@@ -321,15 +359,20 @@ entities decoded) both return a document node:
   accepts WebSocket connections (thread per connection, blocks until
   `max_connections` is reached when set). opts: `{host: "127.0.0.1",
   max_connections: 0, max_messages: 0, timeout_ms: 30000, tls_cert?, tls_key?,
-  tls_client_ca?}` (TLS/mTLS uses the same dynamic OpenSSL server backend as
-  `http_serve`). `handler(msg)` receives `{type: "text"|"binary", data}` and
-  returns a string (text frame), `bytes` (binary frame), `nil` (no reply), or a
+  tls_client_ca?, subprotocols?: [string], subprotocol?: string,
+  permessage_deflate?: bool}` (TLS/mTLS uses the same dynamic OpenSSL server
+  backend as `http_serve`). With `subprotocols`, the first client-requested
+  protocol also allowed by the list is echoed; no acceptable match returns 400.
+  With `permessage_deflate: true`, a client offering `permessage-deflate` is
+  accepted with `server_no_context_takeover; client_no_context_takeover`; data
+  frames use RSV1 and RFC 7692 payloads. `handler(msg)` receives
+  `{type: "text"|"binary", data, protocol}` and returns a string (text frame),
+  `bytes` (binary frame), `nil` (no reply), or a
   map `{type: "text"|"binary"|"ping"|"close", data?, code?, reason?}`; a close
   reply (or `{close: true, code?, reason?}`) closes the connection. Incoming
-  pings are answered automatically; fragmented messages are reassembled;
-  client frames must be masked; 16 MiB message cap. Handshake/domain failures
-  are `E_WS`, TLS setup/verification failures `E_TLS`. Per-message-deflate and
-  subprotocol negotiation are not implemented.
+  pings are answered automatically; fragmented messages (including compressed
+  messages) are reassembled; client frames must be masked; 16 MiB message cap.
+  Handshake/domain failures are `E_WS`, TLS setup/verification failures `E_TLS`.
 
 ## Binary data (`bytes`)
 
@@ -364,21 +407,34 @@ entities decoded) both return a document node:
   `gz*` API when available, otherwise the same pure-Rust deflate fallback;
   concatenated gzip members, CRC/ISIZE validation, 128 MiB cap; `E_ZLIB` on
   invalid data).
-- **ZIP archives** (pure Rust; reads stored + DEFLATE entries, writes stored or
-  zlib-compressed entries, UTF-8 names, CRC32 checked, zip64/encrypted entries
-  rejected, 256 MiB per-entry cap, 4 GiB archive cap):
-  - `zip_list(zip) -> list<{name, size, compressed_size, method, crc32, is_dir}>`
-    where `zip` is a path string or the archive `bytes`; `method` is `"store"` or
-    `"deflate"`.
-  - `zip_read(zip, name) -> bytes` extracts one entry.
-  - `zip_extract(zip, dest_dir) -> list<path>` extracts safely (absolute paths,
-    `..`, backslashes, drive colons in entry names are `E_ZIP`; creates parents
-    and directories; returns extracted file paths).
-  - `zip_create(path, entries) -> path` creates an archive from a map
+- **ZIP archives** (pure Rust; reads/writes stored + DEFLATE entries, UTF-8
+  names, CRC32 checked, **ZIP64** read/write (Zip64 EOCD locator/record and
+  extra fields; archives with >65535 entries), **traditional PKWARE ZipCrypto
+  encryption** (flag bit 0, 12-byte encryption header, 1-byte CRC check) and
+  **WinZip AES-128/192/256 encryption** (method 99 + 0x9901 extra field,
+  AE-2, PBKDF2-HMAC-SHA1 1000 iterations, AES-CTR little-endian counter from
+  1, 10-byte HMAC-SHA1 authentication, salt+2-byte verifier), 256 MiB
+  per-entry cap):
+  - `zip_list(zip) -> list<{name, size, compressed_size, method, crc32, is_dir,
+    encrypted, encryption}>` where `zip` is a path string or the archive
+    `bytes`; `method` is `"store"` or `"deflate"`; `encryption` is
+    `"zipcrypto"`, `"aes-128"`, `"aes-192"`, `"aes-256"` or nil.
+  - `zip_read(zip, name [, opts_or_password]) -> bytes` extracts one entry;
+    encrypted entries require `{password: "..."}` (or a password string).
+    Wrong/missing password, HMAC or CRC errors are `E_ZIP`.
+  - `zip_extract(zip, dest_dir [, opts_or_password]) -> list<path>` extracts
+    safely (absolute paths, `..`, backslashes, drive colons in entry names are
+    `E_ZIP`; creates parents and directories; returns extracted file paths).
+  - `zip_create(path, entries [, opts]) -> path` creates an archive from a map
     `name -> string|bytes` or a list of `{name, data}` (a trailing `/` with
     `data: nil` or omitted creates a directory entry); compressible entries use
     raw DEFLATE when system zlib is available, otherwise stored blocks.
-    Path traversal names are rejected with `E_ZIP`.
+    `opts.password` encrypts every non-directory entry; `opts.encryption`
+    selects `"zipcrypto"` (default; random 12-byte header, CRC high byte
+    check) or `"aes"`/`"aes256"`/`"aes192"`/`"aes128"` (WinZip AES-2 with
+    HMAC-SHA1; interoperates with 7-Zip/pyzipper). ZIP64 structures are written
+    automatically when entry count/offsets require them. Path traversal names
+    are rejected with `E_ZIP`.
 - **TAR archives** (ustar + PAX/GNU long names; path or bytes input; gzip is
   auto-detected via magic bytes for `.tgz`/`.tar.gz`/`.tar` inputs; `E_TAR`):
   - `tar_list(tar) -> list<{name, size, type, mtime, link}>` (`type`:

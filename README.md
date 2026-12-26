@@ -83,7 +83,7 @@ Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list)
 
 ## Builtins
 
-Capabilities: built-in `bytes`, DOM/selectors + serialization, regex, CSV/TOML/YAML, SQLite, math, HTTPS/mTLS client+server, WebSocket client+server, gzip/zlib (pure-Rust fallback), ZIP + TAR archives, IANA time zones, multipart, PBKDF2/UUID.
+Capabilities: built-in `bytes`, DOM/selectors + serialization, regex, CSV/TOML/YAML/INI, statically linked SQLite, math, HTTPS/mTLS + HTTP/2 client/server, WebSocket client+server (permessage-deflate/subprotocols), gzip/zlib (pure-Rust fallback), ZIP64 + encrypted ZIP + TAR archives, embedded IANA tzdata (works on Windows), multipart, PBKDF2/UUID.
 
 Core: `len str int type json parse_json read_file write_file read_json write_json append_file list_dir remove_file rename copy_file temp_dir file_size file_exists mkdir parent glob lines split join replace map filter fold fold_while all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has put merge entries values get_or update stop continue verify verify_eq validate gather transaction attempt print join_path env cwd sh exec sleep_ms trim contains startswith endswith upper lower now`
 
@@ -93,7 +93,7 @@ Local bindings: `let x = expr in body` works anywhere an expression is allowed (
 
 Map/list helpers: `put(m, k, v)` and `merge(m1, m2, ...)` return new maps (right side wins); `get_or(m, k, default)` reads with a default; `update(m, k, default, fn)` sets `k` to `fn(old_or_default)` and returns the new map; `entries(m)` returns `[[key, value], ...]` sorted by key; `values(m)` returns values in key order (and `values(list)` returns the list). `fold_while(xs, init, (acc, x) => next)` continues with `continue(new_acc)` and stops with `stop(value)` (returning `value`); returning `nil` still stops and keeps the previous accumulator; `fold_while(xs, init, (acc, x) => pred, (acc, x) => next)` checks `pred` before each step.
 
-Side effects run in parallel unless connected by dataflow; use `seq([fn() => a, fn() => b])` for explicit order (returns results in order), or `transaction([...], {rollback: fn})` for rollback-on-error semantics. `cli(spec?)` parses arguments into `{positional, flags}`; `http_serve(port, handler, {max_requests})` serves requests until stopped; SQLite is dynamically loaded (`sqlite_query`/`sqlite_exec`/`sqlite_batch`) and supports transactions/parameters/BLOB via base64.
+Side effects run in parallel unless connected by dataflow; use `seq([fn() => a, fn() => b])` for explicit order (returns results in order), or `transaction([...], {rollback: fn})` for rollback-on-error semantics. `cli(spec?)` parses arguments into `{positional, flags}`; `http_serve(port, handler, {max_requests})` serves requests until stopped; SQLite (`sqlite_query`/`sqlite_exec`/`sqlite_batch`) is linked statically from a vendored amalgamation (no runtime library) and supports transactions/parameters/BLOB.
 
 `verify_eq(actual, expected, opts?)` fails with `expected <json>, got <json>` (optional string or `{hint}`); `validate(value, schema)` checks type strings / `{type:"list", items:...}` / `{type:"map", values:...}` / record schemas and returns `{ok, errors}` with paths like `$[1].file`; `gather([fn() => ...], {on_error:"fail"|"collect"})` runs thunks in parallel (order preserved, collect returns `{ok, value}`/`{ok, error}`); `transaction([fn() => ...], {rollback: fn})` runs actions sequentially and calls rollback with the error map on failure.
 
@@ -115,4 +115,4 @@ cargo test --release   # 51 integration tests
 
 ## Status
 
-Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, and a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV, SQLite, HTTP client/server, zlib, hashing, HTML helpers, CLI/stdin/logging, local module search/dedup). Not done yet: full XML/HTML DOM and symmetric crypto, native TLS HTTP client (curl is used for HTTPS), package registry (intentionally: plans are single-file + local `use`), uncertainty values/LLM hole resolver. See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.
+Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, and a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV/TOML/YAML/INI, static SQLite, HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib, hashing, DOM/selectors, CLI/stdin/logging, local module search/dedup). Not done yet: package registry (intentionally: plans are single-file + local `use`), uncertainty values/LLM hole resolver. See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.

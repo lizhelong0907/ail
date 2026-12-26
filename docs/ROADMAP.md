@@ -27,13 +27,32 @@ Post-roadmap additions (also completed, with interp + AOT tests):
   time zones with DST; pure-Rust DEFLATE inflate + ZIP read/write; multipart
   encode/parse (`multipart_encode`, `multipart_parse`).
 - WebSocket client/server (`ws_exchange`, `ws_serve`) with TLS/mTLS,
-  fragmentation, ping/pong and close handling; TAR archives (`tar_list`/
-  `tar_read`/`tar_extract`/`tar_create`, PAX long names, automatic gzip);
-  TOML (`toml_parse`/`toml_write`) and YAML subset (`yaml_parse`/`yaml_write`)
-  parsers/writers; math builtins; `pbkdf2_hmac`, `uuid`, `random_int`,
+  fragmentation, ping/pong and close handling, **permessage-deflate**
+  (no-context-takeover negotiation) and **subprotocol negotiation**; TAR
+  archives (`tar_list`/`tar_read`/`tar_extract`/`tar_create`, PAX long names,
+  automatic gzip); TOML (`toml_parse`/`toml_write`), full YAML subset
+  (`yaml_parse`/`yaml_parse_all`/`yaml_write`/`yaml_write_all`: anchors/aliases,
+  merge keys, `!!` tags, multi-document streams) and INI (`ini_parse`/
+  `ini_write`); math builtins; `pbkdf2_hmac`, `uuid`, `random_int`,
   `random_float`; `url_build_query`, DOM serialization, `remove_dir_all`,
   `copy_tree`, `basename`/`extension`, RFC 2822 date parsing and more strftime
   directives.
+- **HTTP/2** client/server (TLS ALPN `h2` + cleartext h2c prior knowledge,
+  HPACK with static/dynamic tables + Huffman, flow control, CONTINUATION,
+  PING/SETTINGS/GOAWAY/RST_STREAM) with curl/nghttp2 interop; `http2: true/false`
+  client option.
+- **ZIP64** (EOCD64 + extra fields, >65535 entries) and **encrypted ZIP**
+  (traditional PKWARE ZipCrypto via `{password}`); YAML anchors/merge/tags/
+  multi-document streams.
+- **Bundled tzdata**: compressed ~499-zone IANA TZif bundle embedded in the
+  runtime so IANA zones work on Windows and hosts without system tzdata
+  (`AIL2_TZ_BUILTIN=1` forces it).
+- **Static SQLite**: vendored `sqlite3.c` (3.50.3) compiled by `build.rs` and
+  linked into `ail2` and every AOT binary; no runtime `libsqlite3`/`sqlite3.dll`.
+- **Windows TLS self-contained**: OpenSSL 3 DLLs are vendored in
+  `vendor/windows/`, embedded in `ail2.exe` (extracted on startup), copied next
+  to AOT outputs by `ail2 build`, and also auto-discovered from exe dir, PATH,
+  `AIL2_DLL_DIR`, Git for Windows, MSYS2, OpenSSL and Python directories.
 
 Notes:
 - Step 1 keeps `Bytes` on the existing 0xFFF0 tag via a payload discriminator

@@ -51,12 +51,17 @@ python3 examples/migrations/compare.py
 9. **Ecosystem**: no pip equivalent. Local modules use `use`, aliases
    (`use "mod" as m`, `m::name`), and vendoring via `ail2 add` + `ail2.json`.
    Anything outside built-ins must be local or invoked through `sh`/`exec`.
-10. **Native TLS/networking**: HTTP/1.1 and HTTPS (dynamic system OpenSSL with
-    cert/hostname/IP verification and mTLS; curl fallback only when OpenSSL is
-    absent) plus built-in TLS servers and multipart are native. System libraries
-    used dynamically: OpenSSL (TLS), zlib (preferred for compression; pure-Rust
-    fallback now exists), SQLite3 (DB). ZIP archives, IANA time zones (tzdata),
-    rich DOM selectors and gzip/deflate HTTP response decoding are built in.
+10. **Native TLS/networking**: HTTP/1.1 and HTTP/2 (TLS ALPN h2 + h2c prior
+    knowledge), HTTPS client/server and mTLS are native (dynamic OpenSSL with
+    cert/hostname/IP verification; Windows auto-discovers OpenSSL DLLs; curl
+    fallback only when OpenSSL is absent), plus WebSocket (permessage-deflate,
+    subprotocols), multipart, ZIP64 + ZipCrypto-encrypted ZIP, TAR, YAML
+    anchors/tags/multi-doc, STATIC SQLite (vendored amalgamation linked into
+    interp + AOT; no runtime library), embedded IANA tzdata (works on Windows
+    without TZDIR), rich DOM selectors and gzip/deflate HTTP response decoding.
+    On Unix OpenSSL is loaded from the system at runtime (Windows bundles
+    OpenSSL 3 DLLs inside `ail2.exe` / beside AOT outputs); the only optional
+    dynamic library is zlib (pure-Rust DEFLATE fallback exists).
 
 All four scripts passed in both interpreter and AOT-compiled forms (AOT build
 checked for the module/package test; scripts are interpreter-verified by
