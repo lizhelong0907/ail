@@ -7672,13 +7672,48 @@ ml_ok = verify(
   and attempt(fn() => ml::layer_forward([1], [[1, 2]], [0], "linear"), e => e["code"]) == "E_ML",
   "ml"
 )
-print("dsml-ok", img_ok, pf_ok, gif_ok, lin_ok, st_ok, ml_ok)
+jpg_g = img::image_decode(read_bytes("__JG__"))
+jpg_c = img::image_decode(read_bytes("__JC__"))
+jpg_420 = img::image_decode(read_bytes("__J420__"))
+jpg_r = img::image_decode(read_bytes("__JR__"))
+jpg_prog = attempt(fn() => img::image_decode(read_bytes("__JP__")), e => e["code"] + ":" + e["msg"])
+jpg_orig = {w: 16, h: 16, pix: flat_map(range(16), fn(y) => (
+  flat_map(range(16), fn(x) => (
+    when x < 8 {
+      true => when y < 8 { true => [220, 30, 40, 255], false => [30, 60, 210, 255] },
+      false => when y < 8 { true => [20, 180, 70, 255], false => [240, 220, 40, 255] }
+    }
+  ))
+))}
+jpg_420_orig = {w: 32, h: 24, pix: flat_map(range(32 * 24), fn(i) => (
+  let x = i % 32 in
+  let y = floor(i / 32) in
+  [(x * 8) % 256, (y * 10) % 256, ((x + y) * 5) % 256, 255]
+))}
+jpg_420_mean = fold(range(len(jpg_420_orig["pix"])), 0, fn(acc, i) => acc + abs(jpg_420["pix"][i] - jpg_420_orig["pix"][i])) / len(jpg_420_orig["pix"])
+jpg_ok = verify(
+  jpg_g["w"] == 16 and jpg_g["h"] == 16 and abs(img::image_pixel(jpg_g, 1, 0)[0] - 15) <= 2 and abs(img::image_pixel(jpg_g, 0, 1)[0] - 7) <= 2
+  and jpg_c["w"] == 16 and jpg_c["h"] == 16 and img::image_diff(jpg_c, jpg_orig) <= 2
+  and img::image_diff(jpg_r, jpg_c) <= 1
+  and jpg_420["w"] == 32 and jpg_420["h"] == 24 and jpg_420_mean < 10
+  and startswith(jpg_prog, "E_IMAGE:") and contains(jpg_prog, "progressive")
+  and attempt(fn() => img::jpeg_decode(bytes_from_text("notjpeg")), e => e["code"]) == "E_IMAGE",
+  "jpeg"
+)
+print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, lin_ok, st_ok, ml_ok)
 "##;
-    let plan = write_plan(&dir, src);
+    let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let src = src
+        .replace("__JG__", fixdir.join("jpeg_gray.jpg").to_str().unwrap())
+        .replace("__JC__", fixdir.join("jpeg_color444.jpg").to_str().unwrap())
+        .replace("__J420__", fixdir.join("jpeg_color420.jpg").to_str().unwrap())
+        .replace("__JR__", fixdir.join("jpeg_restart.jpg").to_str().unwrap())
+        .replace("__JP__", fixdir.join("jpeg_progressive.jpg").to_str().unwrap());
+    let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "dsml interp failed: {ierr}");
-    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 6, "dsml stdout: {iout}");
-    let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
+    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 7, "dsml stdout: {iout}");
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "dsml AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();
     assert_eq!(ao.status.code(), Some(0), "dsml AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));

@@ -2,6 +2,20 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Baseline JPEG decoder in `std/image` (pure AIL)
+- `jpeg_decode(bytes) -> image`: pure-AIL baseline JPEG decoder — marker parser (SOI/APP/DQT/DHT/SOF0/
+  SOF1/DRI/SOS/EOI), 8-bit gray or 3-component YCbCr, canonical Huffman decoding (DC predictor + AC
+  run/size with ZRL/EOB), zigzag dequantization, 2D separable IDCT (precomputed cosine matrix), 4:4:4
+  direct sampling and bilinear chroma upsampling for 4:2:0/4:2:2, byte-stuffing removal, DRI restart
+  marker handling (byte alignment + DC predictor reset), progressive/12-bit/non-interleaved multi-scan
+  rejected with clear `E_IMAGE` errors.
+- `image_decode` auto-detects JPEG (`FF D8 FF`); header docs/STDLIB table/AI_PROMPT updated; fixtures
+  `tests/fixtures/jpeg_gray.jpg`, `jpeg_color444.jpg`, `jpeg_color420.jpg`, `jpeg_restart.jpg`,
+  `jpeg_progressive.jpg` (PIL generated).
+- Integration test `image_linalg_stats_ml_modules_work_in_interp_and_aot` decodes gray/4:4:4/4:2:0/restart
+  fixtures (asserts known pixels, 4:4:4 max diff ≤2 vs source, restart parity, mean error threshold for
+  4:2:0, progressive E_IMAGE) in interp and AOT.
+
 ### GIF87a/89a codec in `std/image` (pure AIL)
 - `gif_decode(bytes) -> image` and `gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]`:
   GIF87a/89a parser (global/local color tables, graphic control extension transparency/delay/disposal,
