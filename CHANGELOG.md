@@ -2,6 +2,29 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Security: `http_serve` policy — rate limiting, bearer token, auth callback
+- New `HttpPolicy` enforced in both the HTTP/1.1 keep-alive loop and the HTTP/2 stream path
+  (shared `check(&req, client_ip, ...) -> Option<(status, headers, body)>`), before the handler:
+  - `rate_limit: N | {rate, burst}`: per-client-IP token bucket (continuous refill, capacity
+    `burst`, default `max(rate, 1)`); over limit -> `429` JSON `{"error":"rate limit exceeded"}` +
+    `Retry-After: ceil((1 - tokens)/rate)`; stale buckets pruned when the map exceeds 100k entries.
+  - `bearer_token: "secret"`: requires `Authorization: Bearer <token>` (scheme case-insensitive,
+    token compared with the constant-time `ct_equal_raw`); failure -> `401` +
+    `WWW-Authenticate: Bearer realm="ail2"`.
+  - `auth: fn(req) => bool | map`: `true` allows; `false`/`nil` -> 401 JSON; `{allow: false,
+    status?, body?, headers?}` gives a custom denial response (default JSON body
+    `{"error":"forbidden"}`); an error inside the callback -> 500 with its error JSON. Callable
+    values are accepted as `Lambda`, `Native` (AOT) or `Builtin` (AOT lambdas are `Native`, so the
+    check must accept all three).
+- Request maps now include `remote` (`ip:port`) and `client_ip` (peer address) in HTTP/1.1 and
+  HTTP/2 (`http_req_with_remote`).
+- Rejected requests still consume a `max_requests` slot and keep the connection alive when the
+  client asked for keep-alive.
+- Test `http_serve_rate_limit_bearer_and_auth_lambda` (interp + AOT parity): 401 without/with wrong
+  bearer (WWW-Authenticate checked), 200 with token (body exposes client_ip/remote), custom 403
+  denial with headers, auth callback error -> 500 JSON, token bucket `{rate: 1, burst: 2}` letting
+  two requests through then 429 with `Retry-After: 1`.
+
 ### Protocol modules: `std/pop3`, `std/ftp`, `std/imap` (self-hosted, plain + TLS)
 - `std/pop3.ail2`: POP3 client — `pop3_connect` (plain / `STLS` starttls / implicit TLS;
   USER+PASS; greeting stored), `pop3_stat`, `pop3_list`, `pop3_uidl`, `pop3_retr`, `pop3_top`,

@@ -5525,6 +5525,7 @@ fn h2_send_server_response<S: std::io::Read + std::io::Write + ?Sized>(
 fn http2_serve_stream<S: std::io::Read + std::io::Write + ?Sized>(
     stream: &mut S, handler: &Value, node: &str, holes: &HashMap<String, Value>,
     timeout_ms: i64, counter: &std::sync::atomic::AtomicI64, max_requests: i64, tls_on: bool,
+    remote: &str, client_ip: &str, policy: Option<&HttpPolicy>,
 ) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::Ordering;
@@ -5616,7 +5617,15 @@ fn http2_serve_stream<S: std::io::Read + std::io::Write + ?Sized>(
                 let _ = h2_send_server_response(stream, sid, 503, &hs, body, &peer, &mut conn_window, &mut deferred, &mut aborted);
                 break;
             }
-            let req_val = h2_server_build_req(&st, tls_on);
+            let req_val = http_req_with_remote(h2_server_build_req(&st, tls_on), remote, client_ip);
+            if let Some(p) = policy {
+                if let Some((rej_st, rej_hs, rej_body)) = p.check(&req_val, client_ip, node, holes) {
+                    let mut aborted = false;
+                    h2_send_server_response(stream, sid, rej_st, &rej_hs, &rej_body, &peer, &mut conn_window, &mut deferred, &mut aborted)?;
+                    if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { break; }
+                    continue;
+                }
+            }
             let result = crate::eval::rt::apply_holes(handler, &[req_val], node, holes);
             let (status, headers, body, body_file) = match result {
                 Ok(v) => {
@@ -13935,10 +13944,114 @@ fn server_stream_drain_close(s: &mut ServerStream) {
     }
 }
 
-fn http_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, counter: Arc<std::sync::atomic::AtomicI64>, max_requests: i64, tls_ctx: Option<Arc<TlsServerCtx>>) {
+
+// ---- http_serve policy: token-bucket rate limiting, bearer token, and an AIL auth callback ----
+
+struct RateBucket { tokens: f64, last: std::time::Instant }
+
+struct HttpPolicy {
+    /// (tokens per second, burst capacity, per-client-ip buckets)
+    rate: Option<(f64, f64, std::sync::Mutex<std::collections::HashMap<String, RateBucket>>)>,
+    bearer: Option<String>,
+    auth: Option<Value>,
+}
+
+fn http_json_error(msg: &str) -> Vec<u8> {
+    format!("{{\"error\":{}}}", crate::value::json_quote(msg)).into_bytes()
+}
+
+impl HttpPolicy {
+    /// None = allowed; Some((status, headers, body)) = reject this request.
+    fn check(&self, req: &Value, client_ip: &str, node: &str, holes: &HashMap<String, Value>) -> Option<(u16, Vec<(String, String)>, Vec<u8>)> {
+        let json_ct = || vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())];
+        if let Some((rate, burst, buckets)) = &self.rate {
+            let now = std::time::Instant::now();
+            let mut map = buckets.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() > 100_000 {
+                map.retain(|_, b| now.duration_since(b.last).as_secs_f64() < 600.0);
+            }
+            let entry = map.entry(client_ip.to_string()).or_insert_with(|| RateBucket { tokens: *burst, last: now });
+            let elapsed = now.duration_since(entry.last).as_secs_f64().max(0.0);
+            entry.tokens = (entry.tokens + elapsed * *rate).min(*burst);
+            entry.last = now;
+            if entry.tokens < 1.0 {
+                let wait = ((1.0 - entry.tokens) / *rate).ceil().max(1.0) as u64;
+                let mut hs = json_ct();
+                hs.push(("Retry-After".to_string(), wait.to_string()));
+                return Some((429, hs, http_json_error("rate limit exceeded")));
+            }
+            entry.tokens -= 1.0;
+        }
+        if let Some(tok) = &self.bearer {
+            let given = req.as_map_ref()
+                .and_then(|m| m.get("headers"))
+                .and_then(|h| h.as_map_ref())
+                .and_then(|h| h.get("authorization"))
+                .and_then(|v| v.as_str_ref())
+                .unwrap_or("");
+            let ok = if given.len() > 7 && given[..7].eq_ignore_ascii_case("bearer ") {
+                ct_equal_raw(given[7..].trim().as_bytes(), tok.as_bytes())
+            } else { false };
+            if !ok {
+                let mut hs = json_ct();
+                hs.push(("WWW-Authenticate".to_string(), "Bearer realm=\"ail2\"".to_string()));
+                return Some((401, hs, http_json_error("unauthorized")));
+            }
+        }
+        if let Some(auth) = &self.auth {
+            match crate::eval::rt::apply_holes(auth, &[req.clone()], node, holes) {
+                Ok(v) => {
+                    if let Some(b) = v.as_bool() {
+                        if !b { return Some((401, json_ct(), http_json_error("unauthorized"))); }
+                    } else if let Some(m) = v.as_map_ref() {
+                        let allow = m.get("allow").and_then(|x| x.as_bool()).unwrap_or(false);
+                        if !allow {
+                            let status = m.get("status").and_then(|x| x.as_int()).unwrap_or(401).clamp(100, 999) as u16;
+                            let mut hs: Vec<(String, String)> = Vec::new();
+                            let mut has_ct = false;
+                            if let Some(hm) = m.get("headers").and_then(|x| x.as_map_ref()) {
+                                for (k, hv) in hm.iter() {
+                                    let sval = hv.as_str_ref().map(|s| s.to_string()).unwrap_or_else(|| hv.display());
+                                    if k.eq_ignore_ascii_case("content-type") { has_ct = true; }
+                                    hs.push((k.to_string(), sval));
+                                }
+                            }
+                            if !has_ct { hs.push(("Content-Type".to_string(), "application/json; charset=utf-8".to_string())); }
+                            let body = match m.get("body") {
+                                Some(bv) if bv.as_bytes_ref().is_some() => bv.as_bytes_ref().unwrap().to_vec(),
+                                Some(bv) if bv.as_str_ref().is_some() => bv.as_str_ref().unwrap().as_bytes().to_vec(),
+                                _ => http_json_error("forbidden"),
+                            };
+                            return Some((status, hs, body));
+                        }
+                    } else {
+                        return Some((401, json_ct(), http_json_error("unauthorized")));
+                    }
+                }
+                Err(e) => return Some((500, json_ct(), e.to_json().into_bytes())),
+            }
+        }
+        None
+    }
+}
+
+fn http_req_with_remote(req: Value, remote: &str, client_ip: &str) -> Value {
+    let mut m: BTreeMap<String, Value> = match req.as_map_ref() {
+        Some(md) => md.iter().map(|(k, v)| (k.as_str().to_string(), v.clone())).collect(),
+        None => return req,
+    };
+    m.insert("remote".to_string(), Value::str(remote));
+    m.insert("client_ip".to_string(), Value::str(client_ip));
+    Value::map(m)
+}
+
+fn http_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, counter: Arc<std::sync::atomic::AtomicI64>, max_requests: i64, tls_ctx: Option<Arc<TlsServerCtx>>, policy: Option<Arc<HttpPolicy>>) {
     use std::sync::atomic::Ordering;
     // Windows accept() from a nonblocking listener can leave the accepted socket nonblocking.
     let _ = raw_stream.set_nonblocking(false);
+    let peer_addr = raw_stream.peer_addr().ok();
+    let remote = peer_addr.map(|a| a.to_string()).unwrap_or_default();
+    let client_ip = peer_addr.map(|a| a.ip().to_string()).unwrap_or_default();
     let tmo = timeout_ms.max(1);
     let tls_on = tls_ctx.is_some();
     let mut conn = if let Some(ctx) = tls_ctx {
@@ -13949,7 +14062,7 @@ fn http_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: St
                 if t.alpn.as_deref() == Some("h2") {
                     t.set_poll_timeout(std::time::Duration::from_millis(tmo as u64));
                     let mut s = ServerStream::Tls(t);
-                    let _ = http2_serve_stream(&mut s, &handler, &node, holes.as_ref(), timeout_ms, &counter, max_requests, true);
+                    let _ = http2_serve_stream(&mut s, &handler, &node, holes.as_ref(), timeout_ms, &counter, max_requests, true, &remote, &client_ip, policy.as_deref());
                     server_stream_drain_close(&mut s);
                     return;
                 }
@@ -13988,7 +14101,7 @@ fn http_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: St
                 let _ = t.set_read_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
                 let _ = t.set_write_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
             }
-            let _ = http2_serve_stream(&mut conn.stream, &handler, &node, holes.as_ref(), timeout_ms, &counter, max_requests, false);
+            let _ = http2_serve_stream(&mut conn.stream, &handler, &node, holes.as_ref(), timeout_ms, &counter, max_requests, false, &remote, &client_ip, policy.as_deref());
             server_stream_drain_close(&mut conn.stream);
             return;
         }
@@ -14011,6 +14124,15 @@ fn http_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: St
                 if max_requests > 0 && slot > max_requests {
                     let _ = http_write_response(&mut conn.stream, 503, &[("Content-Type".to_string(), "text/plain".to_string())], b"too many requests", false);
                     break;
+                }
+                let req = http_req_with_remote(req, &remote, &client_ip);
+                let keep_p = req_keep && !(max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests);
+                if let Some(p) = policy.as_deref() {
+                    if let Some((st, hs, body)) = p.check(&req, &client_ip, &node, holes.as_ref()) {
+                        let w = http_write_response(&mut conn.stream, st, &hs, &body, keep_p).is_ok();
+                        if !w || !keep_p { break; }
+                        continue;
+                    }
                 }
                 let result = crate::eval::rt::apply_holes(&handler, &[req], &node, holes.as_ref());
                 let (status, headers, body, body_file) = match result {
@@ -14070,6 +14192,37 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
         Some(Arc::new(tls_server_ctx_create_mode(cert_path, tls_key.as_deref().unwrap_or(""), tls_client_ca.as_deref(), true).map_err(|e| err("E_TLS", e, node))?))
     } else { None };
     let tls_enabled = tls_ctx.is_some();
+    // ---- policy: rate_limit / bearer_token / auth ----
+    let mut policy_rate: Option<(f64, f64)> = None;
+    if let Some(rl) = opts_map.and_then(|m| m.get("rate_limit")) {
+        if let Some(n) = rl.as_int().map(|i| i as f64).or_else(|| rl.as_num()) {
+            if !(n > 0.0) { return Err(err("E_HTTP", "http_serve: rate_limit must be > 0", node)); }
+            policy_rate = Some((n, n.max(1.0)));
+        } else if let Some(rm) = rl.as_map_ref() {
+            let rate = rm.get("rate").or_else(|| rm.get("rate_per_sec"))
+                .and_then(|v| v.as_int().map(|i| i as f64).or_else(|| v.as_num()))
+                .ok_or_else(|| err("E_HTTP", "http_serve: rate_limit.rate must be a positive number", node))?;
+            if !(rate > 0.0) { return Err(err("E_HTTP", "http_serve: rate_limit.rate must be > 0", node)); }
+            let burst = rm.get("burst").and_then(|v| v.as_int().map(|i| i as f64).or_else(|| v.as_num())).unwrap_or(rate.max(1.0));
+            if !(burst >= 1.0) { return Err(err("E_HTTP", "http_serve: rate_limit.burst must be >= 1", node)); }
+            policy_rate = Some((rate, burst));
+        } else {
+            return Err(err("E_HTTP", "http_serve: rate_limit must be a number (requests/sec) or {rate, burst}", node));
+        }
+    }
+    let bearer_token = opts_map.and_then(|m| m.get("bearer_token")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let auth_fn = match opts_map.and_then(|m| m.get("auth")) {
+        Some(v) if v.as_lambda().is_some() || v.as_native().is_some() || v.as_builtin().is_some() => Some(v.clone()),
+        Some(_) => return Err(err("E_TYPE", "http_serve: auth must be a function (req) => bool | {allow, status?, body?, headers?}", node)),
+        None => None,
+    };
+    let policy: Option<Arc<HttpPolicy>> = if policy_rate.is_some() || bearer_token.is_some() || auth_fn.is_some() {
+        Some(Arc::new(HttpPolicy {
+            rate: policy_rate.map(|(r, b)| (r, b, std::sync::Mutex::new(std::collections::HashMap::new()))),
+            bearer: bearer_token.clone(),
+            auth: auth_fn.clone(),
+        }))
+    } else { None };
     let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
         .map_err(|e| err("E_HTTP", format!("http_serve: bind {host}:{port}: {e}"), node))?;
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
@@ -14087,8 +14240,9 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
                 let hs = holes_shared.clone();
                 let ct = counter.clone();
                 let tc = tls_ctx.clone();
+                let pol = policy.clone();
                 match std::thread::Builder::new().name("ail2-http".to_string()).spawn(move || {
-                    http_serve_conn(stream, h, n, hs, timeout_ms, ct, max_requests, tc);
+                    http_serve_conn(stream, h, n, hs, timeout_ms, ct, max_requests, tc, pol);
                 }) {
                     Ok(jh) => handles.push(jh),
                     Err(e) => {

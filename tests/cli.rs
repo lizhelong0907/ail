@@ -3706,6 +3706,62 @@ v6 = verify(mtrs[1]["topic"] == "echo/t/1" and mtrs[1]["payload"] == "secure" an
 }
 
 #[test]
+fn http_serve_rate_limit_bearer_and_auth_lambda() {
+    let dir = tmp_dir("httppol");
+    let pp = alloc_ports(2);
+    let (p1, p2) = (pp[0], pp[1]);
+    let src = r#"h1 = req => when req["path"] {
+  "/forbidden" => {allow: false, status: 403, body: "nope", headers: {"Content-Type": "text/plain"}},
+  "/boom" => fail("auth exploded", "http"),
+  _ => true
+}
+srv1 = task(fn() => http_serve(__P1__, req => {status: 200, body: "ip=" + req["client_ip"] + ";remote=" + req["remote"]}, {max_requests: 6, timeout_ms: 4000, bearer_token: "tok", auth: h1}))
+try_get = (url, opts) => loop_while(0, fn(i) => i < 60, fn(i) => when attempt(fn() => http_get(url, opts), e => nil) {
+  nil => when sleep_ms(20) { _ => continue(i + 1) },
+  r => stop(r)
+})
+c1 = when srv1 { _ => seq([
+  fn() => try_get("http://127.0.0.1:__P1__/x", {}),
+  fn() => http_get("http://127.0.0.1:__P1__/x", {headers: {authorization: "Bearer wrong"}}),
+  fn() => http_get("http://127.0.0.1:__P1__/x", {headers: {authorization: "Bearer tok"}}),
+  fn() => http_get("http://127.0.0.1:__P1__/forbidden", {headers: {authorization: "Bearer tok"}}),
+  fn() => http_get("http://127.0.0.1:__P1__/x", {headers: {authorization: "Bearer tok"}}),
+  fn() => http_get("http://127.0.0.1:__P1__/boom", {headers: {authorization: "Bearer tok"}})
+]) }
+d1 = when c1 { _ => await(srv1) }
+srv2 = task(fn() => http_serve(__P2__, req => {status: 200, body: "ok"}, {max_requests: 6, timeout_ms: 4000, rate_limit: {rate: 1, burst: 2}}))
+c2 = when srv2 { _ => seq([
+  fn() => try_get("http://127.0.0.1:__P2__/a", {}),
+  fn() => http_get("http://127.0.0.1:__P2__/a", {}),
+  fn() => http_get("http://127.0.0.1:__P2__/a", {}),
+  fn() => http_get("http://127.0.0.1:__P2__/a", {}),
+  fn() => http_get("http://127.0.0.1:__P2__/a", {}),
+  fn() => http_get("http://127.0.0.1:__P2__/a", {})
+]) }
+d2 = when c2 { _ => await(srv2) }
+ok = verify(
+  c1[0]["status"] == 401 and contains(c1[0]["headers"]["www-authenticate"], "Bearer") and
+  c1[1]["status"] == 401 and c1[2]["status"] == 200 and contains(c1[2]["body"], "ip=127.0.0.1;remote=127.0.0.1:") and
+  c1[3]["status"] == 403 and c1[3]["body"] == "nope" and contains(c1[3]["headers"]["content-type"], "text/plain") and
+  c1[4]["status"] == 200 and c1[5]["status"] == 500 and contains(c1[5]["body"], "auth exploded") and
+  c2[0]["status"] == 200 and c2[1]["status"] == 200 and c2[2]["status"] == 429 and
+  c2[2]["headers"]["retry-after"] == "1" and contains(c2[2]["body"], "rate limit exceeded") and c2[5]["status"] == 429 and
+  d1["served"] == 6 and d2["served"] == 6,
+  "http_serve policy: bearer token, auth lambda, rate limit")
+print("http-pol-ok", ok, c1[0]["status"], c1[3]["status"], c2[1]["status"], c2[2]["status"])
+"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "http policy interp stderr: {ierr}");
+    assert!(iout.contains("http-pol-oktrue401403200429"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "http policy build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "http policy aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
+}
+
+#[test]
 fn self_hosted_ftp_pop3_imap_modules_interoperate() {
     let dir = tmp_dir("proto2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

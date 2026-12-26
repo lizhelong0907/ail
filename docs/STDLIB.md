@@ -376,7 +376,9 @@ entities decoded) both return a document node:
   For `application/x-www-form-urlencoded` use `parse_query(bytes_to_text(body))`.
 - `http_serve(port, handler, opts?)` blocks accepting connections:
   opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000,
-  tls_cert?: path, tls_key?: path, tls_client_ca?: path}`.
+  tls_cert?: path, tls_key?: path, tls_client_ca?: path,
+  rate_limit?: number | {rate: req_per_sec, burst?: N}, bearer_token?: string,
+  auth?: fn(req) => bool | {allow, status?, body?, headers?}}`.
   Thread-per-connection HTTP/1.1 + HTTP/2 server. HTTP/2 is negotiated via TLS
   ALPN (`h2`) or detected as cleartext prior knowledge (`h2c`, connection
   preface); it supports HPACK decoding (static/dynamic tables + Huffman),
@@ -390,7 +392,8 @@ entities decoded) both return a document node:
   (RSA, ECDSA P-256/P-384 or Ed25519 private keys in PKCS#8/PKCS#1/SEC1); adding
   `tls_client_ca` (PEM CA) enables mutual TLS requiring a client certificate
   (`E_TLS` on TLS setup failure, fatal `certificate_required` alert sent). Handler receives `req = {method, path, query, raw_path, version,
-  tls, headers: {...lowercase}, body, body_bytes}` (`tls` is a bool) and
+  tls, headers: {...lowercase}, body, body_bytes, remote, client_ip}` (`tls` is a bool;
+  `remote` is `ip:port`, `client_ip` the peer address) and
   returns:
   - map `{status?: 200, headers?: {...}, body?: ..., body_file?: path}` — if
     `body_file` is a string path, the response streams that file (chunked copy,
@@ -407,6 +410,19 @@ entities decoded) both return a document node:
   `timeout_ms` is the per-connection idle timeout; with `max_requests > 0` the
   call returns once that many requests have been handled. Returns
   `{port, served, host, tls, http2: true}`.
+  Policy options (checked before the handler, in this order; apply to HTTP/1.1 and HTTP/2):
+  - `rate_limit`: token bucket per client IP. A plain number means that many requests/second
+    with `burst = max(rate, 1)`; the map form `{rate, burst}` sets tokens/sec and bucket capacity
+    (`burst >= 1`, default `max(rate, 1)`). Over-limit requests get `429` with `Retry-After:
+    <seconds>` and JSON `{"error":"rate limit exceeded"}`; buckets refill continuously and stale
+    entries are pruned past 100k keys. Rejected requests still count toward `max_requests`.
+  - `bearer_token`: requires `Authorization: Bearer <token>` (scheme compared case-insensitively,
+    token compared in constant time via `ct_equal`); otherwise `401` JSON `{"error":"unauthorized"}`
+    with `WWW-Authenticate: Bearer realm="ail2"`.
+  - `auth: fn(req) => ...`: return `true` to allow, `false`/`nil` → `401` JSON; return
+    `{allow: false, status?, body?, headers?}` for a custom denial (default status 401, JSON body);
+    an error raised inside the callback becomes `500` with its error JSON. Return `{allow: true}`
+    allows the request. Lambdas may be node lambdas, inline lambdas or native AOT functions.
   Layering note: a node barrier finishes only when every node in its layer has finished, so the
   client nodes must run in the SAME layer as `http_serve` (they depend only on the same inputs, e.g.
   `cert`), not on an intermediate node — otherwise the client layer waits for the server and the
