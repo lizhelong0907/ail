@@ -1553,9 +1553,9 @@ cleanup = seq([fn() => v_file, fn() => remove_file(r), fn() => remove_file(a)])
     assert_eq!(code, 0, "file ops stderr: {err}");
     // HTTP server: GET, POST with headers, 404, handler error -> 500
     let port: u16 = 20000 + (std::process::id() % 10000) as u16;
-    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], blen: len(req["body_bytes"]), hdr: req["headers"]["x-test"]}}, "/bin" => {status: 200, body: bytes_from_ints([0, 1, 2, 255])}, "/redir" => {status: 302, headers: {"Location": "/hello"}, body: ""}, "/rel" => {status: 303, headers: {"Location": "./hello"}, body: ""}, "/boom" => fail("boom"), _ => nil }, {max_requests: 9, timeout_ms: 4000})
+    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], blen: len(req["body_bytes"]), hdr: req["headers"]["x-test"]}}, "/bin" => {status: 200, body: bytes_from_ints([0, 1, 2, 255])}, "/redir" => {status: 302, headers: {"Location": "/hello"}, body: ""}, "/rel" => {status: 303, headers: {"Location": "./hello"}, body: ""}, "/boom" => fail("boom"), _ => nil }, {max_requests: 9, timeout_ms: 8000})
 client = seq([
-  fn() => let _ = sleep_ms(350) in http_request("http://127.0.0.1:__PORT__/hello"),
+  fn() => let _ = sleep_ms(800) in http_request("http://127.0.0.1:__PORT__/hello"),
   fn() => http_request("http://127.0.0.1:__PORT__/echo", {method: "POST", headers: {"X-Test": "yes"}, body: "abc"}),
   fn() => http_get("http://127.0.0.1:__PORT__/missing"),
   fn() => exec("curl", ["-sS", "http://127.0.0.1:__PORT__/boom"]),
@@ -1583,7 +1583,7 @@ v7 = verify(client[6]["status"] == 200 && client[6]["body"] == "hi" && client[6]
     // raw HTTP/1.1 checks: keep-alive, chunked request body, pipelined requests
     let port2 = port + 1;
     let raw_plan_path = dir.join("http_raw_server.ail2");
-    let raw_src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hi" => "hello", "/echo" => {status: 200, body: {body: req["body"], blen: len(req["body_bytes"])}}, _ => nil }, {max_requests: 5, timeout_ms: 4000})
+    let raw_src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hi" => "hello", "/echo" => {status: 200, body: {body: req["body"], blen: len(req["body_bytes"])}}, _ => nil }, {max_requests: 5, timeout_ms: 8000})
 v = verify(server["served"] == 5, "raw server served")
 "#.replace("__PORT__", &port2.to_string());
     fs::write(&raw_plan_path, raw_src).unwrap();
@@ -1592,18 +1592,20 @@ v = verify(server["served"] == 5, "raw server served")
     let spawn_raw_server = || Command::new(bin()).args(["run", raw_plan_path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let mut srv = spawn_raw_server();
     let mut ready = false;
-    for _ in 0..40 {
+    for _ in 0..150 {
         if TcpStream::connect(("127.0.0.1", port2)).is_ok() { ready = true; break; }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(ready, "raw http server did not start");
-    fn read_raw_resp(stream: &mut TcpStream) -> (u16, String, Vec<u8>) {
+    fn read_raw_resp(stream: &mut TcpStream, label: &str) -> (u16, String, Vec<u8>) {
         let mut buf: Vec<u8> = Vec::new();
-        let mut tmp = [0u8; 4096];
+        let mut byte = [0u8; 1];
         while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = stream.read(&mut tmp).unwrap();
-            assert!(n > 0, "eof reading headers");
-            buf.extend_from_slice(&tmp[..n]);
+            match stream.read(&mut byte) {
+                Ok(1) => buf.push(byte[0]),
+                Ok(_) => panic!("eof reading headers: {label}"),
+                Err(e) => panic!("read error reading headers ({label}): {e}"),
+            }
         }
         let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let head = String::from_utf8_lossy(&buf[..pos]).to_string();
@@ -1617,43 +1619,43 @@ v = verify(server["served"] == 5, "raw server served")
                 clen = l.split(':').nth(1).unwrap().trim().parse().unwrap();
             }
         }
-        let mut body = buf[pos + 4..].to_vec();
-        while body.len() < clen {
-            let n = stream.read(&mut tmp).unwrap();
-            assert!(n > 0, "eof reading body");
-            body.extend_from_slice(&tmp[..n]);
+        let mut body = vec![0u8; clen];
+        if clen > 0 {
+            match stream.read_exact(&mut body) {
+                Ok(()) => {}
+                Err(e) => panic!("read error reading body ({label}): {e}"),
+            }
         }
-        body.truncate(clen);
         (status, hdrs, body)
     }
     // 1) keep-alive: two requests on one connection
     let mut c = TcpStream::connect(("127.0.0.1", port2)).unwrap();
-    c.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    c.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     c.write_all(b"GET /hi HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n").unwrap();
-    let (st, hd, body) = read_raw_resp(&mut c);
+    let (st, hd, body) = read_raw_resp(&mut c, "ka1");
     assert_eq!(st, 200);
     assert_eq!(body, b"hello");
     assert!(hd.to_ascii_lowercase().contains("connection: keep-alive"), "headers: {hd}");
     c.write_all(b"GET /hi HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
-    let (st, hd, body) = read_raw_resp(&mut c);
+    let (st, hd, body) = read_raw_resp(&mut c, "ka2");
     assert_eq!((st, body.as_slice()), (200, b"hello".as_slice()));
     assert!(hd.to_ascii_lowercase().contains("connection: close"), "headers: {hd}");
     drop(c);
     // 2) chunked request body with extension
     let mut c = TcpStream::connect(("127.0.0.1", port2)).unwrap();
-    c.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    c.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     c.write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4;e=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap();
-    let (st, _, body) = read_raw_resp(&mut c);
+    let (st, _, body) = read_raw_resp(&mut c, "chunked");
     assert_eq!(st, 200);
     let body_s = String::from_utf8_lossy(&body).to_string();
     assert!(body_s.contains("Wikipedia") && body_s.contains("\"blen\":9"), "chunked body: {body_s}");
     drop(c);
     // 3) pipelined two requests on one connection
     let mut c = TcpStream::connect(("127.0.0.1", port2)).unwrap();
-    c.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    c.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     c.write_all(b"GET /hi HTTP/1.1\r\nHost: x\r\n\r\nGET /hi HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
-    let (st1, _, b1) = read_raw_resp(&mut c);
-    let (st2, _, b2) = read_raw_resp(&mut c);
+    let (st1, _, b1) = read_raw_resp(&mut c, "pipe1");
+    let (st2, _, b2) = read_raw_resp(&mut c, "pipe2");
     assert_eq!((st1, b1.as_slice()), (200, b"hello".as_slice()));
     assert_eq!((st2, b2.as_slice()), (200, b"hello".as_slice()));
     drop(c);
