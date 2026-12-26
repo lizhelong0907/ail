@@ -1,4 +1,4 @@
-# std/image.ail2 — 8-bit RGBA image toolkit with PNG / BMP / PPM codecs (pure AIL).
+# std/image.ail2 — 8-bit RGBA image toolkit with PNG / BMP / PPM / GIF codecs (pure AIL).
 #
 # Image value: {w, h, pix: [r, g, b, a, r, g, b, a, ...]} (row-major RGBA bytes as ints 0..255).
 #   use "std/image" as img
@@ -15,8 +15,11 @@
 #   img::png_encode(im) -> bytes, png_decode(bytes) -> image   (8-bit gray/RGB/RGBA, non-interlaced)
 #   img::bmp_encode(im) -> bytes, bmp_decode(bytes) -> image   (24/32-bit BI_RGB, top-down/bottom-up)
 #   img::ppm_encode(im) -> bytes, ppm_decode(bytes) -> image   (P6 RGB binary)
-#   img::image_encode(im, "png"|"bmp"|"ppm") -> bytes
-#   img::image_decode(bytes) -> image             (auto-detects PNG/BMP/PPM magic)
+#   img::gif_decode(bytes) -> image               (GIF87a/89a first frame; palette/LZW/transparency/interlace)
+#   img::gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]  (composited animation frames)
+#   img::gif_encode(im) -> bytes                  (exact palette when <=256 colors, else 3-3-2 palette)
+#   img::image_encode(im, "png"|"bmp"|"ppm"|"gif") -> bytes
+#   img::image_decode(bytes) -> image             (auto-detects PNG/BMP/GIF/PPM magic)
 # Errors: fail(..., "image") -> E_IMAGE; bad arguments -> E_ARGS/E_TYPE.
 
 _img_norm_color = color => when color {
@@ -396,7 +399,8 @@ image_encode = (im, format) => when format {
   f if f == "png" or f == "PNG" => png_encode(im),
   f if f == "bmp" or f == "BMP" => bmp_encode(im),
   f if f == "ppm" or f == "PPM" => ppm_encode(im),
-  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/ppm)", "image")
+  f if f == "gif" or f == "GIF" => gif_encode(im),
+  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/ppm/gif)", "image")
 }
 
 image_decode = data => (
@@ -405,10 +409,353 @@ image_decode = data => (
     true => png_decode(data),
     false => when len(bs) >= 2 and bs[0] == 66 and bs[1] == 77 {
       true => bmp_decode(data),
-      false => when len(bs) >= 2 and bs[0] == 80 and bs[1] == 54 {
-        true => ppm_decode(data),
-        false => fail("image_decode: unknown image format (PNG/BMP/PPM)", "image")
+      false => when len(bs) >= 6 and bs[0] == 71 and bs[1] == 73 and bs[2] == 70 and bs[3] == 56 and (bs[4] == 55 or bs[4] == 57) and bs[5] == 97 {
+        true => gif_decode(data),
+        false => when len(bs) >= 2 and bs[0] == 80 and bs[1] == 54 {
+          true => ppm_decode(data),
+          false => fail("image_decode: unknown image format (PNG/BMP/GIF/PPM)", "image")
+        }
       }
     }
   }
+)
+
+# ---------------- GIF (GIF87a/89a, LZW, palette, transparency, animation) ----------------
+
+_img_pow2 = k => fold(range(k), 1, fn(a, _) => a * 2)
+_img_bit = k => (let bits = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768] in bits[k])
+
+_img_gif_palette = (bs, off, count) => (
+  let n = len(bs) in
+  flat_map(range(count), fn(i) => (
+    let o = off + i * 3 in
+    when o + 2 < n {
+      true => [bs[o], bs[o + 1], bs[o + 2]],
+      false => fail("gif_decode: truncated color table", "image")
+    }
+  ))
+)
+
+_img_gif_subblocks = (bs, off) => (
+  let n = len(bs) in
+  loop_while({off: off, data: vec_new()}, fn(s) => s["off"] < n and bs[s["off"]] != 0, fn(s) => (
+    let sz = bs[s["off"]] in
+    let start = s["off"] + 1 in
+    when start + sz <= n {
+      true => (let _ = vec_extend(s["data"], slice(bs, start, start + sz)) in {off: start + sz, data: s["data"]}),
+      false => fail("gif_decode: truncated sub-block", "image")
+    }
+  ))
+)
+
+_img_gif_base_dict = clear => (
+  let d = dict_new() in
+  fold(range(clear), d, fn(dd, i) => (let _ = dict_set(dd, str(i), [i]) in dd))
+)
+
+_img_gif_read_code = (dv, bitpos, cs) => (
+  let dlen = vec_len(dv) in
+  fold(range(cs), 0, fn(acc, i) => (
+    let p = bitpos + i in
+    let byte = when floor(p / 8) < dlen { true => vec_get(dv, floor(p / 8)), false => fail("gif_decode: truncated LZW data", "image") } in
+    acc + ((floor(byte / _img_bit(p % 8))) % 2) * _img_bit(i)
+  ))
+)
+
+_img_gif_lzw = (data_vec, minc, expected) => (
+  let clear = _img_pow2(minc) in
+  let end = clear + 1 in
+  let init = {bitpos: 0, cs: minc + 1, next: clear + 2, prev: nil, d: _img_gif_base_dict(clear), out: vec_new(), done: false} in
+  let fin = loop_while(init, fn(s) => not s["done"] and vec_len(s["out"]) < expected, fn(s) => (
+    let code = _img_gif_read_code(data_vec, s["bitpos"], s["cs"]) in
+    let bp = s["bitpos"] + s["cs"] in
+    when code {
+      c if c == clear => {bitpos: bp, cs: minc + 1, next: clear + 2, prev: nil, d: _img_gif_base_dict(clear), out: s["out"], done: false},
+      c if c == end => {bitpos: bp, cs: s["cs"], next: s["next"], prev: s["prev"], d: s["d"], out: s["out"], done: true},
+      c => (
+        let entry = when c < s["next"] {
+          true => dict_get(s["d"], str(c)),
+          false => when c == s["next"] and s["prev"] != nil {
+            true => (let p = s["prev"] in (let v = vec_new() in (let _ = vec_extend(v, p) in (let _ = vec_push(v, p[0]) in vec_to_list(v))))),
+            false => fail("gif_decode: invalid LZW code " + str(c), "image")
+          }
+        } in
+        let _ = when entry == nil { true => fail("gif_decode: bad LZW dictionary code", "image"), _ => nil } in
+        let next2 = when s["prev"] != nil and s["next"] < 4096 {
+          true => (
+            let prev = s["prev"] in
+            let ne = (let v = vec_new() in (let _ = vec_extend(v, prev) in (let _ = vec_push(v, entry[0]) in vec_to_list(v)))) in
+            let _ = dict_set(s["d"], str(s["next"]), ne) in
+            s["next"] + 1
+          ),
+          false => s["next"]
+        } in
+        let cs2 = when next2 == _img_pow2(s["cs"]) and s["cs"] < 12 { true => s["cs"] + 1, false => s["cs"] } in
+        let _ = vec_extend(s["out"], entry) in
+        {bitpos: bp, cs: cs2, next: next2, prev: entry, d: s["d"], out: s["out"], done: false}
+      )
+    }
+  )) in
+  vec_to_list(fin["out"])
+)
+
+_img_gif_row_order = h => (
+  let passes = [[0, 8], [4, 8], [2, 4], [1, 2]] in
+  let v = vec_new() in
+  let _ = loop_while({pi: 0, y: 0}, fn(s) => s["pi"] < 4, fn(s) => (
+    let p = passes[s["pi"]] in
+    let y = s["y"] in
+    when p[0] + y * p[1] < h {
+      true => (let _ = vec_push(v, p[0] + y * p[1]) in {pi: s["pi"], y: y + 1}),
+      false => {pi: s["pi"] + 1, y: 0}
+    }
+  )) in
+  vec_to_list(v)
+)
+
+_img_gif_deinterlace = (idxs, w, h) => (
+  let order = _img_gif_row_order(h) in
+  flat_map(range(h), fn(y) => (
+    let k = find_index(order, fn(q) => q == y) in
+    when k >= 0 { true => slice(idxs, k * w, k * w + w), false => fail("gif_decode: bad interlace row", "image") }
+  ))
+)
+
+_img_gif_parse = bs => (
+  let n = len(bs) in
+  when n < 13 or bs[0] != 71 or bs[1] != 73 or bs[2] != 70 or bs[3] != 56 or (bs[4] != 55 and bs[4] != 57) or bs[5] != 97 {
+    true => fail("gif_decode: not a GIF87a/89a file", "image"),
+    false => (
+      let W = bs[6] + bs[7] * 256 in
+      let H = bs[8] + bs[9] * 256 in
+      let packed = bs[10] in
+      let gct_flag = floor(packed / 128) % 2 in
+      let gct_count = _img_pow2((packed % 8) + 1) in
+      let gct = when gct_flag == 1 { true => _img_gif_palette(bs, 13, gct_count), false => [] } in
+      let after_gct = 13 + (when gct_flag == 1 { true => gct_count * 3, false => 0 }) in
+      let res = loop_while(
+        {off: after_gct, frames: vec_new(), gct: gct, gce: {delay: 0, disposal: 0, transparent: nil}, done: false},
+        fn(s) => s["off"] < n and not s["done"],
+        fn(s) => (
+          let off = s["off"] in
+          let b = bs[off] in
+          when b {
+            59 => {off: off + 1, frames: s["frames"], gct: s["gct"], gce: s["gce"], done: true},
+            33 => (
+              let label = when off + 1 < n { true => bs[off + 1], false => fail("gif_decode: truncated extension", "image") } in
+              when label {
+                249 => (
+                  let sz = bs[off + 2] in
+                  let _ = when sz != 4 { true => fail("gif_decode: bad graphic control extension", "image"), _ => nil } in
+                  let flags = bs[off + 3] in
+                  let delay = bs[off + 4] + bs[off + 5] * 256 in
+                  let tidx = bs[off + 6] in
+                  let tr = when floor(flags / 1) % 2 == 1 { true => tidx, false => nil } in
+                  let sb = _img_gif_subblocks(bs, off + 2) in
+                  {off: sb["off"] + 1, frames: s["frames"], gct: s["gct"], gce: {delay: delay, disposal: floor(flags / 4) % 8, transparent: tr}, done: false}
+                ),
+                _ => (
+                  let sb = _img_gif_subblocks(bs, off + 2) in
+                  {off: sb["off"] + 1, frames: s["frames"], gct: s["gct"], gce: s["gce"], done: false}
+                )
+              }
+            ),
+            44 => (
+              let left = (_img_rd_u16le(bs, off + 1))[0] in
+              let top = (_img_rd_u16le(bs, off + 3))[0] in
+              let iw = (_img_rd_u16le(bs, off + 5))[0] in
+              let ih = (_img_rd_u16le(bs, off + 7))[0] in
+              let ip = bs[off + 9] in
+              let lct_flag = floor(ip / 128) % 2 in
+              let interlaced = floor(ip / 64) % 2 in
+              let lct_count = _img_pow2((ip % 8) + 1) in
+              let lct_off = off + 10 in
+              let pal = when lct_flag == 1 { true => _img_gif_palette(bs, lct_off, lct_count), false => s["gct"] } in
+              let data_off = lct_off + (when lct_flag == 1 { true => lct_count * 3, false => 0 }) in
+              let minc = when data_off < n { true => bs[data_off], false => fail("gif_decode: missing image data", "image") } in
+              let sb = _img_gif_subblocks(bs, data_off + 1) in
+              let idxs = _img_gif_lzw(sb["data"], minc, iw * ih) in
+              let rows = when interlaced == 1 { true => _img_gif_deinterlace(idxs, iw, ih), false => idxs } in
+              let frame = {
+                left: left, top: top, w: iw, h: ih, indices: rows, palette: pal,
+                delay: s["gce"]["delay"], disposal: s["gce"]["disposal"], transparent: s["gce"]["transparent"]
+              } in
+              let _ = vec_push(s["frames"], frame) in
+              {off: sb["off"] + 1, frames: s["frames"], gct: s["gct"], gce: {delay: 0, disposal: 0, transparent: nil}, done: false}
+            ),
+            _ => fail("gif_decode: unexpected block " + str(b), "image")
+          }
+        )
+      ) in
+      {w: W, h: H, frames: vec_to_list(res["frames"])}
+    )
+  }
+)
+
+_img_gif_set4 = (v, i, c) => (
+  let _ = vec_set(v, i, c[0]) in
+  let _ = vec_set(v, i + 1, c[1]) in
+  let _ = vec_set(v, i + 2, c[2]) in
+  vec_set(v, i + 3, c[3])
+)
+
+gif_decode_frames = data => (
+  let bs = bytes_to_ints(data) in
+  let g = _img_gif_parse(bs) in
+  let W = g["w"] in
+  let H = g["h"] in
+  let frames = g["frames"] in
+  let _ = when len(frames) == 0 { true => fail("gif_decode: no image frames", "image"), _ => nil } in
+  let canvas = vec_new() in
+  let _ = fold(range(W * H * 4), canvas, fn(cv, _) => (let _ = vec_push(cv, 0) in cv)) in
+  let out = vec_new() in
+  let _ = fold(frames, canvas, fn(cv, f) => (
+    let saved = vec_from(vec_to_list(cv)) in
+    let fw = f["w"] in
+    let fh = f["h"] in
+    let left = f["left"] in
+    let top = f["top"] in
+    let pal = f["palette"] in
+    let tr = f["transparent"] in
+    let _ = fold(range(fh), cv, fn(cv2, fy) => (
+      fold(range(fw), cv2, fn(cv3, fx) => (
+        let idx = f["indices"][fy * fw + fx] in
+        let py = top + fy in
+        let px_x = left + fx in
+        let inside = py >= 0 and py < H and px_x >= 0 and px_x < W in
+        let pal_ok = idx * 3 + 2 < len(pal) in
+        when tr != nil and idx == tr {
+          true => (
+            let pos = when inside { true => (py * W + px_x) * 4, false => -1 } in
+            when pos >= 0 and vec_get(cv3, pos + 3) == 0 and pal_ok {
+              true => _img_gif_set4(cv3, pos, [pal[idx * 3], pal[idx * 3 + 1], pal[idx * 3 + 2], 0]),
+              false => cv3
+            }
+          ),
+          false => (
+            when pal_ok {
+              true => (
+                let col = when inside {
+                  true => [pal[idx * 3], pal[idx * 3 + 1], pal[idx * 3 + 2], 255],
+                  false => nil
+                } in
+                when col == nil { true => cv3, false => _img_gif_set4(cv3, (py * W + px_x) * 4, col) }
+              ),
+              false => fail("gif_decode: palette index out of range", "image")
+            }
+          )
+        }
+      ))
+    )) in
+    let _ = vec_push(out, {image: {w: W, h: H, pix: vec_to_list(cv)}, delay_ms: f["delay"] * 10, disposal: f["disposal"]}) in
+    let disp = f["disposal"] in
+    when disp {
+      2 => fold(range(fh), cv, fn(cv2, fy) => (
+        fold(range(fw), cv2, fn(cv3, fx) => (
+          let py = top + fy in
+          let px_x = left + fx in
+          when py >= 0 and py < H and px_x >= 0 and px_x < W {
+            true => _img_gif_set4(cv3, (py * W + px_x) * 4, [0, 0, 0, 0]),
+            false => cv3
+          }
+        ))
+      )),
+      3 => saved,
+      _ => cv
+    }
+  )) in
+  vec_to_list(out)
+)
+
+gif_decode = data => (
+  let fs = gif_decode_frames(data) in
+  when len(fs) > 0 { true => fs[0]["image"], false => fail("gif_decode: no frames", "image") }
+)
+
+_img_gif_quant_index = (r, g, b) => (floor(r / 32) * 8 + floor(g / 32)) * 4 + floor(b / 64)
+
+gif_encode = im => (
+  let img = _img_check(im, "gif_encode") in
+  let W = img["w"] in
+  let H = img["h"] in
+  let pix = img["pix"] in
+  let st = loop_while({i: 0, cmap: dict_new(), pal: vec_new()}, fn(s) => s["i"] < W * H, fn(s) => (
+    let o = s["i"] * 4 in
+    let r = pix[o] in
+    let g = pix[o + 1] in
+    let b = pix[o + 2] in
+    let key = str(r) + "," + str(g) + "," + str(b) in
+    when dict_has(s["cmap"], key) {
+      true => {i: s["i"] + 1, cmap: s["cmap"], pal: s["pal"]},
+      false => (let _ = dict_set(s["cmap"], key, floor(vec_len(s["pal"]) / 3)) in (let _ = vec_extend(s["pal"], [r, g, b]) in {i: s["i"] + 1, cmap: s["cmap"], pal: s["pal"]}))
+    }
+  )) in
+  let exact = vec_len(st["pal"]) <= 768 in
+  # build palette bytes and index list
+  let pal_bytes = when exact {
+    true => (let v = vec_from(vec_to_list(st["pal"])) in (let _ = loop_while(vec_len(v), fn(n) => n < 768, fn(n) => (let _ = vec_push(v, 0) in n + 1)) in vec_to_list(v))),
+    false => flat_map(range(256), fn(i) => (
+      let r3 = floor(i / 32) in
+      let g3 = floor((i % 32) / 4) in
+      let b2 = i % 4 in
+      [floor(r3 * 255 / 7), floor(g3 * 255 / 7), floor(b2 * 255 / 3)]
+    ))
+  } in
+  let indices = flat_map(range(W * H), fn(i) => (
+    let o = i * 4 in
+    let r = pix[o] in
+    let g = pix[o + 1] in
+    let b = pix[o + 2] in
+    when exact {
+      true => dict_get(st["cmap"], str(r) + "," + str(g) + "," + str(b)),
+      false => _img_gif_quant_index(r, g, b)
+    }
+  )) in
+  # codes: clear 256, literals, clear every 250 pixels, end 257 (all 9-bit after 8-bit min code size)
+  let codes = vec_new() in
+  let _ = vec_push(codes, 256) in
+  let _ = fold(range(len(indices)), 0, fn(cnt, i) => (
+    when cnt == 250 {
+      true => (let _ = vec_push(codes, 256) in (let _ = vec_push(codes, indices[i]) in 1)),
+      false => (let _ = vec_push(codes, indices[i]) in cnt + 1)
+    }
+  )) in
+  let _ = vec_push(codes, 257) in
+  let packed = vec_new() in
+  let packst = fold(vec_to_list(codes), [0, 0], fn(stt, code) => (
+    let v = stt[0] + code * _img_pow2(stt[1]) in
+    let nb = stt[1] + 9 in
+    when nb >= 8 {
+      true => (let _ = vec_push(packed, v % 256) in (let vv = floor(v / 256) in let nn = nb - 8 in when nn >= 8 { true => (let _ = vec_push(packed, vv % 256) in [floor(vv / 256), nn - 8]), false => [vv, nn] })),
+      false => [v, nb]
+    }
+  )) in
+  let _ = when packst[1] > 0 { true => vec_push(packed, packst[0] % 256), false => nil } in
+  let buf = buf_new(0) in
+  let _ = buf_push(buf, 71) in let _ = buf_push(buf, 73) in let _ = buf_push(buf, 70) in
+  let _ = buf_push(buf, 56) in let _ = buf_push(buf, 57) in let _ = buf_push(buf, 97) in
+  let _ = buf_push(buf, W % 256) in let _ = buf_push(buf, floor(W / 256) % 256) in
+  let _ = buf_push(buf, H % 256) in let _ = buf_push(buf, floor(H / 256) % 256) in
+  let _ = buf_push(buf, 247) in
+  let _ = buf_push(buf, 0) in
+  let _ = buf_push(buf, 0) in
+  let _ = fold(pal_bytes, buf, fn(bb, x) => (let _ = buf_push(bb, x) in bb)) in
+  let _ = buf_push(buf, 44) in
+  let _ = buf_push(buf, 0) in let _ = buf_push(buf, 0) in let _ = buf_push(buf, 0) in let _ = buf_push(buf, 0) in
+  let _ = buf_push(buf, W % 256) in let _ = buf_push(buf, floor(W / 256) % 256) in
+  let _ = buf_push(buf, H % 256) in let _ = buf_push(buf, floor(H / 256) % 256) in
+  let _ = buf_push(buf, 0) in
+  let _ = buf_push(buf, 8) in
+  let pbytes = vec_to_list(packed) in
+  let plen = len(pbytes) in
+  let _ = loop_while(0, fn(off) => off < plen, fn(off) => (
+    let end = when off + 255 < plen { true => off + 255, false => plen } in
+    let chunk = slice(pbytes, off, end) in
+    let _ = buf_push(buf, len(chunk)) in
+    let _ = fold(chunk, buf, fn(bb, x) => (let _ = buf_push(bb, x) in bb)) in
+    end
+  )) in
+  let _ = buf_push(buf, 0) in
+  let _ = buf_push(buf, 59) in
+  buf_to_bytes(buf)
 )

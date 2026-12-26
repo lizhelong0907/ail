@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### GIF87a/89a codec in `std/image` (pure AIL)
+- `gif_decode(bytes) -> image` and `gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]`:
+  GIF87a/89a parser (global/local color tables, graphic control extension transparency/delay/disposal,
+  application/comment extension skipping, interlaced row deinterlace, LZW decoder with dynamic code sizes
+  2..8-bit min code size, dictionary reset, special clear/end codes), frame compositing with disposal 0/1/2/3
+  and transparent pixels retaining underlying frame pixels (initial transparent pixels carry palette RGB with
+  alpha 0, matching PIL).
+- `gif_encode(im) -> bytes`: exact global palette when the image has ≤256 distinct RGB colors, otherwise
+  fixed 3-3-2 palette quantization; 9-bit literal LZW stream with clear codes every 250 pixels (valid GIF
+  accepted by PIL) and 255-byte sub-blocks.
+- `image_encode`/`image_decode`/auto-detect support `"gif"`; header docs and STDLIB table updated.
+- Integration test `image_linalg_stats_ml_modules_work_in_interp_and_aot` now decodes PIL/ImageMagick
+  static/transparent/interlaced/animated GIF fixtures (exact RGBA pixels and delays), round-trips encoded GIFs,
+  and checks 300-color quantization (interp + AOT parity).
+
 ### AOT lambda call-stack frames (error provenance parity)
 - AOT-generated lambda closures are now named native functions: top-level lambda nodes carry their node
   name, nested lambdas carry `<lambda>`, and `eval::rt::native_call` pushes `name @ outer_node` frames on
