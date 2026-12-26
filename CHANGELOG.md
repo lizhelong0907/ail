@@ -2,6 +2,26 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Cooperative task cancellation (`cancel` / `cancelled`)
+- Task table entries now carry an `Arc<AtomicBool>` token + done flag; every task thread runs inside a
+  thread-local cancel scope (`stdlib::task_cancelled` / `check_cancel` / `sleep_cancellable`).
+  New builtins `cancel(h) -> bool` (false if the task already finished; `E_CHANNEL` for unknown/awaited
+  handles) and `cancelled() -> bool` (`false` outside tasks); new catchable error code `E_CANCELLED`
+  ("task cancelled"). Builtin inventory 292 → 294.
+- Checkpoints raising `E_CANCELLED`: `loop_while` (generic loop checks every iteration; interpreter and
+  AOT fast loops tick every 256 iterations and bail to the generic loop without replaying side effects),
+  `fold_while`, `fold`, `sleep_ms` (10 ms slices inside tasks), blocking `recv` (15 ms slices),
+  blocking `send` on a full bounded channel (2 ms `try_send` slices; the channel lock is released between
+  tries so `close()` can run), and `await` (a cancelled waiter cancels the awaited task and returns its
+  handle to the table so it stays awaitable).
+- `await(h)` returns the task's own outcome: checkpoints yield `E_CANCELLED` (re-raised at `await`);
+  a task that caught `E_CANCELLED` and returned a value delivers it. `std/async::timeout` now cancels
+  the task on expiry instead of leaving it running detached.
+- AOT generic `loop_while` checks cancellation per iteration; all four fast loop templates check with a
+  256-iteration tick and fall back to the generic loop from the current state.
+- Tests: `task_cancellation_stops_tasks` (interp + AOT parity: CPU loop, `cancelled()` inside a caught
+  error, blocked recv/send unblocked within 300 ms, propagation through nested await, unknown handle).
+
 ### TLS: Ed25519 and ECDSA P-384 private keys (signing)
 - New pure-Rust signers: `ed25519_sign` / `ed25519_public_from_seed` (RFC 8032 deterministic signing on
   the extended twisted-Edwards arithmetic, scalars reduced mod L with the generic `Mont`, deterministic

@@ -255,6 +255,8 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "ws_serve" => Some(b_ws_serve(args, node, holes)),
         "task" => Some(b_task(args, node, holes)),
         "await" => Some(b_await(args, node)),
+        "cancel" => Some(b_cancel(args, node)),
+        "cancelled" => Some(b_cancelled(args, node)),
         "channel" => Some(b_channel(args, node)),
         "send" => Some(b_send(args, node)),
         "recv" => Some(b_recv(args, node)),
@@ -14649,16 +14651,77 @@ struct ChanEntry {
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<Value>>,
 }
 
-static TASK_TABLE: OnceLock<std::sync::Mutex<Vec<Option<TaskHandle>>>> = OnceLock::new();
+struct TaskEntry {
+    handle: Option<TaskHandle>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+static TASK_TABLE: OnceLock<std::sync::Mutex<Vec<Option<TaskEntry>>>> = OnceLock::new();
+
+// Cooperative cancellation: every task thread carries a token (Arc<AtomicBool>). Checks happen at
+// loop/blocking-operation checkpoints and raise E_CANCELLED inside the task; await() re-raises it.
+thread_local! {
+    static TASK_CANCEL: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+pub fn task_cancelled() -> bool {
+    TASK_CANCEL.with(|c| match &*c.borrow() {
+        Some(f) => f.load(std::sync::atomic::Ordering::Relaxed),
+        None => false,
+    })
+}
+
+#[inline]
+pub fn in_task() -> bool {
+    TASK_CANCEL.with(|c| c.borrow().is_some())
+}
+
+pub fn cancel_error(node: &str) -> AilError {
+    err("E_CANCELLED", "task cancelled", node)
+}
+
+#[inline]
+pub fn check_cancel(node: &str) -> Result<(), AilError> {
+    if task_cancelled() { Err(cancel_error(node)) } else { Ok(()) }
+}
+
+struct CancelScope(Option<Arc<std::sync::atomic::AtomicBool>>);
+impl Drop for CancelScope {
+    fn drop(&mut self) { TASK_CANCEL.with(|c| *c.borrow_mut() = self.0.take()); }
+}
+
+fn enter_cancel_scope(t: Arc<std::sync::atomic::AtomicBool>) -> CancelScope {
+    let prev = TASK_CANCEL.with(|c| c.borrow_mut().replace(t));
+    CancelScope(prev)
+}
+
+/// Sleep that aborts with E_CANCELLED when the current task is cancelled (10 ms slices).
+pub fn sleep_cancellable(ms: u64, node: &str) -> Result<(), AilError> {
+    if !in_task() {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        return Ok(());
+    }
+    let mut left = ms;
+    let slice_ms: u64 = 10;
+    while left > 0 {
+        check_cancel(node)?;
+        let d = left.min(slice_ms);
+        std::thread::sleep(std::time::Duration::from_millis(d));
+        left -= d;
+    }
+    check_cancel(node)
+}
 static CHAN_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<ChanEntry>>>>> = OnceLock::new();
 static CELL_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<Value>>>>>> = OnceLock::new();
 
-fn task_table() -> &'static std::sync::Mutex<Vec<Option<TaskHandle>>> { TASK_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+fn task_table() -> &'static std::sync::Mutex<Vec<Option<TaskEntry>>> { TASK_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
 fn chan_table() -> &'static std::sync::Mutex<Vec<Option<Arc<ChanEntry>>>> { CHAN_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
 fn cell_table() -> &'static std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<Value>>>>> { CELL_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
 
 fn handle_id(name: &str, args: &[Value], node: &str) -> Result<usize, AilError> {
-    let id = match args.get(0).and_then(|v| v.as_int()) { Some(i) => i, None => return Err(err("E_TYPE", format!("{name}: handle must be an integer from {}", if name == "await" { "task()" } else if name.starts_with("cell") { "cell()" } else if name.starts_with("vec") { "vec_new()" } else if name.starts_with("dict") { "dict_new()" } else { "channel()" }), node)) };
+    let id = match args.get(0).and_then(|v| v.as_int()) { Some(i) => i, None => return Err(err("E_TYPE", format!("{name}: handle must be an integer from {}", if name == "await" || name == "cancel" { "task()" } else if name.starts_with("cell") { "cell()" } else if name.starts_with("vec") { "vec_new()" } else if name.starts_with("dict") { "dict_new()" } else { "channel()" }), node)) };
     if id < 0 { return Err(err("E_CHANNEL", format!("{name}: negative handle {id}"), node)); }
     Ok(id as usize)
 }
@@ -14668,38 +14731,85 @@ fn b_task(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<
     let f = args[0].clone();
     let node_s = node.to_string();
     let holes_a = Arc::new(holes.clone());
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (cancel_t, done_t) = (cancel.clone(), done.clone());
     let h = std::thread::Builder::new()
         .name("ail2-task".into())
         .stack_size(8 << 20)
         .spawn(move || -> TaskResult {
+            let _scope = enter_cancel_scope(cancel_t);
             let holes_ref: &HashMap<String, Value> = holes_a.as_ref();
-            match &f {
+            let res = match &f {
                 v if v.as_lambda().is_some() || v.as_native().is_some() || v.as_builtin().is_some() => {
                     crate::eval::rt::apply_holes(&f, &[], &node_s, holes_ref)
                 }
                 other => Err(err("E_TYPE", format!("task: expects a zero-arg function like fn() => expr, got {}", other.type_name()), &node_s)),
-            }
+            };
+            done_t.store(true, std::sync::atomic::Ordering::Release);
+            res
         })
         .map_err(|e| err("E_CHANNEL", format!("task: cannot spawn thread: {e}"), node))?;
     let mut t = task_table().lock().unwrap();
-    t.push(Some(h));
+    t.push(Some(TaskEntry { handle: Some(h), cancel, done }));
     Ok(Value::Int((t.len() - 1) as i64))
 }
 
 fn b_await(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("await", args, 1, 1, node)?;
     let id = handle_id("await", args, node)?;
-    let handle = {
+    let mut entry = {
         let mut t = task_table().lock().unwrap();
         match t.get_mut(id).and_then(|s| s.take()) {
-            Some(h) => h,
+            Some(e) => e,
             None => return Err(err("E_CHANNEL", format!("await: unknown or already awaited task handle {id}"), node)),
         }
     };
+    if entry.handle.is_none() {
+        return Err(err("E_CHANNEL", format!("await: task {id} is already awaited"), node));
+    }
+    let own = TASK_CANCEL.with(|c| c.borrow().clone());
+    loop {
+        if let Some(f) = &own {
+            if f.load(std::sync::atomic::Ordering::Relaxed) {
+                // This waiter was cancelled: ask the child to stop, put its handle back so it can be
+                // awaited elsewhere, and report E_CANCELLED to our own caller.
+                entry.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut t = task_table().lock().unwrap();
+                t[id] = Some(entry);
+                return Err(cancel_error(node));
+            }
+        }
+        if entry.handle.as_ref().map(|h| h.is_finished()).unwrap_or(true) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let handle = entry.handle.take().unwrap();
     match handle.join() {
         Ok(res) => res,
         Err(_) => Err(err("E_CHANNEL", format!("await: task {id} panicked"), node)),
     }
+}
+
+fn b_cancel(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("cancel", args, 1, 1, node)?;
+    let id = handle_id("cancel", args, node)?;
+    let t = task_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.as_ref()) {
+        Some(e) => {
+            if e.done.load(std::sync::atomic::Ordering::Acquire) {
+                Ok(Value::Bool(false))
+            } else {
+                e.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(Value::Bool(true))
+            }
+        }
+        None => Err(err("E_CHANNEL", format!("cancel: unknown or already awaited task handle {id}"), node)),
+    }
+}
+
+fn b_cancelled(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("cancelled", args, 0, 0, node)?;
+    Ok(Value::Bool(task_cancelled()))
 }
 
 fn b_channel(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -14729,13 +14839,32 @@ fn chan_entry(name: &str, args: &[Value], node: &str) -> Result<Arc<ChanEntry>, 
 fn b_send(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("send", args, 2, 2, node)?;
     let e = chan_entry("send", args, node)?;
-    let tx = e.tx.lock().unwrap();
-    let res = match tx.as_ref() {
-        None => return Err(err("E_CHANNEL", "send: channel is closed", node)),
-        Some(ChanTx::Unbounded(s)) => s.send(args[1].clone()).map_err(|_| err("E_CHANNEL", "send: channel is closed", node)),
-        Some(ChanTx::Bounded(s)) => s.send(args[1].clone()).map_err(|_| err("E_CHANNEL", "send: channel is closed", node)),
-    };
-    res.map(|_| Value::Nil)
+    if !in_task() {
+        let tx = e.tx.lock().unwrap();
+        return match tx.as_ref() {
+            None => Err(err("E_CHANNEL", "send: channel is closed", node)),
+            Some(ChanTx::Unbounded(s)) => s.send(args[1].clone()).map(|_| Value::Nil).map_err(|_| err("E_CHANNEL", "send: channel is closed", node)),
+            Some(ChanTx::Bounded(s)) => s.send(args[1].clone()).map(|_| Value::Nil).map_err(|_| err("E_CHANNEL", "send: channel is closed", node)),
+        };
+    }
+    // Inside a task: wait for room in short slices so a cancelled task can stop (and close() can run).
+    let mut val = args[1].clone();
+    loop {
+        check_cancel(node)?;
+        {
+            let tx = e.tx.lock().unwrap();
+            match tx.as_ref() {
+                None => return Err(err("E_CHANNEL", "send: channel is closed", node)),
+                Some(ChanTx::Unbounded(s)) => return s.send(val).map(|_| Value::Nil).map_err(|_| err("E_CHANNEL", "send: channel is closed", node)),
+                Some(ChanTx::Bounded(s)) => match s.try_send(val) {
+                    Ok(()) => return Ok(Value::Nil),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Err(err("E_CHANNEL", "send: channel is closed", node)),
+                    Err(std::sync::mpsc::TrySendError::Full(v)) => { val = v; }
+                },
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 fn b_recv(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -14760,18 +14889,45 @@ fn b_recv(args: &[Value], node: &str) -> Result<Value, AilError> {
         }
     };
     let rx = e.rx.lock().unwrap();
-    match timeout_ms {
-        None => match rx.recv() {
-            Ok(v) => Ok(map_of(vec![("value", v)])),
-            Err(_) => Ok(Value::Nil),
-        },
+    if !in_task() {
+        return match timeout_ms {
+            None => match rx.recv() {
+                Ok(v) => Ok(map_of(vec![("value", v)])),
+                Err(_) => Ok(Value::Nil),
+            },
+            Some(ms) => {
+                if ms < 0 { return Err(err("E_ARGS", "recv: timeout_ms must be >= 0", node)); }
+                match rx.recv_timeout(std::time::Duration::from_millis(ms as u64)) {
+                    Ok(v) => Ok(map_of(vec![("value", v)])),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(map_of(vec![("timeout", Value::Bool(true))])),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Value::Nil),
+                }
+            }
+        };
+    }
+    // Inside a task: wait in short slices so a cancelled task stops blocking on recv.
+    let slice = std::time::Duration::from_millis(15);
+    let deadline = match timeout_ms {
+        None => None,
         Some(ms) => {
             if ms < 0 { return Err(err("E_ARGS", "recv: timeout_ms must be >= 0", node)); }
-            match rx.recv_timeout(std::time::Duration::from_millis(ms as u64)) {
-                Ok(v) => Ok(map_of(vec![("value", v)])),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(map_of(vec![("timeout", Value::Bool(true))])),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Value::Nil),
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64))
+        }
+    };
+    loop {
+        check_cancel(node)?;
+        let wait = match deadline {
+            None => slice,
+            Some(dl) => {
+                let now = std::time::Instant::now();
+                if now >= dl { return Ok(map_of(vec![("timeout", Value::Bool(true))])); }
+                slice.min(dl - now)
             }
+        };
+        match rx.recv_timeout(wait) {
+            Ok(v) => return Ok(map_of(vec![("value", v)])),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(Value::Nil),
         }
     }
 }

@@ -58,6 +58,10 @@ Map→fold rows/nested/floats now match or beat the C flat-array reference becau
 
 ## Control-flow loop (`loop_while`)
 
+Cooperative cancellation adds one `wrapping_add` + mask test per iteration in the fast loops and a
+thread-local token check every 256 iterations: 20M-iteration scalar AOT loop = 30 ms wall including
+process start (~1.3 ns/iter, was ~1.1 ns/iter).
+
 Median of 7 runs, process-inclusive ms, 1e6 iterations.
 
 | loop | AOT before | AOT now | interpreter |

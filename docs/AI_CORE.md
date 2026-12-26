@@ -51,7 +51,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH`; tail calls reuse the frame | **Done (v1)** — self + mutual tail recursion, interp + AOT |
 | M3b | **Mutual recursion** | lambda nodes that reference each other form a group and are evaluated together | **Done (v1)** — interp + AOT |
 | M3c | **Thicker static checks** | lambda-call and builtin arity, builtin strict arg kinds, builtin return kind vs contract, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v2)** — types beyond primitive kinds still runtime |
-| M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
+| M4 | **Concurrency primitives** | `task`/`await`/`cancel`/`cancelled`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v2)** — cooperative task cancellation: checkpoints in `loop_while`/`fold_while`/`fold`, `sleep_ms`, `recv`, blocking `send`, `await` (propagates to the awaited task), `E_CANCELLED`; `std/async::timeout` now cancels on expiry |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
 | M7 | **Raw sockets + DNS** | TCP/UDP/Unix/IPv6 handles, own DNS client (A/AAAA/CNAME, TCP fallback) | **Done (v1)** — `net_*` builtins, interp + AOT |
 | M9 | **Protocol modules (AIL-source)** | Redis RESP2, SMTP (plain/STARTTLS/TLS, AUTH PLAIN, dot-stuffing), MQTT 3.1.1 (connect/publish/subscribe/ping), PostgreSQL v3 (MD5/SCRAM-SHA-256/TLS, simple + extended queries) on top of `net_*` + `net_tls_connect` | **Done (v1)** — `std/redis`, `std/smtp`, `std/mqtt`, `std/postgres` |
@@ -128,7 +128,7 @@ found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => s
   i128 register loop (1e6 iterations: 1.09 ms vs 158 ms before; `BENCH.md`). Non-int state or overflow
   falls back to the generic inlined loop — identical semantics.
 
-## M4: Concurrency primitives — implemented (v1)
+## M4: Concurrency primitives — implemented (v2, cooperative cancellation)
 
 All values + function builtins (no thread/mutex objects exposed, no statement syntax):
 
@@ -141,7 +141,10 @@ r = await(t)                        # joins the task; errors raised inside a tas
 
 - `task(fn) -> handle` runs a zero-arg thunk on an OS thread (8 MiB stack); `await(h)` joins and returns its
   value (a task error propagates with its original code; awaiting twice/unknown handle is `E_CHANNEL`).
-  A task never awaited is simply detached. `fn` must be zero-arg (`fn() => ...`); closures capture values
+  A task never awaited is simply detached. `cancel(h) -> bool` requests cooperative cancellation and
+  `cancelled() -> bool` queries the current task; cancel checkpoints (in `loop_while`, `fold_while`,
+  `fold`, `sleep_ms`, blocking `recv`/`send`, `await`) raise the catchable `E_CANCELLED`. Cancelling a
+  task blocked in `await` forwards the request to the awaited task and returns its handle to the table. `fn` must be zero-arg (`fn() => ...`); closures capture values
   at creation, so pass handles (channel/cell/buffer ids) rather than expecting mutation of outer nodes.
 - `channel([capacity])`: `send(ch, v)` (blocks when a bounded channel is full; `E_CHANNEL` after close),
   `recv(ch) -> {value: v} | nil` (`nil` = closed and drained), `try_recv(ch) -> {value: v} | nil` (never blocks),
@@ -194,7 +197,7 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 | `when` over bool not exhaustive | `b: bool = …; when b { true => 1 }` | `when over bool is not exhaustive: missing false arm` |
 | `when` over nil without `nil =>`/catch-all | `when nil { 1 => 2 }` | `when over nil needs a nil => or catch-all arm` |
 | file effect conflict | write then read same literal path, unordered | `effect conflict: …` |
-| builtin argument count | `len()`, `get(m)`, `vec_push(v)`, `merge({a: 1})` | `builtin `len` expects 1 arg, got 0` / `builtin `merge` expects at least 2 args, got 1` (table derived from runtime `need`/`need_args`, 292 names, variadic `print`/`merge` handled) |
+| builtin argument count | `len()`, `get(m)`, `vec_push(v)`, `merge({a: 1})` | `builtin `len` expects 1 arg, got 0` / `builtin `merge` expects at least 2 args, got 1` (table derived from runtime `need`/`need_args`, 294 names, variadic `print`/`merge` handled) |
 | builtin argument kind (strict builtins) | `upper(5)`, `keys([1,2])`, `map(fn(y) => y, xs)`, `join("-", "ab")`, `range("a")`, `int(true)` | `builtin `upper` argument 1 expects string, got number` (`map` swapped-args gives `argument 1 expects list, got fn`) |
 | contract vs builtin return kind | `x: number = upper("a")`, `y: string = len("a")` | `contract number wants number, expression is string` (`str/json/upper/...` → string, `len/sum/int/...` → number, `split/keys/map/...` → list, `put/merge` → map) |
 | contract vs literal list/map/record shape | `p: record{x: number, y: string} = {x: 1, y: 2}` | `contract record{x: number, y: string} at field `y`: contract string wants string, expression is number` (`missing field`, `at item 2`, `at key `b``, `map keys must be strings`, `matches none of the union alternatives`, recursive through aliases) |

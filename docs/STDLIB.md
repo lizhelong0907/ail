@@ -696,13 +696,24 @@ crash; use `loop_while` for long iterations.
 - `task(fn) -> handle`: run a zero-arg thunk (`fn() => expr`) on an OS thread (8 MiB stack). `await(h)`
   joins it and returns its value; an error raised inside the task is re-raised at `await` with its original
   code; awaiting the same or an unknown handle is `E_CHANNEL`. Never-awaited tasks detach.
+  `cancel(h)` / `cancelled()` give cooperative cancellation (`E_CANCELLED` at checkpoints — see below).
 - `channel([capacity]) -> handle`: unbounded by default; `capacity > 0` gives a bounded queue (`send`
   blocks when full). `send(ch, v)` (nil; `E_CHANNEL` once closed), `recv(ch) -> {value: v} | nil` (blocks;
   `nil` means closed and drained), `recv(ch, {timeout_ms: N}) -> {value: v} | {timeout: true} | nil`
   (waits up to N ms; `nil` still means closed), `try_recv(ch) -> {value: v} | nil` (never blocks), `close(ch)`.
+- `cancel(h) -> bool`: request cooperative cancellation of a running task (`true` if it was still
+  running, `false` if already finished; unknown/awaited handle is `E_CHANNEL`). Cancellation points —
+  checked inside the task and raising `E_CANCELLED` — are: `loop_while`/`fold_while`/`fold` iterations,
+  `sleep_ms`, blocking `recv`, a blocking `send` on a full bounded channel, and `await` (which also
+  forwards the request to the awaited task and leaves that handle awaitable by someone else).
+  `cancelled() -> bool` reports whether the current task was cancelled (`false` outside tasks).
+  `await(h)` returns the task's own outcome: a task that hit a cancellation point fails with
+  `E_CANCELLED` (re-raised at `await`), while a task that caught `E_CANCELLED` with `attempt` and
+  returned a value delivers that value. Tasks blocked in a non-checkpoint call (e.g. a socket read
+  without `timeout_ms`) still stop only when that call returns.
 - `use "std/async"`: `after(ms, fn) -> task handle` (timer; `await(h)` gets `fn()`'s value),
   `timeout(ms, fn) -> {ok: true, value: v} | {ok: false, timeout: true} | {ok: false, error: e}` (returns
-  early on expiry; the task keeps running detached), `select(channels, timeout_ms) -> {index: i, value: v} |
+  early on expiry and calls `cancel(t)` on the task), `select(channels, timeout_ms) -> {index: i, value: v} |
   {timeout: true} | nil` (nil when every channel is closed; polls with `recv(ch, {timeout_ms: 0})` every
   1 ms). Chain calls on one channel with `seq([...])` — independent plan nodes run in parallel.
 - `cell(init) -> handle`: shared mutable slot for any value. `cell_get(c)`, `cell_set(c, v)` (returns `v`),

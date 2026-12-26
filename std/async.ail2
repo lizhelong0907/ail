@@ -3,7 +3,8 @@
 #   a::after(ms, fn)             -> task handle: runs fn() after ms, await(h) gets its value
 #   a::timeout(ms, fn)           -> {ok: true, value: v} | {ok: false, timeout: true} | {ok: false, error: e}
 #   a::select(channels, timeout_ms) -> {index: i, value: v} | {timeout: true} | nil (all channels closed)
-# `timeout` on expiry leaves the task running detached (threads are not killed).
+# `timeout` on expiry calls cancel(t): the task stops at its next cancellation checkpoint
+# (loop_while / fold_while / sleep_ms / recv / send / await) with E_CANCELLED.
 # `select` polls with recv(ch, {timeout_ms: 0}) every 1 ms (no busy spin).
 
 after = (ms, f) => task(fn() => when sleep_ms(ms) { _ => f() })
@@ -13,7 +14,7 @@ timeout = (ms, f) => let ch = channel(1) in let t = task(fn() => when attempt(fn
 }) in when recv(ch, {timeout_ms: ms}) {
   {value: {__err__: e}} => {ok: false, error: e},
   {value: v} => {ok: true, value: v},
-  {timeout: true} => {ok: false, timeout: true},
+  {timeout: true} => when cancel(t) { _ => {ok: false, timeout: true} },
   nil => {ok: false, closed: true}
 }
 

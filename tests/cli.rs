@@ -4409,7 +4409,7 @@ sel = seq([
 ])
 h = a::after(10, fn() => 99)
 av = await(h)
-# timeout expiry must return early (not wait the full 300 ms) and leave fn running detached
+# timeout expiry must return early (not wait the full 300 ms) and cancel the timed-out task
 tm = seq([
   fn() => now_ms(),
   fn() => a::timeout(50, fn() => when sleep_ms(300) { _ => 1 }),
@@ -4429,6 +4429,68 @@ print("async-ok", v)
     let o = Command::new(&bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "async module aot stderr: {}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(iout.trim(), String::from_utf8_lossy(&o.stdout).trim(), "AOT async output must match interp");
+}
+
+
+#[test]
+fn task_cancellation_stops_tasks() {
+    let dir = tmp_dir("cancel");
+    let src = r#"t1 = task(fn() => loop_while(0, fn(i) => i >= 0, fn(i) => i + 1))
+r1 = seq([
+  fn() => sleep_ms(40),
+  fn() => cancel(t1),
+  fn() => attempt(fn() => await(t1), e => e["code"])
+])
+t2 = task(fn() => attempt(fn() => sleep_ms(500), e => {code: e["code"], c: cancelled()}))
+r2 = seq([
+  fn() => sleep_ms(30),
+  fn() => cancel(t2),
+  fn() => await(t2)
+])
+ch = channel(1)
+t3 = task(fn() => recv(ch))
+r3 = seq([
+  fn() => sleep_ms(30),
+  fn() => cancel(t3),
+  fn() => now(),
+  fn() => attempt(fn() => await(t3), e => e["code"]),
+  fn() => now()
+])
+chb = channel(1)
+sent = send(chb, 1)
+t4 = task(fn() => send(chb, 2))
+r4 = seq([
+  fn() => sleep_ms(30),
+  fn() => cancel(t4),
+  fn() => attempt(fn() => await(t4), e => e["code"])
+])
+inner = task(fn() => loop_while([0, 0], fn(s) => s[1] >= 0, fn(s) => [s[0] + s[1], s[1] + 1]))
+outer = task(fn() => await(inner))
+r5 = seq([
+  fn() => sleep_ms(40),
+  fn() => cancel(outer),
+  fn() => attempt(fn() => await(outer), e => e["code"]),
+  fn() => attempt(fn() => await(inner), e => e["code"])
+])
+unk = attempt(fn() => cancel(9999), e => e["code"])
+verify(r1[1] and r1[2] == "E_CANCELLED", "cancel stops a CPU loop_while task")
+verify(r2[1] and r2[2] == {code: "E_CANCELLED", c: true}, "cancelled() is true inside a cancelled task")
+verify(r3[1] and r3[3] == "E_CANCELLED" and int((r3[4] - r3[2]) * 1000.0) < 300, "cancel unblocks recv promptly")
+verify(r4[1] and r4[2] == "E_CANCELLED", "cancel unblocks a full-channel send")
+verify(r5[1] and r5[2] == "E_CANCELLED" and r5[3] == "E_CANCELLED", "cancellation propagates through await")
+verify(cancelled() == false and unk == "E_CHANNEL", "cancelled() is false outside tasks; unknown handles error")
+print("cancel-ok", r1[2], r2[2]["c"], r3[3], r4[2], r5[2], r5[3], cancelled(), unk)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "cancel interp stderr: {ierr}");
+    assert!(iout.contains("cancel-okE_CANCELLEDtrueE_CANCELLEDE_CANCELLEDE_CANCELLEDE_CANCELLEDfalseE_CHANNEL"), "stdout: {iout}");
+    let bin = dir.join("cancel_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "cancel build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "cancel aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(iout.trim(), String::from_utf8_lossy(&o.stdout).trim(), "AOT cancellation output must match interp");
 }
 
 #[test]

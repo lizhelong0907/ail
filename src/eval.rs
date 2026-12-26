@@ -89,7 +89,7 @@ pub const BUILTINS: &[&str] = &[
     "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit",
     "ffi_open", "ffi_call", "ffi_close",
     "buf_new", "buf_from_bytes", "buf_to_bytes", "buf_len", "buf_get", "buf_set", "buf_push", "buf_fill", "buf_slice", "buf_copy",
-    "task", "await", "channel", "send", "recv", "try_recv", "close", "cell", "cell_get", "cell_set", "cell_update",
+    "task", "await", "cancel", "cancelled", "channel", "send", "recv", "try_recv", "close", "cell", "cell_get", "cell_set", "cell_update",
     "vec_new", "vec_from", "vec_push", "vec_get", "vec_set", "vec_len", "vec_pop", "vec_to_list", "vec_slice", "vec_extend", "vec_clear",
     "dict_new", "dict_from", "dict_set", "dict_get", "dict_has", "dict_del", "dict_len", "dict_keys", "dict_to_map", "dict_extend", "dict_clear",
     "net_resolve", "net_tcp_connect", "net_tcp_listen", "net_accept", "net_read", "net_read_exact", "net_read_all", "net_write", "net_close", "net_peer", "net_local",
@@ -266,6 +266,8 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "buf_copy" => (5, 5),
         "task" => (1, 1),
         "await" => (1, 1),
+        "cancel" => (1, 1),
+        "cancelled" => (0, 0),
         "channel" => (0, 1),
         "send" => (2, 2),
         "recv" => (1, 2),
@@ -4633,6 +4635,7 @@ fn lexec(ops: &[LOp], vals: &[i128], out: &mut [i128; 8]) -> Option<usize> {
 
 fn loop_while_finish(mut state: Value, cond: &Value, body: &Value, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     loop {
+        crate::stdlib::check_cancel(node)?;
         let c = call_value(cond, &[state.clone()], node, holes)?;
         if !c.truthy() { break; }
         let next = call_value(body, &[state.clone()], node, holes)?;
@@ -4723,7 +4726,10 @@ fn try_lw_fast_inner(args: &[Value]) -> Option<LwOutcome> {
         }
     }
     if pure_ok {
+        let mut tick: u32 = 0;
         loop {
+            tick = tick.wrapping_add(1);
+            if (tick & 0xff) == 0 && crate::stdlib::task_cancelled() { return None; }
             let sp = lexec(&cops, &vals, &mut res)?;
             if sp != 1 { return None; }
             if res[0] == 0 { break; }
@@ -4780,7 +4786,10 @@ fn try_lw_fast_inner(args: &[Value]) -> Option<LwOutcome> {
         };
         let mut tmp = [0i128; 8];
         let mut pres = [0i128; 8];
+        let mut tick: u32 = 0;
         loop {
+            tick = tick.wrapping_add(1);
+            if (tick & 0xff) == 0 && crate::stdlib::task_cancelled() { return bail(&vals); }
             let sp = match lexec(&cops, &vals, &mut res) { Some(sp) => sp, None => return bail(&vals) };
             if sp != 1 { return bail(&vals); }
             if res[0] == 0 { break; }
@@ -5568,6 +5577,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                 }
             }
             for x in xs.iter() {
+                crate::stdlib::check_cancel(node)?;
                 {
     let __v = &f;
     '__m: {
@@ -5800,6 +5810,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
             if args.len() == 3 {
                 let f = &args[2];
                 for x in xs.iter() {
+                    crate::stdlib::check_cancel(node)?;
                     let next = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
                     if let Some(m) = next.as_map_ref() {
                         if m.len() == 1 && m.contains_key("__ail2_stop__") { return Ok(m["__ail2_stop__"].clone()); }
@@ -5812,6 +5823,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                 let pred = &args[2];
                 let f = &args[3];
                 for x in xs.iter() {
+                    crate::stdlib::check_cancel(node)?;
                     let keep = call_value(pred, &[acc.clone(), x.clone()], node, holes)?;
                     if !keep.truthy() { break; }
                     let next = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
@@ -5882,7 +5894,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         "sleep_ms" => {
             need_args("sleep_ms", &args, 1, 1, node)?;
             let ms = as_num(&args[0], node)? as u64;
-            std::thread::sleep(std::time::Duration::from_millis(ms));
+            crate::stdlib::sleep_cancellable(ms, node)?;
             Ok(Value::Nil)
         }
         "trim" => { need_args("trim", &args, 1, 1, node)?; Ok(Value::str(as_str(&args[0], "trim", node)?.trim().to_string())) }
@@ -6003,6 +6015,9 @@ pub mod rt {
     pub fn hot2(name: &str, a: super::Value, b: super::Value, node: &str) -> Result<super::Value, super::AilError> { hot_call(name, &[a, b], node) }
     #[inline]
     pub fn hot3(name: &str, a: super::Value, b: super::Value, c: super::Value, node: &str) -> Result<super::Value, super::AilError> { hot_call(name, &[a, b, c], node) }
+    #[inline]
+    pub fn task_cancelled() -> bool { crate::stdlib::task_cancelled() }
+    pub fn cancel_error(node: &str) -> AilError { crate::stdlib::cancel_error(node) }
     pub fn fast_keep(v: Option<i128>) -> Option<i128> {
         v.filter(|x| *x >= i64::MIN as i128 && *x <= i64::MAX as i128)
     }
