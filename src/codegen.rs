@@ -328,6 +328,64 @@ fn st_when(e: &Expr, cx: &mut StCtx, want_bool: bool) -> Option<String> {
     Some(format!("{{ let {ts}: {sub_ty} = ({sv}); let mut {tr}: Option<{res_ty}> = None; {code} ({tr})? }}"))
 }
 
+enum LwItem {
+    Pure(String),
+    /// `when <hot builtin>(args) { _ => body }`: `pre` is the pure body expr (i128), `call` is the
+    /// direct hot-builtin call (`Result<Value, AilError>`).
+    Call { pre: String, call: String },
+}
+
+fn lw_call_arg_val(a: &Expr, cx: &StCtx, scope: &HashMap<String, String>) -> Option<String> {
+    match a {
+        Expr::Int(i) => Some(format!("Value::Int({i})")),
+        Expr::Bool(b) => Some(format!("Value::Bool({b})")),
+        Expr::Index(base, idx) => {
+            let n = cx.tuple_n?;
+            if let (Expr::Ident(bn), Expr::Int(k)) = (&**base, &**idx) {
+                if cx.params.len() == 1 && &cx.params[0] == bn && *k >= 0 && (*k as usize) < n {
+                    return Some(format!("Value::Int(__lwv{k} as i64)"));
+                }
+            }
+            None
+        }
+        Expr::Ident(n) => {
+            if cx.tuple_n.is_none() && cx.params.len() == 1 && &cx.params[0] == n {
+                return Some("Value::Int(__lwv as i64)".to_string());
+            }
+            if cx.params.iter().any(|p| p == n) { return None; }
+            let src = scope.get(n)?;
+            Some(format!("({src}).clone()"))
+        }
+        _ => None,
+    }
+}
+
+/// Compile one item of a register-loop body: a pure int/bool expr, or a `when <hotcall> { _ => expr }`
+/// whose builtin call is the loop's single side effect.
+fn lw_body_item(e: &Expr, cx: &mut StCtx, scope: &HashMap<String, String>, node: &str, want_bool: bool) -> Option<LwItem> {
+    if let Expr::When { subject, arms } = e {
+        if arms.len() == 1 && matches!(arms[0].pattern, Pattern::Wild) && arms[0].guard.is_none() {
+            if let Expr::Call(callee, args) = &**subject {
+                if let Expr::Ident(fname) = &**callee {
+                    if !scope.contains_key(fname) && is_builtin(fname) {
+                        if let Some((lo, hi)) = hot_builtin_arity(fname) {
+                            if args.len() >= lo && args.len() <= hi && (1..=3).contains(&args.len()) {
+                                let mut avals = Vec::new();
+                                for a in args { avals.push(lw_call_arg_val(a, cx, scope)?); }
+                                let pre = if want_bool { st_bool(&arms[0].body, cx)? } else { st_num(&arms[0].body, cx)? };
+                                let call = format!("eval::rt::hot{}({}, {}, {})", args.len(), rust_str(fname), avals.join(", "), rust_str(node));
+                                return Some(LwItem::Call { pre, call });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let p = if want_bool { st_bool(e, cx)? } else { st_num(e, cx)? };
+    Some(LwItem::Pure(p))
+}
+
 fn st_ext_decls(ext: &[(String, String)]) -> String {
     ext.iter().map(|(reg, src)| format!("let {reg}: i128 = match ({src}).as_int() {{ Some(__x) => __x as i128, None => return None }};")).collect()
 }
@@ -655,6 +713,12 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                             "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_i0 = __lw_init.as_int()?; let mut __lw_i: i128 = __lw_i0 as i128; {ext_decls} loop {{ let __lwv: i128 = __lw_i; let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} let __lw_n = (|| -> Option<i128> {{ Some({nb}) }})(); match __lw_n {{ Some(__nv) => {{ if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ return None; }} __lw_i = __nv; }}, None => return None }} }} Some(eval::rt::int_or_num_pub(__lw_i)) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
                                         ));
                                     }
+                                    if let Some(LwItem::Call { pre, call }) = lw_body_item(bbody, &mut scx, scope, node, false) {
+                                        let ext_decls = st_ext_decls(&scx.ext);
+                                        return Ok(format!(
+                                            "{{ let __lw_init = ({initc})?; let mut __lw_next: Value = __lw_init.clone(); let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_i0 = __lw_init.as_int()?; let mut __lwv: i128 = __lw_i0 as i128; {ext_decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return Some(eval::rt::int_or_num_pub(__lwv)); }}, None => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} }} let __lw_pre = (|| -> Option<i128> {{ Some({pre}) }})(); let __lw_pre = match __lw_pre {{ Some(__v) => __v, None => {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} }}; if ({call}).is_err() {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} if __lw_pre < i64::MIN as i128 || __lw_pre > i64::MAX as i128 {{ __lw_next = eval::rt::int_or_num_pub(__lwv); return None; }} __lwv = __lw_pre; }} }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {{ let __lw_init = __lw_next; {generic} }} }} }}"
+                                        ));
+                                    }
                                 }
                                 // Tuple fast path: fixed-length int list state `[a, b, ...]` unboxed into
                                 // `__lwv0..` i128 registers (no list allocation per iteration).
@@ -663,6 +727,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     if (1..=8).contains(&n) {
                                         let mut tcx = StCtx { params: cparams, tuple_n: Some(n), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
                                         if let Some(cb) = st_bool(cbody, &mut tcx) {
+                                            tcx.params = bparams;
                                             let mut bexprs = Vec::new();
                                             let mut ok = true;
                                             for it in items {
@@ -677,6 +742,40 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                                 return Ok(format!(
                                                     "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} {ext_decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} let __lw_arr = (|| -> Option<[i128; {n}]> {{ Some([{arr}]) }})(); match __lw_arr {{ Some(__lw_arr) => {{ {assign} }}, None => return None }} }} Some(Value::ints(vec![{ret}])) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
                                                 ));
+                                            }
+                                        }
+                                        // Side-effect fast path: exactly one `when <hot builtin>(args) { _ => pure_int }`
+                                        // in the loop body. Pure parts are evaluated before the call; on any bailout
+                                        // the generic loop resumes from `__lw_next` (state at iteration start) so
+                                        // completed iterations' side effects are never replayed.
+                                        let mut tcx = StCtx { params: cparams, tuple_n: Some(n), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
+                                        if let Some(cb) = st_bool(cbody, &mut tcx) {
+                                            tcx.params = bparams;
+                                            let mut pre_exprs: Vec<String> = Vec::new();
+                                            let mut call_expr: Option<String> = None;
+                                            let mut ok = true;
+                                            for it in items {
+                                                match lw_body_item(it, &mut tcx, scope, node, false) {
+                                                    Some(LwItem::Pure(x)) => pre_exprs.push(x),
+                                                    Some(LwItem::Call { pre, call }) => {
+                                                        if call_expr.is_some() { ok = false; break; }
+                                                        call_expr = Some(call);
+                                                        pre_exprs.push(pre);
+                                                    }
+                                                    None => { ok = false; break; }
+                                                }
+                                            }
+                                            if ok {
+                                                if let Some(call) = call_expr {
+                                                    let decls: String = (0..n).map(|k| format!("let mut __lwv{k}: i128 = match __lw_xs[{k}].as_int() {{ Some(__x) => __x as i128, None => return None }};")).collect();
+                                                    let ext_decls = st_ext_decls(&tcx.ext);
+                                                    let ret: String = (0..n).map(|k| format!("__lwv{k} as i64")).collect::<Vec<_>>().join(", ");
+                                                    let pre_arr: String = pre_exprs.join(", ");
+                                                    let assigns: String = (0..n).map(|k| format!("__lwv{k} = __lw_pre[{k}];")).collect();
+                                                    return Ok(format!(
+                                                        "{{ let __lw_init = ({initc})?; let mut __lw_next: Value = __lw_init.clone(); let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} {ext_decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => {{ __lw_next = Value::ints(vec![{ret}]); return Some(Value::ints(vec![{ret}])); }}, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }} let __lw_pre = (|| -> Option<[i128; {n}]> {{ Some([{pre_arr}]) }})(); let __lw_pre = match __lw_pre {{ Some(__v) => __v, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }}; if ({call}).is_err() {{ __lw_next = Value::ints(vec![{ret}]); return None; }} if __lw_pre.iter().any(|__x| *__x < i64::MIN as i128 || *__x > i64::MAX as i128) {{ __lw_next = Value::ints(vec![{ret}]); return None; }} {assigns} }} }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {{ let __lw_init = __lw_next; {generic} }} }} }}"
+                                                    ));
+                                                }
                                             }
                                         }
                                     }

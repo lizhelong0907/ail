@@ -67,7 +67,7 @@ Median of 7 runs, process-inclusive ms, 1e6 iterations.
 | list state with non-int / nested fields | 158 ms (builtin) | 110–210 ms (Value-bound: one list per iteration) | 207 ms |
 | `when` in loop body: bind `when s[1] + 1 { j => j }` (200k) | 18–20 ms (VM) | **<1 ms** (arm compiled into the i128 register loop, no per-iteration `BTreeMap`) | 57–62 ms |
 | `when` in loop body: bool literal `when true { true => …, _ => … }` (200k) | 16–18 ms (VM) | **<1 ms** | 50–57 ms |
-| `when` with `vec_push` side effect (200k) | 59 ms (VM) | 28–32 ms (VM; fast arm test only) | 65–74 ms |
+| `when` with `vec_push` side effect (200k) | 59 ms (VM) | **9–10 ms** (single hot builtin call compiled into the register loop; pure parts pre-evaluated, fallback resumes from current state so side effects never replay) | 66–74 ms |
 | interpreter `loop_while` pure-int/mini-`when` loops (200k) | — | — | **4–11 ms** (was 50–74 ms; same register-program fast path as AOT, generic fallback on overflow/`% 0`/unsupported shapes) |
 
 AOT inlines literal-lambda `loop_while` into a native Rust `loop`; pure-int cond/body shapes run as an i128
@@ -75,7 +75,11 @@ register loop with checked overflow → fallback. Fixed-length int list states (
 indexing `s[k]` only) are unboxed into `__lwv0..` i128 registers, so two/three-variable accumulator loops
 never allocate a list per iteration. `when` expressions made of wildcard / untyped bind / literal arms
 (plus guards and nested `when`) are compiled directly into the i128 register loop; list/map/typed-bind
-patterns fall back to the generic path. Other list/record states, non-int inits, `stop()`/`continue()` bodies
+patterns fall back to the generic path. A loop body containing exactly one `when <hot builtin>(args) { _ => expr }`
+(`vec_push`/`dict_set`/`vec_set`/…) with state/outer/literal args keeps the whole loop in registers: pure
+expressions (including the arm body) are evaluated before the call, and any bailout (overflow, `% 0`, call
+error) hands the generic loop the state at the start of the failed iteration — completed iterations' side
+effects are never replayed. Other list/record states, non-int inits, `stop()`/`continue()` bodies
 and index shapes the compiler cannot see statically fall back to the generic loop. Large loops that call
 builtins (`vec_push`/`dict_set`) run through the VM in AOT (~90–200 ns/iter) but build containers in O(n)
 (see `vec_*`/`dict_*` handles in `docs/STDLIB.md`); scalar dataflow loops stay in registers.

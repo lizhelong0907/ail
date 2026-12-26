@@ -3653,6 +3653,56 @@ print("async-ok", v)
     assert_eq!(iout.trim(), String::from_utf8_lossy(&o.stdout).trim(), "AOT async output must match interp");
 }
 
+#[test]
+fn aot_loop_while_side_effect_fast_path_matches_interp() {
+    let dir = tmp_dir("sidefast");
+    let src = r#"
+v = vec_new()
+n = 2000
+a = loop_while([0, 0], fn(s) => s[1] < n, fn(s) => [s[0] + s[1], when vec_push(v, s[1]) { _ => s[1] + 1 }])
+lv = when a { _ => vec_to_list(v) }
+va = verify(a == [sum(range(n)), n] and len(lv) == n and lv[0] == 0 and lv[n - 1] == n - 1, "tuple side fast path")
+v2 = vec_new()
+b = loop_while(0, fn(i) => i < 500, fn(i) => when vec_push(v2, i) { _ => i + 1 })
+lb = when b { _ => vec_to_list(v2) }
+vb = verify(b == 500 and len(lb) == 500 and lb[499] == 499, "scalar side fast path")
+v3 = vec_new()
+c = loop_while([0, 1000], fn(s) => s[0] < 10, fn(s) => [when vec_push(v3, s[0]) { _ => s[0] + 1 }, s[1] * s[1]])
+lc = when c { _ => vec_to_list(v3) }
+vc = verify(c[0] == 10 and lc == range(10), "side-effect fallback resumes without replay")
+v4 = vec_new()
+v5 = vec_new()
+d = loop_while([0, 0], fn(s) => s[1] < 50, fn(s) => [s[0], when vec_push(v4, s[1]) { _ => when vec_push(v5, s[1] * 2) { _ => s[1] + 1 } }])
+vd = verify(d[1] == 50 and len(vec_to_list(v4)) == 50 and vec_to_list(v5)[49] == 98, "nested two side calls fallback")
+vs = vec_from([0, 0, 0])
+e = loop_while([0, 0], fn(s) => s[1] < 30, fn(s) => [when vec_set(vs, 0, s[0]) { _ => s[0] + 1 }, s[1] + 1])
+ve = verify(e == [30, 30] and vec_get(vs, 0) == 29, "vec_set 3-arg fast path")
+print(a, b, c, d, e, lv[0], lc[9])
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "side loop interp stderr: {ierr}");
+    let bin = dir.join("sidefast_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "side loop build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "side loop aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert_eq!(iout.trim(), aout, "AOT side-effect fast loop must match interp");
+    // runtime error inside the side call falls back and reports the same E_TYPE in both modes
+    let bad = dir.join("badside.ail2");
+    fs::write(&bad, "z = loop_while(0, fn(i) => i < 3, fn(i) => when vec_push(123, i) { _ => i + 1 })\nprint(z)\n").unwrap();
+    let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 13, "bad side call interp stderr: {err}");
+    assert!(err.contains("E_CHANNEL") && err.contains("vec_push"), "stderr: {err}");
+    let bb = dir.join("badside_bin");
+    let (code, _, e) = run(&["build", bad.to_str().unwrap(), "-o", bb.to_str().unwrap()]);
+    assert_eq!(code, 0, "badside build stderr: {e}");
+    let o = Command::new(&bb).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 13, "bad side call aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("E_CHANNEL"), "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
 fn fuzz_rng(seed: u64) -> impl FnMut() -> u64 {
     let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1;
     move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s }

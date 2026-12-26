@@ -2,6 +2,18 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance (v4) — side-effect hot builtin calls inside AOT `loop_while` register loops
+- AOT register loop now compiles a body made of pure int expressions plus exactly one
+  `when <hot builtin>(args) { _ => expr }` (`vec_push`/`vec_set`/`dict_set`/others in `hot_builtin_arity`,
+  args = int state slots / scalar state / int or outer node values). Pure expressions (including the arm
+  body) are evaluated before the call; on any bailout (overflow, `% 0`, call error) the generic loop resumes
+  from the state at the start of the failed iteration, so completed iterations' side effects are never
+  replayed and runtime errors are re-raised identically.
+- 200k iterations with `vec_push`: 28–32 ms → **9–10 ms** (AOT). Test
+  `aot_loop_while_side_effect_fast_path_matches_interp` covers scalar/tuple state, 3-arg `vec_set`,
+  mid-loop overflow fallback without duplicate pushes, nested two-call fallback and runtime `E_CHANNEL`
+  parity between interp and AOT.
+
 ### Concurrency — recv timeout + `std/async` (timer / timeout / channel select)
 - `recv(ch, {timeout_ms: N})` (or bare integer) returns `{value: v}` | `{timeout: true}` | `nil` (closed)
   using `mpsc::Receiver::recv_timeout`; no busy spin.
