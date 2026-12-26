@@ -1,0 +1,97 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "m1_dataframe",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 2940,
+    "prompt_tokens": 1940,
+    "source": "use \"std/dataframe\" as df\n\ncsv_text = read_file(\"sales.csv\")\nd0 = df::df_from_csv(csv_text)\nd1 = df::df_map_col(d0, \"amount\", fn(v) => int(v))\nd2 = df::df_filter(d1, fn(r) => r[\"amount\"] > 50)\nrecs = df::df_to_records(d2)\nn = len(recs)\ntotal = sum(map(recs, fn(r) => r[\"amount\"]))\ng = df::df_group_agg(d2, [\"dept\"], [\n  {op: \"count\", as: \"n\"},\n  {op: \"sum\", col: \"amount\", as: \"sum\"},\n  {op: \"mean\", col: \"amount\", as: \"mean\"}\n])\ngrecs = df::df_to_records(g)\nby_dept = fold(grecs, {}, fn(acc, r) => put(acc, r[\"dept\"], {n: r[\"n\"], sum: r[\"sum\"], mean: r[\"mean\"]}))\nreport = {n: n, total: total, by_dept: by_dept}\nw = write_json(\"report.json\", report)\np1 = print(\"DONE\")\np2 = print(when p1 { _ => json(report) })",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "m2_autodiff",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 3307,
+    "prompt_tokens": 4283,
+    "source": "use \"std/autodiff\" as ad\n\nw = ad::ad_var(\"w\")\nb = ad::ad_var(\"b\")\n\nterm1 = ad::ad_pow(ad::ad_sub(ad::ad_add(ad::ad_mul(w, ad::ad_const(1)), b), ad::ad_const(3)), 2)\nterm2 = ad::ad_pow(ad::ad_sub(ad::ad_add(ad::ad_mul(w, ad::ad_const(2)), b), ad::ad_const(5)), 2)\nterm3 = ad::ad_pow(ad::ad_sub(ad::ad_add(ad::ad_mul(w, ad::ad_const(3)), b), ad::ad_const(7)), 2)\nloss = ad::ad_add(ad::ad_add(term1, term2), term3)\n\nres = ad::ad_adam(loss, [\"w\", \"b\"], {w: 0, b: 0}, {lr: 0.05, steps: 600})\nw_fit = res[\"params\"][\"w\"]\nb_fit = res[\"params\"][\"b\"]\nloss_fit = res[\"value\"]\n\nreport = {w: w_fit, b: b_fit, loss: loss_fit}\nwrote = write_json(\"report.json\", report)\n\nprint(\"DONE\")\nprint(json(report))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval6/main.ail2: line 3 col 3: unexpected character: '.'\",\"stack\":[],\"data\":null}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "m3_audio",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1160,
+    "prompt_tokens": 1953,
+    "source": "use \"std/audio\" as au\n\ntone = au::audio_tone(8000, 440, 0.1, 0.5)\nwav_bytes = au::wav_encode16(tone)\nwrote_wav = write_bytes(\"tone.wav\", wav_bytes)\n\ndecoded = au::wav_decode(wav_bytes)\nframes = au::audio_frames(decoded)\nduration = au::audio_duration(decoded)\nrms = au::audio_rms(decoded)\npeak = au::audio_peak(decoded)\nchannels = decoded[\"channels\"]\nrate = decoded[\"rate\"]\n\nrev = au::audio_reverse(decoded)\ntrimmed = au::audio_trim(rev, 0.0, 0.05)\ntrim_frames = au::audio_frames(trimmed)\n\nreport = {\n  rate: rate,\n  channels: channels,\n  frames: frames,\n  duration: duration,\n  rms: rms,\n  peak: peak,\n  trim_frames: trim_frames,\n  wav_bytes: len(wav_bytes)\n}\n\nwrote_report = write_file(\"report.json\", json(report))\n\nprint(\"DONE\")\nprint(json(report))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "m4_image",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 3498,
+    "prompt_tokens": 7221,
+    "source": "use \"std/image\" as img\n\npix = flat_map(range(16 * 16), i =>\n  let x = i % 16 in\n  let y = int(i / 16) in\n  when x < 8 {\n    true => when y < 8 { true => [220, 30, 40, 255], _ => [30, 60, 210, 255] },\n    _ => when y < 8 { true => [20, 180, 70, 255], _ => [240, 220, 40, 255] }\n  })\n\nim = img::image_from_pixels(16, 16, pix)\n\njpeg_bytes = img::image_encode(im, \"jpeg\")\nwj = write_bytes(\"quad.jpg\", jpeg_bytes)\n\ngif_bytes = img::image_encode(im, \"gif\")\nwg = write_bytes(\"quad.gif\", gif_bytes)\n\njpeg_dec = img::image_decode(jpeg_bytes)\ngif_dec = img::image_decode(gif_bytes)\n\njpeg_diff = img::image_diff(im, jpeg_dec)\ngif_diff = img::image_diff(im, gif_dec)\n\nreport = {w: 16, h: 16, jpeg_diff: jpeg_diff, gif_diff: gif_diff}\n\nwr = write_json(\"report.json\", report)\n\nprint(\"DONE\")\nprint(json(report))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_IMAGE\",\"node\":\"im\",\"line\":13,\"deps\":[\"img::image_from_pixels\",\"pix\"],\"msg\":\"image_from_pixels: pixel list length must be w*h*4\",\"stack\":[\"img::image_from_pixels @ im\"],\"data\":null}",
+      "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"pix\",\"line\":3,\"deps\":[],\"msg\":\"cannot add list and list\",\"stack\":[\"<lambda> @ pix\"],\"data\":null}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "m1_dataframe",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 2787,
+    "prompt_tokens": 1758,
+    "source": "use \"std/dataframe\" as df\n\ncsv_text = read_file(\"sales.csv\")\nraw = df::df_from_csv(csv_text)\nwith_amount = df::df_map_col(raw, \"amount\", fn(v) => int(v))\nfiltered = df::df_filter(with_amount, fn(r) => r[\"amount\"] > 50)\nagg = df::df_group_agg(filtered, [\"dept\"], [\n  {\"op\": \"count\", \"as\": \"n\"},\n  {\"col\": \"amount\", \"op\": \"sum\", \"as\": \"sum\"},\n  {\"col\": \"amount\", \"op\": \"mean\", \"as\": \"mean\"}\n])\n\nrecords = df::df_to_records(agg)\nby_dept = fold(records, {}, fn(acc, r) =>\n  put(acc, r[\"dept\"], {\"n\": r[\"n\"], \"sum\": r[\"sum\"], \"mean\": r[\"mean\"]})\n)\n\nreport = {\n  \"n\": df::df_len(filtered),\n  \"total\": sum(df::df_col(filtered, \"amount\")),\n  \"by_dept\": by_dept\n}\n\nw = write_file(\"report.json\", json(report))\n_ = w\nprint(\"DONE\")\nprint(json(report))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "m2_autodiff",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 6497,
+    "prompt_tokens": 1762,
+    "source": "use \"std/autodiff\" as ad\n\nxs = [1, 2, 3]\nys = [3, 5, 7]\nw = ad::ad_var(\"w\")\nb = ad::ad_var(\"b\")\n\npoint_loss = (i) => let x = xs[i] in let y = ys[i] in let pred = ad::ad_add(ad::ad_mul(w, ad::ad_const(x)), b) in let err = ad::ad_sub(pred, ad::ad_const(y)) in ad::ad_pow(err, 2)\n\nloss = fold([0, 1, 2], ad::ad_const(0), (acc, i) => ad::ad_add(acc, point_loss(i)))\n\nres = ad::ad_adam(loss, [\"w\", \"b\"], {\"w\": 0, \"b\": 0}, {lr: 0.05, steps: 600})\n\nw_fit = res[\"params\"][\"w\"]\nb_fit = res[\"params\"][\"b\"]\nloss_fit = res[\"value\"]\n\nreport = {\"w\": w_fit, \"b\": b_fit, \"loss\": loss_fit}\n\nwrite_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "m3_audio",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1051,
+    "prompt_tokens": 1754,
+    "source": "use \"std/audio\" as au\n\ntone = au::audio_tone(8000, 440, 0.1, 0.5)\nwav_bytes = au::wav_encode16(tone)\nwrite_bytes(\"tone.wav\", wav_bytes)\ndecoded = au::wav_decode(wav_bytes)\n\nduration = au::audio_duration(decoded)\nframes = au::audio_frames(decoded)\nrms = au::audio_rms(decoded)\npeak = au::audio_peak(decoded)\n\nrev = au::audio_reverse(decoded)\ntrimmed = au::audio_trim(rev, 0.0, 0.05)\ntrim_frames = au::audio_frames(trimmed)\n\nreport = {\n  \"rate\": 8000,\n  \"channels\": 1,\n  \"frames\": frames,\n  \"duration\": duration,\n  \"rms\": rms,\n  \"peak\": peak,\n  \"trim_frames\": trim_frames,\n  \"wav_bytes\": len(wav_bytes)\n}\n\nwrite_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "m4_image",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 5383,
+    "prompt_tokens": 3943,
+    "source": "use \"std/image\" as img\n\npix = flat_map(range(16 * 16), i =>\n  let x = i % 16 in\n  let y = int(i / 16) in\n  when y < 8 {\n    true => when x < 8 {\n      true => [220, 30, 40, 255],\n      _ => [20, 180, 70, 255]\n    },\n    _ => when x < 8 {\n      true => [30, 60, 210, 255],\n      _ => [240, 220, 40, 255]\n    }\n  }\n)\n\nim = img::image_from_pixels(16, 16, pix)\n\njpeg_bytes = img::image_encode(im, \"jpeg\")\ngif_bytes = img::image_encode(im, \"gif\")\n\njpg_write = write_bytes(\"quad.jpg\", jpeg_bytes)\ngif_write = write_bytes(\"quad.gif\", gif_bytes)\n\njpeg_dec = img::image_decode(jpeg_bytes)\ngif_dec = img::image_decode(gif_bytes)\n\njpeg_diff = img::image_diff(im, jpeg_dec)\ngif_diff = img::image_diff(im, gif_dec)\n\nreport = {w: 16, h: 16, jpeg_diff: jpeg_diff, gif_diff: gif_diff}\n\nreport_write = write_file(\"report.json\", json(report))\n\nprint(\"DONE\")\nprint(json(report))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_IMAGE\",\"node\":\"im\",\"line\":20,\"deps\":[\"img::image_from_pixels\",\"pix\"],\"msg\":\"image_from_pixels: pixel list length must be w*h*4\",\"stack\":[\"img::image_from_pixels @ im\"],\"data\":null}"
+    ]
+  }
+]

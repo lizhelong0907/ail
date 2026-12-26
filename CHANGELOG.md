@@ -2,6 +2,13 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI eval v6 — domain modules dataset
+- Added `experiment/eval_v6_modules.py` (single-file AIL-only tasks using `std/dataframe`, `std/autodiff`,
+  `std/audio`, `std/image` JPEG/GIF; validator checks report.json, WAV header and PIL-readable output;
+  up to 3 repair attempts with real `ail2 run` feedback). Results in `experiment/eval_v6_results.json`,
+  summary `experiment/RESULTS_V6.md`: 8/8 passed across `deepseek-flash` and `kimi-k2.7-code`;
+  first-attempt 5/8. Reference solutions pass the same validator.
+
 ### `std/autodiff` — symbolic differentiation and SGD/Adam optimizers
 - New embedded module `std/autodiff` (`STD_AUTODIFF`, `use "std/autodiff" as ad`, `fail(..., "autodiff")` →
   `E_AUTODIFF`): expression trees constructed with `ad_var`, `ad_const`, `ad_add/sub/mul/div`, `ad_neg`,

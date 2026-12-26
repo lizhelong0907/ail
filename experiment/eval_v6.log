@@ -1,0 +1,8 @@
+[06:12:36] 1/8 deepseek-flash           m1_dataframe     ok=True attempts=1 ctok=2940
+[06:12:47] 2/8 deepseek-flash           m2_autodiff      ok=True attempts=2 ctok=3307
+[06:12:52] 3/8 deepseek-flash           m3_audio         ok=True attempts=1 ctok=1160
+[06:13:05] 4/8 deepseek-flash           m4_image         ok=True attempts=3 ctok=3498
+[06:13:32] 5/8 kimi-k2.7-code           m1_dataframe     ok=True attempts=1 ctok=2787
+[06:14:32] 6/8 kimi-k2.7-code           m2_autodiff      ok=True attempts=1 ctok=6497
+[06:14:43] 7/8 kimi-k2.7-code           m3_audio         ok=True attempts=1 ctok=1051
+[06:15:33] 8/8 kimi-k2.7-code           m4_image         ok=True attempts=2 ctok=5383
