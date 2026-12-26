@@ -2,6 +2,18 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### MySQL / MariaDB client (`std/mysql.ail2`)
+- Wire protocol 4.1+ in AIL over `net_*`: handshake v10 parse, HandshakeResponse41, auth
+  `mysql_native_password` (SHA-1 scramble), `caching_sha2_password` (SHA-256 scramble fast path;
+  full auth over TLS via `tls: true`), `mysql_clear_password`, AuthSwitchRequest re-scrambling;
+  TLS via SSLRequest.
+- `mysql_query(h, sql)` (COM_QUERY text resultsets) and `mysql_exec(h, sql, params)` (COM_STMT_PREPARE /
+  EXECUTE binary protocol: length-encoded string params, `nil` → NULL, binary row decode for
+  TINY/SHORT/LONG/INT24/LONGLONG/YEAR/FLOAT/DOUBLE/DATE/DATETIME/TIMESTAMP/TIME + all text types),
+  `mysql_close(h)` (COM_QUIT). Errors → `E_MYSQL` with errno/SQLSTATE.
+- Fixture `tests/fixtures/mysql_fake.py` (native / caching_sha2 / switch / caching_sha2_full ± TLS),
+  test `self_hosted_mysql_module_interoperates` with interp/AOT parity.
+
 ### Performance (v6) — string-expression and pure-int args in side-effect register loops
 - AOT + interpreter side-call args now accept `"k" + str(i)` (string literal / `str(<int|bool>)` / `+` concat
   pieces) and pure int expressions (`i + 1`, `s[1] * 3 + 1`); outer idents still pass their Value (handle or

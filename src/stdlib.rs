@@ -959,7 +959,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some("args") => "E_ARGS", Some("db") => "E_DB", Some("http") => "E_HTTP",
         Some("csv") => "E_CSV", Some("ini") => "E_INI", Some("date") => "E_DATE", Some("regex") => "E_REGEX",
         Some("smtp") => "E_SMTP", Some("redis") => "E_REDIS", Some("mqtt") => "E_MQTT", Some("net") => "E_NET",
-        Some("postgres") => "E_POSTGRES",
+        Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL",
         Some(_) => "E_USER",
     };
     Err(err(code, msg, node))

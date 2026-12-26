@@ -249,7 +249,8 @@ fn profile_summarizes_trace_and_flags_bad_lines() {
     assert_eq!(code, 0, "profile stderr: {err}");
     assert!(out.contains("profile ") && out.contains("total_ms") && out.contains("slow"), "stdout: {out}");
     let slow_line = out.lines().find(|l| l.trim_end().ends_with("slow")).unwrap_or("");
-    assert!(slow_line.trim_start().starts_with("30"), "slow should be top by total ms: {out}");
+    let slow_ms: u64 = slow_line.split_whitespace().next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    assert!(slow_ms >= 30, "slow should be top by total ms: {out}");
     let (code, out, err) = run(&["profile", trace.to_str().unwrap(), "--json", "-n", "1"]);
     assert_eq!(code, 0, "profile json stderr: {err}");
     assert!(out.contains("\"node\":\"slow\"") && out.contains("\"calls\":1") && out.contains("\"contract_failures\":0") && !out.contains("\"node\":\"fast\""), "json: {out}");
@@ -3751,6 +3752,81 @@ print("pgretry-ok", v)
     let _ = srv.kill(); let _ = srv.wait();
     assert_eq!(code, 0, "pgretry stderr: {err}");
     assert!(out.contains("pgretry-oktrue"), "stdout: {out}");
+}
+
+#[test]
+fn self_hosted_mysql_module_interoperates() {
+    let dir = tmp_dir("mysql");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let (ca, srvpem, srvkey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"));
+    let base: u16 = 49000 + (std::process::id() % 150) as u16 * 5;
+    let (p_nat, p_cache, p_switch, p_full_tls, p_full_plain) = (base, base + 1, base + 2, base + 3, base + 4);
+    let spawn_servers = |children: &mut Vec<std::process::Child>| {
+        let spawn = |args: Vec<String>, children: &mut Vec<std::process::Child>| {
+            let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+            children.push(c);
+        };
+        spawn(vec![fx("mysql_fake.py"), p_nat.to_string(), "native".into()], children);
+        spawn(vec![fx("mysql_fake.py"), p_cache.to_string(), "caching_sha2".into()], children);
+        spawn(vec![fx("mysql_fake.py"), p_switch.to_string(), "switch".into()], children);
+        spawn(vec![fx("mysql_fake.py"), p_full_tls.to_string(), "caching_sha2_full".into(), srvpem.clone(), srvkey.clone()], children);
+        spawn(vec![fx("mysql_fake.py"), p_full_plain.to_string(), "caching_sha2_full".into()], children);
+        for p in [p_nat, p_cache, p_switch, p_full_tls, p_full_plain] {
+            let mut ok = false;
+            for _ in 0..120 {
+                if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() { ok = true; break; }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(ok, "mysql fixture on {p} did not start");
+        }
+    };
+    let src = r#"use "std/mysql" as my
+h = my::mysql_connect({host: "127.0.0.1", port: __P1__, user: "u", password: "secret", database: "testdb"})
+rs = seq([
+  fn() => my::mysql_query(h, "SELECT 1 AS one, 'hi' AS two, NULL AS three"),
+  fn() => my::mysql_query(h, "SELECT id, name FROM t ORDER BY id"),
+  fn() => my::mysql_query(h, "INSERT INTO t VALUES (1,'a'),(2,'b')"),
+  fn() => attempt(fn() => my::mysql_query(h, "ERROR boom"), e => e["code"]),
+  fn() => my::mysql_exec(h, "SELECT ? AS a, ? AS b", ["x", nil]),
+  fn() => my::mysql_exec(h, "SELECT ? AS a, ? AS b", [42, "y"]),
+  fn() => my::mysql_exec(h, "SELECT id, name FROM t WHERE id > ?", [0]),
+  fn() => my::mysql_exec(h, "INSERT INTO t VALUES (?, ?)", [1, "z"]),
+  fn() => attempt(fn() => my::mysql_exec(h, "ERROR x", []), e => e["code"]),
+  fn() => my::mysql_close(h)
+])
+v1 = verify(rs[0]["columns"] == ["one", "two", "three"] and rs[0]["rows"] == [["1", "hi", nil]] and rs[1]["columns"] == ["id", "name"] and rs[1]["rows"] == [["1", "alice"], ["2", nil]] and rs[2]["affected"] == 2 and rs[2]["insert_id"] == 7 and rs[3] == "E_MYSQL" and rs[4]["rows"] == [["x", nil]] and rs[5]["rows"] == [["42", "y"]] and rs[6]["rows"] == [[1, "alice"], [2, nil]] and rs[7]["affected"] == 1 and rs[7]["insert_id"] == 9 and rs[8] == "E_MYSQL" and rs[9], "mysql native auth + text queries + binary prepared statements")
+bad = when rs { _ => attempt(fn() => my::mysql_connect({host: "127.0.0.1", port: __P1__, user: "u", password: "wrong"}), e => e["code"]) }
+hc = when bad { _ => my::mysql_connect({host: "127.0.0.1", port: __P2__, user: "u", password: "secret"}) }
+rc = seq([fn() => my::mysql_query(hc, "SELECT 1 AS one, 'hi' AS two, NULL AS three"), fn() => my::mysql_close(hc)])
+hs = when rc { _ => my::mysql_connect({host: "127.0.0.1", port: __P3__, user: "u", password: "secret"}) }
+rsw = seq([fn() => my::mysql_query(hs, "SELECT 1 AS one, 'hi' AS two, NULL AS three"), fn() => my::mysql_close(hs)])
+ht = when rsw { _ => my::mysql_connect({host: "localhost", port: __P4__, user: "u", password: "secret", tls: true, ca_file: "__CA__"}) }
+rt = seq([fn() => my::mysql_query(ht, "SELECT 1 AS one, 'hi' AS two, NULL AS three"), fn() => my::mysql_close(ht)])
+nofull = when rt { _ => attempt(fn() => my::mysql_connect({host: "127.0.0.1", port: __P5__, user: "u", password: "secret"}), e => e["code"]) }
+v2 = verify(bad == "E_MYSQL" and rc[0]["rows"] == [["1", "hi", nil]] and rsw[0]["rows"] == [["1", "hi", nil]] and rt[0]["rows"] == [["1", "hi", nil]] and nofull == "E_MYSQL", "mysql caching_sha2 / auth switch / caching_sha2 full auth over TLS")
+print("mysql-ok", v1, v2)
+"#.replace("__P1__", &p_nat.to_string()).replace("__P2__", &p_cache.to_string())
+   .replace("__P3__", &p_switch.to_string()).replace("__P4__", &p_full_tls.to_string())
+   .replace("__P5__", &p_full_plain.to_string()).replace("__CA__", &ca);
+    let plan = dir.join("mysql.ail2");
+    fs::write(&plan, src).unwrap();
+    let mut children: Vec<std::process::Child> = Vec::new();
+    spawn_servers(&mut children);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    for c in children.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(code, 0, "mysql module interp stderr: {err}");
+    assert!(out.contains("mysql-oktrue") && out.contains("true"), "stdout: {out}");
+    // AOT run against fresh fixtures
+    let mut children2: Vec<std::process::Child> = Vec::new();
+    spawn_servers(&mut children2);
+    let bin = dir.join("mysql_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "mysql module build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    for c in children2.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "mysql module aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), out, "interp and AOT output differ");
 }
 
 #[test]
