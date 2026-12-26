@@ -2,6 +2,15 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### FLAC encoder in `std/audio`
+- New `flac_encode(audio) -> bytes`: writes a valid fLaC stream with STREAMINFO (min/max block size, rate,
+  channels, 16-bit sample size, total samples, zero MD5), 4096-sample blocks using block-size code 7,
+  UTF-8 frame numbers, independent-channel verbatim subframes, CRC-8 frame headers and CRC-16 frame footers;
+  samples quantized like 16-bit WAV. Output decodes exactly through `flac_decode` (within 16-bit quantization)
+  and FFmpeg; encoder is uncompressed/verbatim (no LPC/Rice prediction yet).
+- Extended `flac_decode_works_in_interp_and_aot` with in-memory encode/decode roundtrip, fLaC magic/length,
+  400-frame/16-bit metadata checks, max-diff bound and empty-audio `E_AUDIO` path (interp + AOT parity).
+
 ### FLAC decoding in `std/audio`
 - New `flac_decode(bytes)` in `std/audio.ail2`: fLaC metadata/STREAMINFO parser (sample rate, channels,
   bits per sample, total samples), frame header sync/block-size/sample-rate/channel-assignment/sample-size,

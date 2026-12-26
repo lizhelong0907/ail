@@ -8507,7 +8507,18 @@ ok = verify(
   and attempt(fn() => au::flac_decode(bytes_from_text("nope")), e => e["code"]) == "E_AUDIO",
   "flac decode"
 )
-print("flac-ok", ok)
+tone = au::audio_tone(8000, 440, 0.05, 0.5)
+eb = au::flac_encode(tone)
+ed = au::flac_decode(eb)
+maxdiff = max(map(range(len(tone["samples"])), fn(i) => abs(tone["samples"][i] - ed["samples"][i])))
+ok2 = verify(
+  bytes_to_text(bytes_slice(eb, 0, 4)) == "fLaC" and len(eb) > 800 and len(eb) < 2000
+  and ed["rate"] == 8000 and ed["channels"] == 1 and ed["bits_per_sample"] == 16 and len(ed["samples"]) == 400
+  and maxdiff < 0.0001
+  and attempt(fn() => au::flac_encode(au::audio_from_samples(8000, 1, [])), e => e["code"]) == "E_AUDIO",
+  "flac encode"
+)
+print("flac-ok", ok, ok2)
 "##;
     let src = src
         .replace("__F0__", dir.join("f0.flac").to_str().unwrap());
@@ -8525,7 +8536,7 @@ print("flac-ok", ok)
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "flac interp failed: {ierr}");
-    assert!(iout.contains("flac-oktrue"), "flac stdout: {iout}");
+    assert!(iout.contains("flac-oktruetrue"), "flac stdout: {iout}");
     let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "flac AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();
