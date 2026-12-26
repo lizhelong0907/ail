@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tiny HTTPS test server for the native TLS tests (test fixture only)."""
-import http.server, ssl, sys
+import http.server, ssl, sys, gzip, zlib
 
 PORT = int(sys.argv[1]); CERT = sys.argv[2]; KEY = sys.argv[3]
 
@@ -25,6 +25,10 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send(200, bytes([0, 1, 2, 255]))
         elif self.path == "/redirect":
             self._send(302, b"", "text/plain", {"Location": "/hello"})
+        elif self.path == "/gzip":
+            self._send(200, gzip.compress(b"hello gzip response " * 10), "text/plain", {"Content-Encoding": "gzip"})
+        elif self.path == "/deflate":
+            self._send(200, zlib.compress(b"hello deflate response " * 10), "text/plain", {"Content-Encoding": "deflate"})
         elif self.path == "/chunked":
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")

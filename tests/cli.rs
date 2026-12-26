@@ -1767,11 +1767,11 @@ fn cli_test_fmt_repl_deps_and_aot_trace_work() {
     // REPL via piped stdin
     let mut child = Command::new(bin()).args(["repl"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     use std::io::Write;
-    child.stdin.as_mut().unwrap().write_all(b"x = 1 + 2\nx * 3\nf = (a, b) => a + b\nf(2, 4)\n:env\n:quit\n").unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"x = 1 + 2\nx * 3\nf = (a, b) => a + b\nf(2, 4)\npoly = (1 +\n  2)\npoly * 4\n:env\n:quit\n").unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code().unwrap_or(-1), 0);
     let ro = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(ro.contains("{\"name\":\"x\",\"value\":3}") && ro.contains("\n9\n") && ro.contains("\n6\n") && ro.contains("\"x\":3"), "repl stdout: {ro}");
+    assert!(ro.contains("{\"name\":\"x\",\"value\":3}") && ro.contains("\n9\n") && ro.contains("\n6\n") && ro.contains("{\"name\":\"poly\",\"value\":3}") && ro.contains("\n12\n") && ro.contains("\"x\":3"), "repl stdout: {ro}");
     // AOT trace via AIL2_TRACE
     let trace_plan = dir.join("trace.ail2");
     fs::write(&trace_plan, "a = 1\nb = sleep_ms(20)\nc = a + 1\n").unwrap();
@@ -1867,6 +1867,12 @@ dl2p = "__DLPATH2__"
 dl2 = http_download(u + "/redirect", dl2p, {ca_file: cert})
 v10 = verify(dl2["status"] == 200 && dl2["url"] == u + "/hello" && read_file(dl2p) == "hello tls", "https download redirect")
 v11 = verify(attempt(fn() => http_request(u + "/hello", {ca_file: "__KEY__"}), (e) => e["code"] == "E_TLS"), "bad ca_file")
+gz = http_request(u + "/gzip", {verify_tls: false, decompress: true})
+v12 = verify(len(gz["body"]) == 200 && gz["body"] == "hello gzip response hello gzip response hello gzip response hello gzip response hello gzip response hello gzip response hello gzip response hello gzip response hello gzip response hello gzip response ", "https gzip decompress")
+df = http_request(u + "/deflate", {verify_tls: false, decompress: true})
+v13 = verify(len(df["body"]) == 230 && df["body"] == "hello deflate response hello deflate response hello deflate response hello deflate response hello deflate response hello deflate response hello deflate response hello deflate response hello deflate response hello deflate response ", "https deflate decompress")
+rawgz = http_request(u + "/gzip", {verify_tls: false})
+v14 = verify(len(rawgz["body_bytes"]) < 200, "decompress default off")
 "#.replace("__PORT__", &port.to_string())
        .replace("__CERT__", cert.to_str().unwrap())
        .replace("__KEY__", key.to_str().unwrap())
@@ -1946,4 +1952,85 @@ v7 = verify(cl2[1]["status"] == 200 && cl2[1]["body"] == "mtls ok", "mtls client
     assert_eq!(code, 0, "tls server build stderr: {err}");
     let o = Command::new(&bin_path).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "tls server aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+
+#[test]
+fn selectors_timezone_zip_multipart_work_in_interp_and_aot() {
+    let dir = tmp_dir("newcaps");
+    let zip_in = dir.join("in.zip");
+    let zip_out = dir.join("out");
+    // Create a deflated test archive with Python's zipfile when available.
+    let py = Command::new("python3").args(["-c", r#"
+import sys, zipfile
+p = sys.argv[1]
+with zipfile.ZipFile(p, 'w', zipfile.ZIP_DEFLATED) as z:
+    z.writestr('dir/', '')
+    z.writestr('dir/a.txt', 'hello zip deflate ' * 100)
+    z.writestr('数据.bin', bytes(range(256)) * 3)
+    z.writestr('empty.txt', '')
+"#, zip_in.to_str().unwrap()]).status();
+    assert!(py.map(|s| s.success()).unwrap_or(false), "python3 zipfile fixture failed");
+    let tz_ok = ["/usr/share/zoneinfo/America/New_York", "/usr/share/lib/zoneinfo/America/New_York"].iter().any(|p| Path::new(p).exists())
+        || std::env::var("TZDIR").ok().map(|d| Path::new(&d).join("America/New_York").exists()).unwrap_or(false);
+    let tz_part = if tz_ok {
+        r#"
+jan = date_parse("2024-01-15T12:00:00Z")
+jul = date_parse("2024-07-15T12:00:00Z")
+vtz1 = verify(tz_offset("America/New_York", jan) == -300 && tz_offset("America/New_York", jul) == -240, "tz offsets")
+vtz2 = verify(date_format(jan, "%Y-%m-%d %H:%M %z", "America/New_York") == "2024-01-15 07:00 -0500" && date_format(jul, "%Y-%m-%d %H:%M %z", "America/New_York") == "2024-07-15 08:00 -0400", "tz format")
+vtz3 = verify(date_from_parts({year: 2024, month: 7, day: 15, hour: 8, minute: 0, tz: "America/New_York"}) == jul, "tz from parts")
+vtz4 = verify(date_format(jul, "%Y-%m-%d %H:%M", "Europe/London") == "2024-07-15 13:00" && date_format(jul, "%H %z", "+08:00") == "20 +0800", "tz other")
+vtz5 = verify(attempt(fn() => date_format(jan, "%Y", "No/Such_Zone"), (e) => e["code"]) == "E_DATE", "tz bad")
+"#
+    } else { "" };
+    let src = r#"
+doc = html_parse("<div id='main'><p class='a b'>p1</p><section><p class='b'>p2</p><a href='/docs/a.html' data-x='foo bar'>link</a><a href='https://x.org/b.pdf'>pdf</a></section><ul><li class='active'>1</li><li>2</li></ul></div>")
+vs1 = verify(len(html_select(doc, "div > p")) == 1 && node_text(html_select(doc, "div > p")[0]) == "p1", "select child")
+vs2 = verify(len(html_select(doc, "div p")) == 2 && len(html_select(doc, "section > p")) == 1, "select desc")
+vs3 = verify(len(html_select(doc, "a[href^='/docs']")) == 1 && len(html_select(doc, "a[href$='.pdf']")) == 1, "select prefix suffix")
+vs4 = verify(len(html_select(doc, "a[href*='x.org']")) == 1 && len(html_select(doc, "a[data-x~='bar']")) == 1, "select contains word")
+vs5 = verify(len(html_select(doc, "li[class!='active']")) == 1 && len(html_select(doc, "a[data-x='foo bar']")) == 1, "select neq quoted")
+vs6 = verify(len(xml_find(xml_parse("<r><a><b id='1'>x</b></a><b id='2'>y</b></r>"), "r > b")) == 1, "select xml child")
+__TZPART__
+vh1 = verify(md5("") == "d41d8cd98f00b204e9800998ecf8427e" && md5("abc") == "900150983cd24fb0d6963f7d28e17f72" && sha1("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709" && sha1("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d", "md5 sha1 vectors")
+vh2 = verify(hmac_sha512("key", "msg") == "1e4b55b925ccc28ed90d9d18fc2393fcbe164c0d84e67e173cc5aa486b7afc106633c66bdc309076f5f8d9fdbbb62456f894f2c23377fbcc12f4ab2940eb6d70", "hmac sha512 vector")
+zs = zip_list("__ZIPIN__")
+vz1 = verify(len(zs) == 4 && zs[0]["name"] == "dir/" && zs[0]["is_dir"] == true && zs[1]["method"] == "deflate" && zs[1]["size"] == 1800, "zip list")
+vz2 = verify(len(zip_read("__ZIPIN__", "dir/a.txt")) == 1800 && re_test("^hello zip", bytes_to_text(zip_read("__ZIPIN__", "dir/a.txt"))), "zip read text")
+vz3 = verify(bytes_to_ints(zip_read("__ZIPIN__", "数据.bin"))[0] == 0 && len(zip_read("__ZIPIN__", "数据.bin")) == 768 && len(zip_read("__ZIPIN__", "empty.txt")) == 0, "zip read bin")
+zf = zip_extract("__ZIPIN__", "__ZIPOUT__")
+vz4 = verify(len(zf) == 3 && len(read_bytes(join_path("__ZIPOUT__", "数据.bin"))) == 768 && re_test("^hello zip", read_file(join_path("__ZIPOUT__", "dir/a.txt"))), "zip extract")
+vz5 = verify(attempt(fn() => zip_read("__ZIPIN__", "nope"), (e) => e["code"]) == "E_ZIP", "zip missing")
+zc = zip_create("__ZIPCREATED__", [{"name": "big.txt", "data": "compress me compress me compress me compress me compress me compress me compress me compress me"}, {"name": "small.txt", "data": "x"}, {"name": "sub/", "data": nil}, {"name": "sub/c.bin", "data": bytes_from_ints([1,2,255])}])
+vz6 = verify(len(zip_list(zc)) == 4 && bytes_to_text(zip_read(zc, "big.txt")) == "compress me compress me compress me compress me compress me compress me compress me compress me" && bytes_to_ints(zip_read(zc, "sub/c.bin")) == [1,2,255], "zip create")
+mp = multipart_encode([{name: "title", value: "hello world"}, {name: "file", filename: "a.bin", data: bytes_from_ints([0,1,2,255]), content_type: "application/x-bin"}], {boundary: "BOUND"})
+vm1 = verify(mp["content_type"] == "multipart/form-data; boundary=BOUND", "mp meta")
+parts = multipart_parse(mp["content_type"], mp["body"])
+vm2 = verify(len(parts) == 2 && parts[0]["name"] == "title" && bytes_to_text(parts[0]["data"]) == "hello world" && parts[0]["filename"] == nil, "mp field")
+vm3 = verify(parts[1]["name"] == "file" && parts[1]["filename"] == "a.bin" && parts[1]["content_type"] == "application/x-bin" && bytes_to_ints(parts[1]["data"]) == [0,1,2,255], "mp file")
+vm4 = verify(attempt(fn() => multipart_encode([{name: "x\r\ny", value: "z"}]), (e) => e["code"]) == "E_ARGS", "mp injection")
+"#
+        .replace("__TZPART__", tz_part)
+        .replace("__ZIPIN__", zip_in.to_str().unwrap())
+        .replace("__ZIPOUT__", zip_out.to_str().unwrap())
+        .replace("__ZIPCREATED__", dir.join("created.zip").to_str().unwrap());
+    let plan = dir.join("newcaps.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "newcaps interp stderr: {err}");
+    let bin_path = dir.join("newcaps_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "newcaps build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "newcaps aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    // Validate created archive with Python zipfile when available.
+    let check = Command::new("python3").args(["-c", r#"
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+assert z.testzip() is None
+assert z.read('big.txt') == b'compress me compress me compress me compress me compress me compress me compress me compress me'
+assert z.read('sub/c.bin') == bytes([1,2,255])
+"#, dir.join("created.zip").to_str().unwrap()]).status();
+    if let Ok(st) = check { assert!(st.success(), "python zipfile rejects created archive"); }
 }

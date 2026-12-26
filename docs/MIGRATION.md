@@ -51,7 +51,12 @@ python3 examples/migrations/compare.py
 9. **Ecosystem**: no pip equivalent. Local modules use `use`, aliases
    (`use "mod" as m`, `m::name`), and vendoring via `ail2 add` + `ail2.json`.
    Anything outside built-ins must be local or invoked through `sh`/`exec`.
-10. **TLS/third-party network** delegates to `curl`; plain HTTP/1.1 is native.
+10. **Native TLS/networking**: HTTP/1.1 and HTTPS (dynamic system OpenSSL with
+    cert/hostname/IP verification and mTLS; curl fallback only when OpenSSL is
+    absent) plus built-in TLS servers and multipart are native. System libraries
+    used dynamically: OpenSSL (TLS), zlib (preferred for compression; pure-Rust
+    fallback now exists), SQLite3 (DB). ZIP archives, IANA time zones (tzdata),
+    rich DOM selectors and gzip/deflate HTTP response decoding are built in.
 
 All four scripts passed in both interpreter and AOT-compiled forms (AOT build
 checked for the module/package test; scripts are interpreter-verified by

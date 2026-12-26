@@ -6,8 +6,8 @@ available in both the interpreter and AOT binaries (the runtime embeds
 
 - **Structured results, explicit errors.** Functions return maps/lists (not
   opaque objects) and fail with JSON errors and stable codes: `E_ARGS`,
-  `E_REGEX`, `E_DATE`, `E_CSV`, `E_DB`, `E_HTTP`, `E_ZLIB`, `E_ENCODING`,
-  `E_USER`, `E_TLS`, plus the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes.
+  `E_REGEX`, `E_DATE`, `E_CSV`, `E_DB`, `E_HTTP`, `E_ZLIB`, `E_ZIP`,
+  `E_ENCODING`, `E_USER`, `E_TLS`, plus the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes.
 - **No hidden global state.** SQLite opens a connection per call or per batch;
   HTTP is a request -> response function; regex/date/CSV are pure.
 - **Parallel by default, explicit sequencing.** Nodes without a data dependency
@@ -113,7 +113,16 @@ All timestamps are integer milliseconds since Unix epoch (Int).
   (map fields are local wall time at `tz_offset_min`).
 - `date_add(ms, amount, unit)` / `date_diff(a, b, unit?)`: units `ms s m h d w`;
   `date_diff` returns `(b - a) / unit`.
-Errors: `E_DATE` (offset range ±1440 minutes). No IANA timezone database: pass a fixed offset; `date_parse` understands ISO offsets.
+- **IANA time zones**: `date_format`, `date_parts`, `date_from_parts` (map field
+  `tz`) and `tz_offset(tz, ms)` accept an IANA zone name such as
+  `"America/New_York"` or `"Europe/London"` in place of an integer offset.
+  Zones are parsed from the system TZif database (`TZDIR`, then
+  `/usr/share/zoneinfo`, `/usr/share/lib/zoneinfo`, ...); DST transitions are
+  honored. Fixed-offset strings (`"Z"`, `"UTC"`, `"UTC+8"`, `"+08:00"`) are
+  also accepted. `date_parts` reports the active `tz_offset_min`. Missing tzdata
+  or an unknown zone is `E_DATE` (on Windows set `TZDIR` to an extracted tzdata
+  directory or use fixed offsets). `date_parse` understands ISO offsets; the
+  default timezone for formatting without an argument remains UTC.
 
 ## CSV
 
@@ -164,9 +173,12 @@ entities decoded) both return a document node:
 ```
 
 - `html_select(root, selector)` / `xml_find(root, selector)`: selector list
-  separated by commas; compound selectors `tag`, `*`, `#id`, `.class`,
-  `[attr]`, `[attr=value]`; whitespace means descendant (`ul li`, `li.active a`).
-  Results are a list in document order.
+  separated by commas; compound selectors `tag`, `*`, `#id`, `.class`, attribute
+  tests `[attr]`, `[attr=value]`, `[attr!=value]`, `[attr~=word]`,
+  `[attr^=prefix]`, `[attr$=suffix]`, `[attr*=substr]` (quoted values allowed);
+  whitespace means descendant (`ul li`, `li.active a`) and `>` means direct
+  child (`div > p`, `table > tbody > tr`). Results are a list in document order
+  (de-duplicated across comma alternatives).
 - `node_text(node)` recursively collects text with normalized whitespace.
 - `node_attr(node, name)` returns the attribute string or `nil`.
 - `html_text(html)` remains the quick strip-tags helper when a DOM is not needed.
@@ -192,9 +204,13 @@ entities decoded) both return a document node:
 - `http_request(url, opts?) -> {status, body, body_bytes, headers, url}`; opts
   `{method: "GET", headers: {...}, body: ..., timeout_s: 30,
   follow_redirects: true, max_redirects: 5, verify_tls: true, ca_file?, ca_path?,
-  cert_file?, key_file?}`
+  cert_file?, key_file?, decompress: false}`
   (`body` string/bytes is sent raw, map/list/number/bool is JSON-serialized;
-  header CR/LF rejected). Both `http://` and `https://` are native std HTTP/1.1
+  header CR/LF rejected). With `decompress: true` the request advertises
+  `Accept-Encoding: gzip` (unless set explicitly) and decodes `gzip`/`deflate`
+  response bodies for `body`/`body_bytes` (on decode, `content-encoding` is
+  removed and `content-length` updated to the decoded size); `http_get`/`http_post`
+  pass the option through. Both `http://` and `https://` are native std HTTP/1.1
   clients (no curl, no external process) when OpenSSL is available:
   Content-Length/chunked responses, binary bodies, case-normalized `headers`,
   redirect resolution including relative/dot-segment URLs. Response `url` is the
@@ -206,6 +222,16 @@ entities decoded) both return a document node:
   `timeout_s`, `follow_redirects`, `max_redirects`, `verify_tls`, `ca_file`,
   `ca_path`, `cert_file`, `key_file`). Creates parent directories. Redirects
   keep the final URL.
+- `multipart_encode(parts, opts?) -> {body: bytes, content_type, boundary}`:
+  builds a `multipart/form-data` body from a list of maps `{name, value}` (plain
+  field) or `{name, filename, data, content_type?}` (file part; data string or
+  bytes). `opts.boundary` overrides the random boundary; CR/LF/quote injection in
+  names/filenames/content types is `E_ARGS`.
+- `multipart_parse(content_type, body) -> list<{name, filename, content_type, data}>`:
+  parses a multipart body (`body` bytes or string) into parts; `filename` and
+  `content_type` are `nil` when absent, `data` is bytes. Useful in `http_serve`
+  handlers with `req["headers"]["content-type"]` and `req["body_bytes"]`.
+  For `application/x-www-form-urlencoded` use `parse_query(bytes_to_text(body))`.
 - `http_serve(port, handler, opts?)` blocks accepting connections:
   opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000,
   tls_cert?: path, tls_key?: path, tls_client_ca?: path}`.
@@ -231,6 +257,8 @@ entities decoded) both return a document node:
   Handler errors are caught and sent as HTTP 500 JSON error; malformed request
   -> 400. Returns `{port, served, host, tls}` when `max_requests` is reached.
   Server responses always use `Content-Length` (keep-alive friendly).
+  `timeout_ms` is the per-connection idle timeout; with `max_requests > 0` the
+  call returns once that many requests have been handled.
 
 ## Binary data (`bytes`)
 
@@ -255,15 +283,36 @@ entities decoded) both return a document node:
 
 ## Compression, hashing, encodings, URLs, HTML
 
-- `zlib_compress(text|bytes) -> base64 string`, `zlib_decompress(base64) -> text`
-  (dynamically loads zlib; `E_ZLIB` if missing or invalid). Raw variants:
-  `zlib_compress_bytes`, `zlib_decompress_bytes`.
+- `zlib_compress(text|bytes) -> base64 string`, `zlib_decompress(base64) -> text`;
+  raw variants `zlib_compress_bytes`, `zlib_decompress_bytes`. Uses system zlib
+  when present, otherwise a built-in pure-Rust RFC 1951 inflate / stored-block
+  deflate fallback (works even with no zlib shared library). Invalid data is
+  `E_ZLIB`; 128 MiB cap.
 - `gzip_compress(text|bytes) -> base64 string`, `gzip_decompress(base64) -> text`,
-  raw bytes variants `gzip_compress_bytes`, `gzip_decompress_bytes` (uses dynamic
-  zlib `gz*` API; `E_ZLIB` if zlib is missing or input is invalid; 128 MiB cap).
+  raw bytes variants `gzip_compress_bytes`, `gzip_decompress_bytes` (system zlib
+  `gz*` API when available, otherwise the same pure-Rust deflate fallback;
+  concatenated gzip members, CRC/ISIZE validation, 128 MiB cap; `E_ZLIB` on
+  invalid data).
+- **ZIP archives** (pure Rust; reads stored + DEFLATE entries, writes stored or
+  zlib-compressed entries, UTF-8 names, CRC32 checked, zip64/encrypted entries
+  rejected, 256 MiB per-entry cap, 4 GiB archive cap):
+  - `zip_list(zip) -> list<{name, size, compressed_size, method, crc32, is_dir}>`
+    where `zip` is a path string or the archive `bytes`; `method` is `"store"` or
+    `"deflate"`.
+  - `zip_read(zip, name) -> bytes` extracts one entry.
+  - `zip_extract(zip, dest_dir) -> list<path>` extracts safely (absolute paths,
+    `..`, backslashes, drive colons in entry names are `E_ZIP`; creates parents
+    and directories; returns extracted file paths).
+  - `zip_create(path, entries) -> path` creates an archive from a map
+    `name -> string|bytes` or a list of `{name, data}` (a trailing `/` with
+    `data: nil` or omitted creates a directory entry); compressible entries use
+    raw DEFLATE when system zlib is available, otherwise stored blocks.
+    Path traversal names are rejected with `E_ZIP`.
 - `b64_encode(s)`, `b64_decode(s)`, `hex_encode(s)`, `hex_decode(s)`.
-- `sha256(s) -> hex`, `sha512(s) -> hex`, `hmac_sha256(key, s) -> hex`,
-  `ct_equal(a, b) -> bool` (constant-time comparison for bytes/strings).
+- `sha256(s) -> hex`, `sha512(s) -> hex`, `md5(s) -> hex` (legacy checksums),
+  `sha1(s) -> hex` (legacy checksums), `hmac_sha256(key, s) -> hex`,
+  `hmac_sha512(key, s) -> hex`, `ct_equal(a, b) -> bool` (constant-time
+  comparison for bytes/strings); hash inputs accept strings or `bytes`.
 - `random_bytes(n) -> bytes` (0..1 MiB; OS CSPRNG: `/dev/urandom` / `BCryptGenRandom`).
 - AES-256/192/128 (pure Rust, keys 16/24/32 bytes):
   - `aes_gcm_encrypt(key, plaintext, opts?) -> {nonce, ciphertext, tag}`; opts

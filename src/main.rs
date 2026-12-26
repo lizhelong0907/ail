@@ -580,6 +580,30 @@ fn repl_json(v: &Value) -> String {
     value::json_quote(&v.display())
 }
 
+fn repl_needs_more(src: &str) -> bool {
+    let b = src.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' { i += 2; continue; }
+            if c == q { quote = None; }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    depth > 0 || quote.is_some()
+}
+
 fn repl_has_assignment(line: &str) -> bool {
     let b = line.as_bytes();
     let mut depth = 0i32;
@@ -628,13 +652,13 @@ fn repl() {
             Ok(_) => {}
             Err(_) => break,
         }
-        let line = line.trim();
-        if line.is_empty() { continue; }
-        if line.starts_with(':') {
-            match line {
+        let first = line.trim();
+        if first.is_empty() { continue; }
+        if first.starts_with(':') {
+            match first {
                 ":q" | ":quit" | ":exit" => break,
                 ":help" => {
-                    println!("{}", value::json_quote("commands: :help :env :plan :reset :quit; input: assignment `name = expr` / `name: type = expr` or expression"));
+                    println!("{}", value::json_quote("commands: :help :env :plan :reset :quit; input: assignment `name = expr` / `name: type = expr` or expression (unclosed (), [], {} or strings continue on the next line with ...>)"));
                 }
                 ":env" => {
                     let parts: Vec<String> = env.iter().map(|(k, v)| format!("{}:{}", value::json_quote(k), repl_json(v))).collect();
@@ -648,6 +672,19 @@ fn repl() {
             }
             continue;
         }
+        let mut buf = first.to_string();
+        while repl_needs_more(&buf) {
+            if interactive { eprint!("...> "); let _ = std::io::stderr().flush(); }
+            let mut cont = String::new();
+            match stdin.lock().read_line(&mut cont) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            buf.push('\n');
+            buf.push_str(cont.trim_end_matches('\n').trim_end_matches('\r'));
+        }
+        let line = buf.trim();
         // Assignment only when there is a top-level single `=` (ignoring ==, =>, <=, >=, !=).
         let is_assignment = repl_has_assignment(line);
         let (name_opt, expr, contract) = if is_assignment {

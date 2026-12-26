@@ -37,7 +37,7 @@ them). The output parses and runs identically.
 
 ## `ail2 repl`
 
-Line-oriented REPL (works interactively or from piped stdin). Input:
+REPL (works interactively or from piped stdin). Input:
 
 - `name = expr` or `name: type = expr` assigns into the session environment;
   prints `{"name":"name","value":<json>}`.
@@ -48,6 +48,9 @@ Line-oriented REPL (works interactively or from piped stdin). Input:
 ```sh
 printf 'x = 1 + 2\nx * 3\n:quit\n' | ail2 repl
 ```
+
+Input with unclosed `()`, `[]`, `{}` or strings continues on following lines
+(interactive prompt `...>`), so multi-line literals/lambdas can be typed.
 
 Errors are printed as JSON error lines on stderr; the REPL continues.
 

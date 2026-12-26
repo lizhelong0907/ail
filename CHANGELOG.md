@@ -31,6 +31,15 @@
 - AOT compiles pure numeric/boolean lambda bodies to raw `i128` expressions with checked fallback and fuses `map(filter(...))`; C/Rust baseline harness in `bench/native/`.
 
 ### Runtime & stdlib
+- **REPL multi-line input**: unclosed brackets/braces/strings continue on the next line (`...>` continuation prompt; piped stdin too); `:help` updated.
+- **Selectors, IANA time zones, ZIP, multipart, pure-Rust DEFLATE**:
+  - `html_select`/`xml_find`: `>` direct-child combinator and attribute operators `!=`, `~=`, `^=`, `$=`, `*=` with quoted values.
+  - IANA time zones through system TZif files (`TZDIR`/`/usr/share/zoneinfo`, DST-aware) for `date_format`/`date_parts`/`date_from_parts` plus `tz_offset(tz, ms)`, fixed-offset strings (`"UTC+8"`, `"+08:00"`).
+  - Pure-Rust RFC 1951 DEFLATE inflate (stored/fixed/dynamic blocks) and stored-block deflate encoder; `zlib_*`/`gzip_*` fall back to it when system zlib is absent; CRC32/Adler32 validation.
+  - ZIP builtins `zip_list`/`zip_read`/`zip_extract`/`zip_create` (stored + DEFLATE read; stored or zlib-deflated write; CRC checks, UTF-8 names, traversal protection, zip64/encrypted rejected, 256 MiB entry cap).
+  - Hash helpers `md5`, `sha1`, `hmac_sha512` added alongside `sha256`/`sha512`/`hmac_sha256` (string or bytes input).
+  - `multipart_encode`/`multipart_parse` for form-data uploads and server handlers; `http_request` option `decompress: true` for gzip/deflate responses (curl fallback uses `--compressed`).
+  - Unit tests against Python zlib/gzip fixtures and Python zipfile validation; new interp+AOT integration test.
 - **HTTPS server + mutual TLS**: `http_serve` accepts `{tls_cert, tls_key, tls_client_ca}` (PEM) and serves HTTPS through a shared dynamic-OpenSSL `SSL_CTX` with `SSL_accept` per connection; mTLS requires client certs verified against `tls_client_ca`; request map includes `tls` bool and result includes `tls`; client options `cert_file`/`key_file` present client certificates for mTLS (curl fallback uses `--cert`/`--key`); TLS read errors map to `E_TLS`.
 - **Built-in TLS (`https://`)**: native HTTPS client via runtime-dynamic OpenSSL (`dlopen`/`LoadLibraryA`, zero Cargo deps): TLS handshake, SNI, system CA trust store (`SSL_CERT_FILE`/`SSL_CERT_DIR`), hostname + IP-SAN verification, `verify_tls` opt-out, `ca_file`/`ca_path`, `E_TLS` errors. Works for `http_request`/`http_get`/`http_post`/`http_download` and redirects in interpreter and AOT; falls back to curl only when OpenSSL is absent. Added fixture HTTPS server/cert and interp+AOT TLS integration test.
 - **Modules/packages + migration suite (roadmap step 8)**: `use "mod" as alias` namespaces (`alias::name`, qualified identifiers, internal reference rewriting, multiple aliases of one module); nearest-ancestor `ail2.json` manifest dependency resolution; `ail2 add <alias> <file-or-dir>` copies modules into `vendor/` and updates manifest; 4 Python↔AIL-2 migration pairs in `examples/migrations/` with `compare.py` (exact JSON parity) and `docs/MIGRATION.md` reporting LOC/token counts and gaps.
