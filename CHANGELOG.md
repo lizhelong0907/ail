@@ -2,6 +2,20 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M1 — FFI (C ABI): call anything
+- New builtins `ffi_open(path?)`, `ffi_call(handle, symbol, signature, args?)`, `ffi_close(handle)`:
+  `dlopen`/`dlsym` on Unix (macOS-safe), `LoadLibraryA`/`GetProcAddress` on Windows — libc, system APIs and
+  third-party shared libraries are callable from AIL. Signature syntax `"long(char*)"` with C types
+  `void/int/uint/long/ulong/double/string(char*)/ptr(void*)`; returned `char*` is copied back as a string
+  (NULL -> `nil`), pointers travel as `Int`, handles are small integers (`E_FFI` on missing library/symbol/
+  bad signature/closed handle, `E_ARGS` on arity mismatch). v1: <=6 integer/pointer/string args or <=8
+  doubles (no mixed int+double ABI); double/void return for the double path.
+- Works in the interpreter and in AOT binaries (same embedded runtime, no extra link step; `libdl` on Linux).
+- New `docs/AI_CORE.md` roadmap (kernel primitives vs self-hosted AIL stdlib; M1 FFI -> M2 mutable buffer
+  -> M3 loops/recursion safety -> M4 concurrency -> M5 user types -> M6 self-hosted stdlib).
+- Test: `ffi_calls_libc_symbols_in_interp_and_aot` (`getpid`, `strlen`, `abs`, `strdup`, `libm sqrt`,
+  error/close semantics; interp + AOT). Total **2 unit + 63 integration**.
+
 ### Pure-Rust SQLite engine — no C compiler
 - **Removed the C build dependency**: deleted `build.rs` and `vendor/sqlite3.c`; the project now has no C sources, no build script, zero Cargo dependencies, and no AOT native-library linking step. Building needs only the Rust toolchain (its standard platform linker); SQLite compiles nowhere at build time.
 - **Built-in SQLite 3 file format**: pure-Rust reader/writer for ordinary rowid tables — `sqlite_master` page 1, multi-page table B-trees (leaf + interior pages with splits), overflow-page payload chains, all record serial types (NULL/int8..int64/float/text/blob/0/1), `INTEGER PRIMARY KEY` NULL-column rowid aliasing, type affinity on writes, autoindex B-trees (true B-tree splits, no duplicate separator keys) for single/composite `PRIMARY KEY` and `UNIQUE` constraints, and `AUTOINCREMENT` via persisted `sqlite_sequence`. Output passes `PRAGMA integrity_check` and interoperates bidirectionally with Python `sqlite3` (including large blobs, 12k-row multi-level indexes, composite constraints, explicit Python inserts/updates/deletes).

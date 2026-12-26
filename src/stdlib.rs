@@ -251,6 +251,9 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "http_serve" => Some(b_http_serve(args, node, holes)),
         "ws_exchange" => Some(b_ws_exchange(args, node)),
         "ws_serve" => Some(b_ws_serve(args, node, holes)),
+        "ffi_open" => Some(b_ffi_open(args, node)),
+        "ffi_call" => Some(b_ffi_call(args, node)),
+        "ffi_close" => Some(b_ffi_close(args, node)),
         _ => None,
     }
 }
@@ -14430,4 +14433,303 @@ mod pure_deflate_tests {
             }
         }
     }
+}
+
+// ---------------- FFI (C ABI) ----------------
+//
+// The escape hatch that lets AIL call anything already compiled for the platform:
+// libc, system APIs, third-party shared libraries. Pointers are carried as Int
+// (x86_64 user-space addresses fit in 48 bits). ABI: up to 6 integer/pointer/
+// string args in integer registers, or up to 8 doubles in vector registers (v1;
+// mixed int+double signatures are rejected). Strings are copied to NUL-terminated
+// buffers for the call; a returned `char*` is copied back as a string (NULL -> nil).
+//
+//   h = ffi_open("")                       # nil/"" = current process (libc)
+//   pid = ffi_call(h, "getpid", "int()", [])
+//   n = ffi_call(h, "strlen", "long(char*)", ["hello"])
+//   ffi_close(h)
+
+static FFI_HANDLES: OnceLock<std::sync::Mutex<Vec<Option<usize>>>> = OnceLock::new();
+
+fn ffi_registry() -> &'static std::sync::Mutex<Vec<Option<usize>>> {
+    FFI_HANDLES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(unix)]
+mod ffi_sys {
+    use core::ffi::{c_char, c_int, c_void};
+    #[cfg(target_os = "linux")]
+    #[link(name = "dl")]
+    extern "C" {
+        pub fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dlclose(handle: *mut c_void) -> c_int;
+        pub fn dlerror() -> *const c_char;
+    }
+    #[cfg(not(target_os = "linux"))]
+    extern "C" {
+        pub fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        pub fn dlclose(handle: *mut c_void) -> c_int;
+        pub fn dlerror() -> *const c_char;
+    }
+    #[cfg(target_os = "macos")]
+    pub const RTLD_FLAGS: c_int = 2 | 0x8; // RTLD_NOW | RTLD_GLOBAL
+    #[cfg(not(target_os = "macos"))]
+    pub const RTLD_FLAGS: c_int = 2 | 0x100; // RTLD_NOW | RTLD_GLOBAL
+
+    pub fn dl_error() -> String {
+        unsafe {
+            let p = dlerror();
+            if p.is_null() { "unknown dynamic-loader error".into() }
+            else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod ffi_sys {
+    use core::ffi::{c_char, c_int, c_void};
+    extern "system" {
+        pub fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        pub fn GetProcAddress(h: *mut c_void, name: *const c_char) -> *mut c_void;
+        pub fn FreeLibrary(h: *mut c_void) -> c_int;
+        pub fn GetLastError() -> u32;
+    }
+    pub const RTLD_FLAGS: c_int = 0;
+    pub fn dl_error() -> String { format!("Windows loader error {}", unsafe { GetLastError() }) }
+}
+
+#[cfg(unix)]
+fn ffi_open_raw(path: &str) -> Result<usize, String> {
+    use std::ffi::CString;
+    unsafe {
+        let _ = ffi_sys::dlerror(); // clear any stale error
+        let c = if path.is_empty() { None } else {
+            Some(CString::new(path).map_err(|_| "ffi_open: library path contains NUL".to_string())?)
+        };
+        let p = match &c {
+            Some(cs) => cs.as_ptr(),
+            None => std::ptr::null(),
+        };
+        let h = ffi_sys::dlopen(p, ffi_sys::RTLD_FLAGS);
+        if h.is_null() {
+            return Err(format!("ffi_open: cannot open {:?}: {}", path, ffi_sys::dl_error()));
+        }
+        Ok(h as usize)
+    }
+}
+
+#[cfg(windows)]
+fn ffi_open_raw(path: &str) -> Result<usize, String> {
+    use std::ffi::CString;
+    unsafe {
+        let c = if path.is_empty() { CString::new("ucrtbase.dll").unwrap() } else {
+            CString::new(path).map_err(|_| "ffi_open: library path contains NUL".to_string())?
+        };
+        let h = ffi_sys::LoadLibraryA(c.as_ptr());
+        if h.is_null() { return Err(format!("ffi_open: cannot open {:?}: {}", path, ffi_sys::dl_error())); }
+        Ok(h as usize)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn ffi_open_raw(_path: &str) -> Result<usize, String> { Err("ffi_open: unsupported platform".into()) }
+
+#[cfg(unix)]
+fn ffi_sym_raw(handle: usize, name: &str) -> Result<usize, String> {
+    use std::ffi::CString;
+    use core::ffi::c_void;
+    unsafe {
+        let c = CString::new(name).map_err(|_| "ffi_call: symbol name contains NUL".to_string())?;
+        let _ = ffi_sys::dlerror();
+        let p = ffi_sys::dlsym(handle as *mut c_void, c.as_ptr());
+        if p.is_null() {
+            return Err(format!("ffi_call: symbol {:?} not found: {}", name, ffi_sys::dl_error()));
+        }
+        let _ = c;
+        Ok(p as usize)
+    }
+}
+
+#[cfg(windows)]
+fn ffi_sym_raw(handle: usize, name: &str) -> Result<usize, String> {
+    use std::ffi::CString;
+    use core::ffi::c_void;
+    unsafe {
+        let c = CString::new(name).map_err(|_| "ffi_call: symbol name contains NUL".to_string())?;
+        let p = ffi_sys::GetProcAddress(handle as *mut c_void, c.as_ptr());
+        if p.is_null() {
+            return Err(format!("ffi_call: symbol {:?} not found: {}", name, ffi_sys::dl_error()));
+        }
+        Ok(p as usize)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn ffi_sym_raw(_handle: usize, _name: &str) -> Result<usize, String> { Err("ffi_call: unsupported platform".into()) }
+
+#[cfg(unix)]
+fn ffi_close_raw(handle: usize) {
+    unsafe { let _ = ffi_sys::dlclose(handle as *mut core::ffi::c_void); }
+}
+#[cfg(windows)]
+fn ffi_close_raw(handle: usize) {
+    unsafe { let _ = ffi_sys::FreeLibrary(handle as *mut core::ffi::c_void); }
+}
+#[cfg(not(any(unix, windows)))]
+fn ffi_close_raw(_handle: usize) {}
+
+fn ffi_handle_of(v: &Value, name: &str, node: &str) -> Result<usize, AilError> {
+    let id = match v.as_int() { Some(i) => i, None => return Err(err("E_TYPE", format!("{name}: handle must be an integer from ffi_open"), node)) };
+    let reg = ffi_registry().lock().unwrap();
+    if id < 0 || id as usize >= reg.len() {
+        return Err(err("E_FFI", format!("{name}: unknown ffi handle {id}"), node));
+    }
+    reg[id as usize].ok_or_else(|| err("E_FFI", format!("{name}: ffi handle {id} was closed"), node))
+}
+
+fn b_ffi_open(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_open", args, 0, 1, node)?;
+    let path = match args.get(0) {
+        None => String::new(),
+        Some(v) if v.is_nil() => String::new(),
+        Some(v) => v.as_str_ref().ok_or_else(|| err("E_TYPE", "ffi_open: library path must be a string or nil", node))?.to_string(),
+    };
+    let raw = ffi_open_raw(&path).map_err(|e| err("E_FFI", e, node))?;
+    let mut reg = ffi_registry().lock().unwrap();
+    reg.push(Some(raw));
+    Ok(Value::Int((reg.len() - 1) as i64))
+}
+
+fn b_ffi_close(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_close", args, 1, 1, node)?;
+    let raw = ffi_handle_of(&args[0], "ffi_close", node)?;
+    {
+        let mut reg = ffi_registry().lock().unwrap();
+        if let Some(slot) = reg.get_mut(args[0].as_int().unwrap() as usize) { *slot = None; }
+    }
+    ffi_close_raw(raw);
+    Ok(Value::Nil)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FfiTy { Void, Int, UInt, Long, ULong, Double, Str, Ptr }
+
+fn parse_ffi_ty(raw: &str, is_return: bool, node: &str) -> Result<FfiTy, AilError> {
+    let scrubbed = raw.trim().trim_start_matches("const ").trim();
+    let small = scrubbed.replace(' ', "").to_lowercase();
+    let ty = match small.as_str() {
+        "void" => FfiTy::Void,
+        "int" | "i32" | "c_int" | "int32" => FfiTy::Int,
+        "uint" | "u32" | "c_uint" | "uint32" => FfiTy::UInt,
+        "long" | "i64" | "longlong" | "int64" | "isize" => FfiTy::Long,
+        "ulong" | "u64" | "unsignedlong" | "unsignedlonglong" | "uint64" | "size_t" | "usize" => FfiTy::ULong,
+        "double" | "f64" => FfiTy::Double,
+        "string" | "str" | "char*" | "cstr" => FfiTy::Str,
+        "ptr" | "pointer" | "void*" | "handle" => FfiTy::Ptr,
+        _ => return Err(err("E_FFI", format!("ffi_call: unknown C type {scrubbed:?} in signature (v1 supports: void, int, uint, long, ulong, double, string/char*, ptr/void*)"), node)),
+    };
+    if ty == FfiTy::Void && !is_return {
+        return Err(err("E_FFI", "ffi_call: void is only allowed as the return type", node));
+    }
+    Ok(ty)
+}
+
+fn parse_ffi_sig(sig: &str, node: &str) -> Result<(FfiTy, Vec<FfiTy>), AilError> {
+    let s = sig.trim();
+    let lp = s.find('(').ok_or_else(|| err("E_FFI", format!("ffi_call: bad signature {sig:?}; expected e.g. \"long(char*)\""), node))?;
+    let rp = s.rfind(')').ok_or_else(|| err("E_FFI", format!("ffi_call: bad signature {sig:?}; missing ')'"), node))?;
+    if rp < lp || !s[rp + 1..].trim().is_empty() {
+        return Err(err("E_FFI", format!("ffi_call: bad signature {sig:?}; expected e.g. \"long(char*)\""), node));
+    }
+    let ret = parse_ffi_ty(&s[..lp], true, node)?;
+    let inner = s[lp + 1..rp].trim();
+    let mut arg_tys = Vec::new();
+    if !inner.is_empty() && inner != "void" {
+        for part in inner.split(',') {
+            arg_tys.push(parse_ffi_ty(part, false, node)?);
+            if arg_tys.len() > 8 {
+                return Err(err("E_FFI", "ffi_call: at most 8 arguments supported", node));
+            }
+        }
+    }
+    Ok((ret, arg_tys))
+}
+
+fn as_ffi_int(v: &Value, name: &str, idx: usize, node: &str) -> Result<i64, AilError> {
+    match v.as_int().or_else(|| v.as_num().map(|n| n as i64)) {
+        Some(i) => Ok(i),
+        None => Err(err("E_TYPE", format!("{name}: argument {} must be an integer", idx + 1), node)),
+    }
+}
+
+fn ffi_result_word(ret: FfiTy, raw: u64) -> Value {
+    match ret {
+        FfiTy::Void => Value::Nil,
+        FfiTy::Int => Value::Int(((raw as u32) as i32) as i64),
+        FfiTy::UInt => Value::Int((raw as u32) as i64),
+        FfiTy::Long | FfiTy::ULong | FfiTy::Ptr => Value::Int(raw as i64),
+        FfiTy::Str => {
+            if raw == 0 { Value::Nil }
+            else { unsafe { Value::str(std::ffi::CStr::from_ptr(raw as *const core::ffi::c_char).to_string_lossy().into_owned()) } }
+        }
+        FfiTy::Double => Value::Num(f64::from_bits(raw)),
+    }
+}
+
+fn b_ffi_call(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_call", args, 3, 4, node)?;
+    let handle = ffi_handle_of(&args[0], "ffi_call", node)?;
+    let sym_name = sarg("ffi_call", args, 1, node)?;
+    let sig = sarg("ffi_call", args, 2, node)?;
+    let (ret, arg_tys) = parse_ffi_sig(sig, node)?;
+    let call_args: Vec<Value> = match args.get(3) {
+        None => Vec::new(),
+        Some(v) if v.is_nil() => Vec::new(),
+        Some(v) => list_of(v).ok_or_else(|| err("E_TYPE", "ffi_call: argument 4 must be a list of arguments", node))?,
+    };
+    if call_args.len() != arg_tys.len() {
+        return Err(err("E_ARGS", format!("ffi_call: signature {sig:?} expects {} argument(s), got {}", arg_tys.len(), call_args.len()), node));
+    }
+    let addr = ffi_sym_raw(handle, sym_name).map_err(|e| err("E_FFI", e, node))?;
+    let uses_double = arg_tys.iter().any(|t| *t == FfiTy::Double);
+    if uses_double {
+        // v1: all arguments must be double (mixed int/double ABI not supported).
+        if arg_tys.iter().any(|t| *t != FfiTy::Double) || !matches!(ret, FfiTy::Double | FfiTy::Void) {
+            return Err(err("E_FFI", "ffi_call: v1 supports either all-integer/pointer arguments or all-double arguments (and double/void return for the double case)", node));
+        }
+        let mut d = [0f64; 8];
+        for (i, v) in call_args.iter().enumerate() {
+            d[i] = match v.as_int().map(|x| x as f64).or_else(|| v.as_num()) { Some(x) => x, None => return Err(err("E_TYPE", format!("ffi_call: argument {} must be a number", i + 1), node)) };
+        }
+        let f: extern "C" fn(f64, f64, f64, f64, f64, f64, f64, f64) -> f64 = unsafe { std::mem::transmute(addr) };
+        let r = f(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+        return Ok(if ret == FfiTy::Void { Value::Nil } else { Value::Num(r) });
+    }
+    // integer/pointer/string family: up to 6 register args
+    if arg_tys.len() > 6 {
+        return Err(err("E_FFI", "ffi_call: at most 6 integer/pointer/string arguments supported", node));
+    }
+    let mut c_strings: Vec<std::ffi::CString> = Vec::new();
+    let mut words = [0u64; 6];
+    for (i, ty) in arg_tys.iter().enumerate() {
+        let v = &call_args[i];
+        words[i] = match ty {
+            FfiTy::Int | FfiTy::UInt | FfiTy::Long | FfiTy::ULong => as_ffi_int(v, "ffi_call", i, node)? as u64,
+            FfiTy::Ptr => match v { x if x.is_nil() => 0, x => as_ffi_int(x, "ffi_call", i, node)? as u64 },
+            FfiTy::Str => {
+                let s = v.as_str_ref().ok_or_else(|| err("E_TYPE", format!("ffi_call: argument {} must be a string for char*", i + 1), node))?;
+                let c = std::ffi::CString::new(s).map_err(|_| err("E_ARGS", "ffi_call: string argument contains NUL", node))?;
+                let p = c.as_ptr() as u64;
+                c_strings.push(c);
+                p
+            }
+            FfiTy::Double | FfiTy::Void => unreachable!(),
+        };
+    }
+    let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
+    let raw = f(words[0], words[1], words[2], words[3], words[4], words[5]);
+    let _keep = &c_strings; // keep CStrings alive across the call
+    Ok(ffi_result_word(ret, raw))
 }

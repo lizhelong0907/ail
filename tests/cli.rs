@@ -2494,3 +2494,37 @@ c.close()
 "#, db.to_str().unwrap());
     assert!(Command::new("python3").args(["-c", &check_py]).status().unwrap().success(), "python validates built-in SQLite file");
 }
+
+#[test]
+fn ffi_calls_libc_symbols_in_interp_and_aot() {
+    let dir = tmp_dir("ffi");
+    let src = r#"
+h = ffi_open("")
+pid = ffi_call(h, "getpid", "int()", [])
+n = ffi_call(h, "strlen", "long(char*)", ["hello"])
+absn = ffi_call(h, "abs", "int(int)", [-42])
+dup = ffi_call(h, "strdup", "char*(char*)", ["ail"])
+lm = ffi_open("libm.so.6")
+root = ffi_call(lm, "sqrt", "double(double)", [9])
+bad_sym = attempt(fn() => ffi_call(h, "no_such_symbol_xyz", "int()", []), e => e["code"])
+bad_sig = attempt(fn() => ffi_call(h, "strlen", "wat(char*)", ["x"]), e => e["code"])
+bad_arity = attempt(fn() => ffi_call(h, "strlen", "long(char*)", []), e => e["code"])
+bad_lib = attempt(fn() => ffi_open("/no/such/ail2/lib.so"), e => e["code"])
+# 副作用没有隐式顺序：用数据流把 close 排在调用之后（when 只是把依赖串起来）
+g1 = verify(pid > 0 && n == 5 && absn == 42 && dup == "ail" && len(dup) == 3 && root == 3, "calls")
+g2 = verify(bad_sym == "E_FFI" && bad_sig == "E_FFI" && bad_arity == "E_ARGS" && bad_lib == "E_FFI", "errors")
+gate = [g1, g2]
+closed = ffi_close(when gate { _ => h })
+closed2 = ffi_close(when closed { _ => lm })
+used_after_close = attempt(fn() => when closed2 { _ => ffi_call(h, "getpid", "int()", []) }, e => e["code"])
+verify(closed == nil && closed2 == nil && used_after_close == "E_FFI", "close semantics")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "ffi interp stderr: {err}");
+    let out = dir.join("ffi_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "ffi build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "ffi aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

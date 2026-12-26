@@ -510,6 +510,31 @@ entities decoded) both return a document node:
   (drops tags, script/style contents, decodes common/numeric entities),
   `html_links(html) -> list<href>`. These are lightweight string helpers; use the DOM functions above when structure matters.
 
+## FFI (C ABI)
+
+`ffi_open(path?) -> handle`, `ffi_call(handle, symbol, signature, args?) -> value`, `ffi_close(handle)`
+call arbitrary C ABI symbols from shared libraries (libc, system APIs, third-party libraries).
+`ffi_open("")` (or `nil`/omitted) opens the current process, which resolves libc symbols on Unix.
+
+- `signature` is `"<ret>(<arg>, ...)"`, C types: `void`, `int`, `uint`, `long`, `ulong`, `double`,
+  `string`/`char*` (NUL-terminated copy; a returned `char*` is copied back as a string, NULL -> `nil`),
+  `ptr`/`void*` (address as `Int`). `const char*` etc. are accepted (spaces stripped, `const` ignored).
+- v1 ABI limits: up to 6 integer/pointer/string arguments **or** all-double arguments (up to 8) and
+  `double`/`void` return in the double case; mixed int+double signatures are `E_FFI`; variadic C
+  functions are not guaranteed.
+- Errors: bad signature/missing symbol/missing library/unknown or closed handle `E_FFI`; argument-count
+  mismatch `E_ARGS`; wrong argument type `E_TYPE`. Handles are small integers; double-close or use after
+  close is `E_FFI`.
+- Ordering: like other effects, there is no implicit statement order — chain nodes by dataflow (or use
+  `seq([...])`) when a close/result must follow a call.
+
+```
+h = ffi_open("")
+pid = ffi_call(h, "getpid", "int()", [])
+n = ffi_call(h, "strlen", "long(char*)", ["hello"])
+ffi_close(h)
+```
+
 ## Testing
 
 AIL-2 plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`

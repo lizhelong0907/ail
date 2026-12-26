@@ -58,6 +58,7 @@ pub const BUILTINS: &[&str] = &[
     "abs", "sqrt", "pow", "floor", "ceil", "round", "ln", "log_base", "log2", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "is_nan", "is_inf", "random_float", "pi", "e", "basename", "extension",
     // stdlib (src/stdlib.rs)
     "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit",
+    "ffi_open", "ffi_call", "ffi_close",
     "append_file", "list_dir", "remove_file", "remove_dir_all", "rename", "copy_file", "copy_tree", "temp_dir", "file_size",
     "bytes_from_text", "bytes_to_text", "bytes_to_text_lossy", "bytes_from_ints", "bytes_to_ints",
     "bytes_slice", "bytes_concat", "read_bytes", "write_bytes", "append_bytes", "read_stdin_bytes",
