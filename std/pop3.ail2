@@ -1,0 +1,81 @@
+# std/pop3.ail2 — self-hosted POP3 client (plain / STLS starttls / implicit TLS).
+#   use "std/pop3" as p
+#   s = p::pop3_connect({host, port?: 110, tls?: "none"|"starttls"|"tls", user, pass, ca_file?, timeout_ms?})
+#   p::pop3_stat(s) -> {count, size}
+#   p::pop3_list(s) -> [{id, size}],  p::pop3_uidl(s) -> [{id, uid}]
+#   p::pop3_retr(s, id) -> {id, text, lines},  p::pop3_top(s, id, lines?)
+#   p::pop3_dele(s, id), p::pop3_rset(s), p::pop3_noop(s) -> true
+#   p::pop3_quit(s) -> true (sends QUIT, closes the socket)
+# Errors: fail(..., "pop3") -> E_POP3.
+
+pop3_drop = (s, n) => let b = bytes_from_text(s) in bytes_to_text_lossy(bytes_slice(b, n, len(b)))
+pop3_strip_cr = s => when endswith(s, "\r") { true => let b = bytes_from_text(s) in bytes_to_text_lossy(bytes_slice(b, 0, len(b) - 1)), _ => s }
+
+pop3_line = (h, tmo) => when loop_while(buf_new(0), fn(b) => true, fn(b) => when net_read(h, 1, {timeout_ms: tmo}) {
+  raw => when len(raw) {
+    0 => stop("eof"),
+    _ => when bytes_to_ints(raw) {
+      [c] => when c {
+        10 => stop(bytes_to_text(buf_slice(b, 0, len(buf_to_bytes(b)) - 1))),
+        _ => continue(buf_push(b, c))
+      }
+    }
+  }
+}) { line => line }
+
+pop3_resp = (h, tmo) => when pop3_line(h, tmo) {
+  "eof" => fail("pop3: connection closed by server", "pop3"),
+  raw => let line = pop3_strip_cr(raw) in when startswith(line, "+OK") {
+    true => {ok: true, text: pop3_drop(line, 3)},
+    _ => {ok: false, text: pop3_drop(line, 4)}
+  }
+}
+
+pop3_expect = (h, tmo) => when pop3_resp(h, tmo) {
+  r => when r["ok"] { true => r, _ => fail("pop3: " + r["text"], "pop3") }
+}
+
+pop3_send = (s, text) => when net_write(s["h"], text + "\r\n", {timeout_ms: s["tmo"]}) { _ => true }
+
+pop3_do = (s, text) => when pop3_send(s, text) { _ => pop3_expect(s["h"], s["tmo"]) }
+
+pop3_unstuff = line => when startswith(line, "..") { true => pop3_drop(line, 1), _ => line }
+
+pop3_multi_loop = (h, tmo, lines) => when pop3_line(h, tmo) {
+  "eof" => fail("pop3: connection closed mid-response", "pop3"),
+  raw => let line = pop3_strip_cr(raw) in when line {
+    "." => lines,
+    _ => pop3_multi_loop(h, tmo, flat_map([lines, [pop3_unstuff(line)]], fn(x) => x))
+  }
+}
+
+pop3_multi = (s, lead) => when pop3_do(s, lead) { _ => pop3_multi_loop(s["h"], s["tmo"], []) }
+
+pop3_connect = cfg => let host = cfg["host"] in let port = get_or(cfg, "port", 110) in let mode = get_or(cfg, "tls", "none") in let tmo = get_or(cfg, "timeout_ms", 15000) in let tcp = net_tcp_connect(host, port, {timeout_ms: tmo}) in let h0 = when mode { "tls" => net_tls_connect(tcp, host, cfg), _ => tcp } in let greet = pop3_expect(h0, tmo) in let s0 = {h: h0, tmo: tmo, host: host, greeting: greet["text"]} in let s1 = when mode {
+    "starttls" => let r = pop3_do(s0, "STLS") in let h2 = net_tls_connect(h0, host, cfg) in {h: h2, tmo: tmo, host: host, greeting: greet["text"]},
+    _ => s0
+  } in let u = pop3_do(s1, "USER " + cfg["user"]) in let p = pop3_do(s1, "PASS " + cfg["pass"]) in s1
+
+pop3_stat = s => when pop3_do(s, "STAT") {
+  r => let parts = split(trim(r["text"]), " ") in {count: int(parts[0]), size: int(parts[1])}
+}
+
+pop3_list = s => map(pop3_multi(s, "LIST"), fn(line) => let t = split(trim(line), " ") in {id: int(t[0]), size: int(t[1])})
+
+pop3_uidl = s => map(pop3_multi(s, "UIDL"), fn(line) => let t = split(trim(line), " ") in {id: int(t[0]), uid: t[1]})
+
+pop3_retr = (s, id) => when pop3_do(s, "RETR " + str(id)) {
+  _ => let lines = pop3_multi_loop(s["h"], s["tmo"], []) in {id: id, text: join("\r\n", lines), lines: lines}
+}
+
+pop3_top = (s, id, n) => when pop3_do(s, "TOP " + str(id) + " " + str(n)) {
+  _ => let lines = pop3_multi_loop(s["h"], s["tmo"], []) in {id: id, text: join("\r\n", lines), lines: lines}
+}
+
+pop3_dele = (s, id) => when pop3_do(s, "DELE " + str(id)) { _ => true }
+
+pop3_rset = s => when pop3_do(s, "RSET") { _ => true }
+
+pop3_noop = s => when pop3_do(s, "NOOP") { _ => true }
+
+pop3_quit = s => let q = attempt(fn() => pop3_do(s, "QUIT"), e => {ok: true, text: ""}) in let c = net_close(s["h"]) in true

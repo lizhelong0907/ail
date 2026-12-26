@@ -99,6 +99,9 @@ const STD_POSTGRES: &str = include_str!("../std/postgres.ail2");
 const STD_MYSQL: &str = include_str!("../std/mysql.ail2");
 const STD_MONGO: &str = include_str!("../std/mongo.ail2");
 const STD_ASYNC: &str = include_str!("../std/async.ail2");
+const STD_POP3: &str = include_str!("../std/pop3.ail2");
+const STD_FTP: &str = include_str!("../std/ftp.ail2");
+const STD_IMAP: &str = include_str!("../std/imap.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -114,6 +117,9 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "mysql" => Some(STD_MYSQL),
         "mongo" => Some(STD_MONGO),
         "async" => Some(STD_ASYNC),
+        "pop3" => Some(STD_POP3),
+        "ftp" => Some(STD_FTP),
+        "imap" => Some(STD_IMAP),
         _ => None,
     }
 }

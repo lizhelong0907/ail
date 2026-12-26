@@ -2,6 +2,28 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Protocol modules: `std/pop3`, `std/ftp`, `std/imap` (self-hosted, plain + TLS)
+- `std/pop3.ail2`: POP3 client — `pop3_connect` (plain / `STLS` starttls / implicit TLS;
+  USER+PASS; greeting stored), `pop3_stat`, `pop3_list`, `pop3_uidl`, `pop3_retr`, `pop3_top`,
+  `pop3_dele`, `pop3_rset`, `pop3_noop`, `pop3_quit`; multi-line responses read until `.` with
+  dot-unstuffing; errors `fail(..., "pop3")` → `E_POP3`.
+- `std/ftp.ail2`: passive-mode FTP client — `ftp_connect` (USER/PASS, implicit TLS option),
+  `ftp_pwd`/`ftp_cwd`/`ftp_cdup`/`ftp_mkd`/`ftp_rmd`/`ftp_dele`/`ftp_rename`/`ftp_size`,
+  `ftp_list`/`ftp_nlst` (PASV data connection + Unix `ls -l` parser → `{name, size, dir, raw}`),
+  `ftp_retr` (bytes), `ftp_stor` (TYPE I + bytes/string, returns `{ok, size}`), `ftp_quit`;
+  multi-line replies (`250-...` / `250 ...`), `E_FTP`.
+- `std/imap.ail2`: IMAP4rev1 client — `imap_connect` (plain / STARTTLS / implicit TLS, auto tags
+  `A<n>` in a cell), `imap_cmd`, `imap_select` (`{exists, uidnext, uidvalidity}` from untagged
+  `n EXISTS` + `[UIDNEXT n]`/`[UIDVALIDITY n]`), `imap_list`, `imap_search`, `imap_fetch`
+  (RFC 2060 `{N}` literals read via `net_read_exact` and inlined into `raw`), `imap_store`,
+  `imap_append` (literal after `+` continuation), `imap_logout`; `E_IMAP`.
+- `fail` code map extended: `"ftp"` → `E_FTP`, `"pop3"` → `E_POP3`, `"imap"` → `E_IMAP`.
+- Fixtures `tests/fixtures/{pop3,ftp,imap}_fake.py` (in-memory PoP/IMAP mailboxes and FTP
+  filesystem, TLS modes for the mail protocols); integration test
+  `self_hosted_ftp_pop3_imap_modules_interoperate` covers FTP passive operations + error code,
+  POP3 plain/starttls/tls (incl. untrusted TLS → `E_TLS`), IMAP plain/starttls/tls with
+  list/select/search/fetch literal/store/append/logout, plus AOT parity against fresh servers.
+
 ### Performance: string-accumulator loop fast path (interpreter + AOT)
 - `loop_while(s0, s => len(s) <|<= B, s => s + <chunk>)` where `B` and `<chunk>` depend only on
   loop-invariant outer values: the iteration count is computed arithmetically

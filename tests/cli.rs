@@ -3706,6 +3706,150 @@ v6 = verify(mtrs[1]["topic"] == "echo/t/1" and mtrs[1]["payload"] == "secure" an
 }
 
 #[test]
+fn self_hosted_ftp_pop3_imap_modules_interoperate() {
+    let dir = tmp_dir("proto2");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let (ca, srvpem, srvkey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"));
+    let pp = alloc_ports(7);
+    let (p1, p2, p3, p4, p5, p6, p7) = (pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6]);
+    let spawn_all = |children: &mut Vec<std::process::Child>| {
+        let mut spawn = |args: Vec<String>| {
+            let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+            children.push(c);
+        };
+        spawn(vec![fx("ftp_fake.py"), p1.to_string()]);
+        spawn(vec![fx("pop3_fake.py"), p2.to_string(), "plain".into()]);
+        spawn(vec![fx("pop3_fake.py"), p3.to_string(), "starttls".into(), srvpem.clone(), srvkey.clone()]);
+        spawn(vec![fx("pop3_fake.py"), p4.to_string(), "tls".into(), srvpem.clone(), srvkey.clone()]);
+        spawn(vec![fx("imap_fake.py"), p5.to_string(), "plain".into()]);
+        spawn(vec![fx("imap_fake.py"), p6.to_string(), "starttls".into(), srvpem.clone(), srvkey.clone()]);
+        spawn(vec![fx("imap_fake.py"), p7.to_string(), "tls".into(), srvpem.clone(), srvkey.clone()]);
+        for p in [p1, p2, p3, p4, p5, p6, p7] {
+            let mut ok = false;
+            for _ in 0..120 {
+                if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() { ok = true; break; }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(ok, "protocol fixture server on {p} did not start");
+        }
+    };
+    let src = r#"use "std/ftp" as f
+use "std/pop3" as p
+use "std/imap" as m
+ca = "__CA__"
+# ---- ftp (passive mode) ----
+fs = f::ftp_connect({host: "127.0.0.1", port: __P1__, user: "alice", pass: "pw"})
+fr = seq([
+  fn() => f::ftp_pwd(fs),
+  fn() => f::ftp_list(fs, ""),
+  fn() => f::ftp_size(fs, "/readme.txt"),
+  fn() => f::ftp_retr(fs, "/readme.txt"),
+  fn() => f::ftp_stor(fs, "/new.txt", "stored via ail\n"),
+  fn() => f::ftp_size(fs, "/new.txt"),
+  fn() => f::ftp_mkd(fs, "/sub"),
+  fn() => f::ftp_cwd(fs, "/sub"),
+  fn() => f::ftp_pwd(fs),
+  fn() => f::ftp_cdup(fs),
+  fn() => f::ftp_rename(fs, "/new.txt", "/moved.txt"),
+  fn() => f::ftp_dele(fs, "/moved.txt"),
+  fn() => attempt(fn() => f::ftp_size(fs, "/moved.txt"), e => e["code"]),
+  fn() => f::ftp_quit(fs)
+])
+v1 = verify(
+  fr[0] == "/" and len(fr[1]) == 2 and fr[1][0]["name"] == "dir" and fr[1][1]["name"] == "readme.txt" and
+  fr[1][0]["dir"] and fr[2] == 10 and bytes_to_text(fr[3]) == "hello ftp\n" and fr[4]["size"] == 15 and
+  fr[5] == 15 and fr[6] == "/sub" and fr[7] and fr[8] == "/sub" and fr[9] and fr[10] and fr[11] and
+  fr[12] == "E_FTP" and fr[13],
+  "ftp passive-mode client")
+# ---- pop3 (plain) ----
+ps = p::pop3_connect({host: "127.0.0.1", port: __P2__, user: "alice", pass: "pw"})
+pr = seq([
+  fn() => p::pop3_stat(ps),
+  fn() => p::pop3_list(ps),
+  fn() => p::pop3_uidl(ps),
+  fn() => p::pop3_retr(ps, 1),
+  fn() => p::pop3_top(ps, 1, 1),
+  fn() => p::pop3_dele(ps, 2),
+  fn() => p::pop3_stat(ps),
+  fn() => p::pop3_rset(ps),
+  fn() => p::pop3_stat(ps),
+  fn() => p::pop3_noop(ps),
+  fn() => p::pop3_quit(ps)
+])
+v2 = verify(
+  pr[0]["count"] == 3 and pr[0]["size"] == 145 and len(pr[1]) == 3 and pr[1][0]["size"] == 59 and
+  pr[2][0]["uid"] == "uidl-1" and len(pr[3]["lines"]) == 6 and pr[3]["lines"][4] == ".dot line" and
+  len(pr[4]["lines"]) == 4 and pr[6]["count"] == 2 and pr[8]["count"] == 3 and pr[9] and pr[10],
+  "pop3 plain client")
+# pop3 starttls + implicit tls
+p2s = p::pop3_connect({host: "localhost", port: __P3__, tls: "starttls", user: "alice", pass: "pw", ca_file: ca})
+p3s = p::pop3_connect({host: "localhost", port: __P4__, tls: "tls", user: "alice", pass: "pw", ca_file: ca})
+tr = seq([
+  fn() => p::pop3_stat(p2s),
+  fn() => p::pop3_quit(p2s),
+  fn() => p::pop3_stat(p3s),
+  fn() => p::pop3_quit(p3s),
+  fn() => attempt(fn() => p::pop3_connect({host: "localhost", port: __P3__, tls: "starttls", user: "alice", pass: "pw"}), e => e["code"])
+])
+v3 = verify(tr[0]["count"] == 3 and tr[1] and tr[2]["count"] == 3 and tr[3] and tr[4] == "E_TLS", "pop3 starttls + implicit tls")
+# ---- imap (plain) ----
+is = m::imap_connect({host: "127.0.0.1", port: __P5__, user: "alice", pass: "pw"})
+ir = seq([
+  fn() => m::imap_list(is, "", "*"),
+  fn() => m::imap_select(is, "INBOX"),
+  fn() => m::imap_search(is, "ALL"),
+  fn() => m::imap_search(is, "UNSEEN"),
+  fn() => m::imap_fetch(is, "1", "BODY[]"),
+  fn() => m::imap_store(is, "2", "+FLAGS", "\\Seen"),
+  fn() => m::imap_search(is, "UNSEEN"),
+  fn() => m::imap_append(is, "Sent", "\\Seen", "", "Subject: Appended\r\n\r\nnew mail\r\n"),
+  fn() => m::imap_fetch(is, "4", "BODY[]"),
+  fn() => m::imap_logout(is)
+])
+v4 = verify(
+  len(ir[0]) == 2 and ir[0][0]["name"] == "INBOX" and ir[0][1]["name"] == "Sent" and ir[0][0]["delim"] == "/" and
+  ir[1]["exists"] == 3 and ir[1]["uidnext"] == 104 and ir[1]["uidvalidity"] == 42 and
+  ir[2] == [101, 102, 103] and ir[3] == [102] and contains(ir[4]["raw"], "hello one") and
+  ir[5]["text"] == "STORE completed" and ir[6] == [] and ir[7]["status"] == "OK" and
+  contains(ir[8]["raw"], "Appended") and ir[9],
+  "imap4rev1 client")
+# imap starttls + implicit tls
+i2 = m::imap_connect({host: "localhost", port: __P6__, tls: "starttls", user: "alice", pass: "pw", ca_file: ca})
+i3 = m::imap_connect({host: "localhost", port: __P7__, tls: "tls", user: "alice", pass: "pw", ca_file: ca})
+itr = seq([
+  fn() => m::imap_select(i2, "INBOX"),
+  fn() => m::imap_logout(i2),
+  fn() => m::imap_select(i3, "INBOX"),
+  fn() => m::imap_search(i3, "UNSEEN"),
+  fn() => m::imap_logout(i3)
+])
+v5 = verify(itr[0]["exists"] == 3 and itr[1] and itr[2]["exists"] == 3 and itr[3] == [102] and itr[4], "imap starttls + implicit tls")
+print("proto2-ok", v1 and v2 and v3 and v4 and v5)
+"#.replace("__CA__", &ca)
+   .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
+   .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string()).replace("__P6__", &p6.to_string()).replace("__P7__", &p7.to_string());
+    let plan = dir.join("proto2.ail2");
+    fs::write(&plan, src).unwrap();
+    let mut children: Vec<std::process::Child> = Vec::new();
+    spawn_all(&mut children);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    for c in children.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(code, 0, "ftp/pop3/imap interp stderr: {err}");
+    assert!(out.contains("proto2-oktrue"), "stdout: {out}");
+    // AOT parity against fresh fixture servers
+    let mut children2: Vec<std::process::Child> = Vec::new();
+    spawn_all(&mut children2);
+    let bin = dir.join("proto2_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "ftp/pop3/imap build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    for c in children2.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "ftp/pop3/imap aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("proto2-oktrue"), "aot stdout: {}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
 fn self_hosted_postgres_module_interoperates() {
     let dir = tmp_dir("postgres");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
