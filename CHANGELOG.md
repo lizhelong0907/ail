@@ -2,6 +2,28 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Crypto performance: AVX2 Poly1305 + optimized SHA-512
+- Poly1305 (`src/chacha.rs`): added runtime-detected AVX2 8-block implementation using 26-bit limbs
+  (`_mm256_mul_epu32` on 4×u64 lanes), precomputed powers r^1..r^8, two 4-lane groups per
+  128-byte iteration with `h` folded into lane 0 of the first group, one horizontal sum + carry
+  reduction per 128 bytes, a 4-block group for the remaining 64..127 bytes, and the existing
+  44-bit donna64 scalar path for the <64-byte tail + finalization. `AIL2_NO_CHACHA_AVX2=1` forces
+  scalar; outputs identical. 64 × 1 MiB: Poly1305 29–31 ms → 17–20 ms (~3.6 GB/s, ~1.6×);
+  AEAD encrypt/decrypt 153–159 ms → 50–54 ms (~3× vs scalar). Unit test
+  `chacha::tests::poly1305_avx2_matches_scalar` (lengths 0..8999 incl. 16/64/128 boundaries and
+  RFC vector).
+- SHA-512 (`src/stdlib.rs`): replaced the whole-message copy + 80-word array with direct 128-byte
+  chunk processing, stack padding for the 0x80 + 128-bit length suffix (handles 111/112-byte
+  boundary), a 16-word ring message schedule interleaved into 8-round unrolled groups, and all 80
+  rounds unrolled via rotating macro; SHA-384 uses the same `sha512_core`. 64 × 1 MiB: 141–148 ms
+  → 98–109 ms (~620–680 MB/s, ~1.4–1.5×). No x86 SHA-512 instruction exists; single-stream is
+  round-latency-bound.
+- Integration test `poly1305_avx2_and_sha512_vectors_match_interp_and_aot`: external expected
+  Poly1305 tags for lengths 0,16,63,64,65,127,128,129,255,256,1000,5000 and SHA-512 digests for
+  padding-boundary lengths 111..5000, 70 KB AEAD roundtrip, interpreter + AOT parity with and
+  without `AIL2_NO_CHACHA_AVX2=1` → integration 139.
+- Docs: `BENCH.md` (Poly1305/SHA-512 sections + numbers), `docs/STDLIB.md` crypto notes.
+
 ### GUI/desktop: `std/gui` declarative widget + event runtime (`gui_app`, `gui_serve`)
 - New pure-AIL module `std/gui.ail2`: app = `gui_app(title, initial_state, view_fn, update_fn)`
   where `view_fn(state) -> node` renders a widget tree and `update_fn(state, {action, payload}) ->

@@ -210,21 +210,36 @@ Correctness: RFC 7748 X25519 vectors and RFC 8032 Ed25519 sign/verify vectors in
 | `x25519` 500 calls | 138.5 s (277 ms/call) | **18.5 s (37 ms/call)** | 7.5× |
 | `ed25519_verify` 100 calls | 105.1 s (1.05 s/call) | **18.1 s (181 ms/call)** | 5.8× |
 
-Remaining gaps: SHA-512 and Poly1305 are still scalar reference implementations; X25519/Ed25519 are
-still portable Rust field arithmetic (no AVX2/BMI2 assembly).
+Remaining gaps: X25519/Ed25519 are still portable Rust field arithmetic (no AVX2/BMI2 assembly);
+SHA-512 is optimized scalar (no x86 SHA-512 instruction exists; single-stream rounds are latency-bound).
 
 ## ChaCha20 / Poly1305 (x86 AVX2)
 
-Portable scalar ChaCha20 vs the AVX2 path (`src/chacha.rs`: 8 blocks in parallel, 16 ymm state
-vectors, byte-shuffle rot16/rot8, scalar lane scatter), switched with `AIL2_NO_CHACHA_AVX2=1`.
-1 MiB payload (`read_bytes`), same binary:
+Portable scalar ChaCha20/Poly1305 vs the AVX2 paths (`src/chacha.rs`), switched with
+`AIL2_NO_CHACHA_AVX2=1`. 1 MiB payload (`read_bytes`), same binary:
 
-| benchmark | scalar | AVX2 | speedup |
+- ChaCha20: 8 blocks in parallel, 16 ymm state vectors, byte-shuffle rot16/rot8, scalar lane scatter.
+- Poly1305: 8-block AVX2 path using 26-bit limbs (`vpmuludq` on 4×u64 lanes), precomputed powers
+  r^1..r^8, two 4-lane groups per 128-byte iteration (`h` folded into lane 0 of the first group)
+  with one horizontal sum + carry reduction per 128 bytes; 4-block groups for the remaining
+  64..127 bytes; the 44-bit donna64 scalar path handles the final <64-byte tail and finalization.
+- SHA-512: optimized scalar `sha512_compress` (direct chunk processing without copying the message,
+  16-word ring message schedule interleaved into 8-round unrolled groups, all 80 rounds unrolled,
+  stack padding for the 0x80 + 128-bit length suffix); SHA-384 shares the same core. No x86
+  SHA-512 instruction exists, so single-stream speed is limited by the round dependency chain.
+
+| benchmark (64 × 1 MiB, interpreter) | scalar | optimized | speedup |
 |---|---|---|---|
 | raw `chacha20_xor`, 256 × 1 MiB (interp & AOT) | 0.46 s (~570 MB/s) | **0.11 s (~3.1 GB/s)** | ~5× (net of ~30 ms startup: 5.4×) |
-| `chacha20_poly1305` encrypt+decrypt roundtrip, 64 × 1 MiB | 0.29–0.31 s | **0.12–0.13 s** | 2.4× |
+| Poly1305 (`poly1305(key, d)`), 64 × 1 MiB | 29–31 ms (~2.2 GB/s) | **17–20 ms (~3.6 GB/s)** | ~1.6× |
+| AEAD encrypt, 64 × 1 MiB | 153–157 ms | **51–54 ms** | ~3× |
+| AEAD decrypt, 64 × 1 MiB | 153–159 ms | **50–52 ms** | ~3× |
+| SHA-512 (`sha512(d)`), 64 × 1 MiB | 141–148 ms (~450 MB/s) | **98–109 ms (~620–680 MB/s)** | ~1.4–1.5× |
 
-Poly1305 itself is scalar donna64 (44-bit limbs); the AEAD roundtrip is now Poly1305-bound.
 Correctness: RFC 8439 §2.3.2 block, §2.4.2 encryption, §2.5.2 Poly1305 and §2.8.2 AEAD vectors in
-`chacha::tests::rfc8439_vectors`, plus `chacha20_avx2_matches_scalar` across lengths 0..20 000
-(crossing the 512-byte batch boundary and u32 counter wrap).
+`chacha::tests::rfc8439_vectors`; `chacha20_avx2_matches_scalar` (lengths 0..20 000, counter wrap);
+`chacha::tests::poly1305_avx2_matches_scalar` (lengths 0..8999 crossing 16/64/128-byte boundaries
+and RFC vector); integration `poly1305_avx2_and_sha512_vectors_match_interp_and_aot` pins external
+Poly1305 tags for lengths 0..5000 and SHA-512 digests across the 111/112/127/128/239/240-byte
+padding boundaries in interpreter + AOT, with and without `AIL2_NO_CHACHA_AVX2=1`, plus a 70 KB
+AEAD roundtrip.

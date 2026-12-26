@@ -63,7 +63,7 @@ pub fn chacha20_block(key: &[u8], nonce: &[u8], counter: u32) -> Option<[u8; 64]
     Some(out)
 }
 
-pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+fn poly1305_finish(key: &[u8; 32], msg: &[u8], mut h0: u64, mut h1: u64, mut h2: u64) -> [u8; 16] {
     let ld = |p: &[u8]| -> u64 {
         u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]])
     };
@@ -74,7 +74,6 @@ pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     let r2 = (t1 >> 24) & 0x00ff_ffff_c0f;
     let s1 = r1 * 20;
     let s2 = r2 * 20;
-    let (mut h0, mut h1, mut h2) = (0u64, 0u64, 0u64);
     let mut off = 0usize;
     while off < msg.len() {
         let rem = msg.len() - off;
@@ -133,6 +132,215 @@ pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     out[0..8].copy_from_slice(&f0.to_le_bytes());
     out[8..16].copy_from_slice(&f1.to_le_bytes());
     out
+}
+
+fn poly1305_scalar(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    poly1305_finish(key, msg, 0, 0, 0)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod poly_avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    const M26: u64 = 0x3ff_ffff;
+
+    #[inline(always)]
+    fn limbs26_full(b: &[u8]) -> [u64; 5] {
+        let t0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let t1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+        [
+            t0 & M26,
+            (t0 >> 26) & M26,
+            ((t0 >> 52) | (t1 << 12)) & M26,
+            (t1 >> 14) & M26,
+            (t1 >> 40) | (1u64 << 24),
+        ]
+    }
+
+    fn key_r26(key: &[u8; 32]) -> [u64; 5] {
+        let mut k = *key;
+        k[3] &= 15; k[7] &= 15; k[11] &= 15; k[15] &= 15;
+        k[4] &= 252; k[8] &= 252; k[12] &= 252;
+        let t0 = u64::from_le_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]]);
+        let t1 = u64::from_le_bytes([k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15]]);
+        [
+            t0 & M26,
+            (t0 >> 26) & M26,
+            ((t0 >> 52) | (t1 << 12)) & M26,
+            (t1 >> 14) & M26,
+            (t1 >> 40) & M26,
+        ]
+    }
+
+    fn mul26(a: &[u64; 5], b: &[u64; 5]) -> [u64; 5] {
+        let (r0, r1, r2, r3, r4) = (b[0], b[1], b[2], b[3], b[4]);
+        let s1 = r1 * 5; let s2 = r2 * 5; let s3 = r3 * 5; let s4 = r4 * 5;
+        let d0 = a[0] as u128 * r0 as u128 + a[1] as u128 * s4 as u128 + a[2] as u128 * s3 as u128 + a[3] as u128 * s2 as u128 + a[4] as u128 * s1 as u128;
+        let mut d1 = a[0] as u128 * r1 as u128 + a[1] as u128 * r0 as u128 + a[2] as u128 * s4 as u128 + a[3] as u128 * s3 as u128 + a[4] as u128 * s2 as u128;
+        let mut d2 = a[0] as u128 * r2 as u128 + a[1] as u128 * r1 as u128 + a[2] as u128 * r0 as u128 + a[3] as u128 * s4 as u128 + a[4] as u128 * s3 as u128;
+        let mut d3 = a[0] as u128 * r3 as u128 + a[1] as u128 * r2 as u128 + a[2] as u128 * r1 as u128 + a[3] as u128 * r0 as u128 + a[4] as u128 * s4 as u128;
+        let mut d4 = a[0] as u128 * r4 as u128 + a[1] as u128 * r3 as u128 + a[2] as u128 * r2 as u128 + a[3] as u128 * r1 as u128 + a[4] as u128 * r0 as u128;
+        let m = M26 as u128;
+        let mut c = d0 >> 26; let mut h0 = (d0 & m) as u64;
+        d1 += c; c = d1 >> 26; let mut h1 = (d1 & m) as u64;
+        d2 += c; c = d2 >> 26; let mut h2 = (d2 & m) as u64;
+        d3 += c; c = d3 >> 26; let mut h3 = (d3 & m) as u64;
+        d4 += c; c = d4 >> 26; let mut h4 = (d4 & m) as u64;
+        h0 += (c as u64) * 5;
+        let mut c2 = h0 >> 26; h0 &= M26; h1 += c2;
+        c2 = h1 >> 26; h1 &= M26; h2 += c2;
+        c2 = h2 >> 26; h2 &= M26; h3 += c2;
+        c2 = h3 >> 26; h3 &= M26; h4 += c2;
+        c2 = h4 >> 26; h4 &= M26; h0 += c2 * 5;
+        c2 = h0 >> 26; h0 &= M26; h1 += c2;
+        [h0, h1, h2, h3, h4]
+    }
+
+    #[inline(always)]
+    unsafe fn hsum4(v: __m256i) -> u64 {
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let s = _mm_add_epi64(lo, hi);
+        let s = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
+        _mm_cvtsi128_si64(s) as u64
+    }
+
+    macro_rules! m5 {
+        ($v:expr) => { _mm256_add_epi64($v, _mm256_slli_epi64::<2>($v)) };
+    }
+    macro_rules! add5 {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr) => {
+            _mm256_add_epi64(_mm256_add_epi64($a, $b), _mm256_add_epi64(_mm256_add_epi64($c, $d), $e))
+        };
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn inner(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+        let p1 = key_r26(key);
+        let p2 = mul26(&p1, &p1);
+        let p3 = mul26(&p2, &p1);
+        let p4 = mul26(&p3, &p1);
+        let p5 = mul26(&p4, &p1);
+        let p6 = mul26(&p5, &p1);
+        let p7 = mul26(&p6, &p1);
+        let p8 = mul26(&p7, &p1);
+        macro_rules! m5 { ($v:expr) => { _mm256_add_epi64($v, _mm256_slli_epi64::<2>($v)) }; }
+        macro_rules! add5 {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr) => {
+                _mm256_add_epi64(_mm256_add_epi64($a, $b), _mm256_add_epi64(_mm256_add_epi64($c, $d), $e))
+            };
+        }
+        macro_rules! mul { ($a:expr, $b:expr) => { _mm256_mul_epu32($a, $b) }; }
+        macro_rules! prod_into {
+            ($h0:expr,$h1:expr,$h2:expr,$h3:expr,$h4:expr,
+             $r0:expr,$r1:expr,$r2:expr,$r3:expr,$r4:expr,
+             $v0:ident,$v1:ident,$v2:ident,$v3:ident,$v4:ident) => {{
+                $v0 = _mm256_add_epi64($v0, add5!(mul!($h0, $r0), m5!(mul!($h1, $r4)), m5!(mul!($h2, $r3)), m5!(mul!($h3, $r2)), m5!(mul!($h4, $r1))));
+                $v1 = _mm256_add_epi64($v1, add5!(mul!($h0, $r1), mul!($h1, $r0), m5!(mul!($h2, $r4)), m5!(mul!($h3, $r3)), m5!(mul!($h4, $r2))));
+                $v2 = _mm256_add_epi64($v2, add5!(mul!($h0, $r2), mul!($h1, $r1), mul!($h2, $r0), m5!(mul!($h3, $r4)), m5!(mul!($h4, $r3))));
+                $v3 = _mm256_add_epi64($v3, add5!(mul!($h0, $r3), mul!($h1, $r2), mul!($h2, $r1), mul!($h3, $r0), m5!(mul!($h4, $r4))));
+                $v4 = _mm256_add_epi64($v4, add5!(mul!($h0, $r4), mul!($h1, $r3), mul!($h2, $r2), mul!($h3, $r1), mul!($h4, $r0)));
+            }};
+        }
+        macro_rules! reduce_to_h {
+            ($v0:expr,$v1:expr,$v2:expr,$v3:expr,$v4:expr,$h:ident) => {{
+                let mut d0 = hsum4($v0);
+                let mut d1 = hsum4($v1);
+                let mut d2 = hsum4($v2);
+                let mut d3 = hsum4($v3);
+                let mut d4 = hsum4($v4);
+                let mut c = d0 >> 26; d0 &= M26;
+                d1 += c; c = d1 >> 26; d1 &= M26;
+                d2 += c; c = d2 >> 26; d2 &= M26;
+                d3 += c; c = d3 >> 26; d3 &= M26;
+                d4 += c; c = d4 >> 26; d4 &= M26;
+                d0 += c * 5;
+                c = d0 >> 26; d0 &= M26; d1 += c;
+                c = d1 >> 26; d1 &= M26; d2 += c;
+                c = d2 >> 26; d2 &= M26; d3 += c;
+                c = d3 >> 26; d3 &= M26; d4 += c;
+                c = d4 >> 26; d4 &= M26; d0 += c * 5;
+                c = d0 >> 26; d0 &= M26; d1 += c;
+                $h = [d0, d1, d2, d3, d4];
+            }};
+        }
+        // r power vectors: lanes 0..3 hold weights high..low for the four blocks in a group.
+        let ra0 = _mm256_setr_epi64x(p8[0] as i64, p7[0] as i64, p6[0] as i64, p5[0] as i64);
+        let ra1 = _mm256_setr_epi64x(p8[1] as i64, p7[1] as i64, p6[1] as i64, p5[1] as i64);
+        let ra2 = _mm256_setr_epi64x(p8[2] as i64, p7[2] as i64, p6[2] as i64, p5[2] as i64);
+        let ra3 = _mm256_setr_epi64x(p8[3] as i64, p7[3] as i64, p6[3] as i64, p5[3] as i64);
+        let ra4 = _mm256_setr_epi64x(p8[4] as i64, p7[4] as i64, p6[4] as i64, p5[4] as i64);
+        let rb0 = _mm256_setr_epi64x(p4[0] as i64, p3[0] as i64, p2[0] as i64, p1[0] as i64);
+        let rb1 = _mm256_setr_epi64x(p4[1] as i64, p3[1] as i64, p2[1] as i64, p1[1] as i64);
+        let rb2 = _mm256_setr_epi64x(p4[2] as i64, p3[2] as i64, p2[2] as i64, p1[2] as i64);
+        let rb3 = _mm256_setr_epi64x(p4[3] as i64, p3[3] as i64, p2[3] as i64, p1[3] as i64);
+        let rb4 = _mm256_setr_epi64x(p4[4] as i64, p3[4] as i64, p2[4] as i64, p1[4] as i64);
+        let r0v = rb0; let r1v = rb1; let r2v = rb2; let r3v = rb3; let r4v = rb4;
+        let rz = _mm256_setzero_si256();
+        let mut h = [0u64; 5];
+        let mut off = 0usize;
+        while off + 128 <= msg.len() {
+            let m1 = limbs26_full(&msg[off..off + 16]);
+            let m2 = limbs26_full(&msg[off + 16..off + 32]);
+            let m3 = limbs26_full(&msg[off + 32..off + 48]);
+            let m4 = limbs26_full(&msg[off + 48..off + 64]);
+            let m5 = limbs26_full(&msg[off + 64..off + 80]);
+            let m6 = limbs26_full(&msg[off + 80..off + 96]);
+            let m7 = limbs26_full(&msg[off + 96..off + 112]);
+            let m8 = limbs26_full(&msg[off + 112..off + 128]);
+            let ha0 = _mm256_setr_epi64x((h[0] + m1[0]) as i64, m2[0] as i64, m3[0] as i64, m4[0] as i64);
+            let ha1 = _mm256_setr_epi64x((h[1] + m1[1]) as i64, m2[1] as i64, m3[1] as i64, m4[1] as i64);
+            let ha2 = _mm256_setr_epi64x((h[2] + m1[2]) as i64, m2[2] as i64, m3[2] as i64, m4[2] as i64);
+            let ha3 = _mm256_setr_epi64x((h[3] + m1[3]) as i64, m2[3] as i64, m3[3] as i64, m4[3] as i64);
+            let ha4 = _mm256_setr_epi64x((h[4] + m1[4]) as i64, m2[4] as i64, m3[4] as i64, m4[4] as i64);
+            let hb0 = _mm256_setr_epi64x(m5[0] as i64, m6[0] as i64, m7[0] as i64, m8[0] as i64);
+            let hb1 = _mm256_setr_epi64x(m5[1] as i64, m6[1] as i64, m7[1] as i64, m8[1] as i64);
+            let hb2 = _mm256_setr_epi64x(m5[2] as i64, m6[2] as i64, m7[2] as i64, m8[2] as i64);
+            let hb3 = _mm256_setr_epi64x(m5[3] as i64, m6[3] as i64, m7[3] as i64, m8[3] as i64);
+            let hb4 = _mm256_setr_epi64x(m5[4] as i64, m6[4] as i64, m7[4] as i64, m8[4] as i64);
+            let mut v0 = rz; let mut v1 = rz; let mut v2 = rz; let mut v3 = rz; let mut v4 = rz;
+            prod_into!(ha0, ha1, ha2, ha3, ha4, ra0, ra1, ra2, ra3, ra4, v0, v1, v2, v3, v4);
+            prod_into!(hb0, hb1, hb2, hb3, hb4, rb0, rb1, rb2, rb3, rb4, v0, v1, v2, v3, v4);
+            reduce_to_h!(v0, v1, v2, v3, v4, h);
+            off += 128;
+        }
+        while off + 64 <= msg.len() {
+            let m1 = limbs26_full(&msg[off..off + 16]);
+            let m2 = limbs26_full(&msg[off + 16..off + 32]);
+            let m3 = limbs26_full(&msg[off + 32..off + 48]);
+            let m4 = limbs26_full(&msg[off + 48..off + 64]);
+            let h0v = _mm256_setr_epi64x((h[0] + m1[0]) as i64, m2[0] as i64, m3[0] as i64, m4[0] as i64);
+            let h1v = _mm256_setr_epi64x((h[1] + m1[1]) as i64, m2[1] as i64, m3[1] as i64, m4[1] as i64);
+            let h2v = _mm256_setr_epi64x((h[2] + m1[2]) as i64, m2[2] as i64, m3[2] as i64, m4[2] as i64);
+            let h3v = _mm256_setr_epi64x((h[3] + m1[3]) as i64, m2[3] as i64, m3[3] as i64, m4[3] as i64);
+            let h4v = _mm256_setr_epi64x((h[4] + m1[4]) as i64, m2[4] as i64, m3[4] as i64, m4[4] as i64);
+            let mut v0 = rz; let mut v1 = rz; let mut v2 = rz; let mut v3 = rz; let mut v4 = rz;
+            prod_into!(h0v, h1v, h2v, h3v, h4v, r0v, r1v, r2v, r3v, r4v, v0, v1, v2, v3, v4);
+            reduce_to_h!(v0, v1, v2, v3, v4, h);
+            off += 64;
+        }
+        // Repack 26-bit limbs into the scalar 44/44/42-bit limbs without a 130-bit intermediate.
+        let f0 = h[0] | ((h[1] & 0x3ffff) << 26);
+        let f1 = (h[1] >> 18) | (h[2] << 8) | ((h[3] & 0x3ff) << 34);
+        let f2 = (h[3] >> 10) | (h[4] << 16);
+        poly1305_finish(key, &msg[off..], f0, f1, f2)
+    }
+
+    pub(super) fn run(key: &[u8; 32], msg: &[u8]) -> Option<[u8; 16]> {
+        if msg.len() < 64 || !available() || !is_x86_feature_detected!("avx2") { return None; }
+        Some(unsafe { inner(key, msg) })
+    }
+}
+
+/// Poly1305 one-time MAC (RFC 8439). Uses a 4-block AVX2 path when available
+/// (`AIL2_NO_CHACHA_AVX2=1` forces the scalar donna64 path; outputs are identical).
+pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(tag) = poly_avx2::run(key, msg) { return tag; }
+    }
+    poly1305_scalar(key, msg)
 }
 
 fn scalar_xor(k: &[u32; 8], n: &[u32; 3], counter: u32, data: &[u8], out: &mut [u8]) {
@@ -300,5 +508,32 @@ mod tests {
         let mut near_sw = vec![0u8; 1024];
         scalar_xor(&kw, &nw, u32::MAX - 3, &data[..1024], &mut near_sw);
         assert_eq!(near, near_sw, "counter wrap mismatch");
+    }
+
+    #[test]
+    fn poly1305_avx2_matches_scalar() {
+        let mut data = Vec::with_capacity(9000);
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        for i in 0..9000u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            data.push(((seed >> 29) as u8) ^ (i as u8));
+        }
+        let key: [u8; 32] = core::array::from_fn(|i| ((i * 13 + 7) as u8) | 1);
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 63, 64, 65, 79, 80, 127, 128, 129, 191, 192, 255, 256, 511, 512, 513, 1023, 1024, 4096, 5000, 8999] {
+            let want = poly1305_scalar(&key, &data[..len]);
+            let got = poly1305(&key, &data[..len]);
+            assert_eq!(got, want, "poly1305 avx2/scalar mismatch at len {len}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                if len >= 64 {
+                    let direct = unsafe { poly_avx2::run(&key, &data[..len]).unwrap() };
+                    assert_eq!(direct, want, "poly1305 avx2 direct mismatch at len {len}");
+                }
+            }
+        }
+        // RFC 8439 2.5.2 vector through both paths
+        let pkey: [u8; 32] = [0x85,0xd6,0xbe,0x78,0x57,0x55,0x6d,0x33,0x7f,0x44,0x52,0xfe,0x42,0xd5,0x06,0xa8,0x01,0x03,0x80,0x8a,0xfb,0x0d,0xb2,0xfd,0x4a,0xbf,0xf6,0xaf,0x41,0x49,0xf5,0x1b];
+        let msg = b"Cryptographic Forum Research Group";
+        assert_eq!(hex(&poly1305(&pkey, msg)), "a8061dc1305136c6c22b8baf0c0127a9");
     }
 }

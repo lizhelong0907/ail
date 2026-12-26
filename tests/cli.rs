@@ -7779,3 +7779,43 @@ r = (let s = seq([fn() => print("ready"), fn() => gui::gui_serve(app, {port: __P
     let sout = String::from_utf8_lossy(&out.stdout);
     assert!(sout.contains("\"served\":4") && sout.contains(&format!("\"port\":{port}")), "gui server stdout: {sout}");
 }
+
+#[test]
+fn poly1305_avx2_and_sha512_vectors_match_interp_and_aot() {
+    let dir = tmp_dir("crypto512");
+    let src = r#"msg = n => fold(range(n), "", fn(acc, i) => acc + "a")
+key = hex_decode_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+plens = [0, 16, 63, 64, 65, 127, 128, 129, 255, 256, 1000, 5000]
+pexp = ["101112131415161718191a1b1c1d1e1f", "1dc91a14b5fded85c5ac3b7250d603d9", "fd18387fde1184449e3f43cd4fecc70a", "b58a63647d6a9610247f3c80bc12a824", "13567747e3b2129bb33f7b37392a07da", "222f18966adcbfeaf59c41757cda978e", "daa0437b0935d2b67bdc3a28e90078a8", "3cfaca4a6835c7a146976b80536cd22c", "1998f3adb35bb197dfa99cc37e94373c", "d1091f9352b4c36365e99576ebba1756", "8116afcbbf8d52e520cca2a794781f5e", "848c25f6e37a83d0d4172d61d1e97151"]
+p_ok = verify(all(range(len(plens)), i => hex_encode(poly1305(key, msg(plens[i]))) == pexp[i]), "poly1305 vectors")
+slens = [111, 112, 113, 127, 128, 129, 239, 240, 241, 5000]
+sexp = ["fa9121c7b32b9e01733d034cfc78cbf67f926c7ed83e82200ef86818196921760b4beff48404df811b953828274461673c68d04e297b0eb7b2b4d60fc6b566a2", "c01d080efd492776a1c43bd23dd99d0a2e626d481e16782e75d54c2503b5dc32bd05f0f1ba33e568b88fd2d970929b719ecbb152f58f130a407c8830604b70ca", "55ddd8ac210a6e18ba1ee055af84c966e0dbff091c43580ae1be703bdb85da31acf6948cf5bd90c55a20e5450f22fb89bd8d0085e39f85a86cc46abbca75e24d", "828613968b501dc00a97e08c73b118aa8876c26b8aac93df128502ab360f91bab50a51e088769a5c1eff4782ace147dce3642554199876374291f5d921629502", "b73d1929aa615934e61a871596b3f3b33359f42b8175602e89f7e06e5f658a243667807ed300314b95cacdd579f3e33abdfbe351909519a846d465c59582f321", "4f681e0bd53cda4b5a2041cc8a06f2eabde44fb16c951fbd5b87702f07aeab611565b19c47fde30587177ebb852e3971bbd8d3fd30da18d71037dfbd98420429", "52c853cb8d907f3d4d6b889beb027985d7c273486d75f8baf26f80d24e90c74c6c3de3e22131582380a7d14d43f2941a31385439cd6ddc469f628015e50bf286", "4c296d90c61052a62ffb1dd196f1b7b09373b1f93e71836baebf89690546b7595684dbe9467a8e484fa0d1094272b4344a7c24f5fee8daedeb0bf549c985ab5f", "81bd43dcdb4d9a7bae6f4f3ebd771d5988481613097aa5de5774f9fdfc1d4230a608fa1a9dfe3147dc88545df63513f93d13d92d27963926e5a3632aaed4c8bb", "0a76c190740222c4ae52b525ff4055e06543c22cd1617f342113742befe4a8ea3e50e1e5491e9bcfcb25baf041734ff1f5675207b6d7fc7f9c334db07e8e48c0"]
+s_ok = verify(all(range(len(slens)), i => sha512(msg(slens[i])) == sexp[i]), "sha512 padding vectors")
+big = msg(70000)
+a = chacha20_poly1305_encrypt(key, big, {nonce: bytes_from_ints([0,0,0,0,0,0,0,0,0,0,0,0])})
+d = chacha20_poly1305_decrypt(key, bytes_from_ints([0,0,0,0,0,0,0,0,0,0,0,0]), a["ciphertext"], a["tag"])
+round = verify(bytes_to_text(d) == big, "aead large roundtrip")
+print("crypto-ok", p_ok, s_ok, round, sha512(big), hex_encode(poly1305(key, big)), sha256(a["tag"]))
+"#;
+    let plan = write_plan(&dir, src);
+    let run_plan = |env: &[(&str, &str)]| -> String {
+        let mut c = Command::new(bin());
+        c.args(["run", plan.to_str().unwrap()]);
+        for (k, v) in env { c.env(k, v); }
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "crypto interp stderr: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let iout = run_plan(&[]);
+    assert!(iout.starts_with("crypto-oktruetruetrue"), "crypto stdout: {iout}");
+    let iout_scalar = run_plan(&[("AIL2_NO_CHACHA_AVX2", "1")]);
+    assert_eq!(iout_scalar, iout, "poly1305 avx2/scalar interp parity");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "crypto AOT build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "crypto AOT stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    let astr = String::from_utf8_lossy(&aout.stdout).trim().to_string();
+    assert_eq!(astr, iout, "crypto interp/AOT parity");
+    let asw = Command::new(&aot_bin).env("AIL2_NO_CHACHA_AVX2", "1").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&asw.stdout).trim(), iout, "crypto AOT avx2/scalar parity");
+}

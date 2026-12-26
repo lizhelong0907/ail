@@ -683,7 +683,7 @@ entities decoded) both return a document node:
     long paths use PAX headers. If `path` ends with `.tgz` or `.tar.gz` the
     archive is gzip-compressed; otherwise raw `.tar` bytes are written.
 - `b64_encode(s)`, `b64_decode(s)`, `hex_encode(s)`, `hex_decode(s)`.
-- `sha256(s) -> hex`, `sha512(s) -> hex`, `md5(s) -> hex` (legacy checksums),
+- `sha256(s) -> hex`, `sha512(s) -> hex` (optimized scalar SHA-512: direct chunk processing, 16-word ring schedule, 80 unrolled rounds; SHA-384 shares the core), `md5(s) -> hex` (legacy checksums),
   `sha1(s) -> hex` (legacy checksums), `hmac_sha256(key, s) -> hex`,
   `hmac_sha512(key, s) -> hex`, `ct_equal(a, b) -> bool` (constant-time
   comparison for bytes/strings); hash inputs accept strings or `bytes`.
@@ -702,8 +702,9 @@ entities decoded) both return a document node:
     authentication failure is `E_CRYPTO`.
   - `aes_cbc_encrypt(key, iv, plaintext) -> bytes` / `aes_cbc_decrypt(key, iv, ciphertext) -> bytes`
     (16-byte IV, PKCS#7 padding; bad padding/key is `E_CRYPTO`).
-- ChaCha20 / Poly1305 (RFC 8439, pure Rust; ChaCha20 uses AVX2 8-block parallelism when the
-  CPU supports it, ~3 GB/s, `AIL2_NO_CHACHA_AVX2=1` forces scalar):
+- ChaCha20 / Poly1305 (RFC 8439, pure Rust; ChaCha20 uses AVX2 8-block parallelism (~3 GB/s) and
+  Poly1305 uses an AVX2 8-block 26-bit-limb path with precomputed r^1..r^8 (~3.5 GB/s) when the
+  CPU supports AVX2; `AIL2_NO_CHACHA_AVX2=1` forces the scalar paths):
   - `chacha20_xor(key, nonce, data, counter?) -> bytes` — raw stream XOR; key 32 bytes, nonce
     12 bytes, `counter` block counter (int `0..2^32-1`, default 0); `data` string or bytes.
   - `chacha20_poly1305_encrypt(key, plaintext, opts?) -> {nonce, ciphertext, tag}`; opts
@@ -716,7 +717,9 @@ entities decoded) both return a document node:
   - `ed25519_public(seed) -> bytes` (32-byte seed -> 32-byte public key),
     `ed25519_sign(seed, msg) -> bytes` (64-byte signature), `ed25519_verify(pub, msg, sig) -> bool`
     (RFC 8032; wrong sizes `E_ARGS`).
-  - `poly1305(key, msg) -> bytes` — 16-byte MAC (RFC 8439, 32-byte one-time key).
+  - `poly1305(key, msg) -> bytes` — 16-byte MAC (RFC 8439, 32-byte one-time key). AVX2 8-block
+    path for >=64-byte messages (4-block remainder, scalar 44-bit donna64 tail); identical outputs
+    with and without `AIL2_NO_CHACHA_AVX2=1`.
   - `rsa_verify_sha256(n, e, msg, sig) -> bool` — RSASSA-PKCS1-v1_5 SHA-256 with big-endian modulus
     `n` / exponent `e` (signature left-padded to the modulus length, as in SSH).
   - `ecdsa_p256_verify(x, y, msg, r, s) -> bool` — ECDSA P-256 over SHA-256 with 32-byte affine

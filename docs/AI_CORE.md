@@ -135,7 +135,10 @@ found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => s
   0.28 s); mixed int/float/bool tuple state is unboxed into per-slot i128 / f64 / bool registers (50M
   mixed loop: interp 17.55 s → 2.29 s, AOT 6.47 s → 0.38 s). Dynamic/mixed nested state, overflow or
   division by zero fall back to the generic inlined loop — identical semantics (numbers are truthy,
-  as in the generic evaluator).
+  as in the generic evaluator). Crypto hot paths: SHA-256 uses runtime-detected SHA-NI; ChaCha20 and
+  Poly1305 use runtime-detected AVX2 (Poly1305: 8-block 26-bit limbs, r^1..r^8, ~3.5 GB/s);
+  SHA-512 uses an optimized scalar core (16-word ring schedule, 80 unrolled rounds, direct chunk
+  processing); curve25519 arithmetic uses 5×51-bit limbs (`BENCH.md`).
 
 ## M4: Concurrency primitives — implemented (v2, cooperative cancellation)
 

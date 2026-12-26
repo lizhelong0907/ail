@@ -2058,35 +2058,94 @@ const SHA512_K: [u64; 80] = [
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 ];
 
-fn sha512_core(data: &[u8], mut h: [u64; 8]) -> [u64; 8] {
-    let mut msg = data.to_vec();
-    let bitlen = (data.len() as u128).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 128 != 112 { msg.push(0); }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in msg.chunks(128) {
-        let mut w = [0u64; 80];
-        for i in 0..16 {
-            w[i] = u64::from_be_bytes([chunk[i*8], chunk[i*8+1], chunk[i*8+2], chunk[i*8+3], chunk[i*8+4], chunk[i*8+5], chunk[i*8+6], chunk[i*8+7]]);
-        }
-        for i in 16..80 {
-            let s0 = w[i-15].rotate_right(1) ^ w[i-15].rotate_right(8) ^ (w[i-15] >> 7);
-            let s1 = w[i-2].rotate_right(19) ^ w[i-2].rotate_right(61) ^ (w[i-2] >> 6);
-            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
+#[inline(always)]
+fn sha512_compress(h: &mut [u64; 8], block: &[u8; 128]) {
+    let mut w = [0u64; 16];
+    for i in 0..16 {
+        w[i] = u64::from_be_bytes([
+            block[i * 8], block[i * 8 + 1], block[i * 8 + 2], block[i * 8 + 3],
+            block[i * 8 + 4], block[i * 8 + 5], block[i * 8 + 6], block[i * 8 + 7],
+        ]);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+        (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    macro_rules! rndw {
+        ($A:ident, $B:ident, $C:ident, $D:ident, $E:ident, $F:ident, $G:ident, $H:ident, $i:expr, $wv:expr) => {{
+            let s1 = $E.rotate_right(14) ^ $E.rotate_right(18) ^ $E.rotate_right(41);
+            let ch = ($E & $F) ^ ((!$E) & $G);
+            let t1 = $H.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[$i]).wrapping_add($wv);
+            let s0 = $A.rotate_right(28) ^ $A.rotate_right(34) ^ $A.rotate_right(39);
+            let maj = ($A & $B) ^ ($A & $C) ^ ($B & $C);
             let t2 = s0.wrapping_add(maj);
-            hh = g; g = f; f = e; e = d.wrapping_add(t1);
-            d = c; c = b; b = a; a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b); h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f); h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+            $D = $D.wrapping_add(t1);
+            $H = t1.wrapping_add(t2);
+        }};
+    }
+    macro_rules! sched {
+        ($i:expr) => {{
+            let i: usize = $i;
+            let w15 = w[(i - 15) & 15];
+            let w2 = w[(i - 2) & 15];
+            let s0 = w15.rotate_right(1) ^ w15.rotate_right(8) ^ (w15 >> 7);
+            let s1 = w2.rotate_right(19) ^ w2.rotate_right(61) ^ (w2 >> 6);
+            let val = w[i & 15].wrapping_add(s0).wrapping_add(w[(i - 7) & 15]).wrapping_add(s1);
+            w[i & 15] = val;
+        }};
+    }
+    macro_rules! rnd8_init {
+        ($base:expr) => {{
+            rndw!(a, b, c, d, e, f, g, hh, $base, w[$base]);
+            rndw!(hh, a, b, c, d, e, f, g, $base + 1, w[$base + 1]);
+            rndw!(g, hh, a, b, c, d, e, f, $base + 2, w[$base + 2]);
+            rndw!(f, g, hh, a, b, c, d, e, $base + 3, w[$base + 3]);
+            rndw!(e, f, g, hh, a, b, c, d, $base + 4, w[$base + 4]);
+            rndw!(d, e, f, g, hh, a, b, c, $base + 5, w[$base + 5]);
+            rndw!(c, d, e, f, g, hh, a, b, $base + 6, w[$base + 6]);
+            rndw!(b, c, d, e, f, g, hh, a, $base + 7, w[$base + 7]);
+        }};
+    }
+    macro_rules! rnd8_sched {
+        ($base:expr) => {{
+            sched!($base); rndw!(a, b, c, d, e, f, g, hh, $base, w[$base & 15]);
+            sched!($base + 1); rndw!(hh, a, b, c, d, e, f, g, $base + 1, w[($base + 1) & 15]);
+            sched!($base + 2); rndw!(g, hh, a, b, c, d, e, f, $base + 2, w[($base + 2) & 15]);
+            sched!($base + 3); rndw!(f, g, hh, a, b, c, d, e, $base + 3, w[($base + 3) & 15]);
+            sched!($base + 4); rndw!(e, f, g, hh, a, b, c, d, $base + 4, w[($base + 4) & 15]);
+            sched!($base + 5); rndw!(d, e, f, g, hh, a, b, c, $base + 5, w[($base + 5) & 15]);
+            sched!($base + 6); rndw!(c, d, e, f, g, hh, a, b, $base + 6, w[($base + 6) & 15]);
+            sched!($base + 7); rndw!(b, c, d, e, f, g, hh, a, $base + 7, w[($base + 7) & 15]);
+        }};
+    }
+    rnd8_init!(0);
+    rnd8_init!(8);
+    rnd8_sched!(16); rnd8_sched!(24); rnd8_sched!(32); rnd8_sched!(40);
+    rnd8_sched!(48); rnd8_sched!(56); rnd8_sched!(64); rnd8_sched!(72);
+    h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b); h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f); h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+}
+
+fn sha512_core(data: &[u8], mut h: [u64; 8]) -> [u64; 8] {
+    let mut chunks = data.chunks_exact(128);
+    for ch in &mut chunks {
+        let blk: &[u8; 128] = ch.try_into().unwrap();
+        sha512_compress(&mut h, blk);
+    }
+    let rem = chunks.remainder();
+    let bitlen = ((data.len() as u128).wrapping_mul(8)).to_be_bytes();
+    let mut buf = [0u8; 256];
+    buf[..rem.len()].copy_from_slice(rem);
+    buf[rem.len()] = 0x80;
+    if rem.len() < 112 {
+        buf[112..128].copy_from_slice(&bitlen);
+        let b1: &[u8; 128] = buf[..128].try_into().unwrap();
+        sha512_compress(&mut h, b1);
+    } else {
+        let b1: &[u8; 128] = buf[..128].try_into().unwrap();
+        sha512_compress(&mut h, b1);
+        let mut buf2 = [0u8; 128];
+        buf2[112..128].copy_from_slice(&bitlen);
+        let b2: &[u8; 128] = buf2[..128].try_into().unwrap();
+        sha512_compress(&mut h, b2);
     }
     h
 }
