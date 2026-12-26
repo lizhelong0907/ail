@@ -12,6 +12,7 @@ const RUNTIME_AST: &str = include_str!("ast.rs");
 const RUNTIME_VALUE: &str = include_str!("value.rs");
 const RUNTIME_EVAL: &str = include_str!("eval.rs");
 const RUNTIME_STDLIB: &str = include_str!("stdlib.rs");
+const RUNTIME_AESNI: &str = include_str!("aesni.rs");
 
 
 fn rust_str(s: &str) -> String {
@@ -1408,6 +1409,7 @@ pub fn runtime_source() -> String {
     out.push_str(&format!("pub mod value {{\n{RUNTIME_VALUE}\n}}\n"));
     out.push_str(&format!("pub mod eval {{\n{RUNTIME_EVAL}\n}}\n"));
     out.push_str(&format!("pub mod stdlib {{\n{RUNTIME_STDLIB}\n}}\n"));
+    out.push_str(&format!("pub mod aesni {{\n{RUNTIME_AESNI}\n}}\n"));
     out
 }
 

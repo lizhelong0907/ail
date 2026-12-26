@@ -112,3 +112,25 @@ builtins (`vec_push`/`dict_set`) run through the VM in AOT (~90–200 ns/iter) b
 | v0 AIL (Python tree-walk) | 74.2 ms | 29.61x |
 
 Outputs compared equal (same JSON rows).
+
+## AES-GCM / AES-CBC (x86_64 AES-NI + PCLMULQDQ)
+
+Pure-Rust software AES (byte-oriented SBOX/MixColumns) + GHASH (128-iteration bitwise multiply) vs
+the runtime-detected AES-NI/PCLMULQDQ path (`src/aesni.rs`: 4-way interleaved AES-CTR, CLMUL GHASH
+with bit-reversed phi-domain chaining, equivalent-inverse-cipher AES-CBC decrypt). Same binary,
+switched with `AIL2_NO_AESNI=1`. 1 MiB payload, 16× AES-128-GCM (AAD `"hdr"`, 12-byte nonce) or
+8× AES-CBC, measured in AIL with `now_ms()` around a `seq([...])` chain:
+
+| operation | software | AES-NI + PCLMULQDQ | speedup |
+|---|---|---|---|
+| AES-128-GCM encrypt (16 MiB total) | 284 ms (~56 MB/s) | **10 ms (~1.6 GB/s)** | 28× |
+| AES-128-GCM decrypt (16 MiB total) | 285 ms (~56 MB/s) | **10 ms (~1.6 GB/s)** | 28× |
+| AES-CBC encrypt (8 MiB total) | 63 ms (~127 MB/s) | **5 ms (~1.6 GB/s)** | 12× |
+| AES-CBC decrypt (8 MiB total) | 140 ms (~57 MB/s) | **1 ms (>1.6 GB/s, timer floor)** | >100× |
+
+Numbers include the builtin call + `Vec` copy of the result. The TLS 1.3/1.2 record layer
+(`aes_gcm_encrypt_raw` / `aes_gcm_decrypt_raw`) and the `aes_gcm_*` / `aes_cbc_*` builtins all go
+through these fast paths, so bulk TLS throughput improves by the same factor. Correctness:
+`aesni_matches_software_aes_gcm_cbc` cross-checks CTR/GHASH/CBC against the software reference for
+16/24/32-byte keys and lengths 0..1000 plus NIST GCM test vectors 1 & 3. `AIL2_NO_AESNI=1`
+forces the software path (used by the benchmark and available as a diagnostic escape hatch).

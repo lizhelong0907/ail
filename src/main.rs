@@ -1,3 +1,4 @@
+mod aesni;
 mod ast;
 mod codegen;
 mod eval;

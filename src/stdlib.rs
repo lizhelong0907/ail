@@ -1837,6 +1837,7 @@ fn ghash_update(y: u128, h: u128, data: &[u8]) -> u128 {
 }
 
 fn gcm_ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
+    if let Some(v) = crate::aesni::ghash(h, aad, ct) { return v; }
     let mut y = ghash_update(0, h, aad);
     y = ghash_update(y, h, ct);
     let mut lenblk = [0u8; 16];
@@ -1865,6 +1866,7 @@ fn gcm_inc32(ctr: &mut [u8; 16]) {
 }
 
 fn gcm_ctr_xor(block0: [u8; 16], w: &[[u8; 4]], nr: usize, input: &[u8]) -> Vec<u8> {
+    if let Some(v) = crate::aesni::ctr_xor(w, nr, block0, input) { return v; }
     let mut ctr = block0;
     let mut out = Vec::with_capacity(input.len());
     for chunk in input.chunks(16) {
@@ -1907,6 +1909,7 @@ fn aes_cbc_encrypt_raw(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8
     let mut padded = plaintext.to_vec();
     let pad = 16 - (padded.len() % 16);
     padded.extend(std::iter::repeat(pad as u8).take(pad));
+    if let Some(v) = crate::aesni::cbc_encrypt(&w, nr, iv.try_into().unwrap(), &padded) { return Ok(v); }
     let mut out = Vec::with_capacity(padded.len());
     let mut prev = [0u8; 16];
     prev.copy_from_slice(iv);
@@ -1924,6 +1927,14 @@ fn aes_cbc_decrypt_raw(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u
     if iv.len() != 16 { return Err(format!("aes_cbc: iv must be 16 bytes, got {}", iv.len())); }
     if ciphertext.is_empty() || ciphertext.len() % 16 != 0 { return Err("aes_cbc: ciphertext length must be a positive multiple of 16".into()); }
     let (w, nr) = aes_key_expand(key)?;
+    if let Some(raw) = crate::aesni::cbc_decrypt(&w, nr, iv.try_into().unwrap(), ciphertext) {
+        let mut out = raw;
+        let pad = *out.last().unwrap() as usize;
+        if pad == 0 || pad > 16 || out.len() < pad { return Err("aes_cbc: invalid PKCS#7 padding (wrong key or truncated data)".into()); }
+        if !out[out.len() - pad..].iter().all(|b| *b as usize == pad) { return Err("aes_cbc: invalid PKCS#7 padding (wrong key or corrupted data)".into()); }
+        out.truncate(out.len() - pad);
+        return Ok(out);
+    }
     let mut out = Vec::with_capacity(ciphertext.len());
     let mut prev = [0u8; 16];
     prev.copy_from_slice(iv);
@@ -19452,6 +19463,67 @@ fn tls_verify_chain(leaf_der: &[u8], intermediates: &[Vec<u8>], roots: &[X509Cer
 
 #[cfg(test)]
 mod tls_crypto_tests {
+
+    #[test]
+    fn aesni_matches_software_aes_gcm_cbc() {
+        // NIST SP 800-38D test case 3 (AES-128-GCM, 16-byte plaintext) through the public raw API
+        let key0 = [0u8; 16];
+        let nonce0 = [0u8; 12];
+        let (ct0, tag0) = aes_gcm_encrypt_raw(&key0, &[0u8; 16], &[], &nonce0).unwrap();
+        assert_eq!(ct0, [0x03, 0x88, 0xda, 0xce, 0x60, 0xb6, 0xa3, 0x92, 0xf3, 0x28, 0xc2, 0xb9, 0x71, 0xb2, 0xfe, 0x78].to_vec());
+        assert_eq!(tag0, [0xab, 0x6e, 0x47, 0xd4, 0x2c, 0xec, 0x13, 0xbd, 0xf5, 0x3a, 0x67, 0xb2, 0x12, 0x57, 0xbd, 0xdf]);
+        let dec0 = aes_gcm_decrypt_raw(&key0, &nonce0, &ct0, &tag0, &[]).unwrap();
+        assert_eq!(dec0, vec![0u8; 16]);
+        let (ct1, tag1) = aes_gcm_encrypt_raw(&key0, &[], &[], &nonce0).unwrap();
+        assert!(ct1.is_empty());
+        assert_eq!(tag1, [0x58, 0xe2, 0xfc, 0xce, 0xfa, 0x7e, 0x30, 0x61, 0x36, 0x7f, 0x1d, 0x57, 0xa4, 0xe7, 0x45, 0x5a]);
+        if !crate::aesni::available() { return; }
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let mut next = move || { st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (st >> 33) as u8 };
+        for &klen in &[16usize, 24, 32] {
+            let key: Vec<u8> = (0..klen).map(|_| next()).collect();
+            let (w, nr) = aes_key_expand(&key).unwrap();
+            let j0: [u8; 16] = { let mut b = [0u8; 16]; for x in b.iter_mut() { *x = next(); } b };
+            for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 100, 1000] {
+                let data: Vec<u8> = (0..len).map(|_| next()).collect();
+                let mut ctr = j0;
+                let mut soft = Vec::with_capacity(len);
+                for chunk in data.chunks(16) {
+                    gcm_inc32(&mut ctr);
+                    let ks = aes_encrypt_block(ctr, &w, nr);
+                    for (i, b) in chunk.iter().enumerate() { soft.push(b ^ ks[i]); }
+                }
+                let fast = crate::aesni::ctr_xor(&w, nr, j0, &data).unwrap();
+                assert_eq!(soft, fast, "ctr mismatch klen={klen} len={len}");
+                let h = u128::from_be_bytes(aes_encrypt_block([0u8; 16], &w, nr));
+                let aad: Vec<u8> = data.iter().take(len / 2).cloned().collect();
+                let mut sy = ghash_update(0, h, &aad);
+                sy = ghash_update(sy, h, &soft);
+                let mut lenblk = [0u8; 16];
+                lenblk[..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
+                lenblk[8..].copy_from_slice(&((soft.len() as u64).wrapping_mul(8)).to_be_bytes());
+                sy = ghash_mul(sy ^ u128::from_be_bytes(lenblk), h);
+                assert_eq!(sy, crate::aesni::ghash(h, &aad, &soft).unwrap(), "ghash mismatch klen={klen} len={len}");
+                let pt: Vec<u8> = (0..(len % 48)).map(|_| next()).collect();
+                let mut padded = pt.clone();
+                let pad = 16 - (padded.len() % 16);
+                padded.extend(std::iter::repeat(pad as u8).take(pad));
+                let iv: [u8; 16] = { let mut b = [0u8; 16]; for x in b.iter_mut() { *x = next(); } b };
+                let fast_c = crate::aesni::cbc_encrypt(&w, nr, iv, &padded).unwrap();
+                let mut soft_c = Vec::new();
+                let mut prev = iv;
+                for chunk in padded.chunks(16) {
+                    let mut blk = [0u8; 16];
+                    for i in 0..16 { blk[i] = chunk[i] ^ prev[i]; }
+                    let enc = aes_encrypt_block(blk, &w, nr);
+                    soft_c.extend_from_slice(&enc);
+                    prev = enc;
+                }
+                assert_eq!(soft_c, fast_c, "cbc enc mismatch");
+                assert_eq!(padded, crate::aesni::cbc_decrypt(&w, nr, iv, &fast_c).unwrap(), "cbc dec mismatch");
+            }
+        }
+    }
     use super::*;
 
     fn h(s: &str) -> Vec<u8> { tls_hex(s) }

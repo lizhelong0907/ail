@@ -2,6 +2,25 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance: AES-NI + PCLMULQDQ for AES-GCM / AES-CBC (TLS record layer + builtins)
+- New `src/aesni.rs` (x86_64 only, runtime detected via `is_x86_feature_detected!`, cached in a
+  `OnceLock`; `AIL2_NO_AESNI=1` forces the software fallback; other targets compile to stubs).
+- AES-CTR: round keys built from the existing `aes_key_expand` schedule, 4-way interleaved
+  `_mm_aesenc_si128` blocks (full AES-NI throughput), partial block left to scalar XOR.
+- GHASH: carry-less multiply (`pclmulqdq`) in the phi/bit-reversed domain (`bitrev128` is the
+  field isomorphism between GHASH's reflected representation and the little-endian polynomial
+  representation), reduction mod x^128+x^7+x^2+x+1 via `0x87` CLMULs, chained in phi domain so each
+  block costs a single bit-reversal plus 7 CLMULs instead of a 128-iteration bit loop.
+- AES-CBC: encrypt serial chain, decrypt with equivalent-inverse-cipher key schedule
+  (`_mm_aesimc_si128` + `_mm_aesdec_si128`/`_mm_aesdeclast_si128`).
+- Wired into `gcm_ctr_xor`, `gcm_ghash`, `aes_cbc_encrypt_raw`, `aes_cbc_decrypt_raw`, so TLS 1.3 and
+  TLS 1.2 record encryption/decryption and the `aes_gcm_*`/`aes_cbc_*` builtins get the speedup.
+- Benchmark (1 MiB, 16× GCM / 8× CBC, same binary): GCM enc/dec 284/285 ms → 10/10 ms (~56 MB/s →
+  ~1.6 GB/s, 28×); CBC enc 63 ms → 5 ms (12×), dec 140 ms → 1 ms (>100×). Recorded in `BENCH.md`.
+- Unit test `aesni_matches_software_aes_gcm_cbc`: NIST SP 800-38D vectors 1 & 3 through
+  `aes_gcm_encrypt_raw/decrypt_raw`, plus bit-exact CTR/GHASH/CBC comparison against the software
+  reference for key sizes 16/24/32 and lengths 0,1,15,16,17,63,64,65,100,1000.
+
 ### Plan-graph debugger: `ail2 run <file> --debug [--step] [--break a,b] [--no-break-on-error]`
 - `DebugOpts { breaks, step, break_on_error }` added to `RunOptions`; `run_plan` stops **after each
   layer** (the parallel batch of independent units) so every node of the layer is available. Stops on:
