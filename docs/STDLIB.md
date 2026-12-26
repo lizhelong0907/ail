@@ -289,6 +289,44 @@ executed, matching `sqlite_prepare`). Explicit indexes from externally-created
 files are ignored (table scans still work); rewriting such a file preserves
 tables/autoindexes/`sqlite_sequence`, not other index metadata.
 
+## Cross-process shared state (`shared_state_*`)
+
+Safe shared key/value state for cooperating processes (or tasks), stored in a
+SQLite database file and serialized with an OS file lock (`<path>.lock`,
+blocking `flock`/`File::lock`). Every mutation loads the SQLite state, applies
+the change and commits by writing `<path>.tmp.<pid>.<seq>` + atomic rename, so
+readers never see a torn file and concurrent processes never lose updates.
+Values are arbitrary JSON-able AIL values (numbers, strings, bools, nil, lists,
+maps).
+
+- `shared_state_get(path, key)` -> value or `nil` when missing.
+- `shared_state_set(path, key, value)` -> `{key, prev, created}` (`created` true when the key was absent).
+- `shared_state_delete(path, key)` -> bool (whether the key existed; no write when absent).
+- `shared_state_update(path, key, default, fn(old) => new)` -> `{key, prev, value}` —
+  atomic read-modify-write; the callback receives `old` (or `default` when absent).
+- `shared_state_incr(path, key, delta?)` -> new number (default `delta` = 1; missing/nil = 0;
+  non-numeric existing value is `E_TYPE`; integer results come back as Int).
+- `shared_state_list(path, prefix?)` -> map of key -> value (optional key prefix filter).
+- `shared_state_tx(path, fn(state) => ?)` -> `{result, written, keys}` — runs `fn` under the
+  exclusive lock with the whole state map. If the callback returns a map with `"state"`
+  (a map), that map replaces the stored state (written only if changed); `"result"` is
+  returned in `result`. Returning anything else leaves state untouched and returns it as
+  `result`. Callback errors abort without writing. **Do not call `shared_state_*` on the
+  same path inside the callback** — same-thread reentrancy is detected and returns `E_DB`
+  (`reentrant call ...`), cross-path lock order is up to you.
+- `shared_state_wait(path, key, fn(value) => bool, timeout_ms)` -> `{ok, value, waited_ms}` —
+  polls (10 ms) the key until the predicate is truthy (`ok: true`) or the timeout elapses
+  (`ok: false`, last value returned; not an error). Predicate runs unlocked.
+
+Note: nodes are parallel by default; chain operations on the same state file that must
+be ordered via `seq([fn() => ..., fn() => ...])` or data dependencies. Example:
+
+```
+p = "/var/lib/app/state.db"
+n = fold(range(0, 100), 0, fn(acc, i) => shared_state_incr(p, "jobs", 1))
+```
+Errors use `E_DB`/`E_TYPE`; all operations work in the interpreter and AOT binaries.
+
 ## HTML / XML DOM (`html_parse`, `xml_parse`, `html_select`, `xml_find`, `node_text`, `node_attr`)
 
 Structured tree values instead of regex scraping. `html_parse(text)` (lenient:

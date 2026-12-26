@@ -2,6 +2,24 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Cross-process shared state (`shared_state_*`, SQLite-backed, file-locked)
+- 8 new builtins (count 335 → 343): `shared_state_get(path, key)`,
+  `shared_state_set(path, key, value) -> {key, prev, created}`,
+  `shared_state_delete(path, key) -> bool`,
+  `shared_state_update(path, key, default, fn(old) => new) -> {key, prev, value}`,
+  `shared_state_incr(path, key, delta?) -> number`,
+  `shared_state_list(path, prefix?) -> map`,
+  `shared_state_tx(path, fn(state) => ?) -> {result, written, keys}` and
+  `shared_state_wait(path, key, fn(value) => bool, timeout_ms) -> {ok, value, waited_ms}`.
+- Storage: SQLite database (`shared_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)`, values JSON),
+  serialized by an OS file lock on `<path>.lock`; commits write
+  `<path>.tmp.<pid>.<seq>` + atomic rename. Same-thread reentrant access inside a `tx`
+  callback raises `E_DB` instead of deadlocking. Works in interpreter and AOT.
+- Test `cross_process_shared_state_sqlite_is_atomic_and_locked`: sequential basic ops,
+  SQLite file-header check, interp/AOT parity, 4 concurrent processes (20 increments +
+  10 transactions each) landing exactly on 80/40, cross-process `wait` success and
+  timeout, reentrant-tx error → integration 130.
+
 ### Static checks v7: inferred callback parameter types, richer `get`/`when` kinds
 - Unannotated callback lambdas receive parameter types from the call context:
   `map`/`filter`/`flat_map`/`any`/`all`/`find`/`find_index`/`sort_by`/`count` (first parameter =

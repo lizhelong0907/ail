@@ -5051,7 +5051,7 @@ struct LspProc {
 impl LspProc {
     fn start() -> LspProc {
         use std::process::Stdio;
-        let mut child = Command::new(bin()).arg("lsp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn ail2 lsp");
+        let mut child = Command::new(bin()).arg("lsp").stdin(Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn ail2 lsp");
         let stdin = child.stdin.take().unwrap();
         let out = std::io::BufReader::new(child.stdout.take().unwrap());
         LspProc { child, stdin, out }
@@ -5179,7 +5179,7 @@ fn json_str(s: &str) -> String {
 fn run_with_stdin(args: &[&str], input: &str) -> (i32, String, String) {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new(bin()).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn ail2");
+    let mut child = Command::new(bin()).args(args).stdin(Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("spawn ail2");
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
@@ -6444,6 +6444,98 @@ fn static_checks_v7_lambda_param_hints_and_get_inference() {
     let aout = Command::new(&aot_bin).output().unwrap();
     assert_eq!(aout.status.code(), Some(0), "positive AOT stderr: {}", String::from_utf8_lossy(&aout.stderr));
     assert_eq!(String::from_utf8_lossy(&aout.stdout), out, "positive interp/AOT mismatch");
+}
+
+#[test]
+fn cross_process_shared_state_sqlite_is_atomic_and_locked() {
+    let dir = tmp_dir("shstate");
+    let db = dir.join("state.db");
+    let db_s = db.to_str().unwrap().to_string();
+    let basic_src = r#"p = "__DB__"
+r = seq([
+  fn() => shared_state_set(p, "a", 1),
+  fn() => shared_state_set(p, "b", "hi"),
+  fn() => shared_state_update(p, "a", 0, fn(old) => old + 10),
+  fn() => shared_state_incr(p, "cnt", 2),
+  fn() => shared_state_incr(p, "cnt", 3),
+  fn() => shared_state_get(p, "a"),
+  fn() => shared_state_get(p, "nope"),
+  fn() => shared_state_list(p, ""),
+  fn() => shared_state_delete(p, "a"),
+  fn() => shared_state_delete(p, "a"),
+  fn() => shared_state_list(p, "c")
+])
+ok = verify(r[0]["created"] and r[0]["prev"] == nil and r[1]["prev"] == nil and r[2]["prev"] == 1 and r[2]["value"] == 11 and r[3] == 2 and r[4] == 5 and r[5] == 11 and r[6] == nil and r[7]["a"] == 11 and r[7]["b"] == "hi" and r[7]["cnt"] == 5 and r[8] and not r[9] and r[10]["cnt"] == 5 and not has(r[10], "a"), "basic shared state")
+print("sh-basic", ok)
+"#.replace("__DB__", &db_s);
+    let plan = write_plan(&dir, &basic_src);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "basic interp failed: {err}");
+    assert!(out.contains("sh-basictrue"), "basic stdout: {out}");
+    let header = fs::read(&db).unwrap();
+    assert!(header.starts_with(b"SQLite format 3\0"), "db file is not SQLite: {:?}", &header[..header.len().min(16)]);
+    assert!(dir.join("state.db.lock").exists(), "lock file missing");
+    // AOT parity on a fresh database
+    let db2 = dir.join("state_aot.db");
+    let aot_src = basic_src.replace(&db_s, db2.to_str().unwrap());
+    let aot_plan = write_plan(&dir, &aot_src);
+    let (icode, iout, ierr) = run(&["run", aot_plan.to_str().unwrap()]);
+    assert_eq!(icode, 0, "aot-parity interp failed: {ierr}");
+    let db3 = dir.join("state_aot_bin.db");
+    let aot_bin_src = basic_src.replace(&db_s, db3.to_str().unwrap());
+    let (bcode, aot_bin, berr) = build_aot(&dir, &aot_bin_src, &[]);
+    assert_eq!(bcode, 0, "aot build failed: {berr}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "aot run failed: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "interp/AOT stdout mismatch");
+    // Multiple processes contending: increments + transactions must not lose updates
+    let conc_path = dir.join("conc.ail2");
+    let conc_src = r#"p = "__DB__"
+a = fold(range(0, 20), 0, fn(acc, i) => shared_state_incr(p, "n", 1))
+b = fold(range(0, 10), 0, fn(acc, i) => shared_state_tx(p, fn(st) => {state: put(st, "tx", get_or(st, "tx", 0) + 1), result: get_or(st, "tx", 0)})["result"])
+print("worker", a, b)
+"#.replace("__DB__", &db_s);
+    fs::write(&conc_path, &conc_src).unwrap();
+    let mut kids = Vec::new();
+    for _ in 0..4 {
+        kids.push(Command::new(bin()).args(["run", conc_path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap());
+    }
+    for k in kids {
+        let o = k.wait_with_output().unwrap();
+        assert!(o.status.success(), "worker failed: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let fin_src = r#"p = "__DB__"
+print(json([shared_state_get(p, "n"), shared_state_get(p, "tx")]))
+"#.replace("__DB__", &db_s);
+    let fin = write_plan(&dir, &fin_src);
+    let (fc, fo, fe) = run(&["run", fin.to_str().unwrap()]);
+    assert_eq!(fc, 0, "final read failed: {fe}");
+    assert!(fo.contains("[80,40]"), "expected n=80 tx=40 after 4 processes, got: {fo}");
+    // Cross-process wait: child waits for a key the parent sets
+    let wait_path = dir.join("wait.ail2");
+    fs::write(&wait_path, format!("p = {:?}\nr = shared_state_wait(p, \"go\", fn(v) => v == \"yes\", 3000)\nprint(json(r))\n", db_s)).unwrap();
+    let mut child = Command::new(bin()).args(["run", wait_path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let set_path = write_plan(&dir, &format!("p = {:?}\nprint(shared_state_set(p, \"go\", \"yes\")[\"created\"])\n", db_s));
+    let (sc, so, se) = run(&["run", set_path.to_str().unwrap()]);
+    assert_eq!(sc, 0, "setter failed: {se}");
+    assert!(so.contains("true"), "setter stdout: {so}");
+    let co = child.wait_with_output().unwrap();
+    assert!(co.status.success(), "waiter failed: {}", String::from_utf8_lossy(&co.stderr));
+    let cso = String::from_utf8_lossy(&co.stdout);
+    assert!(cso.contains("\"ok\":true") && cso.contains("\"value\":\"yes\""), "wait stdout: {cso}");
+    // Wait timeout returns ok=false, no error
+    let to_src = format!("p = {:?}\nr = shared_state_wait(p, \"never\", fn(v) => v != nil, 60)\nprint(json(r))\n", db_s);
+    let to_plan = write_plan(&dir, &to_src);
+    let (tc, to_out, te) = run(&["run", to_plan.to_str().unwrap()]);
+    assert_eq!(tc, 0, "timeout wait failed: {te}");
+    assert!(to_out.contains("\"ok\":false") && to_out.contains("\"value\":null"), "timeout stdout: {to_out}");
+    // Reentrant tx callback on the same path errors instead of deadlocking
+    let re_src = format!("p = {:?}\nr = shared_state_tx(p, fn(st) => {{state: put(st, \"x\", 1), result: shared_state_get(p, \"go\")}})\nprint(r[\"result\"])\n", db_s);
+    let re_plan = write_plan(&dir, &re_src);
+    let (rc, ro, rerr) = run(&["run", re_plan.to_str().unwrap()]);
+    assert_ne!(rc, 0, "reentrant tx should fail: {ro}");
+    assert!(rerr.contains("E_DB") && rerr.contains("reentrant"), "reentrant stderr: {rerr}");
 }
 
 #[test]

@@ -260,6 +260,14 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "re_replace" => Some(b_re_replace(args, node)),
         "re_split" => Some(b_re_split(args, node)),
         "sqlite_query" => Some(b_sqlite_query(args, node)),
+        "shared_state_get" => Some(b_shared_state_get(args, node)),
+        "shared_state_set" => Some(b_shared_state_set(args, node)),
+        "shared_state_delete" => Some(b_shared_state_delete(args, node)),
+        "shared_state_update" => Some(b_shared_state_update(args, node, holes)),
+        "shared_state_incr" => Some(b_shared_state_incr(args, node)),
+        "shared_state_list" => Some(b_shared_state_list(args, node)),
+        "shared_state_tx" => Some(b_shared_state_tx(args, node, holes)),
+        "shared_state_wait" => Some(b_shared_state_wait(args, node, holes)),
         "sqlite_exec" => Some(b_sqlite_exec(args, node)),
         "sqlite_batch" => Some(b_sqlite_batch(args, node)),
         "seq" => Some(b_seq(args, node, holes)),
@@ -13412,6 +13420,257 @@ fn b_sqlite_batch(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::list(results))
 }
 
+
+// ---------------- cross-process shared state (SQLite-backed, file-locked) ----------------
+//
+// All cooperating processes serialize through a sidecar `<path>.lock` file using OS file
+// locking, store key/value pairs in a SQLite database at `<path>` (table
+// `shared_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)`, values JSON-encoded), and commit by
+// writing a temp file and renaming it over the database (atomic replace).
+
+static SHARED_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static SHARED_HELD: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+struct SharedHeldGuard(String);
+impl Drop for SharedHeldGuard {
+    fn drop(&mut self) {
+        SHARED_HELD.with(|h| { h.borrow_mut().remove(&self.0); });
+    }
+}
+
+fn shared_lock(path: &str, exclusive: bool, node: &str) -> Result<(std::fs::File, SharedHeldGuard), AilError> {
+    let held = SHARED_HELD.with(|h| h.borrow().contains(path));
+    if held {
+        return Err(err("E_DB", format!("shared_state: reentrant call for `{path}` while this thread holds the lock (a shared_state_tx/wait callback must not touch the same path)"), node));
+    }
+    let lock_path = format!("{path}.lock");
+    let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path)
+        .map_err(|e| err("E_DB", format!("shared_state: cannot open lock file `{lock_path}`: {e}"), node))?;
+    let r = if exclusive { f.lock() } else { f.lock_shared() };
+    r.map_err(|e| err("E_DB", format!("shared_state: cannot lock `{lock_path}`: {e}"), node))?;
+    SHARED_HELD.with(|h| { h.borrow_mut().insert(path.to_string()); });
+    Ok((f, SharedHeldGuard(path.to_string())))
+}
+
+fn shared_ensure_table(db: &mut SqDb, node: &str) -> Result<(), AilError> {
+    let (stmt, mut params) = sq_parse_with_params("CREATE TABLE IF NOT EXISTS shared_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)", None, node)?;
+    sq_exec_stmt(db, stmt, &mut params).map_err(|e| err("E_DB", format!("shared_state: {e}"), node))?;
+    Ok(())
+}
+
+fn shared_state_map(db: &SqDb, node: &str) -> Result<BTreeMap<String, Value>, AilError> {
+    let mut out = BTreeMap::new();
+    if db.table_index("shared_kv").is_none() { return Ok(out); }
+    let (stmt, mut params) = sq_parse_with_params("SELECT k, v FROM shared_kv", None, node)?;
+    let rows = sq_exec_select(db, &stmt, &mut params).map_err(|e| err("E_DB", format!("shared_state: {e}"), node))?;
+    for row in rows {
+        let rm = row.as_map_ref().ok_or_else(|| err("E_DB", "shared_state: corrupt row", node))?;
+        let k = rm.get("k").and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_default();
+        let vt = rm.get("v").and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_default();
+        let val = crate::value::parse_json(&vt).map_err(|e| err("E_DB", format!("shared_state: corrupt value for key `{k}`: {e}"), node))?;
+        out.insert(k, val);
+    }
+    Ok(out)
+}
+
+fn shared_store_state(db: &mut SqDb, state: &BTreeMap<String, Value>, path: &str, node: &str) -> Result<(), AilError> {
+    shared_ensure_table(db, node)?;
+    let (stmt, mut params) = sq_parse_with_params("DELETE FROM shared_kv", None, node)?;
+    sq_exec_stmt(db, stmt, &mut params).map_err(|e| err("E_DB", format!("shared_state: {e}"), node))?;
+    for (k, v) in state {
+        let txt = v.to_json().map_err(|e| err("E_TYPE", format!("shared_state: value for key `{k}` is not JSON-serializable: {e}"), node))?;
+        let pv = Value::list(vec![Value::str(k.as_str()), Value::str(txt.as_str())]);
+        let (stmt, mut params) = sq_parse_with_params("INSERT INTO shared_kv(k, v) VALUES (?, ?)", Some(&pv), node)?;
+        sq_exec_stmt(db, stmt, &mut params).map_err(|e| err("E_DB", format!("shared_state: {e}"), node))?;
+    }
+    let data = sq_db_write_file(db).map_err(|e| err("E_DB", format!("shared_state: {e}"), node))?;
+    let seq = SHARED_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = format!("{path}.tmp.{}.{seq}", std::process::id());
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| err("E_DB", format!("shared_state: cannot create `{tmp}`: {e}"), node))?;
+        f.write_all(&data).map_err(|e| err("E_DB", format!("shared_state: write `{tmp}`: {e}"), node))?;
+        let _ = f.sync_all();
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        err("E_DB", format!("shared_state: cannot replace `{path}`: {e}"), node)
+    })?;
+    Ok(())
+}
+
+fn shared_open_mut(path: &str, node: &str) -> Result<(std::fs::File, SharedHeldGuard, SqDb, BTreeMap<String, Value>), AilError> {
+    let (lk, g) = shared_lock(path, true, node)?;
+    let mut db = sq_load_db(path, node)?;
+    shared_ensure_table(&mut db, node)?;
+    let st = shared_state_map(&db, node)?;
+    Ok((lk, g, db, st))
+}
+
+fn shared_open_read(path: &str, node: &str) -> Result<(std::fs::File, SharedHeldGuard, BTreeMap<String, Value>), AilError> {
+    let (lk, g) = shared_lock(path, false, node)?;
+    let db = sq_load_db(path, node)?;
+    let st = shared_state_map(&db, node)?;
+    Ok((lk, g, st))
+}
+
+fn shared_map_from_value(v: &Value, what: &str, node: &str) -> Result<BTreeMap<String, Value>, AilError> {
+    let m = v.as_map_ref().ok_or_else(|| err("E_TYPE", format!("shared_state_tx: {what} must be a map"), node))?;
+    let mut out = BTreeMap::new();
+    for (k, val) in m.iter() { out.insert(k.to_string(), val.clone()); }
+    Ok(out)
+}
+
+fn b_shared_state_get(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("shared_state_get", args, 2, 2, node)?;
+    let path = sarg("shared_state_get", args, 0, node)?;
+    let key = sarg("shared_state_get", args, 1, node)?;
+    let (_lk, _g, st) = shared_open_read(path, node)?;
+    Ok(st.get(key).cloned().unwrap_or(Value::Nil))
+}
+
+fn b_shared_state_set(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("shared_state_set", args, 3, 3, node)?;
+    let path = sarg("shared_state_set", args, 0, node)?;
+    let key = sarg("shared_state_set", args, 1, node)?;
+    let val = args[2].clone();
+    let (_lk, _g, mut db, mut st) = shared_open_mut(path, node)?;
+    let prev = st.get(key).cloned();
+    let created = prev.is_none();
+    st.insert(key.to_string(), val);
+    shared_store_state(&mut db, &st, path, node)?;
+    Ok(map_of(vec![
+        ("key", Value::str(key)),
+        ("prev", prev.unwrap_or(Value::Nil)),
+        ("created", Value::Bool(created)),
+    ]))
+}
+
+fn b_shared_state_delete(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("shared_state_delete", args, 2, 2, node)?;
+    let path = sarg("shared_state_delete", args, 0, node)?;
+    let key = sarg("shared_state_delete", args, 1, node)?;
+    let (_lk, _g, mut db, mut st) = shared_open_mut(path, node)?;
+    let existed = st.remove(key).is_some();
+    if existed { shared_store_state(&mut db, &st, path, node)?; }
+    Ok(Value::Bool(existed))
+}
+
+fn b_shared_state_update(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("shared_state_update", args, 4, 4, node)?;
+    let path = sarg("shared_state_update", args, 0, node)?;
+    let key = sarg("shared_state_update", args, 1, node)?;
+    let default = args[2].clone();
+    let f = &args[3];
+    let (_lk, _g, mut db, mut st) = shared_open_mut(path, node)?;
+    let prev = st.get(key).cloned().unwrap_or(default.clone());
+    let newv = crate::eval::rt::apply_holes(f, &[prev.clone()], node, holes)?;
+    st.insert(key.to_string(), newv.clone());
+    shared_store_state(&mut db, &st, path, node)?;
+    Ok(map_of(vec![
+        ("key", Value::str(key)),
+        ("prev", prev),
+        ("value", newv),
+    ]))
+}
+
+fn b_shared_state_incr(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("shared_state_incr", args, 2, 3, node)?;
+    let path = sarg("shared_state_incr", args, 0, node)?;
+    let key = sarg("shared_state_incr", args, 1, node)?;
+    let delta_v = args.get(2).cloned().unwrap_or(Value::Int(1));
+    let delta = delta_v.as_int().map(|i| i as f64).or_else(|| delta_v.as_num())
+        .ok_or_else(|| err("E_TYPE", "shared_state_incr: delta must be a number", node))?;
+    let (_lk, _g, mut db, mut st) = shared_open_mut(path, node)?;
+    let cur = match st.get(key) {
+        None => 0.0,
+        Some(v) if v.is_nil() => 0.0,
+        Some(v) => v.as_int().map(|i| i as f64).or_else(|| v.as_num())
+            .ok_or_else(|| err("E_TYPE", format!("shared_state_incr: key `{key}` holds a non-number value ({}); use shared_state_update", v.type_name()), node))?,
+    };
+    let next = cur + delta;
+    let nv = if next.fract() == 0.0 && next.abs() <= 9.0e15 { Value::Int(next as i64) } else { Value::Num(next) };
+    st.insert(key.to_string(), nv.clone());
+    shared_store_state(&mut db, &st, path, node)?;
+    Ok(nv)
+}
+
+fn b_shared_state_list(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("shared_state_list", args, 1, 2, node)?;
+    let path = sarg("shared_state_list", args, 0, node)?;
+    let prefix = args.get(1).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let (_lk, _g, st) = shared_open_read(path, node)?;
+    let mut out = BTreeMap::new();
+    for (k, v) in st {
+        if let Some(p) = &prefix {
+            if !p.is_empty() && !k.starts_with(p.as_str()) { continue; }
+        }
+        out.insert(k, v);
+    }
+    Ok(Value::map(out))
+}
+
+fn b_shared_state_tx(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("shared_state_tx", args, 2, 2, node)?;
+    let path = sarg("shared_state_tx", args, 0, node)?;
+    let f = &args[1];
+    let (_lk, _g, mut db, st) = shared_open_mut(path, node)?;
+    let out = crate::eval::rt::apply_holes(f, &[Value::map(st.clone())], node, holes)?;
+    let (result, new_state): (Value, Option<BTreeMap<String, Value>>) = match out.as_map_ref() {
+        Some(m) if m.get("state").is_some() => (
+            m.get("result").cloned().unwrap_or(Value::Nil),
+            Some(shared_map_from_value(m.get("state").unwrap(), "`state`", node)?),
+        ),
+        _ => (out.clone(), None),
+    };
+    let mut written = false;
+    let keys = if let Some(ns) = new_state {
+        let same = ns.len() == st.len() && ns.iter().all(|(k, v)| {
+            st.get(k).map(|ov| ov.to_json().ok() == v.to_json().ok()).unwrap_or(false)
+        });
+        if !same {
+            shared_store_state(&mut db, &ns, path, node)?;
+            written = true;
+        }
+        ns.len()
+    } else { st.len() };
+    Ok(map_of(vec![
+        ("result", result),
+        ("written", Value::Bool(written)),
+        ("keys", Value::Int(keys as i64)),
+    ]))
+}
+
+fn b_shared_state_wait(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("shared_state_wait", args, 4, 4, node)?;
+    let path = sarg("shared_state_wait", args, 0, node)?;
+    let key = sarg("shared_state_wait", args, 1, node)?;
+    let pred = &args[2];
+    let timeout_ms = iarg("shared_state_wait", args, 3, node)?.max(0);
+    let start = std::time::Instant::now();
+    loop {
+        let val = {
+            let (_lk, _g, st) = shared_open_read(path, node)?;
+            st.get(key).cloned().unwrap_or(Value::Nil)
+        };
+        let ok = crate::eval::rt::apply_holes(pred, &[val.clone()], node, holes)?.truthy();
+        let waited = start.elapsed().as_millis() as i64;
+        if ok || waited >= timeout_ms {
+            return Ok(map_of(vec![
+                ("ok", Value::Bool(ok)),
+                ("value", val),
+                ("waited_ms", Value::Int(waited)),
+            ]));
+        }
+        let remain = (timeout_ms - waited).max(1) as u64;
+        std::thread::sleep(std::time::Duration::from_millis(10u64.min(remain)));
+    }
+}
+
+// ---------------- explicit sequential evaluation ----------------
 // ---------------- explicit sequential evaluation ----------------
 
 fn b_seq(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {

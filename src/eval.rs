@@ -114,6 +114,7 @@ pub const BUILTINS: &[&str] = &[
     "csv_parse", "csv_records", "csv_write", "toml_parse", "toml_write", "yaml_parse", "yaml_write", "yaml_parse_all", "yaml_write_all", "ini_parse", "ini_write",
     "re_test", "re_find", "re_find_all", "re_match", "re_replace", "re_split",
     "sqlite_query", "sqlite_exec", "sqlite_batch", "seq", "http_serve", "ws_exchange", "ws_serve",
+    "shared_state_get", "shared_state_set", "shared_state_delete", "shared_state_update", "shared_state_incr", "shared_state_list", "shared_state_tx", "shared_state_wait",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -148,6 +149,10 @@ pub fn builtin_arg_accepts(name: &str, idx: usize) -> Option<&'static [&'static 
         ("flat_map" | "uniq" | "rev" | "sort_by" | "count", 0) => Some(&["list"]),
         ("slice", 0) => Some(&["list", "string"]),
         ("slice", 1) | ("slice", 2) => Some(&["number"]),
+        ("shared_state_get" | "shared_state_set" | "shared_state_delete" | "shared_state_update" | "shared_state_incr" | "shared_state_list" | "shared_state_tx" | "shared_state_wait", 0) => Some(&["string"]),
+        ("shared_state_get" | "shared_state_set" | "shared_state_delete" | "shared_state_update" | "shared_state_incr" | "shared_state_wait", 1) => Some(&["string"]),
+        ("shared_state_incr", 2) | ("shared_state_wait", 3) => Some(&["number"]),
+        ("shared_state_list", 1) => Some(&["string"]),
         _ => None,
     }
 }
@@ -485,6 +490,14 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "sqlite_query" => (2, 3),
         "sqlite_exec" => (2, 3),
         "sqlite_batch" => (2, 3),
+        "shared_state_get" => (2, 2),
+        "shared_state_set" => (3, 3),
+        "shared_state_delete" => (2, 2),
+        "shared_state_update" => (4, 4),
+        "shared_state_incr" => (2, 3),
+        "shared_state_list" => (1, 2),
+        "shared_state_tx" => (2, 2),
+        "shared_state_wait" => (4, 4),
         "seq" => (1, 1),
         "http_serve" => (2, 3),
         "ws_exchange" => (2, 3),
@@ -1371,11 +1384,11 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::Let(_, _, body) => infer_kind(body, contracts),
         Expr::Call(f, args) => match &**f {
             Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "read_bytes_range" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "bytes_from_f64" | "bytes_from_f32" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "chacha20_xor" | "chacha20_poly1305_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes" | "x25519" | "ed25519_public" | "ed25519_sign" | "poly1305") => Some("bytes"),
-            Expr::Ident(n) if matches!(n.as_str(), "ed25519_verify" | "rsa_verify_sha256" | "ecdsa_p256_verify") => Some("bool"),
+            Expr::Ident(n) if matches!(n.as_str(), "ed25519_verify" | "rsa_verify_sha256" | "ecdsa_p256_verify" | "shared_state_delete") => Some("bool"),
             Expr::Ident(n) if matches!(n.as_str(), "str" | "json" | "type" | "upper" | "lower" | "trim" | "replace" | "join" | "read_file" | "b64_encode" | "hex_encode" | "url_encode") => Some("string"),
-            Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines" | "crc32" | "find_index") => Some("number"),
+            Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines" | "crc32" | "find_index" | "shared_state_incr") => Some("number"),
             Expr::Ident(n) if matches!(n.as_str(), "split" | "lines" | "keys" | "entries" | "values" | "range" | "sort" | "map" | "filter" | "glob" | "args" | "uniq" | "rev" | "flat_map" | "ffi_define_structs") => Some("list"),
-            Expr::Ident(n) if matches!(n.as_str(), "put" | "merge" | "parse_query" | "parse_url" | "date_parts" | "dict_to_map" | "ffi_parse_header" | "ffi_load_header" | "daemonize") => Some("map"),
+            Expr::Ident(n) if matches!(n.as_str(), "put" | "merge" | "parse_query" | "parse_url" | "date_parts" | "dict_to_map" | "ffi_parse_header" | "ffi_load_header" | "daemonize" | "shared_state_set" | "shared_state_update" | "shared_state_list" | "shared_state_tx" | "shared_state_wait") => Some("map"),
             Expr::Ident(n) if matches!(n.as_str(), "get" | "get_or") => {
                 match (args.first(), args.get(1)) {
                     (Some(m), Some(k)) => {
