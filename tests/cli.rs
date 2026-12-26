@@ -7710,11 +7710,12 @@ a2 = gui::gui_dispatch(a1, "inc", nil)
 a3 = gui::gui_dispatch(a2, "set_name", "<script>alert(1)</script>")
 a4 = gui::gui_dispatch(a3, "toggle", true)
 a5 = gui::gui_dispatch(a4, "set_level", 7)
+a6 = gui::gui_click(a5, "inc")
 html = gui::gui_render_html(a5)
 frag = gui::gui_render(a5)
 txt = gui::gui_render_text(a5)
 ok = verify(
-  gui::gui_state(a5) == {count: 2, name: "<script>alert(1)</script>", checked: true, level: 7}
+  gui::gui_state(a5) == {count: 2, name: "<script>alert(1)</script>", checked: true, level: 7} and gui::gui_state(a6)["count"] == 3
   and contains(frag, "Count: 2 / &lt;script&gt;alert(1)&lt;/script&gt;")
   and not contains(frag, "<script>alert")
   and contains(frag, "data-action=\"inc\"")

@@ -1,0 +1,19 @@
+[04:06:28] 1/20 deepseek-flash           t8_http        ok=True attempts=1 ctok=2214
+[04:06:30] 2/20 deepseek-flash           t9_sqlite      ok=True attempts=2 ctok=842
+[04:06:42] 3/20 deepseek-flash           t10_image      ok=True attempts=1 ctok=3025
+[04:06:55] 4/20 deepseek-flash           t11_gui        ok=False attempts=3 ctok=3975 fail=exit code 13: {"code":"E_ARITY","node":"after1","line":14,"deps":["app","gui::gu
+[04:07:04] 5/20 deepseek-flash           t12_regex_csv  ok=True attempts=1 ctok=2782
+[04:11:46] 6/20 deepseek-v4-pro          t8_http        ok=False attempts=3 ctok=21648 fail=no fenced code block
+[04:14:00] 7/20 deepseek-v4-pro          t9_sqlite      ok=True attempts=2 ctok=14078
+[04:16:10] 8/20 deepseek-v4-pro          t10_image      ok=True attempts=2 ctok=14015
+[04:19:11] 1/5 kimi-k2.7-code           t8_http        ok=False attempts=3 ctok=12731 fail=api error: HTTP 400: {"error":{"message":"Invalid request: the message at positi
+[04:19:46] 2/5 kimi-k2.7-code           t9_sqlite      ok=False attempts=3 ctok=3490 fail=exit code 13: {"code":"E_TYPE","node":"names","line":15,"deps":["batch","top_row
+[04:20:36] 3/5 kimi-k2.7-code           t10_image      ok=True attempts=2 ctok=4941
+[04:21:09] 4/5 kimi-k2.7-code           t11_gui        ok=False attempts=3 ctok=3292 fail=exit code 10: {"code":"E_VERIFY","node":"_1","line":25,"deps":["after","after1",
+[04:21:41] 5/5 kimi-k2.7-code           t12_regex_csv  ok=True attempts=2 ctok=3535
+[04:22:26] 1/5 MiniMax-M3.1-Flash       t8_http        ok=True attempts=2 ctok=5761
+[04:25:05] 2/5 MiniMax-M3.1-Flash       t9_sqlite      ok=True attempts=2 ctok=15889
+[04:26:35] 3/5 MiniMax-M3.1-Flash       t10_image      ok=True attempts=2 ctok=14212
+[04:28:27] 1/2 MiniMax-M3.1-Flash       t11_gui        ok=False attempts=3 ctok=11526 fail=no fenced code block
+[04:28:56] 2/2 MiniMax-M3.1-Flash       t12_regex_csv  ok=True attempts=2 ctok=4640
+[04:29:37] 1/1 deepseek-flash           t11_gui        ok=False attempts=3 ctok=5352 fail=exit code 13: {"code":"E_ARITY","node":"app1","line":20,"deps":["app0","gui::gui

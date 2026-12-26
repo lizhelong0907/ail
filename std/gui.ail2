@@ -153,6 +153,9 @@ gui_dispatch = (app, action, payload) => (
   merge(app, {state: ns})
 )
 
+# Convenience 2-arg dispatcher for actions without a payload (AIL lambdas have fixed arity).
+gui_click = (app, action) => gui_dispatch(app, action, nil)
+
 gui_render = app => _g_render(gui_tree(app))
 
 gui_render_text = app => _g_render_text(gui_tree(app), 0)

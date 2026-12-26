@@ -2,6 +2,26 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI availability evaluation v4 (new capabilities) + `gui_click` alias
+- New evaluation harness `experiment/eval_v4.py` (AIL-only, up to 3 repair attempts with real
+  `ail2 run` feedback; validator checks stdout/files/SQLite DB with Python sqlite3) covering 5 new
+  capability tasks: `t8_http` (http_serve task + http_get retry loop), `t9_sqlite`
+  (sqlite_batch + sqlite_query in seq), `t10_image` (std/image PNG round trip), `t11_gui`
+  (std/gui state + dispatch + render), `t12_regex_csv` (re_find_all + csv_write); updated compact
+  system prompt for new APIs.
+- Results (18 completed cases across 4 providers, `experiment/eval_v4_all.json`,
+  `experiment/RESULTS_V4.md`): 12/18 passed. deepseek-flash 4/5 (3 first-attempt),
+  MiniMax-M3.1-Flash 4/5, kimi-k2.7-code 2/5, deepseek-v4-pro 2/3 (t11/t12 not run: provider too
+  slow / hit 600 s harness timeout). HTTP 2/3 completed models, SQLite 3/3, image 4/4,
+  regex+CSV 3/3, GUI 0/4.
+- GUI failure root cause: all models called `gui_dispatch(app, action)` with 2 args; AIL lambdas
+  have fixed arity (`E_ARITY: lambda expects 3 args, got 2`), and a retry with an explicit prompt
+  note + 2-arg alias still failed on deepseek-flash. Added `gui_click(app, action)` convenience
+  alias in `std/gui.ail2` and clarified `gui_dispatch` docs/AI_PROMPT. SQLite write/read ordering
+  (`seq`) remains a friction point.
+- Residual: sample still small/single-program; no real multi-file project eval; model API failures
+  (Kimi HTTP 400 on empty assistant retry, deepseek-v4-pro timeouts) limit coverage.
+
 ### Non-Linux main paths: Windows/macOS cross-compile fixes, portable file-watch fallback, CI cross-check
 - `cargo check` now passes for `x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc` and
   `aarch64-apple-darwin` (previously Windows failed with 19 errors: Linux-only inotify watcher

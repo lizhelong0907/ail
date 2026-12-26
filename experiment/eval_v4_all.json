@@ -1,0 +1,240 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "t8_http",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 2214,
+    "prompt_tokens": 1080,
+    "code": "srv = task(fn() => http_serve(\n  18555,\n  req => when req[\"path\"] {\n    \"/health\" => {\n      status: 200,\n      headers: {\"Content-Type\": \"application/json\"},\n      body: \"{\\\"ok\\\": true}\"\n    },\n    \"/sum\" => {\n      status: 200,\n      headers: {\"Content-Type\": \"application/json\"},\n      body: \"{\\\"sum\\\": 5050}\"\n    },\n    _ => {\n      status: 404,\n      headers: {\"Content-Type\": \"application/json\"},\n      body: \"{\\\"error\\\": \\\"not found\\\"}\"\n    }\n  },\n  {host: \"127.0.0.1\", max_requests: 2, timeout_ms: 5000}\n))\n\nhealth_url = \"http://127.0.0.1:18555/health\"\nsum_url = \"http://127.0.0.1:18555/sum\"\n\nh = loop_while(\n  nil,\n  fn(r) => r == nil,\n  fn(r) => when attempt(fn() => http_get(health_url), e => nil) {\n    nil => when sleep_ms(50) {\n      _ => nil\n    },\n    v => stop(v)\n  }\n)\n\nverify(h[\"status\"] == 200, \"health status must be 200\")\nhj = parse_json(h[\"body\"])\nverify(hj[\"ok\"] == true, \"health JSON must contain ok=true\")\n\ns = http_get(sum_url)\nverify(s[\"status\"] == 200, \"sum status must be 200\")\nsj = parse_json(s[\"body\"])\nverify(sj[\"sum\"] == 5050, \"sum JSON must contain sum=5050\")\n\nprint(\"OK\")\nprint(5050)\n\nawait(srv)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t9_sqlite",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 842,
+    "prompt_tokens": 2633,
+    "code": "db = \"/tmp/ail-eval4/eval.db\"\nres = seq([\n  fn() => mkdir(\"/tmp/ail-eval4\"),\n  fn() => sqlite_batch(db, [\n    \"DROP TABLE IF EXISTS items\",\n    \"CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)\",\n    {sql: \"INSERT INTO items(id, name, qty) VALUES (?, ?, ?)\", params: [1, \"apple\", 3]},\n    {sql: \"INSERT INTO items(id, name, qty) VALUES (?, ?, ?)\", params: [2, \"banana\", 2]},\n    {sql: \"INSERT INTO items(id, name, qty) VALUES (?, ?, ?)\", params: [3, \"cherry\", 5]}\n  ]),\n  fn() => sqlite_query(db, \"SELECT name, qty FROM items ORDER BY qty DESC LIMIT 2\"),\n  fn() => sqlite_query(db, \"SELECT SUM(qty) AS total FROM items\")\n])\nrows = res[2]\ntotal = res[3][0][\"total\"]\nverify(len(rows) == 2, \"expected 2 rows\")\nverify(rows[0][\"name\"] == \"cherry\", \"expected cherry first\")\nverify(rows[1][\"name\"] == \"apple\", \"expected apple second\")\nverify(total == 10, \"expected total quantity 10\")\nprint(json(total))\nprint(json(rows))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 2: expected `in` after let binding, got Newline\"}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t10_image",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 3025,
+    "prompt_tokens": 1111,
+    "code": "use \"std/image\" as img\n\nim0 = img::image_new(4, 4, [255, 0, 0, 255])\nim1 = img::image_set_pixel(im0, 1, 1, [0, 0, 255, 255])\npng = img::png_encode(im1)\ndec = img::png_decode(png)\np = img::image_pixel(dec, 1, 1)\n\nverify(len(png) > 0, \"png bytes must be non-empty\")\nverify(p == [0, 0, 255, 255], \"decoded pixel (1,1) must be blue\")\nverify(img::image_pixel(dec, 3, 0) == [255, 0, 0, 255], \"decoded width must be at least 4\")\nverify(img::image_pixel(dec, 0, 3) == [255, 0, 0, 255], \"decoded height must be at least 4\")\nverify(attempt(fn() => img::image_pixel(dec, 4, 0), e => nil) == nil, \"decoded width must be 4\")\nverify(attempt(fn() => img::image_pixel(dec, 0, 4), e => nil) == nil, \"decoded height must be 4\")\n\nprint(\"{\\\"w\\\": 4, \\\"h\\\": 4, \\\"pixel\\\": [0, 0, 255, 255], \\\"png_bytes\\\": \" + str(len(png)) + \"}\")",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t11_gui",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 3975,
+    "prompt_tokens": 4828,
+    "failure": "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"after1\",\"line\":14,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"update_fn\",\"view_fn\"],\"msg\":\"lambda expects 3 args, got 2\"}",
+    "errors": [
+      "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"after1\",\"line\":14,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"update_fn\",\"view_fn\"],\"msg\":\"lambda expects 3 args, got 2\"}",
+      "exit code 10: {\"code\":\"E_VERIFY\",\"node\":\"_1\",\"line\":21,\"deps\":[\"after\",\"after1\",\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"st2\",\"update_fn\",\"view_fn\"],\"msg\":\"verification failed: count should be 2\"}",
+      "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"after1\",\"line\":14,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"update_fn\",\"view_fn\"],\"msg\":\"lambda expects 3 args, got 2\"}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t12_regex_csv",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 2782,
+    "prompt_tokens": 1088,
+    "code": "text = \"mail a@x.com, b@y.org, bad, c@z.net\"\npattern = \"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}\"\nemails = sort(re_find_all(pattern, text))\nverify(len(emails) == 3 && emails == [\"a@x.com\", \"b@y.org\", \"c@z.net\"], \"expected three sorted email addresses\")\nrows = [{email: \"a@x.com\", n: 1}, {email: \"b@y.org\", n: 2}, {email: \"c@z.net\", n: 3}]\ncsv_text = csv_write(rows)\nhas_csv = contains(csv_text, \"a@x.com\") && contains(csv_text, \"3\")\nverify(has_csv, \"CSV text missing expected content\")\nprint(json({emails: len(emails), has_csv: has_csv}))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t8_http",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 21648,
+    "prompt_tokens": 3798,
+    "failure": "no fenced code block",
+    "errors": [
+      "no fenced code block",
+      "exit code 124: timeout",
+      "no fenced code block"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t9_sqlite",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 14078,
+    "prompt_tokens": 2296,
+    "code": "results = seq([\n  fn() => attempt(fn() => mkdir(\"/tmp/ail-eval4\"), e => nil),\n  fn() => sqlite_batch(\"/tmp/ail-eval4/eval.db\", [\n    \"DROP TABLE IF EXISTS items\",\n    \"CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)\",\n    \"INSERT INTO items (id, name, qty) VALUES (1, 'apple', 3)\",\n    \"INSERT INTO items (id, name, qty) VALUES (2, 'banana', 2)\",\n    \"INSERT INTO items (id, name, qty) VALUES (3, 'cherry', 5)\"\n  ]),\n  fn() => sqlite_query(\"/tmp/ail-eval4/eval.db\", \"SELECT name, qty FROM items ORDER BY qty DESC LIMIT 2\"),\n  fn() => sqlite_query(\"/tmp/ail-eval4/eval.db\", \"SELECT SUM(qty) AS total FROM items\")\n])\n\nrows = results[2]\ntotal = results[3][0][\"total\"]\n\nverify(any(rows, r => r[\"name\"] == \"cherry\"), \"cherry missing\")\nverify(any(rows, r => r[\"name\"] == \"apple\"), \"apple missing\")\nverify(total == 10, \"total quantity mismatch\")\n\nprint(total)\nprint(json(rows))",
+    "errors": [
+      "no fenced code block"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t10_image",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 14015,
+    "prompt_tokens": 2683,
+    "code": "use \"std/image\" as img\nim = img::image_new(4, 4, [255, 0, 0, 255])\nim_blue = img::image_set_pixel(im, 1, 1, [0, 0, 255, 255])\npng = img::png_encode(im_blue)\ndecoded = img::png_decode(png)\nverify(img::image_pixel(decoded, 0, 0) == [255, 0, 0, 255], \"decoded width/height must be 4 (top-left red)\")\nverify(img::image_pixel(decoded, 3, 0) == [255, 0, 0, 255], \"decoded width/height must be 4 (top-right red)\")\nverify(img::image_pixel(decoded, 0, 3) == [255, 0, 0, 255], \"decoded width/height must be 4 (bottom-left red)\")\nverify(img::image_pixel(decoded, 3, 3) == [255, 0, 0, 255], \"decoded width/height must be 4 (bottom-right red)\")\nverify(img::image_pixel(decoded, 1, 1) == [0, 0, 255, 255], \"pixel (1,1) must be blue\")\nverify(len(png) > 0, \"png bytes must not be empty\")\nprint(json({w: 4, h: 4, pixel: img::image_pixel(decoded, 1, 1), png_bytes: len(png)}))",
+    "errors": [
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"_1\",\"line\":6,\"deps\":[],\"msg\":\"unbound name: img::image_width (did you mean `img::image_diff`?)\"}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t8_http",
+    "success": false,
+    "attempts": 3,
+    "completion_tokens": 12731,
+    "prompt_tokens": 2419,
+    "failure": "api error: HTTP 400: {\"error\":{\"message\":\"Invalid request: the message at position 4 with role 'assistant' must not be empty\",\"type\":\"invalid_request_error\"}}",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 1 col 9: unexpected character: '.'\"}",
+      "no fenced code block"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t9_sqlite",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 3490,
+    "prompt_tokens": 4076,
+    "failure": "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"names\",\"line\":15,\"deps\":[\"batch\",\"top_rows\"],\"msg\":\"map: expects map(xs, fn) — list expected as first argument, got map\"}",
+    "errors": [
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"_2\",\"line\":18,\"deps\":[],\"msg\":\"node `_2`: builtin `all` expects 2 args, got 1\"}",
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"_2\",\"line\":18,\"deps\":[],\"msg\":\"node `_2`: builtin `contains` argument 1 expects string, got list\"}",
+      "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"names\",\"line\":15,\"deps\":[\"batch\",\"top_rows\"],\"msg\":\"map: expects map(xs, fn) — list expected as first argument, got map\"}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t10_image",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 4941,
+    "prompt_tokens": 2304,
+    "code": "use \"std/image\" as img\n\nbase = img::image_new(4, 4, [255, 0, 0, 255])\nim = img::image_set_pixel(base, 1, 1, [0, 0, 255, 255])\npng = img::png_encode(im)\ndecoded = img::png_decode(png)\n\nverify(len(png) > 0, \"PNG must have bytes\")\nverify(decoded[\"w\"] == 4, \"width must be 4\")\nverify(decoded[\"h\"] == 4, \"height must be 4\")\nverify(img::image_pixel(decoded, 1, 1) == [0, 0, 255, 255], \"pixel (1,1) must be blue\")\n\nresult = {w: 4, h: 4, pixel: [0, 0, 255, 255], png_bytes: len(png)}\nprint(json(result))",
+    "errors": [
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"im\",\"line\":4,\"deps\":[],\"msg\":\"duplicate node: im\"}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t11_gui",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 3292,
+    "prompt_tokens": 4289,
+    "failure": "exit code 10: {\"code\":\"E_VERIFY\",\"node\":\"_1\",\"line\":25,\"deps\":[\"after\",\"after1\",\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"state\",\"update_fn\",\"view_fn\"],\"msg\":\"verification failed: count should be 2\"}",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 29 col 1: unexpected character: '\\\\''\"}",
+      "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"after1\",\"line\":15,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"update_fn\",\"view_fn\"],\"msg\":\"lambda expects 3 args, got 2\"}",
+      "exit code 10: {\"code\":\"E_VERIFY\",\"node\":\"_1\",\"line\":25,\"deps\":[\"after\",\"after1\",\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"state\",\"update_fn\",\"view_fn\"],\"msg\":\"verification failed: count should be 2\"}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t12_regex_csv",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 3535,
+    "prompt_tokens": 2309,
+    "code": "use \"std/csv\" as csv\n\ntext = \"mail a@x.com, b@y.org, bad, c@z.net\"\npattern = \"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\\\.[a-zA-Z]{2,}\"\nemails = re_find_all(pattern, text)\nsorted_emails = sort(emails)\nverify(sorted_emails == [\"a@x.com\", \"b@y.org\", \"c@z.net\"], \"expected 3 sorted emails\")\n\nrows = [{email: \"a@x.com\", n: 1}, {email: \"b@y.org\", n: 2}, {email: \"c@z.net\", n: 3}]\ncsv_text = csv_write(rows)\nverify(contains(csv_text, \"a@x.com\"), \"csv missing a@x.com\")\nverify(contains(csv_text, \"3\"), \"csv missing 3\")\n\nout = json({emails: 3, has_csv: true})\nprint(out)",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 3 col 3: unexpected character: '\\\\''\"}"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t8_http",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 5761,
+    "prompt_tokens": 2886,
+    "code": "srv = task(fn() => http_serve(18555, req => when req[\"path\"] {\n  \"/health\" => {\n    status: 200,\n    headers: {\"Content-Type\": \"application/json\"},\n    body: \"{\\\"ok\\\": true}\"\n  },\n  \"/sum\" => {\n    status: 200,\n    headers: {\"Content-Type\": \"application/json\"},\n    body: \"{\\\"sum\\\": 5050}\"\n  },\n  _ => {\n    status: 404,\n    headers: {\"Content-Type\": \"application/json\"},\n    body: \"{\\\"error\\\": \\\"not found\\\"}\"\n  }\n}, {host: \"127.0.0.1\", max_requests: 2}))\n\nhealth = loop_while(\n  nil,\n  fn(r) => r == nil,\n  fn(r) => when attempt(fn() => http_get(\"http://127.0.0.1:18555/health\"), e => nil) {\n    nil => when sleep_ms(50) { _ => nil },\n    v => stop(v)\n  }\n)\n\nsum_response = loop_while(\n  nil,\n  fn(r) => r == nil,\n  fn(r) => when attempt(fn() => http_get(\"http://127.0.0.1:18555/sum\"), e => nil) {\n    nil => when sleep_ms(50) { _ => nil },\n    v => stop(v)\n  }\n)\n\nhealth_json = parse_json(health[\"body\"])\nsum_json = parse_json(sum_response[\"body\"])\n\nverify(health[\"status\"] == 200, \"/health must return HTTP 200\")\nverify(sum_response[\"status\"] == 200, \"/sum must return HTTP 200\")\nverify(health_json[\"ok\"] == true, \"/health must return ok=true\")\nverify(sum_json[\"sum\"] == 5050, \"/sum must return sum=5050\")\n\nprint(\"OK\")\nprint(\"5050\")\n\nawait(srv)",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 37 col 3: unexpected character: '.'\"}"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t9_sqlite",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 15889,
+    "prompt_tokens": 2397,
+    "code": "db_path = \"/tmp/ail-eval4/eval.db\"\n\nresults = seq([\n  fn() => attempt(fn() => mkdir(\"/tmp/ail-eval4\"), e => nil),\n  fn() => sqlite_batch(db_path, [\n    \"DROP TABLE IF EXISTS items\",\n    \"CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)\",\n    \"INSERT INTO items(id, name, qty) VALUES (1, 'apple', 3)\",\n    \"INSERT INTO items(id, name, qty) VALUES (2, 'banana', 2)\",\n    \"INSERT INTO items(id, name, qty) VALUES (3, 'cherry', 5)\"\n  ]),\n  fn() => sqlite_query(db_path, \"SELECT name, qty FROM items ORDER BY qty DESC LIMIT 2\"),\n  fn() => sqlite_query(db_path, \"SELECT SUM(qty) AS total FROM items\")\n])\n\nrows = results[2]\nsum_rows = results[3]\n\nverify(len(rows) == 2, \"expected two rows\")\nverify(rows[0][\"name\"] == \"cherry\" && rows[0][\"qty\"] == 5, \"expected cherry with quantity 5\")\nverify(rows[1][\"name\"] == \"apple\" && rows[1][\"qty\"] == 3, \"expected apple with quantity 3\")\nverify(len(sum_rows) == 1, \"expected one total row\")\n\ntotal = sum_rows[0][\"total\"]\nverify(total == 10, \"expected total quantity 10\")\n\nprint(json({\"total\": total, \"rows\": rows}))",
+    "errors": [
+      "no fenced code block"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t10_image",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 14212,
+    "prompt_tokens": 2444,
+    "code": "use \"std/image\" as img\n\nred_image = img::image_new(4, 4, [255, 0, 0, 255])\nblue_image = img::image_set_pixel(red_image, 1, 1, [0, 0, 255, 255])\npng = img::png_encode(blue_image)\ndecoded = img::png_decode(png)\n\nwidth_value = attempt(fn() => decoded[\"width\"], e => nil)\nheight_value = attempt(fn() => decoded[\"height\"], e => nil)\n\nw = when width_value {\n  nil => attempt(fn() => decoded[\"w\"], e => 0),\n  value => value\n}\n\nh = when height_value {\n  nil => attempt(fn() => decoded[\"h\"], e => 0),\n  value => value\n}\n\nverify(w == 4, \"decoded PNG width must be 4\")\nverify(h == 4, \"decoded PNG height must be 4\")\n\npixel = img::image_pixel(decoded, 1, 1)\nverify(pixel == [0, 0, 255, 255], \"decoded pixel (1,1) must be blue\")\n\npng_bytes = len(png)\nverify(png_bytes > 0, \"encoded PNG must contain bytes\")\n\nprint(\"{\\\"w\\\": \" + str(w) + \", \\\"h\\\": \" + str(h) + \", \\\"pixel\\\": [0, 0, 255, 255], \\\"png_bytes\\\": \" + str(png_bytes) + \"}\")",
+    "errors": [
+      "no fenced code block"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t11_gui",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 11526,
+    "prompt_tokens": 4968,
+    "failure": "no fenced code block",
+    "errors": [
+      "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"after\",\"line\":18,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"update_fn\",\"view_fn\"],\"msg\":\"lambda expects 3 args, got 2\"}",
+      "exit code 10: {\"code\":\"E_VERIFY\",\"node\":\"_1\",\"line\":24,\"deps\":[\"after\",\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"state\",\"update_fn\",\"view_fn\"],\"msg\":\"verification failed: count should be 2\"}",
+      "no fenced code block"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t12_regex_csv",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 4640,
+    "prompt_tokens": 2741,
+    "code": "use \"std/csv\" as csv\n\ntext = \"mail a@x.com, b@y.org, bad, c@z.net\"\nemails = re_find_all(\"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}\", text)\n\nverify(len(emails) == 3, \"expected exactly 3 e-mail addresses\")\nverify(emails == sort(emails), \"e-mail addresses must be sorted\")\n\nrows = [\n  {email: \"a@x.com\", n: 1},\n  {email: \"b@y.org\", n: 2},\n  {email: \"c@z.net\", n: 3}\n]\ncsv_text = csv_write(rows)\n\nverify(contains(csv_text, \"a@x.com\"), \"CSV is missing a@x.com\")\nverify(contains(csv_text, \"3\"), \"CSV is missing 3\")\n\nhas_csv = contains(csv_text, \"a@x.com\") && contains(csv_text, \"3\")\nprint(json({emails: len(emails), has_csv: has_csv}))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 14 col 3: unexpected character: '.'\"}"
+    ]
+  }
+]
