@@ -780,6 +780,59 @@ fn check_builtin_lambda_arg(name: &str, args: &[Expr], node: &str, line: usize, 
     }
 }
 
+/// Parameter type hints for callback lambdas of builtins, inferred from the other arguments
+/// (`map(xs, fn(x) => ...)` gets `x`'s element type from `xs`; `fold` gets the accumulator
+/// type from the init value; `loop_while` gets both lambda parameters the state type).
+fn builtin_callback_hints(name: &str, args: &[Expr], contracts: &BTreeMap<String, Option<TypeExpr>>) -> Vec<(usize, Vec<Option<TypeExpr>>)> {
+    let mut out: Vec<(usize, Vec<Option<TypeExpr>>)> = Vec::new();
+    match name {
+        "map" | "filter" | "flat_map" | "any" | "all" | "find" | "find_index" | "sort_by" | "count" => {
+            if let Some(Expr::Lambda { params, .. }) = args.get(1) {
+                let mut hs: Vec<Option<TypeExpr>> = params.iter().map(|_| None).collect();
+                if !hs.is_empty() {
+                    hs[0] = args.first().and_then(|s| infer_elem_texpr(s, contracts));
+                }
+                out.push((1, hs));
+            }
+        }
+        "fold" | "fold_while" => {
+            if let Some(Expr::Lambda { params, .. }) = args.get(2) {
+                let mut hs: Vec<Option<TypeExpr>> = params.iter().map(|_| None).collect();
+                if !hs.is_empty() {
+                    hs[0] = args.get(1).and_then(|i| infer_type_of(i, contracts));
+                }
+                if hs.len() > 1 {
+                    hs[1] = args.first().and_then(|s| infer_elem_texpr(s, contracts));
+                }
+                out.push((2, hs));
+            }
+        }
+        "loop_while" => {
+            let st = args.first().and_then(|i| infer_type_of(i, contracts));
+            for idx in [1usize, 2usize] {
+                if let Some(Expr::Lambda { params, .. }) = args.get(idx) {
+                    let mut hs: Vec<Option<TypeExpr>> = params.iter().map(|_| None).collect();
+                    if !hs.is_empty() { hs[0] = st.clone(); }
+                    out.push((idx, hs));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn check_lambda_with_hints(params: &[String], ptypes: &[Option<TypeExpr>], body: &Expr, hints: &[Option<TypeExpr>], node: &str, line: usize, fn_arity: &BTreeMap<String, (usize, Vec<Option<TypeExpr>>)>, contracts: &BTreeMap<String, Option<TypeExpr>>, bound: &mut Vec<String>, errors: &mut Vec<AilError>) {
+    let mut b2 = bound.clone();
+    b2.extend(params.iter().cloned());
+    let mut lc = contracts.clone();
+    for (i, p) in params.iter().enumerate() {
+        let t = ptypes.get(i).and_then(|x| x.clone()).or_else(|| hints.get(i).and_then(|x| x.clone()));
+        if let Some(t) = t { lc.insert(p.clone(), Some(t)); }
+    }
+    check_expr_static(body, node, line, fn_arity, &lc, &mut b2, errors);
+}
+
 fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<String, (usize, Vec<Option<TypeExpr>>)>, contracts: &BTreeMap<String, Option<TypeExpr>>, bound: &mut Vec<String>, errors: &mut Vec<AilError>) {
     match e {
         Expr::Call(callee, args) => {
@@ -845,7 +898,19 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
                 }
             }
             check_expr_static(callee, node, line, fn_arity, contracts, bound, errors);
-            for a in args { check_expr_static(a, node, line, fn_arity, contracts, bound, errors); }
+            let hints = if let Expr::Ident(n) = &**callee {
+                if !bound.iter().any(|b| b == n) && is_builtin(n) {
+                    builtin_callback_hints(n, args, contracts)
+                } else { Vec::new() }
+            } else { Vec::new() };
+            for (i, a) in args.iter().enumerate() {
+                let hint = hints.iter().find(|(idx, _)| *idx == i).map(|(_, h)| h.clone());
+                if let (Expr::Lambda { params, ptypes, body }, Some(h)) = (a, hint) {
+                    check_lambda_with_hints(params, ptypes, body, &h, node, line, fn_arity, contracts, bound, errors);
+                } else {
+                    check_expr_static(a, node, line, fn_arity, contracts, bound, errors);
+                }
+            }
         }
         Expr::When { subject, arms } => {
             check_when_static(subject, arms, node, line, contracts, errors);
@@ -1308,15 +1373,18 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
             Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "read_bytes_range" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "bytes_from_f64" | "bytes_from_f32" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "chacha20_xor" | "chacha20_poly1305_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes" | "x25519" | "ed25519_public" | "ed25519_sign" | "poly1305") => Some("bytes"),
             Expr::Ident(n) if matches!(n.as_str(), "ed25519_verify" | "rsa_verify_sha256" | "ecdsa_p256_verify") => Some("bool"),
             Expr::Ident(n) if matches!(n.as_str(), "str" | "json" | "type" | "upper" | "lower" | "trim" | "replace" | "join" | "read_file" | "b64_encode" | "hex_encode" | "url_encode") => Some("string"),
-            Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines" | "crc32") => Some("number"),
+            Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines" | "crc32" | "find_index") => Some("number"),
             Expr::Ident(n) if matches!(n.as_str(), "split" | "lines" | "keys" | "entries" | "values" | "range" | "sort" | "map" | "filter" | "glob" | "args" | "uniq" | "rev" | "flat_map" | "ffi_define_structs") => Some("list"),
             Expr::Ident(n) if matches!(n.as_str(), "put" | "merge" | "parse_query" | "parse_url" | "date_parts" | "dict_to_map" | "ffi_parse_header" | "ffi_load_header" | "daemonize") => Some("map"),
             Expr::Ident(n) if matches!(n.as_str(), "get" | "get_or") => {
                 match (args.first(), args.get(1)) {
-                    (Some(Expr::Ident(m)), Some(Expr::Str(k))) if !k.contains('.') && !k.contains(':') => {
-                        match contracts.get(m).and_then(|c| c.as_ref()) {
-                            Some(TypeExpr::Map(Some((_, vt)))) => simple_kind(vt),
-                            _ => None,
+                    (Some(m), Some(k)) => {
+                        if let Some(t) = infer_map_lookup_texpr(m, k, contracts).and_then(|t| simple_kind(&t)) {
+                            Some(t)
+                        } else if n == "get_or" {
+                            args.get(2).and_then(|d| infer_kind(d, contracts))
+                        } else {
+                            None
                         }
                     }
                     _ => None,
@@ -1324,49 +1392,66 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
             }
             _ => None,
         },
-        _ => None,
-    }
-}
-
-/// Element kind of a list-valued expression when it can be inferred statically
-/// (literals, list contracts, and builtins whose result element kind is fixed or inherited).
-fn infer_elem_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<&'static str> {
-    match expr {
-        Expr::List(items) => {
+        Expr::When { arms, .. } => {
             let mut k: Option<&'static str> = None;
-            for it in items {
-                let ik = infer_kind(it, contracts)?;
+            for a in arms {
+                let ak = infer_kind(&a.body, contracts)?;
                 match k {
-                    None => k = Some(ik),
-                    Some(prev) if prev == ik => {}
+                    None => k = Some(ak),
+                    Some(prev) if prev == ak => {}
                     _ => return None,
                 }
             }
             k
         }
+        _ => None,
+    }
+}
+
+/// Element type of a list-valued expression when it can be inferred statically
+/// (literals, list contracts, and builtins whose result element type is fixed or inherited).
+fn infer_elem_texpr(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<TypeExpr> {
+    match expr {
+        Expr::List(items) => {
+            let mut first: Option<TypeExpr> = None;
+            for it in items {
+                let t = infer_type_of(it, contracts)?;
+                match &first {
+                    None => first = Some(t),
+                    Some(prev) if *prev == t => {}
+                    _ => return None,
+                }
+            }
+            first
+        }
         Expr::Ident(n) => match contracts.get(n).and_then(|c| c.as_ref()) {
-            Some(TypeExpr::List(Some(et))) => simple_kind(et),
+            Some(TypeExpr::List(Some(et))) => Some((**et).clone()),
             _ => None,
         },
         Expr::Call(callee, args) => {
             if let Expr::Ident(f) = &**callee {
                 match f.as_str() {
-                    "split" | "lines" | "keys" | "args" | "glob" => Some("string"),
-                    "range" | "bytes_to_ints" => Some("number"),
-                    "filter" | "sort" | "sort_by" | "uniq" | "rev" | "slice" => infer_elem_kind(args.first()?, contracts),
+                    "split" | "lines" | "keys" | "args" | "glob" => Some(TypeExpr::String),
+                    "range" | "bytes_to_ints" => Some(TypeExpr::Number),
+                    "filter" | "sort" | "sort_by" | "uniq" | "rev" | "slice" => infer_elem_texpr(args.first()?, contracts),
                     "map" => match args.get(1) {
                         Some(Expr::Lambda { params, ptypes, body }) => {
                             let mut lc = contracts.clone();
                             if let (Some(p), Some(Some(t))) = (params.first(), ptypes.first()) {
                                 lc.insert(p.clone(), Some(t.clone()));
+                            } else if let Some(p) = params.first() {
+                                if let Some(t) = args.first().and_then(|a| infer_elem_texpr(a, contracts)) {
+                                    lc.insert(p.clone(), Some(t));
+                                }
                             }
-                            infer_kind(body, &lc)
+                            infer_type_of(body, &lc)
                         }
                         _ => None,
                     },
-                    "values" => match args.first() {
-                        Some(Expr::Ident(n)) => match contracts.get(n).and_then(|c| c.as_ref()) {
-                            Some(TypeExpr::Map(Some((_, vt)))) => simple_kind(vt),
+                    "values" => args.first().and_then(|m| infer_map_val_texpr(m, contracts)),
+                    "get" | "get_or" => match (args.first(), args.get(1)) {
+                        (Some(m), Some(k)) => match infer_map_lookup_texpr(m, k, contracts) {
+                            Some(TypeExpr::List(Some(et))) => Some(*et),
                             _ => None,
                         },
                         _ => None,
@@ -1379,37 +1464,99 @@ fn infer_elem_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) 
     }
 }
 
-/// Value kind of a map-valued expression when statically known.
-fn infer_map_val_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<&'static str> {
+/// Element kind of a list-valued expression when it can be inferred statically.
+fn infer_elem_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<&'static str> {
+    infer_elem_texpr(expr, contracts).and_then(|t| simple_kind(&t))
+}
+
+/// Value type of a map-valued expression when statically known.
+fn infer_map_val_texpr(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<TypeExpr> {
     match expr {
         Expr::Map(fields) => {
-            let mut k: Option<&'static str> = None;
+            let mut first: Option<TypeExpr> = None;
             for (_, v) in fields {
-                let vk = infer_kind(v, contracts)?;
-                match k {
-                    None => k = Some(vk),
-                    Some(prev) if prev == vk => {}
+                let t = infer_type_of(v, contracts)?;
+                match &first {
+                    None => first = Some(t),
+                    Some(prev) if *prev == t => {}
                     _ => return None,
                 }
             }
-            k
+            first
         }
         Expr::Ident(n) => match contracts.get(n).and_then(|c| c.as_ref()) {
-            Some(TypeExpr::Map(Some((_, vt)))) => simple_kind(vt),
+            Some(TypeExpr::Map(Some((_, vt)))) => Some((**vt).clone()),
+            Some(TypeExpr::Record(fields)) => {
+                let mut first: Option<TypeExpr> = None;
+                for (_, t) in fields {
+                    match &first {
+                        None => first = Some(t.clone()),
+                        Some(prev) if *prev == *t => {}
+                        _ => return None,
+                    }
+                }
+                first
+            }
             _ => None,
         },
         Expr::Call(callee, args) => {
             if let Expr::Ident(f) = &**callee {
                 match f.as_str() {
-                    "parse_query" | "parse_url" => Some("string"),
-                    "date_parts" => Some("number"),
-                    "put" if args.len() == 3 => infer_kind(&args[2], contracts),
+                    "parse_query" | "parse_url" => Some(TypeExpr::String),
+                    "date_parts" => Some(TypeExpr::Number),
+                    "put" if args.len() == 3 => {
+                        let vt = infer_type_of(&args[2], contracts)?;
+                        if matches!(&args[0], Expr::Map(f) if f.is_empty()) { return Some(vt); }
+                        let base = infer_map_val_texpr(&args[0], contracts)?;
+                        if base == vt { Some(vt) } else { None }
+                    }
+                    "merge" if args.len() == 2 => {
+                        let a = infer_map_val_texpr(&args[0], contracts)?;
+                        let b = infer_map_val_texpr(&args[1], contracts)?;
+                        if a == b { Some(a) } else { None }
+                    }
                     _ => None,
                 }
             } else { None }
         }
         _ => None,
     }
+}
+
+/// Value kind of a map-valued expression when statically known.
+fn infer_map_val_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<&'static str> {
+    infer_map_val_texpr(expr, contracts).and_then(|t| simple_kind(&t))
+}
+
+/// Type of `get(m, k)` / `get_or(m, k, d)` when statically known: map contracts work for any
+/// key expression; record contracts and map literals resolve literal keys precisely; `put`
+/// and nested `get` are followed.
+fn infer_map_lookup_texpr(m: &Expr, k: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<TypeExpr> {
+    if let (Expr::Ident(n), Expr::Str(key)) = (m, k) {
+        if let Some(TypeExpr::Record(fields)) = contracts.get(n).and_then(|c| c.as_ref()) {
+            if let Some((_, ft)) = fields.iter().find(|(f, _)| f == key) { return Some(ft.clone()); }
+            return None;
+        }
+    }
+    if let (Expr::Map(fields), Expr::Str(key)) = (m, k) {
+        if let Some((_, v)) = fields.iter().find(|(fk, _)| fk.as_str() == key.as_str()) { return infer_type_of(v, contracts); }
+    }
+    if let Expr::Call(callee, args) = m {
+        if let Expr::Ident(f) = &**callee {
+            if f == "put" && args.len() == 3 {
+                if let (Expr::Str(k2), Expr::Str(key)) = (&args[1], k) {
+                    if k2 == key { return infer_type_of(&args[2], contracts); }
+                }
+                return infer_map_lookup_texpr(&args[0], k, contracts);
+            }
+            if (f == "get" || f == "get_or") && args.len() >= 2 {
+                let inner = infer_map_lookup_texpr(&args[0], &args[1], contracts)?;
+                if let TypeExpr::Map(Some((_, vt))) = inner { return Some(*vt); }
+                return None;
+            }
+        }
+    }
+    infer_map_val_texpr(m, contracts)
 }
 
 fn kind_to_texpr(k: &str) -> Option<TypeExpr> {

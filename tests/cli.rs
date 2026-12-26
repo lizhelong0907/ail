@@ -5524,21 +5524,21 @@ g = (s: string, n) => s + str(n)
 b = g("v", 3)
 h = x: number => x * 2
 c = h(5)
-err = attempt(fn() => f(get({"v": "oops"}, "v")), e => e["code"])
-err2 = attempt(fn() => h(get({"v": "bad"}, "v")), e => e["code"])
-err3 = attempt(fn() => g(get({"v": 1}, "v"), 2), e => e["code"])
+err = attempt(fn() => f(get(parse_json("{\"v\": \"oops\"}"), "v")), e => e["code"])
+err2 = attempt(fn() => h(get(parse_json("{\"v\": \"bad\"}"), "v")), e => e["code"])
+err3 = attempt(fn() => g(get(parse_json("{\"v\": 1}"), "v"), 2), e => e["code"])
 rec = fn(n: number) => when n { 0 => 1, k => k * rec(k - 1) }
 r = rec(5)
-rerr = attempt(fn() => rec(get({"v": "x"}, "v")), e => e["code"])
+rerr = attempt(fn() => rec(get(parse_json("{\"v\": \"x\"}"), "v")), e => e["code"])
 even = fn(n: number) => when n { 0 => true, k => odd(k - 1) }
 odd = fn(n: number) => when n { 0 => false, k => even(k - 1) }
 eo1 = even(10)
 eo2 = odd(7)
-eoerr = attempt(fn() => odd(get({"v": "z"}, "v")), e => e["code"])
+eoerr = attempt(fn() => odd(get(parse_json("{\"v\": \"z\"}"), "v")), e => e["code"])
 ys: list<number> = map(["a", "b"], fn(s: string) => len(s))
 pair = fn(p: list) => len(p)
 pl = pair([1, 2, 3])
-plerr = attempt(fn() => pair(get({"a": 5}, "a")), e => e["code"])
+plerr = attempt(fn() => pair(get(parse_json("{\"a\": 5}"), "a")), e => e["code"])
 ok = verify(a == 3 and b == "v3" and c == 10 and err == "E_TYPE" and err2 == "E_TYPE" and err3 == "E_TYPE" and r == 120 and rerr == "E_TYPE" and eo1 and eo2 and eoerr == "E_TYPE" and ys == [1, 1] and pl == 3 and plerr == "E_TYPE", "typed lambda params")
 print("lamtype-ok", ok, a, b, c, r, eo1, eo2, ys)
 "#;
@@ -5575,12 +5575,12 @@ fn when_inference_map_values_and_typed_map_callback() {
     let good = r#"m: map<string, number> = {"a": 1}
 v = when get(m, "a") { 1 => "one", n: number => "num", _ => "other" }
 g = when get_or(m, "b", 0) { n: number => n + 1, _ => -1 }
-w = when get(m, "a.b") { "s" => 1, _ => 2 }
+w = when get(parse_json("{\"a.b\": \"s\"}"), "a.b") { "s" => 1, _ => 2 }
 ys: list<string> = map(["a", "b"], (s: string) => upper(s))
 zs: list<number> = map(["ab", "c"], (s: string) => len(s))
 d = parse_json("{\"a\":\"x\"}")
 q = when get(d, "a") { "x" => 1, _ => 2 }
-ok = verify(v == "one" and g == 1 and w == 2 and ys == ["A", "B"] and zs == [2, 1] and q == 1, "when infer runtime")
+ok = verify(v == "one" and g == 1 and w == 1 and ys == ["A", "B"] and zs == [2, 1] and q == 1, "when infer runtime")
 print("wheninfer-ok", ok, v, g, w)
 "#;
     let plan = write_plan(&dir, good);
@@ -6413,6 +6413,37 @@ fn aot_compiler_fuzz_random_plans_match_interp() {
         assert_eq!(out.status.code(), Some(0), "fuzz seed {seed} AOT run failed: {}\n{src}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout), io, "fuzz seed {seed} interp/AOT output mismatch\n{src}");
     }
+}
+
+#[test]
+fn static_checks_v7_lambda_param_hints_and_get_inference() {
+    let dir = tmp_dir("sc7");
+    let cases: Vec<(&str, &str)> = vec![
+        ("xs: list<string> = split(\"a,b\", \",\")\nr = map(xs, fn(x) => when x { 1 => \"n\", _ => \"s\" })\n", "when arm 1 can never match: subject is string"),
+        ("m: map<string, number> = {\"a\": 1}\nk = \"a\" + \"\"\nbad: string = get(m, k)\n", "contract string wants string, expression is number"),
+        ("v = get({\"a\": 1, \"b\": 2}, \"a\")\nbad: string = v\n", "contract string wants string, expression is number"),
+        ("n = loop_while(0, fn(i) => i < 3, fn(i) => when i { \"x\" => 0, _ => 1 })\n", "when arm 1 can never match: subject is number"),
+        ("m: map<string, number> = {\"a\": 1}\nbad: string = get_or(m, \"a\" + \"\", 0)\n", "contract string wants string, expression is number"),
+        ("xs: list<number> = [1, 2]\nr = sum(map(xs, fn(x) => when x { \"a\" => 1, _ => 2 }))\n", "when arm 1 can never match: subject is number"),
+        ("r = fold([1, 2, 3], \"x\", fn(acc, x) => when acc { 1 => \"a\", _ => \"b\" })\nbad: number = r\n", "when arm 1 can never match: subject is string"),
+    ];
+    for (i, (src, want)) in cases.iter().enumerate() {
+        let plan = write_plan(&dir, src);
+        let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+        let combined = format!("{out}{err}");
+        assert_eq!(code, 15, "case {i} should be E_STATIC: {combined}");
+        assert!(combined.contains("E_STATIC") && combined.contains(want), "case {i}: expected {want:?} in {combined}");
+    }
+    let pos = "xs: list<string> = split(\"a,b\", \",\")\nm: map<string, number> = {\"a\": 1, \"b\": 2}\nk = \"a\" + \"\"\nn = get(m, k)\nr = map(xs, fn(x) => when x { \"a\" => n, _ => len(x) })\ns = get({\"a\": 1, \"b\": 2}, \"a\")\nt = loop_while(0, fn(i) => i < 3, fn(i) => when i { 0 => i + 1, _ => i + 2 })\nprint(json([n, r, s, t]))\n";
+    let plan = write_plan(&dir, pos);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "positive interp failed: {err}");
+    assert!(out.contains("[1,[1,1],1,3]"), "positive stdout: {out}");
+    let (bc, aot_bin, be) = build_aot(&dir, pos, &[]);
+    assert_eq!(bc, 0, "positive AOT build failed: {be}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "positive AOT stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout), out, "positive interp/AOT mismatch");
 }
 
 #[test]

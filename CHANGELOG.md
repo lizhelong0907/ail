@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Static checks v7: inferred callback parameter types, richer `get`/`when` kinds
+- Unannotated callback lambdas receive parameter types from the call context:
+  `map`/`filter`/`flat_map`/`any`/`all`/`find`/`find_index`/`sort_by`/`count` (first parameter =
+  source list element type), `fold`/`fold_while` (accumulator = init type, element = list
+  element type), `loop_while` (both lambdas = state type); explicit annotations override hints.
+  `when` dead-arm checks, `get` lookups and `map` result element kinds now work inside such bodies.
+- `get(m, k)` / `get_or(m, k, d)` infer value types for any key expression via `map<string, V>`
+  contracts, by literal key through `record{...}` contracts and map literals, through
+  `put`/`merge`, and through nested `get(get(m, k1), k2)`; `get_or` falls back to the default's
+  type. `when` joins arm-body kinds. `find_index` inferred as number.
+- New test `static_checks_v7_lambda_param_hints_and_get_inference` (7 negative E_STATIC cases +
+  positive interp/AOT parity) → integration 129.
+
 ### AOT compiler fuzz test (random plans interp vs AOT parity)
 - New integration test `aot_compiler_fuzz_random_plans_match_interp`: deterministic LCG
   generator produces 64 random plans (6–8 nodes each) mixing int/str/bool/list/map

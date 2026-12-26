@@ -50,7 +50,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M2b | **Mutable containers** | O(n) incremental build of big lists/maps (`vec_*` / `dict_*` handles, like `cell`); immutable append/`put` cost O(n) per step | **Done (v1)** — interp + AOT, `put` is copy-on-write |
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH`; tail calls reuse the frame | **Done (v1)** — self + mutual tail recursion, interp + AOT |
 | M3b | **Mutual recursion** | lambda nodes that reference each other form a group and are evaluated together | **Done (v1)** — interp + AOT |
-| M3c | **Thicker static checks** | lambda-call and builtin arity, builtin strict arg kinds, builtin return kind vs contract, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v6)** — typed lambda params `(x: number)`, `get`/`get_or` map value kinds, `map` callback body kinds, list/record/map shape compatibility; unknown sources stay runtime |
+| M3c | **Thicker static checks** | lambda-call and builtin arity, builtin strict arg kinds, builtin return kind vs contract, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v7)** — typed lambda params `(x: number)`, inferred callback parameter types from call context, `get`/`get_or` value types through map/record contracts for any key, map literals, `put`/`merge` and nested `get`, `when` result kind joins, list/record/map shape compatibility; unknown sources stay runtime |
 | M4 | **Concurrency primitives** | `task`/`await`/`cancel`/`cancelled`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v3)** — cooperative task cancellation: checkpoints in `loop_while`/`fold_while`/`fold`, `sleep_ms`, `recv`, blocking `send`, `await` (propagates to the awaited task), blocking socket ops (`net_accept`/`net_read*`/`net_write`, ~20 ms slices), `E_CANCELLED`; `std/async::timeout` now cancels on expiry |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
 | M7 | **Raw sockets + DNS** | TCP/UDP/Unix/IPv6 handles, own DNS client (A/AAAA/CNAME, TCP fallback) | **Done (v1)** — `net_*` builtins, interp + AOT |
@@ -216,14 +216,25 @@ every call site the checker can see (direct lambda calls, node lambda calls, `ma
 `any`/`all`/`find`/`find_index`/`sort_by`/`count` element kinds, `fold`/`fold_while` element and
 `loop_while` state kinds) and enforced at runtime in `call_lambda` / generated AOT closures (`E_TYPE`).
 Annotated parameters act as local contracts inside the body, so `when` dead arms and `map` result kinds
-inside the lambda are inferred. Untyped parameters stay unknown.
+inside the lambda are inferred.
 
-Deliberately still runtime (not inferred statically): contracts on expressions whose shape is not
-literal or a declared-contract node reference (computed lists/maps from builtins such as `split` /
-`keys`), unannotated lambda parameter types, `get(m, k)` when `k` is not a simple string literal or `m`
-has no `map<K, V>` contract, `when` over values of unknown kind (a dynamic subject still raises catchable
-`E_MATCH` via `attempt`), argument kinds of builtins called with unknown-kind values or lexically
-shadowed names.
+v7 propagates types to **unannotated** callback parameters from the call context:
+`map`/`filter`/`flat_map`/`any`/`all`/`find`/`find_index`/`sort_by`/`count` give the lambda's first
+parameter the source list's element type; `fold`/`fold_while` give the accumulator the init value's
+type and the element parameter the list element type; `loop_while` gives both lambdas the state type.
+Parameter annotations override hints. Inside those bodies `when` dead-arm checks, `get` lookups and
+builtin return kinds now fire, and `map` result element types are inferred from the body.
+
+`get(m, k)` / `get_or(m, k, default)` value types are inferred from: `map<string, V>` contracts for
+**any** key expression (non-literal keys included), `record{...}` contracts and map literals resolved
+by literal key, `put(m, k, v)` (key override or base value type) and `merge`, and nested
+`get(get(m, k1), k2)` through a nested map contract; `get_or` falls back to the default's type when
+the map type is unknown. `when` expressions join the kinds of all arm bodies when they agree.
+
+Deliberately still runtime (not inferred statically): `when` over values whose kind cannot be inferred
+(dynamic subjects still raise catchable `E_MATCH` via `attempt`), argument kinds of builtins called
+with unknown-kind values or lexically shadowed names, and contracts whose shape depends on runtime
+data (FFI/`sh` results, values iterated through unknown-kind maps).
 
 ## M3d: Tail-call elimination (interp + AOT)
 
