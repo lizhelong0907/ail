@@ -52,7 +52,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M3c | **Thicker static checks** | lambda-call arity, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v1)** — types beyond primitive kinds still runtime |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
-| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json` + `std/csv` ported, embedded module loader done |
+| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json`, `std/csv`, `std/ini` ported; embedded module loader done |
 
 M1–M5 are the precondition for M6: you cannot write an AIL stdlib without loops, mutable state,
 types and FFI.
@@ -246,8 +246,15 @@ directory (a local `std/json.ail2` next to the plan still wins if present). Unkn
   While porting, fixed a builtin bug: `csv_write(rows_of_maps, {header: false})` emitted an empty line
   instead of the keyed values (docs say header:false only *omits the header*).
   Note: AIL lambdas are fixed-arity, so optional arguments are exposed as `_opts` variants taking a map.
-- Next for M6: port `ini` / `date` / `regex` the same way, then have the `json`/`csv`/`ini` builtins
-  delegate to (or be removed in favour of) the AIL modules once they are the single source of truth.
+- `std/ini.ail2` (M6 v3): `ini_parse(text)` / `ini_write(map)` — line-oriented parser over `lines()` +
+  `loop_while` with sections as nested maps, top-level keys at root, `;`/`#` comments, indented
+  continuation lines joined with `\n`, `=`/`:` separators, duplicate key/section/empty-name/malformed-line
+  errors (`fail(..., "ini")` → `E_INI`); writer emits scalars first then `[section]` blocks separated by a
+  blank line, string newlines re-indented by two spaces. Verified equal to the builtins over a 17-text
+  parse corpus (values + error codes) and 6 writer shapes.
+- Next for M6: port `date` / `regex` the same way (bigger: two mutually recursive nodes already helped for
+  json), then have the `json`/`csv`/`ini` builtins delegate to (or be removed in favour of) the AIL modules
+  once they are the single source of truth.
 
 ## Acceptance for the program
 

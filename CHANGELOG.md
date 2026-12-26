@@ -2,6 +2,13 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M6 (v3) — self-hosted `std/ini`
+- New `std/ini.ail2`: `ini_parse(text)` / `ini_write(map)` in pure AIL; embodied via `include_str!`,
+  `use "std/ini"` (flat shadows builtins) or `use "std/ini" as i`. Errors `fail(..., "ini")` → `E_INI`
+  (added to `b_fail` kinds).
+- Test: `self_hosted_std_ini_module_matches_builtins` (17-text parse corpus values + error codes equal to
+  builtin, 6 writer shapes, flat import shadowing, interp + AOT). Total **2 unit + 73 integration**.
+
 ### AI CORE M6 (v2) — self-hosted `std/csv` + csv_write header:false fix
 - New `std/csv.ail2`: CSV reader/writer in pure AIL — `csv_parse(text)`, `csv_parse_opts(text, opts)`,
   `csv_records(text)`, `csv_records_opts(text, opts)`, `csv_write(rows)`, `csv_write_opts(rows, opts)`

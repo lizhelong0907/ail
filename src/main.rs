@@ -84,11 +84,13 @@ fn resolve_import(from: &Path, rel: &str) -> PathBuf {
 /// Self-hosted stdlib modules (`use "std/json"`) are embedded into the binary (AI CORE M6).
 const STD_JSON: &str = include_str!("../std/json.ail2");
 const STD_CSV: &str = include_str!("../std/csv.ail2");
+const STD_INI: &str = include_str!("../std/ini.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
         "json" => Some(STD_JSON),
         "csv" => Some(STD_CSV),
+        "ini" => Some(STD_INI),
         _ => None,
     }
 }

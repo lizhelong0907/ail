@@ -39,6 +39,7 @@ Embedded AIL-source modules (AI CORE M6) — loaded like any module, no files ne
 
 | module | exports | notes |
 |---|---|---|
+| `use "std/ini"` | `ini_parse(text)`, `ini_write(map)` | AIL-written INI codec; matches builtin `ini_parse`/`ini_write` (sections as nested maps, `;`/`#` comments, indented continuations, duplicate key/section errors → catchable `E_INI`). Flat import shadows the builtins. |
 | `use "std/csv"` | `csv_parse(text)`, `csv_parse_opts(text, opts)`, `csv_records(text)`, `csv_records_opts(text, opts)`, `csv_write(rows)`, `csv_write_opts(rows, opts)` | AIL-written CSV codec; matches builtin `csv_parse`/`csv_records`/`csv_write` (opts `{header, delimiter, types, trim}`); errors `fail(..., "csv")` → catchable `E_CSV`. Importing flat (`use "std/csv"`) shadows the builtins with the AIL versions. |
 | `use "std/json"` | `json_encode(v)`, `json_decode(s)` | AIL-written JSON codec; `json_encode` matches builtin `json(x)`, `json_decode` matches `parse_json(s)` (numbers Int unless fraction/exponent). Bad input: catchable `E_USER` via `fail(..., "json")`. `use "std/json" as j` → `j::json_encode`. |
 | `use "std/<unknown>"` | — | `E_IMPORT` (`unknown stdlib module: std/<name>`) |

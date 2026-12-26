@@ -2923,3 +2923,38 @@ verify(c::csv_write_opts(rowsm[1], {header: false}) == "\"q\"\"z\",true\n", "hea
     let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
     assert_eq!(code, 0, "std/csv flat stderr: {err}");
 }
+
+#[test]
+fn self_hosted_std_ini_module_matches_builtins() {
+    let dir = tmp_dir("stdini");
+    let src = r#"
+use "std/ini" as i
+texts = ["a = 1\nb = hello\n", "key: value\nother : spaced \n", "[sec]\nx = 1\ny = 2\n\n[sec2]\nz = 3\n", "; comment\n# comment\n[root]\n  continued\n  more\n", "a = 1\na = 2\n", "[s]\n[s]\n", "[unterminated\n", "justtext\n", "[]\n", "  orphan\n", "\n\n\n", "k = 1\n[sec]\na = b = c\n", "a = 1\r\n[s]\r\nb = 2\r\n", "中文 = 值\n[s]\n键 = 值\n", "a = \nempty_val\n", "[a]\n[ b ]\n", "a = 1\n[b]\n  cont\nc = 2\n"]
+pa = map(texts, fn(t) => attempt(fn() => i::ini_parse(t), e => "ERR:" + e["code"]))
+pb = map(texts, fn(t) => attempt(fn() => ini_parse(t), e => "ERR:" + e["code"]))
+verify(pa == pb, "ini_parse matches builtin across corpus (values and error codes)")
+verify(i::ini_parse("[s]\nk = v\n") == {s: {k: "v"}} and i::ini_parse("a: 1\nb = two\n") == {a: "1", b: "two"}, "ini_parse shapes")
+verify(i::ini_parse("k = a\n  b\n  c\n") == {k: "a\nb\nc"}, "indented continuation joins with newline")
+verify(attempt(fn() => i::ini_parse("a = 1\na = 2\n"), e => e["code"]) == "E_INI", "duplicate key is catchable E_INI")
+maps = [{}, {a: 1, b: "x\n y"}, {s: {k: 1}, t: {z: "v"}, top: "yes"}, {sec: {}}, {flag: true, n: 1.5}, {s: {nested: {x: 1}}}]
+wa = map(maps, fn(m) => attempt(fn() => i::ini_write(m), e => "ERR:" + e["code"]))
+wb = map(maps, fn(m) => attempt(fn() => ini_write(m), e => "ERR:" + e["code"]))
+verify(wa == wb, "ini_write matches builtin across corpus")
+verify(attempt(fn() => i::ini_write(1), e => e["code"]) == "E_TYPE", "ini_write non-map is E_TYPE")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/ini interp stderr: {err}");
+    let out = dir.join("stdini_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/ini build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "std/ini aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+
+    let flat = dir.join("flat.ail2");
+    fs::write(&flat, "use \"std/ini\"\nm = ini_parse(\"[s]\\nk = v\\n\")\ns = ini_write(m)\nverify(m == {s: {k: \"v\"}} and s == \"[s]\\nk = v\\n\", \"flat import shadows builtins\")\n").unwrap();
+    let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/ini flat stderr: {err}");
+}
