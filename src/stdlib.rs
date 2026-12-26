@@ -148,6 +148,8 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "html_text" => Some(b_html_text(args, node)),
         "html_links" => Some(b_html_links(args, node)),
         "http_request" => Some(b_http_request(args, node)),
+        "http_get" => Some(b_http_get(args, node)),
+        "http_post" => Some(b_http_post(args, node)),
         "url_encode" => Some(b_url_encode(args, node)),
         "url_decode" => Some(b_url_decode(args, node)),
         "parse_query" => Some(b_parse_query(args, node)),
@@ -968,48 +970,353 @@ fn b_html_links(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 // ---------------- HTTP client with options ----------------
+// Plain http:// uses the native std client (no external tools); https/other
+// schemes fall back to curl (which also handles TLS). Both return
+// {status, body, body_bytes, headers, url}.
+
+fn parse_http_url(url: &str) -> Result<(String, String, u16, String), String> {
+    let (scheme, rest0) = match url.find("://") {
+        Some(i) => (url[..i].to_ascii_lowercase(), &url[i + 3..]),
+        None => return Err(format!("URL missing scheme: {url}")),
+    };
+    let rest = match rest0.find('#') { Some(i) => &rest0[..i], None => rest0 };
+    let auth_end = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() { return Err("URL has empty host".into()); }
+    if authority.contains('@') { return Err("URL userinfo is not supported".into()); }
+    let default_port = match scheme.as_str() { "http" => 80u16, "https" => 443u16, _ => return Err(format!("unsupported URL scheme: {scheme}")) };
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']').ok_or_else(|| "bad IPv6 host".to_string())?;
+        let h = authority[1..close].to_string();
+        let after = &authority[close + 1..];
+        let p = if after.is_empty() { default_port } else if let Some(ps) = after.strip_prefix(':') { ps.parse::<u16>().map_err(|_| "bad port".to_string())? } else { return Err("bad URL authority".into()); };
+        (h, p)
+    } else if let Some(ci) = authority.rfind(':') {
+        let h = &authority[..ci];
+        if h.is_empty() { return Err("URL has empty host".into()); }
+        let p = authority[ci + 1..].parse::<u16>().map_err(|_| "bad port".to_string())?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    let path = if auth_end < rest.len() {
+        if rest.as_bytes()[auth_end] == b'/' { rest[auth_end..].to_string() }
+        else { format!("/{}", &rest[auth_end..]) }
+    } else { "/".to_string() };
+    Ok((scheme, host, port, path))
+}
+
+fn http_host_header(host: &str, port: u16, scheme: &str) -> String {
+    let default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+    let h = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    if default { h } else { format!("{h}:{port}") }
+}
+
+fn http_io_read(stream: &mut std::net::TcpStream, buf: &mut Vec<u8>, what: &str, cap: usize) -> Result<usize, String> {
+    use std::io::Read;
+    let mut tmp = [0u8; 8192];
+    match stream.read(&mut tmp) {
+        Ok(n) => {
+            if buf.len() + n > cap { return Err(format!("{what}: data exceeds limit ({cap} bytes)")); }
+            buf.extend_from_slice(&tmp[..n]);
+            Ok(n)
+        }
+        Err(e) => Err(format!("{what}: {e}")),
+    }
+}
+
+fn http_decode_chunked(stream: &mut std::net::TcpStream, work: &mut Vec<u8>, out: &mut Vec<u8>, cap: usize) -> Result<(), String> {
+    let mut cur = 0usize;
+    loop {
+        let line = loop {
+            if let Some(rel) = http_find_bytes(&work[cur..], b"\r\n") {
+                let l = String::from_utf8_lossy(&work[cur..cur + rel]).to_string();
+                cur += rel + 2;
+                break l;
+            }
+            let n = http_io_read(stream, work, "chunked body", cap)?;
+            if n == 0 { return Err("unexpected EOF in chunked body".into()); }
+        };
+        let size_s = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_s, 16).map_err(|_| format!("bad chunk size: {size_s}"))?;
+        if size == 0 {
+            loop {
+                if let Some(rel) = http_find_bytes(&work[cur..], b"\r\n") {
+                    cur += rel + 2;
+                    if rel == 0 { break; }
+                    continue;
+                }
+                let n = http_io_read(stream, work, "chunked trailers", cap)?;
+                if n == 0 { return Err("unexpected EOF in chunked trailers".into()); }
+            }
+            break;
+        }
+        if out.len() + size > cap { return Err(format!("chunked body exceeds limit ({cap} bytes)")); }
+        while work.len() < cur + size + 2 {
+            let n = http_io_read(stream, work, "chunked body", cap)?;
+            if n == 0 { return Err("unexpected EOF in chunk data".into()); }
+        }
+        out.extend_from_slice(&work[cur..cur + size]);
+        if &work[cur + size..cur + size + 2] != b"\r\n" { return Err("malformed chunk terminator".into()); }
+        cur += size + 2;
+    }
+    work.drain(..cur);
+    Ok(())
+}
+
+fn http_parse_response_headers(head: &str) -> Result<(u16, BTreeMap<String, String>), String> {
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let _ver = parts.next().unwrap_or("");
+    let status = parts.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| format!("bad HTTP status line: {status_line}"))?;
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() { continue; }
+        if let Some(i) = line.find(':') {
+            let k = line[..i].trim().to_ascii_lowercase();
+            let val = line[i + 1..].trim().to_string();
+            headers.entry(k).and_modify(|old| { old.push_str(", "); old.push_str(&val); }).or_insert(val);
+        }
+    }
+    Ok((status, headers))
+}
+
+fn http_native_once(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+    use std::io::Write;
+    use std::net::ToSocketAddrs;
+    let timeout = std::time::Duration::from_secs(timeout_s.max(1) as u64);
+    let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("resolve {host}:{port}: {e}"))?.collect();
+    if addrs.is_empty() { return Err(format!("resolve {host}:{port}: no addresses")); }
+    let mut stream = None;
+    let mut last_err = String::new();
+    for a in addrs {
+        match std::net::TcpStream::connect_timeout(&a, timeout) {
+            Ok(s) => { stream = Some(s); break; }
+            Err(e) => last_err = format!("connect {host}:{port}: {e}"),
+        }
+    }
+    let mut stream = stream.ok_or(last_err)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail2\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
+    for (k, v) in headers {
+        let lk = k.to_ascii_lowercase();
+        if lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" { continue; }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let has_body = body.is_some() || matches!(method, "POST" | "PUT" | "PATCH");
+    if has_body {
+        req.push_str(&format!("Content-Length: {}\r\n", body.map(|b| b.len()).unwrap_or(0)));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| format!("write request: {e}"))?;
+    if let Some(b) = body {
+        stream.write_all(b).map_err(|e| format!("write request body: {e}"))?;
+    }
+    stream.flush().map_err(|e| format!("flush request: {e}"))?;
+    let cap = 128 * 1024 * 1024;
+    let mut buf: Vec<u8> = Vec::new();
+    let header_end;
+    loop {
+        if let Some(pos) = http_find_bytes(&buf, b"\r\n\r\n") {
+            if pos > 65536 { return Err("response headers too large".into()); }
+            header_end = pos;
+            break;
+        }
+        if buf.len() > 65536 { return Err("response headers too large".into()); }
+        let n = http_io_read(&mut stream, &mut buf, "response headers", cap)?;
+        if n == 0 { return Err("unexpected EOF while reading response headers".into()); }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let (status, resp_headers) = http_parse_response_headers(&head)?;
+    let mut work = buf[header_end + 4..].to_vec();
+    let mut body_out = Vec::new();
+    let chunked = resp_headers.get("transfer-encoding").map(|v| v.to_ascii_lowercase().contains("chunked")).unwrap_or(false);
+    let clen = resp_headers.get("content-length").and_then(|v| v.trim().parse::<usize>().ok());
+    if method == "HEAD" {
+        // no response body
+    } else if chunked {
+        http_decode_chunked(&mut stream, &mut work, &mut body_out, cap)?;
+    } else if let Some(n) = clen {
+        if n > cap { return Err(format!("response body exceeds limit ({cap} bytes)")); }
+        while work.len() < n {
+            let got = http_io_read(&mut stream, &mut work, "response body", cap)?;
+            if got == 0 { return Err("unexpected EOF while reading response body".into()); }
+        }
+        body_out = work[..n].to_vec();
+    } else {
+        body_out = work;
+        loop {
+            let got = http_io_read(&mut stream, &mut body_out, "response body", cap)?;
+            if got == 0 { break; }
+        }
+    }
+    Ok((status, resp_headers, body_out))
+}
+
+fn http_norm_path(p: &str) -> String {
+    let (path, q) = match p.find('?') { Some(i) => (&p[..i], Some(&p[i + 1..])), None => (p, None) };
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => { segs.pop(); }
+            s => segs.push(s),
+        }
+    }
+    let mut out = format!("/{}", segs.join("/"));
+    if path.ends_with('/') && out != "/" { out.push('/'); }
+    if let Some(q) = q { out.push('?'); out.push_str(q); }
+    out
+}
+
+fn http_resolve_redirect(base_url: &str, loc: &str) -> Result<String, String> {
+    let loc = loc.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") { return Ok(loc.to_string()); }
+    let (scheme, host, port, base_path) = parse_http_url(base_url)?;
+    let default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+    let h = if host.contains(':') { format!("[{host}]") } else { host };
+    let prefix = if default { format!("{scheme}://{h}") } else { format!("{scheme}://{h}:{port}") };
+    if loc.starts_with("//") { return Ok(format!("{scheme}:{loc}")); }
+    if loc.starts_with('/') { return Ok(format!("{prefix}{}", http_norm_path(loc))); }
+    if let Some(q) = loc.strip_prefix('?') {
+        let p = base_path.split('?').next().unwrap_or("/");
+        return Ok(format!("{prefix}{p}?{q}"));
+    }
+    let dir = match base_path.rfind('/') { Some(i) => &base_path[..=i], None => "/" };
+    Ok(format!("{prefix}{}", http_norm_path(&format!("{dir}{loc}"))))
+}
+
+fn http_response_map(status: u16, headers: BTreeMap<String, String>, body: Vec<u8>, url: &str) -> Value {
+    let hmap: BTreeMap<String, Value> = headers.into_iter().map(|(k, v)| (k, Value::str(v))).collect();
+    let body_str = String::from_utf8_lossy(&body).into_owned();
+    map_of(vec![
+        ("status", Value::Int(status as i64)),
+        ("body", Value::str(body_str)),
+        ("body_bytes", Value::bytes(body)),
+        ("headers", Value::map(hmap)),
+        ("url", Value::str(url)),
+    ])
+}
 
 fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("http_request", args, 1, 2, node)?;
-    let url = sarg("http_request", args, 0, node)?;
-    let method = opt_str(args, 1, "method", "GET");
-    let body = match args.get(1).and_then(|v| v.as_map_ref()).and_then(|m| m.get("body")) {
-        Some(v) if v.as_str_ref().is_some() => Some(v.as_str_ref().unwrap().to_string()),
-        Some(v) if !v.is_nil() => Some(v.to_json().unwrap_or_else(|_| v.display())),
-        _ => None,
-    };
+    let url = sarg("http_request", args, 0, node)?.to_string();
+    let opts = args.get(1).and_then(|v| v.as_map_ref());
+    let method = opt_str(args, 1, "method", "GET").to_ascii_uppercase();
     let timeout = opt_int(args, 1, "timeout_s", 30).max(1);
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args(["-sS", "-L", "--max-time", &timeout.to_string(), "-X", &method, "-w", "\\n%{http_code}"]);
-    if let Some(hs) = args.get(1).and_then(|v| v.as_map_ref()).and_then(|m| m.get("headers")).and_then(|v| v.as_map_ref()) {
+    let follow = opts.and_then(|m| m.get("follow_redirects")).and_then(|v| v.as_bool()).unwrap_or(true);
+    let max_redirects = opts.and_then(|m| m.get("max_redirects")).and_then(|v| v.as_int()).unwrap_or(5).max(0) as usize;
+    let mut body: Option<Vec<u8>> = None;
+    if let Some(bv) = opts.and_then(|m| m.get("body")) {
+        if bv.is_nil() { body = None; }
+        else if let Some(sv) = bv.as_str_ref() { body = Some(sv.as_bytes().to_vec()); }
+        else if let Some(bb) = bv.as_bytes_ref() { body = Some(bb.to_vec()); }
+        else { body = Some(bv.to_json().unwrap_or_else(|_| bv.display()).into_bytes()); }
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(hs) = opts.and_then(|m| m.get("headers")).and_then(|v| v.as_map_ref()) {
         for (k, v) in hs.iter() {
             let val = csv_cell_text(v);
             if k.contains('\r') || k.contains('\n') || val.contains('\r') || val.contains('\n') {
                 return Err(err("E_HTTP", "http_request: header names/values must not contain CR/LF", node));
             }
-            cmd.args(["-H", &format!("{k}: {val}")]);
+            headers.push((k.to_string(), val));
         }
     }
-    if let Some(b) = &body { cmd.args(["-d", b]); }
-    cmd.arg(url);
-    let out = cmd.output().map_err(|e| err("E_IO", format!("curl not available: {e}"), node))?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let (resp_body, status) = match text.rfind('\n') {
-        Some(i) => (&text[..i], text[i + 1..].trim().parse::<i64>().unwrap_or(0)),
-        None => ("", 0),
-    };
-    if status == 0 && !out.status.success() {
-        return Err(err("E_IO", format!("{method} {url} failed: {}", String::from_utf8_lossy(&out.stderr).trim()), node));
+    let lower_url = url.to_ascii_lowercase();
+    if !lower_url.starts_with("http://") {
+        return http_curl_request(&url, &method, &headers, body.as_deref(), timeout, node);
     }
-    let raw = match out.stdout.iter().rposition(|b| *b == b'\n') {
-        Some(i) => out.stdout[..i].to_vec(),
-        None => Vec::new(),
-    };
-    Ok(map_of(vec![
-        ("status", Value::Int(status)),
-        ("body", Value::str(resp_body.to_string())),
-        ("body_bytes", Value::bytes(raw)),
-    ]))
+    let mut cur_url = url;
+    let mut cur_method = method;
+    let mut cur_body = body;
+    for hop in 0..=max_redirects {
+        let (scheme, host, port, path) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_request: {e}"), node))?;
+        if scheme != "http" {
+            return http_curl_request(&cur_url, &cur_method, &headers, cur_body.as_deref(), timeout, node);
+        }
+        let (status, resp_headers, resp_body) = http_native_once(&host, port, &path, &scheme, &cur_method, &headers, cur_body.as_deref(), timeout)
+            .map_err(|e| err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node))?;
+        let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+        if follow && is_redirect {
+            if let Some(loc) = resp_headers.get("location") {
+                if hop >= max_redirects {
+                    return Err(err("E_HTTP", format!("http_request: too many redirects (max {max_redirects})"), node));
+                }
+                let next = http_resolve_redirect(&cur_url, loc).map_err(|e| err("E_HTTP", format!("http_request: redirect: {e}"), node))?;
+                if matches!(status, 303) || (matches!(status, 301 | 302) && cur_method != "GET" && cur_method != "HEAD") {
+                    cur_method = "GET".to_string();
+                    cur_body = None;
+                }
+                cur_url = next;
+                continue;
+            }
+        }
+        return Ok(http_response_map(status, resp_headers, resp_body, &cur_url));
+    }
+    Err(err("E_HTTP", "http_request: redirect loop", node))
+}
+
+fn http_curl_request(url: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, node: &str) -> Result<Value, AilError> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = std::env::temp_dir().join(format!("ail2_http_{}_{}", std::process::id(), stamp));
+    let hdr_path = base.with_extension("hdr");
+    let body_path = base.with_extension("body");
+    let in_path = base.with_extension("in");
+    if let Some(b) = body {
+        std::fs::write(&in_path, b).map_err(|e| err("E_IO", format!("http_request: temp file: {e}"), node))?;
+    }
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sS", "-L", "--max-time", &timeout_s.max(1).to_string(), "-X", method, "-D", hdr_path.to_str().unwrap_or(""), "-o", body_path.to_str().unwrap_or(""), "-w", "%{http_code}"]);
+    for (k, v) in headers { cmd.args(["-H", &format!("{k}: {v}")]); }
+    if body.is_some() { cmd.args(["--data-binary", &format!("@{}", in_path.to_string_lossy())]); }
+    cmd.arg(url);
+    let out = cmd.output().map_err(|e| { let _ = std::fs::remove_file(&in_path); err("E_IO", format!("curl not available (needed for https/other schemes): {e}"), node) })?;
+    let status = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().unwrap_or(0);
+    let resp_body = std::fs::read(&body_path).unwrap_or_default();
+    let hdr_text = std::fs::read(&hdr_path).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+    let _ = std::fs::remove_file(&hdr_path);
+    let _ = std::fs::remove_file(&body_path);
+    let _ = std::fs::remove_file(&in_path);
+    if status == 0 && !out.status.success() {
+        return Err(err("E_HTTP", format!("{method} {url} failed: {}", String::from_utf8_lossy(&out.stderr).trim()), node));
+    }
+    let mut resp_headers: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(last) = hdr_text.split("\r\n\r\n").filter(|b| !b.trim().is_empty()).last() {
+        let _ = http_parse_response_headers(last);
+        let mut lines = last.split("\r\n");
+        lines.next();
+        for line in lines {
+            if let Some(i) = line.find(':') {
+                let k = line[..i].trim().to_ascii_lowercase();
+                let val = line[i + 1..].trim().to_string();
+                resp_headers.entry(k).and_modify(|old| { old.push_str(", "); old.push_str(&val); }).or_insert(val);
+            }
+        }
+    }
+    Ok(http_response_map(status, resp_headers, resp_body, url))
+}
+
+fn b_http_get(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("http_get", args, 1, 2, node)?;
+    let url = sarg("http_get", args, 0, node)?.to_string();
+    let mut opts = BTreeMap::new();
+    opts.insert("method".to_string(), Value::str("GET"));
+    if let Some(m) = args.get(1).and_then(|v| v.as_map_ref()) {
+        for (k, v) in m.iter() { opts.insert(k.to_string(), v.clone()); }
+    }
+    b_http_request(&[Value::str(url), Value::map(opts)], node)
+}
+
+fn b_http_post(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("http_post", args, 2, 2, node)?;
+    let url = sarg("http_post", args, 0, node)?.to_string();
+    let mut opts = BTreeMap::new();
+    opts.insert("method".to_string(), Value::str("POST"));
+    opts.insert("body".to_string(), args[1].clone());
+    b_http_request(&[Value::str(url), Value::map(opts)], node)
 }
 
 // ---------------- URL helpers ----------------
@@ -2852,6 +3159,9 @@ fn b_html_select(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 // ---------------- HTTP server ----------------
+// Thread-per-connection HTTP/1.1 server: keep-alive, chunked request bodies,
+// concurrent connections; handler calls are serialized only by the language
+// runtime's own purity rules (the handler is a pure plan function).
 
 fn http_reason(status: u16) -> &'static str {
     match status {
@@ -2870,48 +3180,145 @@ fn http_find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn http_read_request(stream: &mut std::net::TcpStream) -> Result<Option<Value>, String> {
+struct HttpConn {
+    stream: std::net::TcpStream,
+    buf: Vec<u8>,
+}
+
+fn http_server_read(stream: &mut std::net::TcpStream, buf: &mut Vec<u8>, what: &str, cap: usize, start: std::time::Instant, timeout_ms: i64) -> Result<usize, String> {
     use std::io::Read;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 4096];
+    let mut tmp = [0u8; 8192];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(n) => {
+                if buf.len() + n > cap { return Err(format!("{what}: data exceeds limit ({cap} bytes)")); }
+                buf.extend_from_slice(&tmp[..n]);
+                return Ok(n);
+            }
+            Ok(_) => unreachable!(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                if start.elapsed().as_millis() >= timeout_ms.max(1) as u128 {
+                    return Err(format!("{what}: timed out"));
+                }
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{what}: {e}")),
+        }
+    }
+}
+
+fn http_decode_chunked_server(conn: &mut HttpConn, work: &mut Vec<u8>, out: &mut Vec<u8>, cap: usize, start: std::time::Instant, timeout_ms: i64) -> Result<(), String> {
+    let mut cur = 0usize;
+    loop {
+        let line = loop {
+            if let Some(rel) = http_find_bytes(&work[cur..], b"\r\n") {
+                let l = String::from_utf8_lossy(&work[cur..cur + rel]).to_string();
+                cur += rel + 2;
+                break l;
+            }
+            let n = http_server_read(&mut conn.stream, work, "chunked body", cap, start, timeout_ms)?;
+            if n == 0 { return Err("unexpected EOF in chunked body".into()); }
+        };
+        let size_s = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_s, 16).map_err(|_| format!("bad chunk size: {size_s}"))?;
+        if size == 0 {
+            loop {
+                if let Some(rel) = http_find_bytes(&work[cur..], b"\r\n") {
+                    cur += rel + 2;
+                    if rel == 0 { break; }
+                    continue;
+                }
+                let n = http_server_read(&mut conn.stream, work, "chunked trailers", cap, start, timeout_ms)?;
+                if n == 0 { return Err("unexpected EOF in chunked trailers".into()); }
+            }
+            break;
+        }
+        if out.len() + size > cap { return Err(format!("request body exceeds limit ({cap} bytes)")); }
+        while work.len() < cur + size + 2 {
+            let n = http_server_read(&mut conn.stream, work, "chunked body", cap, start, timeout_ms)?;
+            if n == 0 { return Err("unexpected EOF in chunk data".into()); }
+        }
+        out.extend_from_slice(&work[cur..cur + size]);
+        if &work[cur + size..cur + size + 2] != b"\r\n" { return Err("malformed chunk terminator".into()); }
+        cur += size + 2;
+    }
+    work.drain(..cur);
+    Ok(())
+}
+
+fn http_read_request(conn: &mut HttpConn, counter: &std::sync::atomic::AtomicI64, max_requests: i64, timeout_ms: i64) -> Result<Option<(Value, bool)>, String> {
+    use std::sync::atomic::Ordering;
+    let start = std::time::Instant::now();
     let header_end;
     loop {
-        if buf.len() > 65536 { return Err("request headers too large".into()); }
-        let n = stream.read(&mut tmp).map_err(|e| format!("read request: {e}"))?;
-        if n == 0 {
-            if buf.is_empty() { return Ok(None); }
-            return Err("unexpected EOF while reading headers".into());
+        if let Some(pos) = http_find_bytes(&conn.buf, b"\r\n\r\n") {
+            if pos > 65536 { return Err("request headers too large".into()); }
+            header_end = pos;
+            break;
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = http_find_bytes(&buf, b"\r\n\r\n") { header_end = pos; break; }
+        if conn.buf.len() > 65536 { return Err("request headers too large".into()); }
+        match http_server_read(&mut conn.stream, &mut conn.buf, "request headers", 32 * 1024 * 1024, start, timeout_ms) {
+            Ok(0) => {
+                if conn.buf.is_empty() { return Ok(None); }
+                return Err("unexpected EOF while reading headers".into());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if conn.buf.is_empty() && (e.contains("timed out") || (max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests)) {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+        }
+        if conn.buf.is_empty() && max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests {
+            return Ok(None);
+        }
     }
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let head = String::from_utf8_lossy(&conn.buf[..header_end]).to_string();
     let mut lines = head.split("\r\n");
     let reqline = lines.next().unwrap_or("");
     let mut parts = reqline.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let raw_path = parts.next().unwrap_or("/").to_string();
+    let version = parts.next().unwrap_or("HTTP/1.0").to_string();
     if method.is_empty() { return Err("missing request method".into()); }
     let mut headers = BTreeMap::new();
     for line in lines {
         if line.is_empty() { continue; }
         if let Some(i) = line.find(':') {
             let k = line[..i].trim().to_ascii_lowercase();
-            let v = line[i+1..].trim().to_string();
-            headers.insert(k, Value::str(v));
+            let v = line[i + 1..].trim().to_string();
+            headers.entry(k).and_modify(|old: &mut Value| {
+                let combined = format!("{}, {}", old.as_str_ref().map(|s| s.to_string()).unwrap_or_default(), v);
+                *old = Value::str(combined);
+            }).or_insert_with(|| Value::str(v));
         }
     }
+    let conn_hdr = headers.get("connection").and_then(|v| v.as_str_ref()).unwrap_or("").to_ascii_lowercase();
+    let keep_alive = if version.eq_ignore_ascii_case("HTTP/1.0") { conn_hdr.contains("keep-alive") } else { !conn_hdr.contains("close") };
+    let chunked = headers.get("transfer-encoding").and_then(|v| v.as_str_ref()).map(|s| s.to_ascii_lowercase().contains("chunked")).unwrap_or(false);
     let clen = headers.get("content-length").and_then(|v| v.as_str_ref()).and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
     if clen > 16 * 1024 * 1024 { return Err("request body too large (max 16 MB)".into()); }
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < clen {
-        let n = stream.read(&mut tmp).map_err(|e| format!("read body: {e}"))?;
-        if n == 0 { break; }
-        body.extend_from_slice(&tmp[..n]);
+    let after = conn.buf[header_end + 4..].to_vec();
+    let body: Vec<u8>;
+    if chunked {
+        let mut work = after;
+        let mut out = Vec::new();
+        http_decode_chunked_server(conn, &mut work, &mut out, 16 * 1024 * 1024, start, timeout_ms)?;
+        conn.buf = work;
+        body = out;
+    } else {
+        let mut after = after;
+        while after.len() < clen {
+            let n = http_server_read(&mut conn.stream, &mut after, "request body", 32 * 1024 * 1024, start, timeout_ms)?;
+            if n == 0 { return Err("unexpected EOF while reading request body".into()); }
+        }
+        body = after[..clen].to_vec();
+        conn.buf = after[clen..].to_vec();
     }
-    if body.len() > clen { body.truncate(clen); }
     let (path, query): (String, String) = match raw_path.find('?') {
-        Some(i) => (raw_path[..i].to_string(), raw_path[i+1..].to_string()),
+        Some(i) => (raw_path[..i].to_string(), raw_path[i + 1..].to_string()),
         None => (raw_path.clone(), String::new()),
     };
     let mut req = BTreeMap::new();
@@ -2919,10 +3326,11 @@ fn http_read_request(stream: &mut std::net::TcpStream) -> Result<Option<Value>, 
     req.insert("path".to_string(), Value::str(path));
     req.insert("raw_path".to_string(), Value::str(raw_path));
     req.insert("query".to_string(), Value::str(query));
+    req.insert("version".to_string(), Value::str(version));
     req.insert("headers".to_string(), Value::map(headers));
     req.insert("body".to_string(), Value::str(String::from_utf8_lossy(&body).into_owned()));
     req.insert("body_bytes".to_string(), Value::bytes(body.clone()));
-    Ok(Some(Value::map(req)))
+    Ok(Some((Value::map(req), keep_alive)))
 }
 
 fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
@@ -2937,7 +3345,7 @@ fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
         if let Some(hs) = m.get("headers").and_then(|v| v.as_map_ref()) {
             for (k, v) in hs.iter() {
                 let lk = k.to_ascii_lowercase();
-                if lk == "content-length" || lk == "connection" { continue; }
+                if lk == "content-length" || lk == "connection" || lk == "transfer-encoding" { continue; }
                 if lk == "content-type" { has_ct = true; }
                 headers.push((k.to_string(), csv_cell_text(v)));
             }
@@ -2977,64 +3385,111 @@ fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
     (status, headers, body_bytes)
 }
 
-fn http_write_response(stream: &mut std::net::TcpStream, status: u16, headers: &[(String, String)], body: &[u8]) -> std::io::Result<()> {
+fn http_write_response(stream: &mut std::net::TcpStream, status: u16, headers: &[(String, String)], body: &[u8], keep_alive: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut head = format!("HTTP/1.1 {status} {}\r\n", http_reason(status));
     for (k, v) in headers {
+        let lk = k.to_ascii_lowercase();
+        if lk == "connection" || lk == "content-length" { continue; }
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    head.push_str(&format!("Content-Length: {}\r\nConnection: {}\r\n\r\n", body.len(), if keep_alive { "keep-alive" } else { "close" }));
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
 }
 
-fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
-    need("http_serve", args, 2, 3, node)?;
-    let port = iarg("http_serve", args, 0, node)?;
-    if !(0..=65535).contains(&port) {
-        return Err(err("E_HTTP", format!("http_serve: port out of range: {port}"), node));
-    }
-    let handler = &args[1];
-    let host = opt_str(args, 2, "host", "127.0.0.1");
-    let max_requests = opt_int(args, 2, "max_requests", 0);
-    let timeout_ms = opt_int(args, 2, "timeout_ms", 15_000);
-    if max_requests < 0 { return Err(err("E_HTTP", "http_serve: max_requests must be >= 0", node)); }
-    let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
-        .map_err(|e| err("E_HTTP", format!("http_serve: bind {host}:{port}: {e}"), node))?;
-    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
-    let mut served: i64 = 0;
+fn http_serve_conn(mut stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, counter: Arc<std::sync::atomic::AtomicI64>, max_requests: i64) {
+    use std::sync::atomic::Ordering;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(1).min(200) as u64)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(1) as u64)));
+    let mut conn = HttpConn { stream, buf: Vec::new() };
     loop {
-        if max_requests > 0 && served >= max_requests { break; }
-        let (mut stream, _peer) = listener.accept().map_err(|e| err("E_HTTP", format!("http_serve: accept: {e}"), node))?;
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(1) as u64)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(1) as u64)));
-        match http_read_request(&mut stream) {
-            Ok(None) => { continue; }
+        if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { break; }
+        match http_read_request(&mut conn, &counter, max_requests, timeout_ms) {
+            Ok(None) => break,
             Err(msg) => {
+                if msg.contains("timed out") { break; }
                 let body = format!("{{\"error\":{}}}", crate::value::json_quote(&msg));
                 let headers = vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())];
-                let _ = http_write_response(&mut stream, 400, &headers, body.as_bytes());
-                served += 1;
-                continue;
+                let slot = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if max_requests > 0 && slot > max_requests { break; }
+                let _ = http_write_response(&mut conn.stream, 400, &headers, body.as_bytes(), false);
+                break;
             }
-            Ok(Some(req)) => {
-                let result = crate::eval::rt::apply_holes(handler, &[req], node, holes);
+            Ok(Some((req, req_keep))) => {
+                let slot = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if max_requests > 0 && slot > max_requests {
+                    let _ = http_write_response(&mut conn.stream, 503, &[("Content-Type".to_string(), "text/plain".to_string())], b"too many requests", false);
+                    break;
+                }
+                let result = crate::eval::rt::apply_holes(&handler, &[req], &node, holes.as_ref());
                 let (status, headers, body) = match result {
-                    Ok(v) => {
-                        let (st, hs, b) = http_build_response(&v);
-                        (st, hs, b)
-                    }
+                    Ok(v) => http_build_response(&v),
                     Err(e) => {
                         let body = e.to_json().into_bytes();
                         (500u16, vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())], body)
                     }
                 };
-                let _ = http_write_response(&mut stream, status, &headers, &body);
-                served += 1;
+                let stop_after = max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests;
+                let keep = req_keep && !stop_after;
+                let wrote = http_write_response(&mut conn.stream, status, &headers, &body, keep);
+                if wrote.is_err() || !keep { break; }
             }
         }
     }
+}
+
+fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    need("http_serve", args, 2, 3, node)?;
+    let port = iarg("http_serve", args, 0, node)?;
+    if !(0..=65535).contains(&port) {
+        return Err(err("E_HTTP", format!("http_serve: port out of range: {port}"), node));
+    }
+    let handler = args[1].clone();
+    let host = opt_str(args, 2, "host", "127.0.0.1");
+    let max_requests = opt_int(args, 2, "max_requests", 0);
+    let timeout_ms = opt_int(args, 2, "timeout_ms", 15_000).max(1);
+    if max_requests < 0 { return Err(err("E_HTTP", "http_serve: max_requests must be >= 0", node)); }
+    let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
+        .map_err(|e| err("E_HTTP", format!("http_serve: bind {host}:{port}: {e}"), node))?;
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
+    listener.set_nonblocking(max_requests > 0).map_err(|e| err("E_HTTP", format!("http_serve: set_nonblocking: {e}"), node))?;
+    let counter = Arc::new(AtomicI64::new(0));
+    let holes_shared = Arc::new(holes.clone());
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    loop {
+        if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { break; }
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { drop(stream); break; }
+                let h = handler.clone();
+                let n = node.to_string();
+                let hs = holes_shared.clone();
+                let ct = counter.clone();
+                match std::thread::Builder::new().name("ail2-http".to_string()).spawn(move || {
+                    http_serve_conn(stream, h, n, hs, timeout_ms, ct, max_requests);
+                }) {
+                    Ok(jh) => handles.push(jh),
+                    Err(e) => {
+                        for jh in handles { let _ = jh.join(); }
+                        return Err(err("E_HTTP", format!("http_serve: spawn worker: {e}"), node));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                for jh in handles { let _ = jh.join(); }
+                return Err(err("E_HTTP", format!("http_serve: accept: {e}"), node));
+            }
+        }
+    }
+    for jh in handles { let _ = jh.join(); }
+    let served = counter.load(Ordering::SeqCst);
     Ok(map_of(vec![
         ("port", Value::Int(actual_port as i64)),
         ("served", Value::Int(served)),

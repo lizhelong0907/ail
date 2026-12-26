@@ -137,24 +137,33 @@ entities decoded) both return a document node:
 
 ## HTTP client and server
 
-- `http_get(url)` / `http_post(url, body)` -> `{status, body}` (curl-backed,
-  follows redirects, 30s timeout; present on Linux/macOS/Windows 10+).
-- `http_request(url, opts?) -> {status, body}`; opts
-  `{method: "GET", headers: {...}, body: ..., timeout_s: 30}` (body map/list is
-  JSON-serialized; header CR/LF rejected).
+- `http_get(url, opts?)` / `http_post(url, body)` -> response map (same shape as
+  `http_request`, follows redirects, 30s timeout). Plain `http://` uses the
+  native client; `https://` falls back to `curl` (TLS is delegated to curl).
+- `http_request(url, opts?) -> {status, body, body_bytes, headers, url}`; opts
+  `{method: "GET", headers: {...}, body: ..., timeout_s: 30,
+  follow_redirects: true, max_redirects: 5}` (`body` string/bytes is sent raw,
+  map/list/number/bool is JSON-serialized; header CR/LF rejected). Plain
+  `http://` is a native std HTTP/1.1 client (no curl, no external process):
+  Content-Length/chunked responses, binary bodies, case-normalized `headers`,
+  redirect resolution including relative/dot-segment URLs. Response `url` is the
+  final URL after redirects; `body` is lossy UTF-8 and `body_bytes` is raw.
 - `http_serve(port, handler, opts?)` blocks accepting connections:
   opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000}`.
-  Handler receives `req = {method, path, query, raw_path, headers: {...lowercase},
-  body}` and returns:
+  Thread-per-connection HTTP/1.1 server with keep-alive (honors
+  `Connection: close`, HTTP/1.0 defaults), pipelined request buffering,
+  chunked request bodies (extensions + trailers), concurrent connections, idle
+  timeout `timeout_ms`, body cap 16 MB. Handler receives `req = {method, path,
+  query, raw_path, version, headers: {...lowercase}, body, body_bytes}` and
+  returns:
   - map `{status?: 200, headers?: {...}, body?: ...}` — string body is sent raw
     (default `text/plain`), `bytes` body is raw `application/octet-stream`,
     map/list/number/bool body is JSON-encoded (default `application/json`),
     `nil` body empty;
   - string -> 200 `text/plain`; `nil` -> 404 `not found`.
   Handler errors are caught and sent as HTTP 500 JSON error; malformed request
-  -> 400. One request per connection (`Connection: close`). Returns
-  `{port, served, host}` when `max_requests` is reached. Supports HTTP/1.1
-  Content-Length bodies (no chunked transfer encoding / TLS).
+  -> 400. Returns `{port, served, host}` when `max_requests` is reached.
+  Server responses always use `Content-Length` (keep-alive friendly).
 
 ## Binary data (`bytes`)
 
@@ -189,7 +198,7 @@ entities decoded) both return a document node:
   `parse_query(q) -> map`, `parse_url(url) -> {scheme, host, port, path, query, fragment}`.
 - `html_escape(s)`, `html_unescape(s)`, `html_text(html) -> normalized text`
   (drops tags, script/style contents, decodes common/numeric entities),
-  `html_links(html) -> list<href>`. Lightweight, not a full DOM parser.
+  `html_links(html) -> list<href>`. These are lightweight string helpers; use the DOM functions above when structure matters.
 
 ## Testing
 

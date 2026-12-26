@@ -1546,20 +1546,24 @@ cleanup = seq([fn() => v_file, fn() => remove_file(r), fn() => remove_file(a)])
     assert_eq!(code, 0, "file ops stderr: {err}");
     // HTTP server: GET, POST with headers, 404, handler error -> 500
     let port: u16 = 20000 + (std::process::id() % 10000) as u16;
-    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], blen: len(req["body_bytes"]), hdr: req["headers"]["x-test"]}}, "/bin" => {status: 200, body: bytes_from_ints([0, 1, 2, 255])}, "/boom" => fail("boom"), _ => nil }, {max_requests: 5, timeout_ms: 4000})
+    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], blen: len(req["body_bytes"]), hdr: req["headers"]["x-test"]}}, "/bin" => {status: 200, body: bytes_from_ints([0, 1, 2, 255])}, "/redir" => {status: 302, headers: {"Location": "/hello"}, body: ""}, "/rel" => {status: 303, headers: {"Location": "./hello"}, body: ""}, "/boom" => fail("boom"), _ => nil }, {max_requests: 9, timeout_ms: 4000})
 client = seq([
   fn() => let _ = sleep_ms(350) in http_request("http://127.0.0.1:__PORT__/hello"),
   fn() => http_request("http://127.0.0.1:__PORT__/echo", {method: "POST", headers: {"X-Test": "yes"}, body: "abc"}),
   fn() => http_get("http://127.0.0.1:__PORT__/missing"),
   fn() => exec("curl", ["-sS", "http://127.0.0.1:__PORT__/boom"]),
-  fn() => http_request("http://127.0.0.1:__PORT__/bin")
+  fn() => http_request("http://127.0.0.1:__PORT__/bin"),
+  fn() => http_request("http://127.0.0.1:__PORT__/redir"),
+  fn() => http_request("http://127.0.0.1:__PORT__/rel")
 ])
-v1 = verify(client[0]["status"] == 200 && client[0]["body"] == "hi", "http hello")
+v1 = verify(client[0]["status"] == 200 && client[0]["body"] == "hi" && client[0]["headers"]["content-type"] == "text/plain" && client[0]["url"] == "http://127.0.0.1:__PORT__/hello" && type(client[0]["body_bytes"]) == "bytes", "http hello")
 e = parse_json(client[1]["body"])
 v2 = verify(client[1]["status"] == 201 && e["method"] == "POST" && e["body"] == "abc" && e["blen"] == 3 && e["hdr"] == "yes", "http echo")
 v3 = verify(client[2]["status"] == 404 && client[2]["body"] == "not found", "http 404")
 v4 = verify(parse_json(client[3]["out"])["code"] == "E_USER", "http 500")
 v5 = verify(client[4]["status"] == 200 && client[4]["body_bytes"] == bytes_from_ints([0, 1, 2, 255]), "http binary body")
+v6 = verify(client[5]["status"] == 200 && client[5]["body"] == "hi" && client[5]["url"] == "http://127.0.0.1:__PORT__/hello", "http redirect absolute")
+v7 = verify(client[6]["status"] == 200 && client[6]["body"] == "hi" && client[6]["url"] == "http://127.0.0.1:__PORT__/hello", "http redirect relative")
 "#.replace("__PORT__", &port.to_string());
     let plan = write_plan(&dir, &src);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
@@ -1569,6 +1573,85 @@ v5 = verify(client[4]["status"] == 200 && client[4]["body_bytes"] == bytes_from_
     assert_eq!(code, 0, "http build stderr: {err}");
     let o = Command::new(&out_bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "http aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    // raw HTTP/1.1 checks: keep-alive, chunked request body, pipelined requests
+    let port2 = port + 1;
+    let raw_plan_path = dir.join("http_raw_server.ail2");
+    let raw_src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hi" => "hello", "/echo" => {status: 200, body: {body: req["body"], blen: len(req["body_bytes"])}}, _ => nil }, {max_requests: 5, timeout_ms: 4000})
+v = verify(server["served"] == 5, "raw server served")
+"#.replace("__PORT__", &port2.to_string());
+    fs::write(&raw_plan_path, raw_src).unwrap();
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let spawn_raw_server = || Command::new(bin()).args(["run", raw_plan_path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut srv = spawn_raw_server();
+    let mut ready = false;
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", port2)).is_ok() { ready = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready, "raw http server did not start");
+    fn read_raw_resp(stream: &mut TcpStream) -> (u16, String, Vec<u8>) {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "eof reading headers");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+        let mut lines = head.split("\r\n");
+        let status: u16 = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut hdrs = String::new();
+        let mut clen = 0usize;
+        for l in lines {
+            hdrs.push_str(l); hdrs.push('\n');
+            if l.to_ascii_lowercase().starts_with("content-length:") {
+                clen = l.split(':').nth(1).unwrap().trim().parse().unwrap();
+            }
+        }
+        let mut body = buf[pos + 4..].to_vec();
+        while body.len() < clen {
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "eof reading body");
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(clen);
+        (status, hdrs, body)
+    }
+    // 1) keep-alive: two requests on one connection
+    let mut c = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+    c.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    c.write_all(b"GET /hi HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n").unwrap();
+    let (st, hd, body) = read_raw_resp(&mut c);
+    assert_eq!(st, 200);
+    assert_eq!(body, b"hello");
+    assert!(hd.to_ascii_lowercase().contains("connection: keep-alive"), "headers: {hd}");
+    c.write_all(b"GET /hi HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let (st, hd, body) = read_raw_resp(&mut c);
+    assert_eq!((st, body.as_slice()), (200, b"hello".as_slice()));
+    assert!(hd.to_ascii_lowercase().contains("connection: close"), "headers: {hd}");
+    drop(c);
+    // 2) chunked request body with extension
+    let mut c = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+    c.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    c.write_all(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4;e=1\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap();
+    let (st, _, body) = read_raw_resp(&mut c);
+    assert_eq!(st, 200);
+    let body_s = String::from_utf8_lossy(&body).to_string();
+    assert!(body_s.contains("Wikipedia") && body_s.contains("\"blen\":9"), "chunked body: {body_s}");
+    drop(c);
+    // 3) pipelined two requests on one connection
+    let mut c = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+    c.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    c.write_all(b"GET /hi HTTP/1.1\r\nHost: x\r\n\r\nGET /hi HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let (st1, _, b1) = read_raw_resp(&mut c);
+    let (st2, _, b2) = read_raw_resp(&mut c);
+    assert_eq!((st1, b1.as_slice()), (200, b"hello".as_slice()));
+    assert_eq!((st2, b2.as_slice()), (200, b"hello".as_slice()));
+    drop(c);
+    let raw_out = srv.wait_with_output().unwrap();
+    assert_eq!(raw_out.status.code().unwrap_or(-1), 0, "raw server stderr: {}", String::from_utf8_lossy(&raw_out.stderr));
     // cli spec separate-value form in interpreter
     let spec_plan = dir.join("cli_spec.ail2");
     fs::write(&spec_plan, "cs = cli({flags: {port: \"int\", verbose: \"bool\", name: \"string\", ratio: \"number\"}, defaults: {port: 1, name: \"none\"}})\nv = verify(cs[\"flags\"][\"port\"] == 9000 && cs[\"flags\"][\"verbose\"] == true && cs[\"flags\"][\"name\"] == \"alice\" && cs[\"flags\"][\"ratio\"] == 0.5 && cs[\"positional\"] == [\"p1\", \"p2\"], \"cli spec\")\n").unwrap();
