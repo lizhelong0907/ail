@@ -22,10 +22,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> ! {
     eprintln!("usage: ail2 <command> [args]");
-    eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]");
+    eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--sandbox POLICY] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]");
     eprintln!("  ail2 check <file.ail2>");
-    eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json]   (AOT: generate Rust and compile with rustc)");
-    eprintln!("  ail2 test <file-or-dir>...            run plans, print JSON summary");
+    eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json] [--sandbox POLICY]   (AOT: generate Rust and compile with rustc)");
+    eprintln!("  ail2 test <file-or-dir>... [--sandbox POLICY]   run plans, print JSON summary");
     eprintln!("  ail2 fmt [--write|-w] [--check] <file.ail2>");
     eprintln!("  ail2 repl                             interactive/pipe expression + assignment REPL");
     eprintln!("  ail2 profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL2_TRACE");
@@ -35,6 +35,7 @@ fn usage() -> ! {
     eprintln!("  ail2 pack [out.zip] [dir]             package ail2.json + *.ail2 files as a zip (for a registry)");
     eprintln!("  ail2 lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)");
     eprintln!("  ail2 doc <file.ail2> [-o out.md]      generate a markdown reference (types, nodes, contracts, deps, source)");
+    eprintln!("  sandbox POLICY: JSON inline (e.g. '{{\"read\":[\"/tmp/app\"],\"net\":[\"api.example.com:443\"]}}'), @file, file path, or `strict` (deny all); AIL2_SANDBOX env is also honored");
     eprintln!("  ail2 --version");
     exit(2);
 }
@@ -353,6 +354,17 @@ fn resolve_plan_types(plan: &mut ast::Plan) -> Result<(), AilError> {
     Ok(())
 }
 
+fn apply_sandbox_spec(spec: Option<&str>) {
+    if let Some(sp) = spec {
+        let text = match stdlib::sandbox_policy_text(sp) {
+            Ok(t) => t,
+            Err(e) => fail(&AilError::new("E_SANDBOX", e)),
+        };
+        if let Err(e) = stdlib::sandbox_install_json(&text, "cli") { fail(&e); }
+    }
+    if let Err(e) = stdlib::sandbox_init_env() { fail(&e); }
+}
+
 fn fail(err: &AilError) -> ! {
     eprintln!("{}", err.to_json());
     exit(err.exit_code());
@@ -459,11 +471,13 @@ fn main() {
             let file = args[2].clone();
             let mut out_path: Option<String> = None;
             let mut holes_path: Option<String> = None;
+            let mut sandbox_spec: Option<String> = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
                     "-o" => { i += 1; if i >= args.len() { usage(); } out_path = Some(args[i].clone()); }
                     "--holes" => { i += 1; if i >= args.len() { usage(); } holes_path = Some(args[i].clone()); }
+                    "--sandbox" => { i += 1; if i >= args.len() { usage(); } sandbox_spec = Some(args[i].clone()); }
                     other => { eprintln!("unknown option: {other}"); usage(); }
                 }
                 i += 1;
@@ -488,7 +502,18 @@ fn main() {
                     Err(e) => fail(&AilError::new("E_HOLE", format!("holes json: {e}"))),
                 }
             }
-            let src = match codegen::generate(&plan, &holes) {
+            let sandbox_policy: Option<String> = match &sandbox_spec {
+                Some(sp) => {
+                    let text = match stdlib::sandbox_policy_text(sp) {
+                        Ok(t) => t,
+                        Err(e) => fail(&AilError::new("E_SANDBOX", e)),
+                    };
+                    if let Err(e) = stdlib::sandbox_install_json(&text, "sandbox") { fail(&e); }
+                    Some(text)
+                }
+                None => None,
+            };
+            let src = match codegen::generate(&plan, &holes, sandbox_policy.as_deref()) {
                 Ok(s) => s,
                 Err(e) => fail(&e),
             };
@@ -551,6 +576,7 @@ fn main() {
             let mut holes_path: Option<String> = None;
             let mut trace_path: Option<String> = None;
             let mut resolve_cmd: Option<String> = None;
+            let mut sandbox_spec: Option<String> = None;
             let mut show = false;
             let mut debug_mode = false;
             let mut debug_step = false;
@@ -563,6 +589,7 @@ fn main() {
                     "--holes" => { i += 1; if i >= args.len() { usage(); } holes_path = Some(args[i].clone()); }
                     "--trace" => { i += 1; if i >= args.len() { usage(); } trace_path = Some(args[i].clone()); }
                     "--resolve-cmd" => { i += 1; if i >= args.len() { usage(); } resolve_cmd = Some(args[i].clone()); }
+                    "--sandbox" => { i += 1; if i >= args.len() { usage(); } sandbox_spec = Some(args[i].clone()); }
                     "--show" => show = true,
                     "--debug" => { debug_mode = true; debug_step = true; }
                     "--step" => { debug_mode = true; debug_step = true; }
@@ -581,6 +608,7 @@ fn main() {
                 i += 1;
             }
             stdlib::set_script_args(script_args);
+            apply_sandbox_spec(sandbox_spec.as_deref());
             let plan = match load_plan(Path::new(file), &mut Vec::new(), &mut std::collections::HashSet::new()) {
                 Ok(p) => p,
                 Err(e) => fail(&e),
@@ -970,14 +998,25 @@ fn main() {
         }
         "test" => {
             let mut files: Vec<PathBuf> = Vec::new();
-            for a in &args[2..] {
-                let p = PathBuf::from(a);
+            let mut sandbox_spec: Option<String> = None;
+            let mut ti = 2;
+            while ti < args.len() {
+                if args[ti] == "--sandbox" {
+                    ti += 1;
+                    if ti >= args.len() { usage(); }
+                    sandbox_spec = Some(args[ti].clone());
+                    ti += 1;
+                    continue;
+                }
+                let p = PathBuf::from(&args[ti]);
                 if p.is_dir() {
                     collect_ail2_files(&p, &mut files);
                 } else {
                     files.push(p);
                 }
+                ti += 1;
             }
+            apply_sandbox_spec(sandbox_spec.as_deref());
             if files.is_empty() { usage(); }
             files.sort();
             files.dedup();

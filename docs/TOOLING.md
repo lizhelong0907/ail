@@ -46,6 +46,49 @@ skipping `vendor/`, `target/`, `.git/`, hidden dirs; default
 "manifest"}` / `{"path","files"}`); failures are JSON errors (`E_IO`/`E_HTTP`,
 e.g. sha256 mismatch lists expected and actual hashes).
 
+## Sandbox / capabilities (`--sandbox`, `AIL2_SANDBOX`, `sandbox_set`)
+
+A plan can be run under an explicit capability policy that gates filesystem, network, process
+execution, environment reads and FFI:
+
+```
+ail2 run app.ail2 --sandbox '{"read":["/srv/app","/etc/app.conf"],"write":["/srv/app/out"],"net":["api.example.com:443"],"exec":["git"],"env":["HOME"],"ffi":false}'
+ail2 build app.ail2 -o app --sandbox @policy.json   # baked into the AOT binary
+ail2 test tests/ --sandbox strict                   # deny every side effect
+AIL2_SANDBOX=@policy.json ./app                     # env policy for interp / AOT binaries
+```
+
+`POLICY` is inline JSON, `@file`, a JSON file path, or `strict` (every category denied). Policy
+keys (all optional; on first install an absent category means **deny**):
+
+| key | value | gates |
+|---|---|---|
+| `read` / `fs_read` | `true` \| path glob/list of paths | `read_file`, `read_json`, `read_bytes*`, `read_lines`, `glob`, `list_dir`, `file_exists`, `file_size`, `file_stat`, `watch_dir`, archive/zip/tar inputs, TLS cert/key/CA files, FFI header files, sqlite read, shared-state lock/DB |
+| `write` / `fs_write` | `true` \| path glob/list | `write_file`, `write_json`, `write_bytes*`, `append_*`, `mkdir`, `remove_file`, `remove_dir_all`, `rename`, `copy_file`, `copy_tree`, archive extraction/output, `http_download` target, sqlite write/batch, shared-state writes, daemonize log/pid paths |
+| `exec` | `true` \| program names/paths/globs | `exec`, `exec_stream`, `sh`/`sh_stream` (requires `sh`/`cmd` or `*`), `daemonize` (requires `daemonize` or `*`), CLI `resolve-cmd` not gated |
+| `env` | `true` \| variable-name globs | `env(name)` |
+| `ffi` | `true` \| library names/paths/globs | `ffi_open` (`""` = current process; use `true`/`"*"` to allow) |
+| `net` / `net_hosts` | `true` \| host patterns, optional `:port`/`:lo-hi` suffix | `net_resolve`, `net_tcp_connect`, `net_tcp_listen`, `net_udp_bind`, `net_udp_send`, `net_tls_connect`, `http_*`, `ws_serve`, `http_serve`, `raw_socket_open` (host `raw`), `net_tls_accept` + server TLS cert reads, protocol modules via their `net_*` calls; `net_unix_*` match the socket path as host |
+| `net_ports` | list of ports/ranges (`443`, `8000-9000`, `"*"`) | global port allow-list applied on top of `net` |
+
+Paths are normalized to absolute paths, `~` expands to `$HOME`, relative entries resolve against
+the current working directory; existing path components are canonicalized so `..` and symlinks
+cannot escape an allowed root (`write` of a not-yet-existing file resolves its nearest existing
+ancestor). Patterns support `*`/`?` wildcards; plain paths match the path itself or anything under
+it. Policy errors raise `E_SANDBOX` with the action and target in the message.
+
+Inside a plan, `sandbox_get() -> {active, read, write, exec, env, ffi, net, net_ports}` reads the
+state (`{active: false}` when none) and `sandbox_set(policy) -> status` installs a policy if none is
+active, or **tightens** an active one. Once active, a category can only be narrowed (a new pattern
+must be covered by an old one; `false`/`nil` denies the category); attempts to loosen fail with
+`E_SANDBOX ... cannot loosen`. Unknown keys are `E_ARGS`, wrong value types are `E_TYPE`. CLI/env
+policies are installed before the plan runs; an AOT binary baked with `--sandbox` also accepts
+`AIL2_SANDBOX` at runtime but the env policy can only tighten it.
+
+Not gated: reading the plan/import sources by the loader, process startup/stdout/stderr, `cwd()`,
+`args()`/`cli()`, math/crypto/encoding helpers, and `time`/`sleep`. The sandbox does not change OS
+uid/capabilities or seccomp — it is an in-process capability policy for AIL side effects.
+
 ## `ail2 service` (systemd unit installation)
 
 `ail2 service <plan.ail2|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR]
@@ -119,7 +162,7 @@ Speaks LSP over stdin/stdout (Content-Length framing, no external crates):
   plus `static_check` → `E_STATIC` errors with node/msg/line.
 - `textDocument/completion`: after `alias::` completes exported node names of the imported
   `std/<name>` module (`use "std/json" as json` → `json::json_d` suggests `json_decode`, …);
-  otherwise completes all 355 builtins (`detail` carries arity) and keywords.
+  otherwise completes all 357 builtins (`detail` carries arity) and keywords.
 - `textDocument/hover`: builtin → `builtin \`name\` — N arg(s)`; plan node → `node \`x\`: contract (line N)`.
 - `textDocument/documentSymbol`: top-level nodes of the current buffer (kind Function, contract as `detail`).
 - `shutdown` → `null`, `exit` → closes; unknown request methods return JSON-RPC `-32601`.

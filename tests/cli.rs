@@ -7401,3 +7401,118 @@ g = map([1, 2], fn() => {x: 1})
     let (code, out, err) = run(&["check", gp.to_str().unwrap()]);
     assert_eq!(code, 0, "valid kinds must pass check: out={out} err={err}");
 }
+
+#[test]
+fn sandbox_policy_enforces_fs_net_exec_env_ffi_and_cli() {
+    let dir = tmp_dir("sandbox");
+    let allowed = dir.join("allowed");
+    let sub = allowed.join("sub");
+    let outside = dir.join("outside");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(allowed.join("a.txt"), "hi").unwrap();
+    fs::write(outside.join("secret.txt"), "secret").unwrap();
+    let a = allowed.to_str().unwrap().to_string();
+    let o = outside.to_str().unwrap().to_string();
+    let src = format!(
+        r#"r = seq([
+  fn() => sandbox_get(),
+  fn() => sandbox_set({{read: ["{a}"], write: ["{a}"], exec: ["echo"], env: ["HOME"], net: ["127.0.0.1"], ffi: false}}),
+  fn() => write_file("{a}/w.txt", "hi2"),
+  fn() => read_file("{a}/a.txt"),
+  fn() => attempt(fn() => read_file("/etc/hostname"), e => e["code"]),
+  fn() => attempt(fn() => write_file("{o}/x.txt", "x"), e => e["code"]),
+  fn() => attempt(fn() => read_file("{a}/../outside/secret.txt"), e => e["code"]),
+  fn() => attempt(fn() => list_dir("{o}"), e => e["code"]),
+  fn() => exec("echo", ["hi"])["out"],
+  fn() => attempt(fn() => exec("cat", ["/etc/hostname"]), e => e["code"]),
+  fn() => attempt(fn() => sh("echo hi"), e => e["code"]),
+  fn() => env("HOME") != nil,
+  fn() => attempt(fn() => env("PATH"), e => e["code"]),
+  fn() => attempt(fn() => net_tcp_connect("127.0.0.2", 80), e => e["code"]),
+  fn() => attempt(fn() => net_tcp_connect("127.0.0.1", 1), e => e["code"]),
+  fn() => attempt(fn() => ffi_open(""), e => e["code"]),
+  fn() => attempt(fn() => sandbox_set({{read: ["*"]}}), e => e["code"]),
+  fn() => sandbox_set({{read: ["{a}/sub"]}}),
+  fn() => attempt(fn() => read_file("{a}/a.txt"), e => e["code"]),
+  fn() => write_file("{a}/sub/b.txt", "x"),
+  fn() => attempt(fn() => sandbox_set({{bogus: true}}), e => e["code"]),
+  fn() => attempt(fn() => sandbox_set({{read: 5}}), e => e["code"]),
+  fn() => attempt(fn() => read_file("{o}/secret.txt"), e => e["code"])
+])
+ok = verify(
+  r[0]["active"] == false
+  and r[1]["active"] == true and r[1]["read"] == ["{a}"] and r[1]["write"] == ["{a}"]
+  and r[1]["env"] == ["HOME"] and r[1]["exec"] == ["echo"] and r[1]["ffi"] == false
+  and r[2] == "{a}/w.txt" and r[3] == "hi"
+  and r[4] == "E_SANDBOX" and r[5] == "E_SANDBOX" and r[6] == "E_SANDBOX" and r[7] == "E_SANDBOX"
+  and r[8] == "hi\n"
+  and r[9] == "E_SANDBOX" and r[10] == "E_SANDBOX"
+  and r[11] == true and r[12] == "E_SANDBOX"
+  and r[13] == "E_SANDBOX" and r[14] == "E_NET"
+  and r[15] == "E_SANDBOX" and r[16] == "E_SANDBOX"
+  and r[17]["read"] == ["{a}/sub"] and r[17]["write"] == ["{a}"]
+  and r[18] == "E_SANDBOX" and r[19] == "{a}/sub/b.txt"
+  and r[20] == "E_ARGS" and r[21] == "E_TYPE" and r[22] == "E_SANDBOX",
+  "sandbox policy enforcement")
+print("sandbox-ok", ok)
+"#
+    );
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "sandbox interp failed: {ierr}");
+    assert!(iout.contains("sandbox-oktrue"), "sandbox interp stdout: {iout} {ierr}");
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "sandbox AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "sandbox AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "sandbox interp/AOT mismatch");
+
+    // CLI --sandbox / env / @file / embedded AOT policy / `ail2 test --sandbox`
+    let cli_plan = write_plan(&dir, &format!("print(read_file(\"{a}/a.txt\"))\n"));
+    let pol_json = format!("{{\"read\":[\"{a}\"]}}");
+    let (c, out, err) = run(&["run", cli_plan.to_str().unwrap(), "--sandbox", &pol_json]);
+    assert_eq!(c, 0, "cli --sandbox inline failed: {err}");
+    assert_eq!(out.trim(), "hi", "cli inline stdout: {out}");
+    let (c, _, err) = run(&["run", cli_plan.to_str().unwrap(), "--sandbox", "strict"]);
+    assert_eq!(c, 13, "cli --sandbox strict should deny: {err}");
+    assert!(err.contains("E_SANDBOX") && err.contains("sandbox denied read"), "strict stderr: {err}");
+    let pf = dir.join("policy.json");
+    fs::write(&pf, &pol_json).unwrap();
+    for spec in [format!("@{}", pf.display()), pf.display().to_string()] {
+        let (c, out, err) = run(&["run", cli_plan.to_str().unwrap(), "--sandbox", &spec]);
+        assert_eq!(c, 0, "--sandbox {spec} failed: {err}");
+        assert_eq!(out.trim(), "hi");
+    }
+    let (c, out, err) = run(&["run", cli_plan.to_str().unwrap()]);
+    assert_eq!(c, 0, "no sandbox: {err}");
+    assert_eq!(out.trim(), "hi");
+    // AIL2_SANDBOX env honored by interpreter
+    let o = Command::new(bin()).args(["run", cli_plan.to_str().unwrap()]).env("AIL2_SANDBOX", &pol_json).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "env inline stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hi");
+    let o = Command::new(bin()).args(["run", cli_plan.to_str().unwrap()]).env("AIL2_SANDBOX", "strict").output().unwrap();
+    assert_eq!(o.status.code(), Some(13), "env strict should deny");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("E_SANDBOX"));
+    // AOT baked --sandbox policy + runtime env tightening
+    let binp = dir.join("sandbox_aot");
+    let (c, _, err) = run(&["build", cli_plan.to_str().unwrap(), "-o", binp.to_str().unwrap(), "--sandbox", &pol_json]);
+    assert_eq!(c, 0, "build --sandbox failed: {err}");
+    let o = Command::new(&binp).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "baked policy stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hi");
+    let o = Command::new(&binp).env("AIL2_SANDBOX", "strict").output().unwrap();
+    assert_eq!(o.status.code(), Some(13), "baked + env strict should deny");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("E_SANDBOX"));
+    let pol_other = format!("{{\"read\":[\"{}\"]}}", outside.display());
+    let o = Command::new(&binp).env("AIL2_SANDBOX", &pol_other).output().unwrap();
+    assert_eq!(o.status.code(), Some(13), "env cannot loosen baked policy");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cannot loosen"));
+    // ail2 test --sandbox
+    let (c, out, _) = run(&["test", cli_plan.to_str().unwrap(), "--sandbox", "strict"]);
+    assert_eq!(c, 13, "test --sandbox strict exit");
+    assert!(out.contains("\"failed\":1") && out.contains("E_SANDBOX"), "test --sandbox output: {out}");
+    let (c, out, err) = run(&["test", cli_plan.to_str().unwrap(), "--sandbox", &pol_json]);
+    assert_eq!(c, 0, "test --sandbox allowed: {err}");
+    assert!(out.contains("\"ok\":true"), "test --sandbox output: {out}");
+}

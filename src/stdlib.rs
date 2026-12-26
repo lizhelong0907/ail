@@ -18,6 +18,473 @@ pub fn script_args() -> &'static [String] {
     SCRIPT_ARGS.get().map(|v| v.as_slice()).unwrap_or(&[])
 }
 
+// ---------------- Sandbox / capability policy ----------------
+
+#[derive(Clone, Debug, Default)]
+struct SandboxPolicy {
+    // None = deny all; Some(patterns) = allow matches ("*" allows everything).
+    read: Option<Vec<String>>,
+    write: Option<Vec<String>>,
+    exec: Option<Vec<String>>,
+    net: Option<Vec<String>>,
+    net_ports: Option<Vec<String>>,
+    env: Option<Vec<String>>,
+    ffi: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SandboxState {
+    active: bool,
+    policy: SandboxPolicy,
+}
+
+static SANDBOX: OnceLock<std::sync::RwLock<SandboxState>> = OnceLock::new();
+
+fn sandbox_cell() -> &'static std::sync::RwLock<SandboxState> {
+    SANDBOX.get_or_init(|| std::sync::RwLock::new(SandboxState::default()))
+}
+
+fn sb_wildcard(pat: &str, text: &str) -> bool {
+    // Simple '*' / '?' glob matcher over bytes (case-sensitive; hosts are lowercased by callers).
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1; ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi); pi += 1; mark = ti;
+        } else if let Some(sp) = star {
+            pi = sp + 1; mark += 1; ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' { pi += 1; }
+    pi == p.len()
+}
+
+fn sb_lexical_norm(p: &str) -> String {
+    use std::path::Component;
+    let path = std::path::Path::new(p);
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => { out.pop(); }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    let s = out.to_string_lossy().to_string();
+    if s.is_empty() { ".".to_string() } else { s }
+}
+
+fn sb_expand_home(p: &str) -> String {
+    if p == "~" || p.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if p == "~" { return home; }
+            return format!("{}/{}", home.trim_end_matches('/'), &p[2..]);
+        }
+    }
+    p.to_string()
+}
+
+fn sb_abs_norm(p: &str, resolve_existing: bool) -> String {
+    let expanded = sb_expand_home(p);
+    let path = std::path::Path::new(&expanded);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if resolve_existing {
+        if let Ok(c) = std::fs::canonicalize(&joined) {
+            return c.to_string_lossy().to_string();
+        }
+        // Resolve the nearest existing ancestor so symlinks and `..` cannot escape.
+        let mut cur = joined.clone();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            match cur.file_name() {
+                Some(name) => {
+                    tail.push(name.to_os_string());
+                    if !cur.pop() { break; }
+                    if let Ok(c) = std::fs::canonicalize(&cur) {
+                        let mut out = c;
+                        for t in tail.iter().rev() { out.push(t); }
+                        return sb_lexical_norm(&out.to_string_lossy());
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    sb_lexical_norm(&joined.to_string_lossy())
+}
+
+fn sb_pattern_norm(p: &str) -> String {
+    let expanded = sb_expand_home(p);
+    if expanded == "*" || expanded.starts_with('*') || expanded.contains('*') || expanded.contains('?') {
+        if expanded.starts_with("~/") {
+            return sb_abs_norm(&expanded, false);
+        }
+        if expanded == "*" { return "*".to_string(); }
+        if std::path::Path::new(&expanded).is_absolute() {
+            return sb_lexical_norm(&expanded);
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            return sb_lexical_norm(&cwd.join(&expanded).to_string_lossy());
+        }
+        return sb_lexical_norm(&expanded);
+    }
+    sb_abs_norm(&expanded, false)
+}
+
+fn sb_path_match(pat: &str, path: &str) -> bool {
+    if pat == "*" { return true; }
+    if pat.contains('*') || pat.contains('?') {
+        return sb_wildcard(pat, path);
+    }
+    if pat == "/" { return path.starts_with('/'); }
+    path == pat || (path.starts_with(pat) && path.as_bytes().get(pat.len()) == Some(&b'/'))
+}
+
+fn sb_path_allowed(list: &Option<Vec<String>>, path: &str) -> bool {
+    let list = match list { Some(l) if !l.is_empty() => l, _ => return false };
+    let norm = sb_abs_norm(path, true);
+    for raw in list {
+        let pat = sb_pattern_norm(raw);
+        if sb_path_match(&pat, &norm) { return true; }
+    }
+    false
+}
+
+fn sb_glob_match_one(list: &Option<Vec<String>>, text: &str) -> bool {
+    let list = match list { Some(l) if !l.is_empty() => l, _ => return false };
+    for pat in list {
+        if pat == "*" || sb_wildcard(pat, text) { return true; }
+    }
+    false
+}
+
+fn sb_port_match(pat: &str, port: u16) -> bool {
+    if pat == "*" { return true; }
+    if let Some((a, b)) = pat.split_once('-') {
+        if let (Ok(lo), Ok(hi)) = (a.parse::<u16>(), b.parse::<u16>()) {
+            return port >= lo && port <= hi;
+        }
+    }
+    pat.parse::<u16>().map(|p| p == port).unwrap_or(false)
+}
+
+fn sb_net_entry_match(entry: &str, host: &str, port: u16) -> bool {
+    let h = host.to_ascii_lowercase();
+    let e = entry.to_ascii_lowercase();
+    if e == "*" { return true; }
+    // Split an optional `:port` / `:port-range` suffix (ignore bare IPv6 colons with no numeric tail).
+    let mut hostpat = e.as_str();
+    let mut portpat: Option<&str> = None;
+    if let Some(idx) = e.rfind(':') {
+        let tail = &e[idx + 1..];
+        let tail_is_port = tail == "*" || tail.contains('-') && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
+            || tail.chars().all(|c| c.is_ascii_digit()) && !tail.is_empty();
+        if tail_is_port { hostpat = &e[..idx]; portpat = Some(tail); }
+    }
+    let host_ok = hostpat == "*" || hostpat == h || sb_wildcard(hostpat, &h);
+    if !host_ok { return false; }
+    if port != 0 {
+        if let Some(pp) = portpat {
+            if !sb_port_match(pp, port) { return false; }
+        }
+    }
+    true
+}
+
+fn sb_net_allowed(pol: &SandboxPolicy, host: &str, port: u16) -> bool {
+    let hosts = match &pol.net { Some(l) if !l.is_empty() => l, _ => return false };
+    let port_ok_global = match &pol.net_ports {
+        None => true,
+        Some(l) if l.is_empty() => return false,
+        Some(l) => l.iter().any(|p| sb_port_match(p, port)),
+    };
+    if !port_ok_global { return false; }
+    hosts.iter().any(|e| sb_net_entry_match(e, host, port))
+}
+
+fn sb_deny(kind: &str, target: &str, node: &str) -> AilError {
+    err("E_SANDBOX", format!("sandbox denied {kind}: {target} (not covered by the active policy; grant it via --sandbox / AIL2_SANDBOX or sandbox_set before any side effect)"), node)
+}
+
+pub fn sandbox_check_read(path: &str, node: &str) -> Result<(), AilError> {
+    let st = sandbox_cell().read().unwrap();
+    if !st.active { return Ok(()); }
+    if sb_path_allowed(&st.policy.read, path) { Ok(()) } else { Err(sb_deny("read", path, node)) }
+}
+
+pub fn sandbox_check_write(path: &str, node: &str) -> Result<(), AilError> {
+    let st = sandbox_cell().read().unwrap();
+    if !st.active { return Ok(()); }
+    if sb_path_allowed(&st.policy.write, path) { Ok(()) } else { Err(sb_deny("write", path, node)) }
+}
+
+pub fn sandbox_check_readwrite(path: &str, node: &str) -> Result<(), AilError> {
+    sandbox_check_read(path, node)?;
+    sandbox_check_write(path, node)
+}
+
+pub fn sandbox_check_exec(prog: &str, node: &str) -> Result<(), AilError> {
+    let st = sandbox_cell().read().unwrap();
+    if !st.active { return Ok(()); }
+    // Match against the literal program as given, its basename, and its absolute normalized path.
+    let base = std::path::Path::new(prog).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| prog.to_string());
+    let abs = if prog.contains('/') { sb_abs_norm(prog, false) } else { prog.to_string() };
+    let allow = match &st.policy.exec {
+        Some(l) if !l.is_empty() => l,
+        _ => return Err(sb_deny("exec", prog, node)),
+    };
+    for pat in allow {
+        if pat == "*" || sb_wildcard(pat, prog) || sb_wildcard(pat, &base) || sb_wildcard(pat, &abs) {
+            return Ok(());
+        }
+    }
+    Err(sb_deny("exec", prog, node))
+}
+
+pub fn sandbox_check_shell(cmd: &str, node: &str) -> Result<(), AilError> {
+    let shell = if cfg!(windows) { "cmd" } else { "sh" };
+    sandbox_check_exec(shell, node).map_err(|_| sb_deny("shell", &format!("{shell} -c {cmd:?}"), node))
+}
+
+pub fn sandbox_check_env(name: &str, node: &str) -> Result<(), AilError> {
+    let st = sandbox_cell().read().unwrap();
+    if !st.active { return Ok(()); }
+    if sb_glob_match_one(&st.policy.env, name) { Ok(()) } else { Err(sb_deny("env", name, node)) }
+}
+
+pub fn sandbox_check_net(host: &str, port: u16, node: &str) -> Result<(), AilError> {
+    let st = sandbox_cell().read().unwrap();
+    if !st.active { return Ok(()); }
+    if sb_net_allowed(&st.policy, host, port) { Ok(()) } else { Err(sb_deny("net", &format!("{host}:{port}"), node)) }
+}
+
+pub fn sandbox_check_unix(path: &str, node: &str) -> Result<(), AilError> {
+    let st = sandbox_cell().read().unwrap();
+    if !st.active { return Ok(()); }
+    if sb_net_allowed(&st.policy, path, 0) { Ok(()) } else { Err(sb_deny("net", &format!("unix:{path}"), node)) }
+}
+
+pub fn sandbox_check_ffi(lib: &str, node: &str) -> Result<(), AilError> {
+    let st = sandbox_cell().read().unwrap();
+    if !st.active { return Ok(()); }
+    let base = std::path::Path::new(lib).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let allow = match &st.policy.ffi {
+        Some(l) if !l.is_empty() => l,
+        _ => return Err(sb_deny("ffi", lib, node)),
+    };
+    for pat in allow {
+        if pat == "*" || sb_wildcard(pat, lib) || (!base.is_empty() && sb_wildcard(pat, &base)) {
+            return Ok(());
+        }
+    }
+    Err(sb_deny("ffi", lib, node))
+}
+
+/// Outer None = key absent (leave category unchanged when tightening; deny-all on first install).
+/// Some(None) = explicit false/null (deny all). Some(Some(list)) = allow-list ("*" = allow all).
+fn sb_field_patch(m: &crate::value::MapData, key: &str, node: &str) -> Result<Option<Option<Vec<String>>>, AilError> {
+    let v = match m.get(key) { Some(v) => v, None => return Ok(None) };
+    if v.is_nil() { return Ok(Some(None)); }
+    if let Some(b) = v.as_bool() {
+        return Ok(Some(if b { Some(vec!["*".to_string()]) } else { None }));
+    }
+    if let Some(s) = v.as_str_ref() {
+        return Ok(Some(Some(vec![s.to_string()])));
+    }
+    if let Some(xs) = list_of(v) {
+        let mut out = Vec::with_capacity(xs.len());
+        for x in xs {
+            if let Some(s) = x.as_str_ref() { out.push(s.to_string()); }
+            else if let Some(i) = x.as_int() { out.push(i.to_string()); }
+            else { return Err(err("E_TYPE", format!("sandbox: `{key}` entries must be strings (or integers for net_ports)"), node)); }
+        }
+        return Ok(Some(Some(out)));
+    }
+    Err(err("E_TYPE", format!("sandbox: `{key}` must be a boolean, string, or list of strings"), node))
+}
+
+#[derive(Clone, Debug, Default)]
+struct SandboxPatch {
+    read: Option<Option<Vec<String>>>,
+    write: Option<Option<Vec<String>>>,
+    exec: Option<Option<Vec<String>>>,
+    net: Option<Option<Vec<String>>>,
+    net_ports: Option<Option<Vec<String>>>,
+    env: Option<Option<Vec<String>>>,
+    ffi: Option<Option<Vec<String>>>,
+}
+
+fn sb_parse_policy(v: &Value, node: &str) -> Result<SandboxPatch, AilError> {
+    let m = match v.as_map_ref() {
+        Some(m) => m,
+        None => return Err(err("E_TYPE", "sandbox policy must be a map, e.g. {read: [\"/tmp/app\"], write: [\"/tmp/app\"], net: [\"api.example.com:443\"]}", node)),
+    };
+    for (k, _) in m.iter() {
+        if !matches!(k.as_str(), "read" | "write" | "exec" | "net" | "net_ports" | "env" | "ffi" | "fs_read" | "fs_write" | "net_hosts") {
+            return Err(err("E_ARGS", format!("sandbox: unknown policy key `{k}` (allowed: read, write, exec, net, net_ports, env, ffi)"), node));
+        }
+    }
+    let read = match sb_field_patch(m, "read", node)? { Some(x) => Some(x), None => sb_field_patch(m, "fs_read", node)? };
+    let write = match sb_field_patch(m, "write", node)? { Some(x) => Some(x), None => sb_field_patch(m, "fs_write", node)? };
+    let net = match sb_field_patch(m, "net", node)? { Some(x) => Some(x), None => sb_field_patch(m, "net_hosts", node)? };
+    let net_ports = sb_field_patch(m, "net_ports", node)?;
+    let exec = sb_field_patch(m, "exec", node)?;
+    let env = sb_field_patch(m, "env", node)?;
+    let ffi = sb_field_patch(m, "ffi", node)?;
+    Ok(SandboxPatch { read, write, exec, net, net_ports, env, ffi })
+}
+
+fn sb_cover(old: &str, new: &str) -> bool {
+    if old == "*" { return true; }
+    if old == new { return true; }
+    if new == "*" { return false; }
+    if !old.contains('*') && !old.contains('?') && !new.contains('*') && !new.contains('?') {
+        // Old is a literal prefix/path covering new.
+        return sb_path_match(old, new) || new.starts_with(old);
+    }
+    // Old wildcard covers new literal if the new text matches the old pattern.
+    sb_wildcard(old, new)
+}
+
+fn sb_merge_field(old: &Option<Vec<String>>, new: &Option<Vec<String>>, kind: &str, node: &str) -> Result<Option<Vec<String>>, AilError> {
+    let new_list = match new {
+        None => return Ok(None), // tightening to deny-all is always allowed
+        Some(l) => l,
+    };
+    let old_list = match old {
+        Some(l) if !l.is_empty() => l,
+        _ => return Err(err("E_SANDBOX", format!("sandbox: cannot loosen `{kind}` on an active sandbox (already denied)"), node)),
+    };
+    let mut kept = Vec::new();
+    for n in new_list {
+        if old_list.iter().any(|o| sb_cover(o, n)) {
+            kept.push(n.clone());
+        } else {
+            return Err(err("E_SANDBOX", format!("sandbox: cannot loosen `{kind}` to `{n}` (active policy only allows tighter restrictions)"), node));
+        }
+    }
+    Ok(if kept.is_empty() { None } else { Some(kept) })
+}
+
+fn sb_merge_cat(old: &Option<Vec<String>>, patch: &Option<Option<Vec<String>>>, kind: &str, node: &str) -> Result<Option<Vec<String>>, AilError> {
+    match patch {
+        None => Ok(old.clone()),
+        Some(new_opt) => sb_merge_field(old, new_opt, kind, node),
+    }
+}
+
+fn sb_merge_policy(old: &SandboxPolicy, patch: &SandboxPatch, node: &str) -> Result<SandboxPolicy, AilError> {
+    Ok(SandboxPolicy {
+        read: sb_merge_cat(&old.read, &patch.read, "read", node)?,
+        write: sb_merge_cat(&old.write, &patch.write, "write", node)?,
+        exec: sb_merge_cat(&old.exec, &patch.exec, "exec", node)?,
+        env: sb_merge_cat(&old.env, &patch.env, "env", node)?,
+        ffi: sb_merge_cat(&old.ffi, &patch.ffi, "ffi", node)?,
+        net: sb_merge_cat(&old.net, &patch.net, "net", node)?,
+        net_ports: sb_merge_cat(&old.net_ports, &patch.net_ports, "net_ports", node)?,
+    })
+}
+
+fn sb_initial_policy(patch: &SandboxPatch) -> SandboxPolicy {
+    SandboxPolicy {
+        read: patch.read.clone().unwrap_or(None),
+        write: patch.write.clone().unwrap_or(None),
+        exec: patch.exec.clone().unwrap_or(None),
+        env: patch.env.clone().unwrap_or(None),
+        ffi: patch.ffi.clone().unwrap_or(None),
+        net: patch.net.clone().unwrap_or(None),
+        net_ports: patch.net_ports.clone().unwrap_or(None),
+    }
+}
+
+fn sb_value_of_field(list: &Option<Vec<String>>) -> Value {
+    match list {
+        None => Value::Bool(false),
+        Some(l) if l.len() == 1 && l[0] == "*" => Value::Bool(true),
+        Some(l) => str_list(l.clone()),
+    }
+}
+
+fn sb_policy_value(st: &SandboxState) -> Value {
+    if !st.active {
+        return map_of(vec![("active", Value::Bool(false))]);
+    }
+    map_of(vec![
+        ("active", Value::Bool(true)),
+        ("read", sb_value_of_field(&st.policy.read)),
+        ("write", sb_value_of_field(&st.policy.write)),
+        ("exec", sb_value_of_field(&st.policy.exec)),
+        ("env", sb_value_of_field(&st.policy.env)),
+        ("ffi", sb_value_of_field(&st.policy.ffi)),
+        ("net", sb_value_of_field(&st.policy.net)),
+        ("net_ports", sb_value_of_field(&st.policy.net_ports)),
+    ])
+}
+
+pub fn sandbox_install_value(v: &Value, node: &str) -> Result<Value, AilError> {
+    let patch = sb_parse_policy(v, node)?;
+    let mut st = sandbox_cell().write().unwrap();
+    if st.active {
+        let merged = sb_merge_policy(&st.policy, &patch, node)?;
+        st.policy = merged;
+    } else {
+        st.active = true;
+        st.policy = sb_initial_policy(&patch);
+    }
+    Ok(sb_policy_value(&st))
+}
+
+pub fn sandbox_install_json(raw: &str, node: &str) -> Result<Value, AilError> {
+    let v = crate::value::parse_json(raw).map_err(|e| err("E_SANDBOX", format!("invalid sandbox policy JSON: {e}"), node))?;
+    sandbox_install_value(&v, node)
+}
+
+pub fn sandbox_init_env() -> Result<Option<Value>, AilError> {
+    match std::env::var("AIL2_SANDBOX") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let text = if let Some(path) = raw.trim().strip_prefix('@') {
+                std::fs::read_to_string(path).map_err(|e| err("E_SANDBOX", format!("cannot read sandbox policy file {path}: {e}"), "sandbox"))?
+            } else if raw.trim().starts_with('{') {
+                raw.clone()
+            } else if raw.trim() == "strict" || raw.trim() == "deny" {
+                "{\"read\":false,\"write\":false,\"exec\":false,\"env\":false,\"ffi\":false,\"net\":false,\"net_ports\":false}".to_string()
+            } else {
+                std::fs::read_to_string(raw.trim()).map_err(|e| err("E_SANDBOX", format!("sandbox policy must be JSON, @file, a file path, or `strict`: {e}"), "sandbox"))?
+            };
+            sandbox_install_json(&text, "sandbox").map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Parse a CLI `--sandbox` value: `strict` (deny all), inline JSON, `@file`, or a path to JSON.
+pub fn sandbox_policy_text(spec: &str) -> Result<String, String> {
+    let t = spec.trim();
+    if t == "strict" || t == "deny" { return Ok("{\"read\":false,\"write\":false,\"exec\":false,\"env\":false,\"ffi\":false,\"net\":false,\"net_ports\":false}".to_string()); }
+    if let Some(p) = t.strip_prefix('@') {
+        return std::fs::read_to_string(p).map_err(|e| format!("cannot read sandbox policy file {p}: {e}"));
+    }
+    if t.starts_with('{') { return Ok(t.to_string()); }
+    std::fs::read_to_string(t).map_err(|e| format!("sandbox policy must be JSON, @file, a file path, or `strict`: {e}"))
+}
+
+pub fn sandbox_is_active() -> bool {
+    sandbox_cell().read().unwrap().active
+}
+
 fn err(code: &'static str, msg: impl Into<String>, node: &str) -> AilError {
     AilError::new(code, msg).with_node(node)
 }
@@ -98,6 +565,8 @@ fn opt_int(args: &[Value], i: usize, key: &str, default: i64) -> i64 {
 pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Option<Result<Value, AilError>> {
     match name {
         "args" => Some(b_args(args, node)),
+        "sandbox_set" => Some(b_sandbox_set(args, node)),
+        "sandbox_get" => Some(b_sandbox_get(args, node)),
         "cli" => Some(b_cli(args, node)),
         "arg" => Some(b_arg(args, node)),
         "append_file" => Some(b_append_file(args, node)),
@@ -536,6 +1005,7 @@ fn bytes_only_arg<'a>(name: &str, args: &'a [Value], i: usize, node: &str) -> Re
 fn b_file_stat(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("file_stat", args, 1, 1, node)?;
     let p = sarg("file_stat", args, 0, node)?;
+    sandbox_check_read(p, node)?;
     match std::fs::metadata(p) {
         Ok(md) => {
             let mtime_ms = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| Value::Int(d.as_millis() as i64)).unwrap_or(Value::Nil);
@@ -564,6 +1034,7 @@ fn b_read_bytes_range(args: &[Value], node: &str) -> Result<Value, AilError> {
     use std::io::{Read, Seek, SeekFrom};
     need("read_bytes_range", args, 2, 3, node)?;
     let p = sarg("read_bytes_range", args, 0, node)?;
+    sandbox_check_read(p, node)?;
     let off = iarg("read_bytes_range", args, 1, node)?;
     if off < 0 { return Err(err("E_ARGS", "read_bytes_range: offset must be >= 0", node)); }
     let limit = if args.len() == 3 {
@@ -586,6 +1057,7 @@ fn b_write_bytes_at(args: &[Value], node: &str) -> Result<Value, AilError> {
     use std::io::{Seek, SeekFrom, Write};
     need("write_bytes_at", args, 3, 3, node)?;
     let p = sarg("write_bytes_at", args, 0, node)?;
+    sandbox_check_write(p, node)?;
     let off = iarg("write_bytes_at", args, 1, node)?;
     if off < 0 { return Err(err("E_ARGS", "write_bytes_at: offset must be >= 0", node)); }
     let data = bytes_arg("write_bytes_at", args, 2, node)?;
@@ -613,6 +1085,7 @@ fn split_text_lines(s: &str) -> Vec<String> {
 fn b_read_lines(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("read_lines", args, 1, 1, node)?;
     let p = sarg("read_lines", args, 0, node)?;
+    sandbox_check_read(p, node)?;
     let raw = std::fs::read(p).map_err(|e| err("E_IO", format!("read_lines {p}: {e}"), node))?;
     let text = String::from_utf8_lossy(&raw);
     Ok(str_list(split_text_lines(&text)))
@@ -726,6 +1199,7 @@ fn stream_process(mut cmd: std::process::Command, opts: Option<&Value>, node: &s
 fn b_exec_stream(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     need("exec_stream", args, 1, 3, node)?;
     let prog = sarg("exec_stream", args, 0, node)?;
+    sandbox_check_exec(prog, node)?;
     let mut cmd = std::process::Command::new(prog);
     let mut opts: Option<&Value> = None;
     if args.len() >= 2 {
@@ -744,6 +1218,7 @@ fn b_exec_stream(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> 
 fn b_sh_stream(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     need("sh_stream", args, 1, 2, node)?;
     let script = sarg("sh_stream", args, 0, node)?;
+    sandbox_check_shell(script, node)?;
     let mut cmd = if cfg!(windows) {
         let mut c = std::process::Command::new("cmd");
         c.args(["/C", script]);
@@ -849,12 +1324,14 @@ fn b_bytes_concat(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_read_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("read_bytes", args, 1, 1, node)?;
     let p = sarg("read_bytes", args, 0, node)?;
+    sandbox_check_read(p, node)?;
     std::fs::read(p).map(Value::bytes).map_err(|e| err("E_IO", format!("read_bytes {p}: {e}"), node))
 }
 
 fn b_write_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("write_bytes", args, 2, 2, node)?;
     let p = sarg("write_bytes", args, 0, node)?;
+    sandbox_check_write(p, node)?;
     let b = bytes_only_arg("write_bytes", args, 1, node)?;
     if let Some(parent) = std::path::Path::new(p).parent() {
         if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
@@ -866,6 +1343,7 @@ fn b_write_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_append_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("append_bytes", args, 2, 2, node)?;
     let p = sarg("append_bytes", args, 0, node)?;
+    sandbox_check_write(p, node)?;
     let b = bytes_only_arg("append_bytes", args, 1, node)?;
     use std::io::Write;
     if let Some(parent) = std::path::Path::new(p).parent() {
@@ -914,6 +1392,7 @@ fn b_read_line(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_append_file(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("append_file", args, 2, 2, node)?;
     let p = sarg("append_file", args, 0, node)?;
+    sandbox_check_write(p, node)?;
     let text = csv_cell_text(&args[1]);
     use std::io::Write;
     if let Some(parent) = std::path::Path::new(p).parent() {
@@ -927,6 +1406,7 @@ fn b_append_file(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_list_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("list_dir", args, 1, 1, node)?;
     let p = sarg("list_dir", args, 0, node)?;
+    sandbox_check_read(p, node)?;
     let rd = std::fs::read_dir(p).map_err(|e| err("E_IO", format!("list_dir {p}: {e}"), node))?;
     let mut names: Vec<String> = Vec::new();
     for ent in rd {
@@ -940,6 +1420,7 @@ fn b_list_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_remove_file(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("remove_file", args, 1, 1, node)?;
     let p = sarg("remove_file", args, 0, node)?;
+    sandbox_check_write(p, node)?;
     std::fs::remove_file(p).map_err(|e| err("E_IO", format!("remove_file {p}: {e}"), node))?;
     Ok(Value::str(p))
 }
@@ -948,6 +1429,8 @@ fn b_rename(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("rename", args, 2, 2, node)?;
     let old = sarg("rename", args, 0, node)?;
     let new = sarg("rename", args, 1, node)?;
+    sandbox_check_write(old, node)?;
+    sandbox_check_write(new, node)?;
     if let Some(parent) = std::path::Path::new(new).parent() {
         if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
     }
@@ -959,6 +1442,8 @@ fn b_copy_file(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("copy_file", args, 2, 2, node)?;
     let src = sarg("copy_file", args, 0, node)?;
     let dst = sarg("copy_file", args, 1, node)?;
+    sandbox_check_read(src, node)?;
+    sandbox_check_write(dst, node)?;
     if let Some(parent) = std::path::Path::new(dst).parent() {
         if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
     }
@@ -969,6 +1454,7 @@ fn b_copy_file(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_remove_dir_all(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("remove_dir_all", args, 1, 1, node)?;
     let p = sarg("remove_dir_all", args, 0, node)?;
+    sandbox_check_write(p, node)?;
     std::fs::remove_dir_all(p).map_err(|e| err("E_IO", format!("remove_dir_all {p}: {e}"), node))?;
     Ok(Value::str(p))
 }
@@ -997,6 +1483,8 @@ fn b_copy_tree(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("copy_tree", args, 2, 2, node)?;
     let src = sarg("copy_tree", args, 0, node)?;
     let dst = sarg("copy_tree", args, 1, node)?;
+    sandbox_check_read(src, node)?;
+    sandbox_check_write(dst, node)?;
     let sp = std::path::Path::new(src);
     if !sp.is_dir() { return Err(err("E_IO", format!("copy_tree: {src} is not a directory"), node)); }
     copy_tree_rec(sp, std::path::Path::new(dst)).map_err(|e| err("E_IO", format!("copy_tree {src} -> {dst}: {e}"), node))?;
@@ -1011,6 +1499,7 @@ fn b_temp_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_file_size(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("file_size", args, 1, 1, node)?;
     let p = sarg("file_size", args, 0, node)?;
+    sandbox_check_read(p, node)?;
     let md = std::fs::metadata(p).map_err(|e| err("E_IO", format!("file_size {p}: {e}"), node))?;
     Ok(Value::Int(md.len() as i64))
 }
@@ -1050,6 +1539,17 @@ fn b_log(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::Nil)
 }
 
+fn b_sandbox_set(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sandbox_set", args, 1, 1, node)?;
+    sandbox_install_value(&args[0], node)
+}
+
+fn b_sandbox_get(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sandbox_get", args, 0, 0, node)?;
+    let st = sandbox_cell().read().unwrap();
+    Ok(sb_policy_value(&st))
+}
+
 fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("fail", args, 1, 2, node)?;
     let msg = match args.get(0) {
@@ -1065,6 +1565,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some("ftp") => "E_FTP", Some("pop3") => "E_POP3", Some("imap") => "E_IMAP",
         Some("protobuf") => "E_PROTOBUF", Some("grpc") => "E_GRPC",
         Some("ssh") => "E_SSH", Some("sftp") => "E_SFTP", Some("amqp") => "E_AMQP", Some("kafka") => "E_KAFKA",
+        Some("sandbox") => "E_SANDBOX",
         Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL", Some("mongo") => "E_MONGO",
         Some(_) => "E_USER",
     };
@@ -2721,7 +3222,7 @@ fn tar_parse_pax(data: &[u8]) -> Result<BTreeMap<String, String>, String> {
 
 fn tar_input_bytes(v: &Value, node: &str) -> Result<Vec<u8>, AilError> {
     let raw = if let Some(b) = v.as_bytes_ref() { b.to_vec() }
-        else if let Some(p) = v.as_str_ref() { std::fs::read(p).map_err(|e| err("E_IO", format!("read tar {p}: {e}"), node))? }
+        else if let Some(p) = v.as_str_ref() { sandbox_check_read(p, node)?; std::fs::read(p).map_err(|e| err("E_IO", format!("read tar {p}: {e}"), node))? }
         else { return Err(err("E_TYPE", "tar input must be a path string or bytes", node)); };
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
         return pure_gzip_decompress(&raw, 512 * 1024 * 1024).map_err(|e| err("E_TAR", format!("gzip tar: {e}"), node));
@@ -2857,6 +3358,7 @@ fn b_tar_read(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_tar_extract(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("tar_extract", args, 2, 2, node)?;
     let dest = sarg("tar_extract", args, 1, node)?;
+    sandbox_check_write(dest, node)?;
     let data = tar_input_bytes(&args[0], node)?;
     let entries = tar_parse(&data).map_err(|e| err("E_TAR", format!("tar_extract: {e}"), node))?;
     std::fs::create_dir_all(dest).map_err(|e| err("E_IO", format!("tar_extract: create {dest}: {e}"), node))?;
@@ -2865,6 +3367,7 @@ fn b_tar_extract(args: &[Value], node: &str) -> Result<Value, AilError> {
         let parts = tar_safe_parts(&e.name).map_err(|m| err("E_TAR", format!("tar_extract: {m}"), node))?;
         let mut path = std::path::PathBuf::from(dest);
         for p in &parts { path.push(p); }
+        sandbox_check_write(&path.to_string_lossy(), node)?;
         if e.typeflag == b'5' || e.name.ends_with('/') {
             std::fs::create_dir_all(&path).map_err(|err2| err("E_IO", format!("tar_extract: mkdir {}: {err2}", path.display()), node))?;
             continue;
@@ -2930,6 +3433,7 @@ fn tar_pax_record(key: &str, value: &str) -> Vec<u8> {
 fn b_tar_create(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("tar_create", args, 2, 2, node)?;
     let path = sarg("tar_create", args, 0, node)?;
+    sandbox_check_write(path, node)?;
     let entries = &args[1];
     let mut prepared: Vec<(String, Vec<u8>, bool)> = Vec::new();
     if let Some(m) = entries.as_map_ref() {
@@ -3315,6 +3819,7 @@ fn zip_entry_bytes(data: &[u8], e: &ZipEntry, password: Option<&str>) -> Result<
 fn zip_input_bytes(v: &Value, node: &str) -> Result<Vec<u8>, AilError> {
     if let Some(b) = v.as_bytes_ref() { return Ok(b.to_vec()); }
     if let Some(p) = v.as_str_ref() {
+        sandbox_check_read(p, node)?;
         return std::fs::read(p).map_err(|e| err("E_IO", format!("read zip {p}: {e}"), node));
     }
     Err(err("E_TYPE", "zip input must be a path string or bytes", node))
@@ -3387,6 +3892,7 @@ fn zip_safe_parts(name: &str) -> Result<Vec<&str>, String> {
 fn b_zip_extract(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("zip_extract", args, 2, 3, node)?;
     let dest = sarg("zip_extract", args, 1, node)?;
+    sandbox_check_write(dest, node)?;
     let pw = zip_password_arg(args, 2, node)?;
     let data = zip_input_bytes(&args[0], node)?;
     let entries = zip_parse(&data).map_err(|e| err("E_ZIP", format!("zip_extract: {e}"), node))?;
@@ -3396,6 +3902,7 @@ fn b_zip_extract(args: &[Value], node: &str) -> Result<Value, AilError> {
         let parts = zip_safe_parts(&e.name).map_err(|msg| err("E_ZIP", format!("zip_extract: {msg}"), node))?;
         let mut path = std::path::PathBuf::from(dest);
         for p in &parts { path.push(p); }
+        sandbox_check_write(&path.to_string_lossy(), node)?;
         if e.name.ends_with('/') {
             std::fs::create_dir_all(&path).map_err(|e| err("E_IO", format!("zip_extract: mkdir {}: {e}", path.display()), node))?;
         } else {
@@ -3421,6 +3928,7 @@ fn zip_make_extra(id: u16, payload: &[u8]) -> Vec<u8> {
 fn b_zip_create(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("zip_create", args, 2, 3, node)?;
     let path = sarg("zip_create", args, 0, node)?;
+    sandbox_check_write(path, node)?;
     let entries = &args[1];
     let mut password: Option<String> = None;
     let mut aes_strength: Option<u8> = None;
@@ -4917,11 +5425,15 @@ fn b_ws_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Res
     }
     if tls_cert.is_some() != tls_key.is_some() { return Err(err("E_TLS", "ws_serve: tls_cert and tls_key must be provided together", node)); }
     if tls_client_ca.is_some() && tls_cert.is_none() { return Err(err("E_TLS", "ws_serve: tls_client_ca requires tls_cert/tls_key", node)); }
+    for f in [tls_cert.as_deref(), tls_key.as_deref(), tls_client_ca.as_deref()].into_iter().flatten() {
+        sandbox_check_read(f, node)?;
+    }
     let tls_ctx: Option<Arc<TlsServerCtx>> = if let Some(cert_path) = &tls_cert {
         Some(Arc::new(tls_server_ctx_create(cert_path, tls_key.as_deref().unwrap_or(""), tls_client_ca.as_deref()).map_err(|e| err("E_TLS", e, node))?))
     } else { None };
     let tls_enabled = tls_ctx.is_some();
     let policy = http_policy_from_opts("ws_serve", args.get(2), node)?;
+    sandbox_check_net(&host, port as u16, node)?;
     let listener = std::net::TcpListener::bind((host.as_str(), port as u16)).map_err(|e| err("E_WS", format!("ws_serve: bind {host}:{port}: {e}"), node))?;
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
     listener.set_nonblocking(max_connections > 0).map_err(|e| err("E_WS", format!("ws_serve: set_nonblocking: {e}"), node))?;
@@ -6306,6 +6818,9 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
     if decompress && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding")) {
         headers.push(("Accept-Encoding".to_string(), "gzip".to_string()));
     }
+    for f in [tls.ca_file.as_deref(), tls.ca_path.as_deref(), tls.cert_file.as_deref(), tls.key_file.as_deref()].into_iter().flatten() {
+        sandbox_check_read(f, node)?;
+    }
     let lower_url = url.to_ascii_lowercase();
     let scheme_supported = |u: &str| -> bool {
         let l = u.to_ascii_lowercase();
@@ -6324,7 +6839,9 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
             return http_curl_request(&cur_url, &cur_method, &headers, cur_body.as_deref(), timeout, &tls, decompress, node);
         }
         let (scheme, host, port, path) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_request: {e}"), node))?;
+        sandbox_check_net(&host, port, node)?;
         let proxy = http_proxy_for(proxy_present, proxy_opt.as_ref(), &scheme, &host, port, node)?;
+        if let Some(pr) = proxy.as_ref() { sandbox_check_net(&pr.host, pr.port, node)?; }
         let (status, resp_headers, resp_body) = http_native_once(&host, port, &path, &scheme, &cur_method, &headers, cur_body.as_deref(), timeout, &tls, http2_opt, proxy.as_ref())
             .map_err(|e| if e.starts_with("tls:") || e.contains("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
         let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
@@ -6353,7 +6870,34 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
     Err(err("E_HTTP", "http_request: redirect loop", node))
 }
 
+fn sandbox_check_url_net(url: &str, node: &str) -> Result<(), AilError> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        // Relative or scheme-less URL: no host to check (will fail later with E_HTTP).
+        return Ok(());
+    };
+    let auth = rest.split('/').next().unwrap_or(rest);
+    let auth = auth.rsplit('@').next().unwrap_or(auth);
+    let (host, port) = if auth.starts_with('[') {
+        if let Some(end) = auth.find(']') {
+            let h = &auth[..end + 1];
+            let p = auth[end + 1..].strip_prefix(':').and_then(|x| x.parse::<u16>().ok())
+                .unwrap_or(if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 });
+            (h.to_string(), p)
+        } else { (auth.to_string(), 80) }
+    } else {
+        match auth.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                (h.to_string(), p.parse::<u16>().unwrap_or(0))
+            }
+            _ => (auth.to_string(), if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 }),
+        }
+    };
+    if host.is_empty() { return Ok(()); }
+    sandbox_check_net(&host, port, node)
+}
+
 fn http_curl_request(url: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, decompress: bool, node: &str) -> Result<Value, AilError> {
+    sandbox_check_url_net(url, node)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let base = std::env::temp_dir().join(format!("ail2_http_{}_{}", std::process::id(), stamp));
     let hdr_path = base.with_extension("hdr");
@@ -6506,7 +7050,9 @@ fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String,
             return http_curl_download(&cur_url, path, &cur_method, headers, cur_body.as_deref(), timeout_s, tls, node);
         }
         let (scheme, host, port, upath) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_download: {e}"), node))?;
+        sandbox_check_net(&host, port, node)?;
         let proxy = http_proxy_for(proxy_present, proxy_opt, &scheme, &host, port, node)?;
+        if let Some(pr) = proxy.as_ref() { sandbox_check_net(&pr.host, pr.port, node)?; }
         let (mut stream, status, resp_headers, work) = http_connect_and_head(&host, port, &upath, &scheme, &cur_method, headers, cur_body.as_deref(), timeout_s, tls, proxy.as_ref())
             .map_err(|e| if e.starts_with("tls:") || e.contains("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
         if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -6583,6 +7129,7 @@ fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String,
 }
 
 fn http_curl_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, node: &str) -> Result<Value, AilError> {
+    sandbox_check_url_net(url, node)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let base = std::env::temp_dir().join(format!("ail2_dl_{}_{}", std::process::id(), stamp));
     let hdr_path = base.with_extension("hdr");
@@ -6636,6 +7183,7 @@ fn b_http_download(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("http_download", args, 2, 3, node)?;
     let url = sarg("http_download", args, 0, node)?.to_string();
     let path = sarg("http_download", args, 1, node)?.to_string();
+    sandbox_check_write(&path, node)?;
     let opts = args.get(2).and_then(|v| v.as_map_ref());
     let method = opt_str(args, 2, "method", "GET").to_ascii_uppercase();
     let timeout = opt_int(args, 2, "timeout_s", 30).max(1);
@@ -6660,6 +7208,9 @@ fn b_http_download(args: &[Value], node: &str) -> Result<Value, AilError> {
             }
             headers.push((k.to_string(), val));
         }
+    }
+    for f in [tls.ca_file.as_deref(), tls.ca_path.as_deref(), tls.cert_file.as_deref(), tls.key_file.as_deref()].into_iter().flatten() {
+        sandbox_check_read(f, node)?;
     }
     let lower = url.to_ascii_lowercase();
     let native_ok = lower.starts_with("http://") || lower.starts_with("https://");
@@ -13491,6 +14042,7 @@ fn sq_store_db(db: &SqDb, path: &str, node: &str) -> Result<(), AilError> {
 fn b_sqlite_query(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("sqlite_query", args, 2, 3, node)?;
     let path = sarg("sqlite_query", args, 0, node)?;
+    sandbox_check_read(path, node)?;
     let sql = sarg("sqlite_query", args, 1, node)?;
     let db = sq_load_db(path, node)?;
     let (stmt, mut params) = sq_parse_with_params(sql, args.get(2), node)?;
@@ -13504,6 +14056,7 @@ fn b_sqlite_query(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_sqlite_exec(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("sqlite_exec", args, 2, 3, node)?;
     let path = sarg("sqlite_exec", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let sql = sarg("sqlite_exec", args, 1, node)?;
     let mut db = sq_load_db(path, node)?;
     let (stmt, mut params) = sq_parse_with_params(sql, args.get(2), node)?;
@@ -13521,6 +14074,7 @@ fn b_sqlite_exec(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_sqlite_batch(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("sqlite_batch", args, 2, 3, node)?;
     let path = sarg("sqlite_batch", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let ops = list_of(&args[1]).ok_or_else(|| err("E_TYPE", "sqlite_batch: ops must be a list of SQL strings or {sql, params}", node))?;
     let tx = opt_bool(args, 2, "transaction", true);
     let mut db = sq_load_db(path, node)?;
@@ -13864,6 +14418,7 @@ fn raw_entry(name: &str, args: &[Value], node: &str) -> Result<std::sync::Arc<Ra
 
 fn b_raw_socket_open(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("raw_socket_open", args, 0, 1, node)?;
+    sandbox_check_net("raw", 0, node)?;
     #[cfg(target_os = "linux")]
     {
         let proto = match args.first() {
@@ -14219,6 +14774,7 @@ fn shared_map_from_value(v: &Value, what: &str, node: &str) -> Result<BTreeMap<S
 fn b_shared_state_get(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("shared_state_get", args, 2, 2, node)?;
     let path = sarg("shared_state_get", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let key = sarg("shared_state_get", args, 1, node)?;
     let (_lk, _g, st) = shared_open_read(path, node)?;
     Ok(st.get(key).cloned().unwrap_or(Value::Nil))
@@ -14227,6 +14783,7 @@ fn b_shared_state_get(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_shared_state_set(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("shared_state_set", args, 3, 3, node)?;
     let path = sarg("shared_state_set", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let key = sarg("shared_state_set", args, 1, node)?;
     let val = args[2].clone();
     let (_lk, _g, mut db, mut st) = shared_open_mut(path, node)?;
@@ -14244,6 +14801,7 @@ fn b_shared_state_set(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_shared_state_delete(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("shared_state_delete", args, 2, 2, node)?;
     let path = sarg("shared_state_delete", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let key = sarg("shared_state_delete", args, 1, node)?;
     let (_lk, _g, mut db, mut st) = shared_open_mut(path, node)?;
     let existed = st.remove(key).is_some();
@@ -14254,6 +14812,7 @@ fn b_shared_state_delete(args: &[Value], node: &str) -> Result<Value, AilError> 
 fn b_shared_state_update(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     need("shared_state_update", args, 4, 4, node)?;
     let path = sarg("shared_state_update", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let key = sarg("shared_state_update", args, 1, node)?;
     let default = args[2].clone();
     let f = &args[3];
@@ -14272,6 +14831,7 @@ fn b_shared_state_update(args: &[Value], node: &str, holes: &HashMap<String, Val
 fn b_shared_state_incr(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("shared_state_incr", args, 2, 3, node)?;
     let path = sarg("shared_state_incr", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let key = sarg("shared_state_incr", args, 1, node)?;
     let delta_v = args.get(2).cloned().unwrap_or(Value::Int(1));
     let delta = delta_v.as_int().map(|i| i as f64).or_else(|| delta_v.as_num())
@@ -14293,6 +14853,7 @@ fn b_shared_state_incr(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_shared_state_list(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("shared_state_list", args, 1, 2, node)?;
     let path = sarg("shared_state_list", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let prefix = args.get(1).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
     let (_lk, _g, st) = shared_open_read(path, node)?;
     let mut out = BTreeMap::new();
@@ -14308,6 +14869,7 @@ fn b_shared_state_list(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_shared_state_tx(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     need("shared_state_tx", args, 2, 2, node)?;
     let path = sarg("shared_state_tx", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let f = &args[1];
     let (_lk, _g, mut db, st) = shared_open_mut(path, node)?;
     let out = crate::eval::rt::apply_holes(f, &[Value::map(st.clone())], node, holes)?;
@@ -14339,6 +14901,7 @@ fn b_shared_state_tx(args: &[Value], node: &str, holes: &HashMap<String, Value>)
 fn b_shared_state_wait(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     need("shared_state_wait", args, 4, 4, node)?;
     let path = sarg("shared_state_wait", args, 0, node)?;
+    sandbox_check_readwrite(path, node)?;
     let key = sarg("shared_state_wait", args, 1, node)?;
     let pred = &args[2];
     let timeout_ms = iarg("shared_state_wait", args, 3, node)?.max(0);
@@ -15493,6 +16056,10 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
     if tls_client_ca.is_some() && tls_cert.is_none() {
         return Err(err("E_TLS", "http_serve: tls_client_ca requires tls_cert/tls_key", node));
     }
+    sandbox_check_net(&host, port as u16, node)?;
+    for f in [tls_cert.as_deref(), tls_key.as_deref(), tls_client_ca.as_deref()].into_iter().flatten() {
+        sandbox_check_read(f, node)?;
+    }
     let tls_ctx: Option<Arc<TlsServerCtx>> = if let Some(cert_path) = &tls_cert {
         Some(Arc::new(tls_server_ctx_create_mode(cert_path, tls_key.as_deref().unwrap_or(""), tls_client_ca.as_deref(), true).map_err(|e| err("E_TLS", e, node))?))
     } else { None };
@@ -15804,6 +16371,7 @@ fn b_ffi_open(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some(v) if v.is_nil() => String::new(),
         Some(v) => v.as_str_ref().ok_or_else(|| err("E_TYPE", "ffi_open: library path must be a string or nil", node))?.to_string(),
     };
+    sandbox_check_ffi(&path, node)?;
     let raw = ffi_open_raw(&path).map_err(|e| err("E_FFI", e, node))?;
     let mut reg = ffi_registry().lock().unwrap();
     reg.push(Some(raw));
@@ -16403,6 +16971,12 @@ fn b_daemonize(args: &[Value], node: &str) -> Result<Value, AilError> {
         let stdin_path = opts_map.and_then(|m| m.get("stdin")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| "/dev/null".to_string());
         let stdout_path = opts_map.and_then(|m| m.get("stdout")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| "/dev/null".to_string());
         let stderr_path = opts_map.and_then(|m| m.get("stderr")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| stdout_path.clone());
+        sandbox_check_exec("daemonize", node)?;
+        if let Some(f) = pid_file.as_deref() { sandbox_check_write(f, node)?; }
+        sandbox_check_write(&stdout_path, node)?;
+        sandbox_check_write(&stderr_path, node)?;
+        sandbox_check_read(&stdin_path, node)?;
+        if let Some(d) = chdir.as_deref() { sandbox_check_write(d, node)?; }
         // Open all files before detaching so errors surface in the caller.
         let open_out = |p: &str| -> Result<std::fs::File, AilError> {
             std::fs::OpenOptions::new().create(true).append(true).open(p)
@@ -17214,6 +17788,7 @@ fn b_ffi_parse_header(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_ffi_load_header(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("ffi_load_header", args, 1, 1, node)?;
     let path = sarg("ffi_load_header", args, 0, node)?;
+    sandbox_check_read(path, node)?;
     let src = std::fs::read_to_string(path).map_err(|e| err("E_IO", format!("ffi_load_header: {path}: {e}"), node))?;
     ffi_parse_header_raw(&src, node)
 }
@@ -18786,6 +19361,7 @@ fn dns_resolve_special(host: &str, server: Option<(String, u16)>, timeout_ms: i6
 fn b_net_resolve(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_resolve", args, 1, 2, node)?;
     let host = sarg("net_resolve", args, 0, node)?.to_string();
+    sandbox_check_net(&host, 0, node)?;
     let mut server: Option<(String, u16)> = None;
     let mut timeout = 2000i64;
     let mut want = 3u8;
@@ -18806,6 +19382,7 @@ fn b_net_resolve(args: &[Value], node: &str) -> Result<Value, AilError> {
             }
         }
     }
+    if let Some((ref sh, sp)) = server { sandbox_check_net(sh, sp, node)?; }
     match rec_type.as_deref() {
         Some("MX") => {
             let mut r = dns_resolve_special(&host, server, timeout, 15).map_err(|e| err("E_NET", format!("net_resolve {host} MX: {e}"), node))?;
@@ -18855,6 +19432,7 @@ fn b_net_tcp_connect(args: &[Value], node: &str) -> Result<Value, AilError> {
     let host = sarg("net_tcp_connect", args, 0, node)?.to_string();
     let port = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_tcp_connect: port must be an integer", node))?;
     if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_tcp_connect: port {port} out of range"), node)); }
+    sandbox_check_net(&host, port as u16, node)?;
     let to = net_opt_timeout(args, 2);
     let ips = net_resolve_host(&host, args, 2).map_err(|e| err("E_NET", format!("net_tcp_connect {host}: {e}"), node))?;
     let mut last = String::new();
@@ -18960,6 +19538,7 @@ fn b_net_tcp_listen(args: &[Value], node: &str) -> Result<Value, AilError> {
     let host = sarg("net_tcp_listen", args, 0, node)?.to_string();
     let port = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_tcp_listen: port must be an integer", node))?;
     if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_tcp_listen: port {port} out of range"), node)); }
+    sandbox_check_net(&host, port as u16, node)?;
     let l = std::net::TcpListener::bind(net_bind_addr(&host, port)).map_err(|e| err("E_NET", format!("net_tcp_listen {host}:{port}: {e}"), node))?;
     let nb = args.get(2).and_then(|v| v.as_map_ref()).and_then(|m| m.get("nonblocking")).map(|v| v.truthy()).unwrap_or(false);
     if nb { let _ = l.set_nonblocking(true); }
@@ -19875,6 +20454,7 @@ fn watch_add_watch(fd: i32, path: &str, recursive: bool, wd_paths: &mut HashMap<
 fn b_watch_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("watch_dir", args, 1, 2, node)?;
     let path = sarg("watch_dir", args, 0, node)?.to_string();
+    sandbox_check_read(&path, node)?;
     let recursive = args.get(1).and_then(|v| v.as_map_ref()).and_then(|m| m.get("recursive")).map(|v| v.truthy()).unwrap_or(false);
     #[cfg(target_os = "linux")]
     {
@@ -20053,6 +20633,9 @@ fn b_net_tls_connect(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_tls_connect", args, 2, 3, node)?;
     let host = sarg("net_tls_connect", args, 1, node)?.to_string();
     let (tls, timeout_s) = net_tls_opts(args, 2);
+    for f in [tls.ca_file.as_deref(), tls.ca_path.as_deref(), tls.cert_file.as_deref(), tls.key_file.as_deref()].into_iter().flatten() {
+        sandbox_check_read(f, node)?;
+    }
     let (e, tcp) = net_take_stream("net_tls_connect", args, node)?;
     let ts = tls_connect(tcp, &host, &tls, timeout_s).map_err(|e| err("E_TLS", format!("net_tls_connect {host}: {e}"), node))?;
     let mut g = e.lock().map_err(|_| err("E_NET", "net_tls_connect: handle lock poisoned", node))?;
@@ -20065,8 +20648,11 @@ fn b_net_tls_accept(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_tls_accept", args, 3, 4, node)?;
     let cert = sarg("net_tls_accept", args, 1, node)?.to_string();
     let key = sarg("net_tls_accept", args, 2, node)?.to_string();
+    sandbox_check_read(&cert, node)?;
+    sandbox_check_read(&key, node)?;
     let m = args.get(3).and_then(|v| v.as_map_ref());
     let client_ca = m.and_then(|m| m.get("client_ca")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    if let Some(f) = client_ca.as_deref() { sandbox_check_read(f, node)?; }
     let timeout_ms = m.and_then(|m| m.get("timeout_ms")).and_then(|v| v.as_int()).unwrap_or(30_000).max(1);
     let (e, tcp) = net_take_stream("net_tls_accept", args, node)?;
     let ctx = tls_server_ctx_create(&cert, &key, client_ca.as_deref()).map_err(|er| err("E_TLS", format!("net_tls_accept: {er}"), node))?;
@@ -20081,6 +20667,7 @@ fn b_net_udp_bind(args: &[Value], node: &str) -> Result<Value, AilError> {
     let host = sarg("net_udp_bind", args, 0, node)?.to_string();
     let port = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_udp_bind: port must be an integer", node))?;
     if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_udp_bind: port {port} out of range"), node)); }
+    sandbox_check_net(&host, port as u16, node)?;
     let u = std::net::UdpSocket::bind(net_bind_addr(&host, port)).map_err(|e| err("E_NET", format!("net_udp_bind {host}:{port}: {e}"), node))?;
     Ok(net_push(NetHandle::Udp(u)))
 }
@@ -20091,6 +20678,7 @@ fn b_net_udp_send(args: &[Value], node: &str) -> Result<Value, AilError> {
     let host = sarg("net_udp_send", args, 1, node)?.to_string();
     let port = args[2].as_int().ok_or_else(|| err("E_TYPE", "net_udp_send: port must be an integer", node))?;
     if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_udp_send: port {port} out of range"), node)); }
+    sandbox_check_net(&host, port as u16, node)?;
     let data = net_bytes("net_udp_send", &args[3], node)?.to_vec();
     let ips = net_resolve_host(&host, args, 1).map_err(|er| err("E_NET", format!("net_udp_send {host}: {er}"), node))?;
     let ip = ips.into_iter().next().ok_or_else(|| err("E_NET", format!("net_udp_send {host}: no address"), node))?;
@@ -20136,6 +20724,7 @@ fn b_net_udp_recv(args: &[Value], node: &str) -> Result<Value, AilError> {
 fn b_net_unix_connect(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_unix_connect", args, 1, 2, node)?;
     let path = sarg("net_unix_connect", args, 0, node)?.to_string();
+    sandbox_check_unix(&path, node)?;
     let s = std::os::unix::net::UnixStream::connect(&path).map_err(|e| err("E_NET", format!("net_unix_connect {path}: {e}"), node))?;
     let to = net_opt_timeout(args, 1);
     let _ = s.set_read_timeout(Some(to));
@@ -20148,6 +20737,7 @@ fn b_net_unix_connect(_args: &[Value], node: &str) -> Result<Value, AilError> { 
 fn b_net_unix_listen(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_unix_listen", args, 1, 2, node)?;
     let path = sarg("net_unix_listen", args, 0, node)?.to_string();
+    sandbox_check_unix(&path, node)?;
     let l = std::os::unix::net::UnixListener::bind(&path).map_err(|e| err("E_NET", format!("net_unix_listen {path}: {e}"), node))?;
     Ok(net_push(NetHandle::UnixListener(l)))
 }

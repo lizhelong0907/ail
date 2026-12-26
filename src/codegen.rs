@@ -1968,7 +1968,7 @@ pub fn runtime_source() -> String {
     out
 }
 
-pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, AilError> {
+pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Option<&str>) -> Result<String, AilError> {
     let effective_plan = crate::eval::optimize_plan(plan);
     let plan = &effective_plan;
     let groups = crate::eval::lambda_groups(plan);
@@ -2116,6 +2116,10 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
     out.push_str(&format!(
         "fn run() -> Result<(), eval::AilError> {{\n    let holes = {holes_init};\n    let mut __trace: Vec<String> = Vec::new();\n{body_code}    if let Ok(tp) = std::env::var(\"AIL2_TRACE\") {{\n        if let Ok(mut f) = std::fs::File::create(tp) {{\n            use std::io::Write;\n            for line in &__trace {{ let _ = writeln!(f, \"{{}}\", line); }}\n        }}\n    }}\n    Ok(())\n}}\n\n"
     ));
-    out.push_str("fn main() {\n    stdlib::set_script_args(std::env::args().skip(1).collect());\n    match run() {\n        Ok(()) => std::process::exit(0),\n        Err(e) => { eprintln!(\"{}\", e.to_json()); std::process::exit(e.exit_code()); }\n    }\n}\n");
+    let sandbox_line = match sandbox_policy {
+        Some(pol) => format!("    if let Err(e) = stdlib::sandbox_install_json({}, \"sandbox\") {{ eprintln!(\"{{}}\", e.to_json()); std::process::exit(e.exit_code()); }}\n", rust_str(pol)),
+        None => String::new(),
+    };
+    out.push_str(&format!("fn main() {{\n    stdlib::set_script_args(std::env::args().skip(1).collect());\n{sandbox_line}    if let Err(e) = stdlib::sandbox_init_env() {{ eprintln!(\"{{}}\", e.to_json()); std::process::exit(e.exit_code()); }}\n    match run() {{\n        Ok(()) => std::process::exit(0),\n        Err(e) => {{ eprintln!(\"{{}}\", e.to_json()); std::process::exit(e.exit_code()); }}\n    }}\n}}\n"));
     Ok(out)
 }

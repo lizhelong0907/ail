@@ -87,7 +87,7 @@ pub const BUILTINS: &[&str] = &[
     "startswith", "endswith", "upper", "lower", "now",
     "abs", "sqrt", "pow", "floor", "ceil", "round", "ln", "log_base", "log2", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "is_nan", "is_inf", "random_float", "pi", "e", "basename", "extension",
     // stdlib (src/stdlib.rs)
-    "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit",
+    "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit", "sandbox_set", "sandbox_get",
     "ffi_open", "ffi_call", "ffi_close", "ffi_struct", "ffi_alloc", "ffi_free", "ffi_get", "ffi_set", "ffi_callback", "ffi_callback_free", "ffi_callback_error",
     "ffi_parse_header", "ffi_load_header", "ffi_define_structs", "daemonize",
     "buf_new", "buf_from_bytes", "buf_to_bytes", "buf_len", "buf_get", "buf_set", "buf_push", "buf_fill", "buf_slice", "buf_copy",
@@ -261,6 +261,8 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "basename" => (1, 1),
         "extension" => (1, 1),
         "args" => (0, 0),
+        "sandbox_set" => (1, 1),
+        "sandbox_get" => (0, 0),
         "cli" => (0, 1),
         "arg" => (1, 2),
         "read_stdin" => (0, 0),
@@ -6596,17 +6598,20 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         "mkdir" => {
             need_args("mkdir", &args, 1, 1, node)?;
             let p = as_str(&args[0], "mkdir", node)?;
+            crate::stdlib::sandbox_check_write(&p, node)?;
             std::fs::create_dir_all(&p).map_err(|e| err("E_IO", format!("mkdir {p}: {e}"), node))?;
             Ok(Value::str(p))
         }
         "read_file" => {
             need_args("read_file", &args, 1, 1, node)?;
             let p = as_str(&args[0], "read_file", node)?;
+            crate::stdlib::sandbox_check_read(&p, node)?;
             std::fs::read_to_string(&p).map(|s| Value::str(s)).map_err(|e| err("E_IO", format!("read_file {p}: {e}"), node))
         }
         "write_file" => {
             need_args("write_file", &args, 2, 2, node)?;
             let p = as_str(&args[0], "write_file", node)?;
+            crate::stdlib::sandbox_check_write(&p, node)?;
             let text = {
     let __v = &args[1];
     '__m: {
@@ -6631,12 +6636,14 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         "read_json" => {
             need_args("read_json", &args, 1, 1, node)?;
             let p = as_str(&args[0], "read_json", node)?;
+            crate::stdlib::sandbox_check_read(&p, node)?;
             let text = std::fs::read_to_string(&p).map_err(|e| err("E_IO", format!("read_json {p}: {e}"), node))?;
             parse_json(&text).map_err(|e| err("E_TYPE", format!("read_json {p}: {e}"), node))
         }
         "write_json" => {
             need_args("write_json", &args, 2, 2, node)?;
             let p = as_str(&args[0], "write_json", node)?;
+            crate::stdlib::sandbox_check_write(&p, node)?;
             let text = args[1].to_json().map_err(|e| err("E_TYPE", e, node))?;
             if let Some(parent) = std::path::Path::new(&p).parent() {
                 if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
@@ -6646,7 +6653,9 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         }
         "file_exists" => {
             need_args("file_exists", &args, 1, 1, node)?;
-            Ok(Value::Bool(std::path::Path::new(&as_str(&args[0], "file_exists", node)?).exists()))
+            let p = as_str(&args[0], "file_exists", node)?;
+            crate::stdlib::sandbox_check_read(&p, node)?;
+            Ok(Value::Bool(std::path::Path::new(&p).exists()))
         }
         "glob" => {
             need_args("glob", &args, 1, 2, node)?;
@@ -6658,6 +6667,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                 }
             }
             let base = if root.is_empty() { ".".to_string() } else { root.clone() };
+            crate::stdlib::sandbox_check_read(&base, node)?;
             let mut entries = Vec::new();
             collect_entries(std::path::Path::new(&base), "", &mut entries).map_err(|e| err("E_IO", format!("glob {base}: {e}"), node))?;
             entries.sort();
@@ -7176,6 +7186,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         "sh" => {
             need_args("sh", &args, 1, 1, node)?;
             let cmd = as_str(&args[0], "sh", node)?;
+            crate::stdlib::sandbox_check_shell(&cmd, node)?;
             let out = shell_command(&cmd).output().map_err(|e| err("E_IO", format!("sh: {e}"), node))?;
             let mut m = BTreeMap::new();
             m.insert("code".into(), Value::Int(out.status.code().unwrap_or(-1) as i64));
@@ -7186,6 +7197,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         "exec" => {
             need_args("exec", &args, 1, 2, node)?;
             let prog = as_str(&args[0], "exec", node)?;
+            crate::stdlib::sandbox_check_exec(&prog, node)?;
             let mut cmd = Command::new(&prog);
             if args.len() == 2 {
                 if let Some(xs) = args[1].as_list_ref() {
@@ -7227,6 +7239,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         "env" => {
             need_args("env", &args, 1, 2, node)?;
             let name = as_str(&args[0], "env", node)?;
+            crate::stdlib::sandbox_check_env(&name, node)?;
             match std::env::var(&name) {
                 Ok(v) => Ok(Value::str(v)),
                 Err(_) => {
@@ -7245,6 +7258,14 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
 }
 
 fn curl_request(method: &str, url: &str, body: Option<&str>, node: &str) -> Result<Value, AilError> {
+    if let Some(rest) = url.split("://").nth(1) {
+        let hostport = rest.split('/').next().unwrap_or(rest);
+        let (h, p) = match hostport.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, p.parse::<u16>().unwrap_or(0)),
+            _ => (hostport, if url.starts_with("https://") { 443 } else { 80 }),
+        };
+        crate::stdlib::sandbox_check_net(h, p, node)?;
+    }
     let mut cmd = Command::new("curl");
     cmd.args(["-sS", "-L", "--max-time", "30", "-X", method, "-w", "\n%{http_code}"]);
     if let Some(b) = body { cmd.args(["-d", b]); }

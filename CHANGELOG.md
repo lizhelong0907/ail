@@ -2,6 +2,32 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Sandbox / capability policy (`sandbox_set`, `sandbox_get`, `--sandbox`, `AIL2_SANDBOX`)
+- New builtins `sandbox_set(policy) -> status` and `sandbox_get() -> status` (count 355 → 357):
+  gates filesystem read/write paths (`read`/`write`, absolute + `~` normalization, existing-ancestor
+  canonicalization so `..`/symlinks cannot escape, `*`/`?` patterns), `exec` (program names/paths;
+  `sh`/`sh_stream` require `sh`/`cmd` or `*`, `daemonize` requires `daemonize` or `*`), `env`
+  (variable globs), `ffi` (library names/paths), `net` (host patterns with optional `:port`/`:range`,
+  `raw` for raw sockets, unix paths as host) and `net_ports` (port/range list). First install is
+  default-deny for absent categories; later calls tighten only (absent keeps old rule, `false`/`nil`
+  denies, widening fails `E_SANDBOX cannot loosen`); unknown keys `E_ARGS`, bad types `E_TYPE`.
+- Enforcement wired through eval + stdlib builtins: `read_file`/`write_file`/`read_json`/`write_json`/
+  `glob`/`file_exists`/`mkdir`/`sh`/`exec`/`env`, `read_bytes*`/`write_bytes*`/`append_*`/
+  `read_lines`/`list_dir`/`file_size`/`file_stat`/`remove_*`/`rename`/`copy_*`/`watch_dir`, archive
+  zip/tar read/extract/create, `exec_stream`/`sh_stream`, `ffi_open`/`ffi_load_header`, SQLite
+  query/exec/batch, shared-state ops, `daemonize`, `net_resolve`/`net_tcp_connect`/`net_tcp_listen`/
+  `net_udp_bind`/`net_udp_send`/`net_unix_*`/`raw_socket_open`, `net_tls_connect`/`net_tls_accept`
+  TLS key/cert/CA reads, `http_request`/`http_get`/`http_post`/`http_download` per redirect hop +
+  proxy host and URL net checks, `http_serve`/`ws_serve` bind + TLS file reads. Denials raise
+  `E_SANDBOX` with the action/target; `fail("...", "sandbox")` maps to `E_SANDBOX`.
+- CLI: `ail2 run|build|test ... --sandbox POLICY` (inline JSON, `@file`, file path, or `strict`);
+  `AIL2_SANDBOX` honored by interpreter and AOT binaries; `ail2 build --sandbox` embeds the policy in
+  the generated main and env policies can only tighten it. `POLICY` parser accepts
+  `read`/`fs_read`, `write`/`fs_write`, `net`/`net_hosts`, `net_ports`, `exec`, `env`, `ffi`.
+- Test `sandbox_policy_enforces_fs_net_exec_env_ffi_and_cli` (interp + AOT parity, allow/deny matrix,
+  `..` traversal, tightening, loosen rejection, `E_ARGS`/`E_TYPE`, CLI inline/`strict`/`@file`/path,
+  env, baked AOT policy + env tightening, `ail2 test --sandbox`) → integration 136.
+
 ### loop_while register fast paths: scalar affine + fixed-shape nested int lists
 - Interpreter `try_lw_fast_tight` (eval.rs): scalar affine int loops (`i < B`, `i ± K`, `% m`) run as a
   direct predicate + checked-affine tight loop; flat int-list slots and fixed-shape nested int list

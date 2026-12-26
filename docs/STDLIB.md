@@ -917,6 +917,29 @@ ffi_call(h, "snprintf", "int(buffer, ulong, char*, ...)", [buf, 64, "%d-%s", 42,
 ffi_close(h)
 ```
 
+## Sandbox / capabilities (`sandbox_set`, `sandbox_get`)
+
+`sandbox_get() -> map`: returns `{active: false}` when no policy is installed, or
+`{active: true, read, write, exec, env, ffi, net, net_ports}` where each category is `true`
+(allow all), `false` (deny all), or a list of patterns.
+
+`sandbox_set(policy_map) -> status`: installs a capability policy (first call) or tightens the
+active one. Categories: `read`/`write` (path prefixes or `*`/`?` globs; paths are canonicalized so
+`..`/symlinks cannot escape), `exec` (program names/paths; `sh` needs `sh`/`cmd` or `*`, `daemonize`
+needs `daemonize` or `*`), `env` (variable-name globs), `ffi` (library names/paths; `ffi_open("")`
+needs `true`/`*`), `net` (host patterns with optional `:port`/`:port-range`, or `raw` for raw
+sockets; unix socket paths match as host) and `net_ports` (port/range list). An absent key on first
+install denies that category (default deny); on a later call absent keys keep the existing rule,
+`false`/`nil` denies the category, and any attempt to widen an allowed category fails with
+`E_SANDBOX` (`cannot loosen`). Unknown keys raise `E_ARGS`, bad value types `E_TYPE`. Denied
+operations raise `E_SANDBOX` with the action and target.
+
+The same policy can be supplied before the plan runs with `ail2 run/build/test ... --sandbox POLICY`
+(inline JSON, `@file`, file path, or `strict`) or `AIL2_SANDBOX` (interpreter and AOT binaries;
+`--sandbox` passed to `ail2 build` is baked into the binary and env policies can only tighten it).
+`fail("...", "sandbox")` raises `E_SANDBOX`. The policy gates AIL builtins (file/archive/network/
+exec/env/FFI/sqlite/shared-state/daemonize/TLS key reads); it is not an OS-level sandbox.
+
 ## Loops (`loop_while`)
 
 `loop_while(init, cond_fn, body_fn) -> value`: while `cond_fn(state)` is truthy, `state = body_fn(state)`;
