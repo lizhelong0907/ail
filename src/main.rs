@@ -312,10 +312,6 @@ fn fail(err: &AilError) -> ! {
 }
 
 fn main() {
-    #[cfg(windows)]
-    if let Some(dir) = codegen::prepare_windows_openssl() {
-        std::env::set_var("AIL2_BUNDLED_DLL_DIR", dir);
-    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { usage(); }
     match args[1].as_str() {
@@ -389,7 +385,6 @@ fn main() {
             if !output.status.success() {
                 fail(&AilError::new("E_AOT", format!("rustc failed: {}", String::from_utf8_lossy(&output.stderr).chars().take(2000).collect::<String>())));
             }
-            codegen::deploy_windows_openssl_beside(Path::new(&out_path));
             exit(0);
         }
         "run" => {

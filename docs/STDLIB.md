@@ -289,21 +289,17 @@ entities decoded) both return a document node:
 - `http_get(url, opts?)` / `http_post(url, body [, opts?])` -> response map
   (same shape as `http_request`, follows redirects, 30s timeout). Both `http://`
   and `https://` use the native client.
-- **Built-in TLS for `https://`**: the runtime dynamically loads system OpenSSL
-  (`libssl.so.3`/`.so.1.1`/`.so`, `libssl.3.dylib`/`.dylib`, or `libssl-3-x64.dll`/
-  `libssl.dll`) via `dlopen`/`LoadLibraryA`; no Cargo dependency and no external
-  process. On Windows, OpenSSL 3 DLLs are bundled in `vendor/windows/` and
-  embedded in `ail2.exe` (extracted to a temp directory at startup) and copied
-  next to AOT outputs by `ail2 build`, so TLS works without any external
-  OpenSSL install; external DLLs are also auto-discovered from the exe
-  directory, `PATH`, `AIL2_DLL_DIR`, `Program Files\Git\mingw64\bin`,
-  MSYS2 (`mingw64`/`ucrt64`/`clang64`), `OpenSSL-Win64\bin`, and
-  `LocalAppData\Programs\Git\mingw64\bin`. TLS 1.2+ defaults, SNI for DNS
-  names, certificate-chain verification via system trust store
-  (`SSL_CTX_set_default_verify_paths`, honors `SSL_CERT_FILE`/`SSL_CERT_DIR`),
-  and hostname/IP-SAN verification are enabled by default.
-  Certificate/handshake failures return `E_TLS`. If OpenSSL is not installed at
-  runtime (Unix), `https://` falls back to `curl` (if available).
+- **Built-in TLS 1.3 (pure Rust)**: `https://`, `wss://` and TLS servers use our own TLS 1.3
+  implementation — no OpenSSL, no `dlopen`, no C library, no external crate, no curl. Suites
+  `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`, X25519 key exchange, RSA (PKCS#1 v1.5 /
+  PSS) and ECDSA P-256 certificates, SHA-256/SHA-384/HMAC/HKDF, AES-GCM. Client-side verification
+  checks the certificate chain against `ca_file` / `ca_path` or the system bundle
+  (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-certificates.crt`,
+  `/etc/ssl/cert.pem`), validity dates, hostname/IP SAN (wildcard `*.example.com` matches one
+  label) and the server `CertificateVerify` signature; `verify_tls: false` disables all three.
+  `cert_file` + `key_file` present a client certificate (mTLS; PKCS#8, PKCS#1 RSA, SEC1 EC keys).
+  ALPN (`h2` / `http/1.1`) negotiates HTTP/2 automatically. Failures return `E_TLS`.
+  TLS 1.2 and older are not supported (the client offers TLS 1.3 only).
   Options: `verify_tls: false` disables verification (explicit opt-in for
   self-signed/local endpoints); `ca_file: path`, `ca_path: dir` select custom CA
   trust locations (e.g. test certs or internal CAs); `cert_file` + `key_file`
@@ -319,7 +315,7 @@ entities decoded) both return a document node:
   response bodies for `body`/`body_bytes` (on decode, `content-encoding` is
   removed and `content-length` updated to the decoded size); `http_get`/`http_post`
   pass the option through. Both `http://` and `https://` are native std clients
-  (no curl, no external process) when OpenSSL is available: Content-Length/chunked
+  (no curl, no external process): Content-Length/chunked
   responses, binary bodies, case-normalized `headers`, redirect resolution
   including relative/dot-segment URLs. **HTTP/2**: for `https://` the native
   client offers ALPN `h2, http/1.1` by default and uses HTTP/2 when the server
@@ -330,8 +326,7 @@ entities decoded) both return a document node:
   final URL after redirects; `body` is lossy UTF-8 and `body_bytes` is raw.
 - `http_download(url, path, opts?) -> {status, path, bytes, headers, url}` streams
   a response body directly to a file (no full-body buffering; cap 4 GiB;
-  native `http://` and `https://` via built-in OpenSSL TLS when available, curl
-  otherwise); opts are the same as `http_request` (`method`, `headers`, `body`,
+  native `http://` and `https://` via the built-in pure-Rust TLS 1.3 client); opts are the same as `http_request` (`method`, `headers`, `body`,
   `timeout_s`, `follow_redirects`, `max_redirects`, `verify_tls`, `ca_file`,
   `ca_path`, `cert_file`, `key_file`). Creates parent directories. Redirects
   keep the final URL.
@@ -357,10 +352,10 @@ entities decoded) both return a document node:
   HTTP/1.0 defaults), pipelined request buffering, chunked request bodies
   (extensions + trailers), concurrent connections, idle timeout `timeout_ms`,
   body cap 16 MB. If `tls_cert` + `tls_key` (PEM) are
-  given the listener speaks HTTPS via the same dynamic OpenSSL backend (server
-  handshake `SSL_accept`, shared `SSL_CTX`); adding `tls_client_ca` (PEM CA)
-  enables mutual TLS requiring a client certificate (`E_TLS` on TLS setup
-  failure). Handler receives `req = {method, path, query, raw_path, version,
+  given the listener speaks HTTPS via the built-in pure-Rust TLS 1.3 server
+  (ECDSA P-256 or RSA certificates, PKCS#8/PKCS#1/SEC1 keys); adding
+  `tls_client_ca` (PEM CA) enables mutual TLS requiring a client certificate
+  (`E_TLS` on TLS setup failure, fatal `certificate_required` alert sent). Handler receives `req = {method, path, query, raw_path, version,
   tls, headers: {...lowercase}, body, body_bytes}` (`tls` is a bool) and
   returns:
   - map `{status?: 200, headers?: {...}, body?: ..., body_file?: path}` — if
@@ -383,8 +378,8 @@ entities decoded) both return a document node:
 ## WebSocket (`ws_exchange`, `ws_serve`)
 
 - `ws_exchange(url, messages, opts?) -> {messages, closed, close_code, close_reason, protocol, permessage_deflate, url}`
-  connects to `ws://` or `wss://` (TLS via the built-in dynamic OpenSSL
-  backend, same `verify_tls`/`ca_file`/`ca_path`/`cert_file`/`key_file` options
+  connects to `ws://` or `wss://` (TLS via the built-in pure-Rust TLS 1.3
+  client, same `verify_tls`/`ca_file`/`ca_path`/`cert_file`/`key_file` options
   as `http_request`), performs the HTTP/1.1 upgrade, sends `messages`, then
   reads responses. Each input message is a string (text frame), `bytes`
   (binary frame), or map `{type: "text"|"binary"|"ping"|"close", data?, code?,

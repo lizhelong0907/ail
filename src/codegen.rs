@@ -13,42 +13,6 @@ const RUNTIME_VALUE: &str = include_str!("value.rs");
 const RUNTIME_EVAL: &str = include_str!("eval.rs");
 const RUNTIME_STDLIB: &str = include_str!("stdlib.rs");
 
-#[cfg(windows)]
-pub const OPENSSL_DLLS: [(&str, &[u8]); 2] = [
-    ("libssl-3-x64.dll", include_bytes!("../vendor/windows/libssl-3-x64.dll")),
-    ("libcrypto-3-x64.dll", include_bytes!("../vendor/windows/libcrypto-3-x64.dll")),
-];
-
-/// Extract bundled OpenSSL DLLs to a per-user temp directory on Windows.
-#[cfg(windows)]
-pub fn prepare_windows_openssl() -> Option<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join("ail2-openssl-bundle");
-    if std::fs::create_dir_all(&dir).is_err() { return None; }
-    for (name, bytes) in OPENSSL_DLLS.iter() {
-        let p = dir.join(name);
-        let ok = std::fs::metadata(&p).map(|m| m.len() == bytes.len() as u64).unwrap_or(false);
-        if !ok {
-            if std::fs::write(&p, bytes).is_err() { return None; }
-        }
-    }
-    Some(dir)
-}
-#[cfg(not(windows))]
-pub fn prepare_windows_openssl() -> Option<std::path::PathBuf> { None }
-
-/// Ship the bundled OpenSSL DLLs next to an AOT output binary on Windows.
-#[cfg(windows)]
-pub fn deploy_windows_openssl_beside(out: &std::path::Path) {
-    if let Some(dir) = out.parent() {
-        if !dir.as_os_str().is_empty() && std::fs::create_dir_all(dir).is_ok() {
-            for (name, bytes) in OPENSSL_DLLS.iter() {
-                let _ = std::fs::write(dir.join(name), bytes);
-            }
-        }
-    }
-}
-#[cfg(not(windows))]
-pub fn deploy_windows_openssl_beside(_out: &std::path::Path) {}
 
 fn rust_str(s: &str) -> String {
     let mut out = String::from("\"");

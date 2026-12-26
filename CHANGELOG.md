@@ -2,6 +2,31 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Ecosystem (v1, part 2) — pure-Rust TLS 1.3 (client + server), OpenSSL removed
+- New TLS 1.3 stack in `src/stdlib.rs` with zero dependencies: SHA-384, generic HMAC/HKDF (SHA-256 /
+  SHA-384, HKDF-Expand-Label), X25519 (RFC 7748 ladder), a generic Montgomery bignum, ECDSA P-256
+  (verify + sign + public-from-private), RSA (PKCS#1 v1.5 verify, PSS verify + sign, MGF1), PEM/DER
+  readers, X.509 certificate parser (issuer/subject, validity, SPKI RSA/P-256, basicConstraints, SAN
+  DNS/IP), chain verification with system CA bundle / `ca_file` / `ca_path` (parsed roots cached),
+  wildcard hostname matching, private key parsing (PKCS#8, PKCS#1 RSA, SEC1 EC).
+- Protocol: record layer (AES-GCM, sequence nonces, alerts, close_notify), ClientHello/ServerHello,
+  EncryptedExtensions (ALPN), Certificate, CertificateRequest, CertificateVerify, Finished, key
+  schedule; suites `TLS_AES_128_GCM_SHA256` / `TLS_AES_256_GCM_SHA384`; X25519 key shares; mTLS both
+  directions (server sends `certificate_required` fatal alert on missing/invalid client cert).
+- `TlsStream` / `TlsServerCtx` rewritten over the new stack; `https://`, `wss://`, `http_serve` TLS
+  and `ws_serve` TLS all use it. Removed the OpenSSL `dlopen` block, the Windows DLL bundling
+  (`vendor/windows/` 6.7 MB of DLLs deleted, `prepare_windows_openssl`/`deploy_windows_openssl_beside`
+  removed); https no longer falls back to curl.
+- Verified interoperable with OpenSSL via Python `ssl` and `openssl s_server`: RSA-2048 and ECDSA
+  P-256 servers, TLS_AES_256_GCM_SHA384, mTLS with ECDSA client certs in both directions, hostname
+  mismatch rejection, `verify_tls: false`.
+- Tests: 5 new unit tests (`x25519_rfc7748_vectors`, `hkdf_sha384_and_hmac_vectors`,
+  `p256_ecdsa_rfc6979_and_roundtrip`, `rsa_pkcs1_verify_openssl_vector`,
+  `rsa_pss_sign_verify_and_openssl_interop`) and integration test
+  `pure_rust_tls_ecdsa_mtls_and_hostname_checks` (fixtures `tests/fixtures/pure_tls_*` +
+  `pure_tls_peer.py`). Total **7 unit + 80 integration**; existing `builtin_tls_*` tests pass on the
+  new stack.
+
 ### Ecosystem (v1) — raw sockets, pure-Rust DNS, CI
 - 16 new `net_*` builtins (stdlib.rs) on an integer handle table: TCP connect/listen/accept, stream
   read/read_exact/read_all/write/close/peer/local, UDP bind/send/recv, Unix listen/connect; IPv4 + IPv6;

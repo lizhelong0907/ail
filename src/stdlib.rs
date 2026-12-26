@@ -1442,11 +1442,7 @@ const SHA512_K: [u64; 80] = [
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 ];
 
-fn sha512_bytes(data: &[u8]) -> [u8; 64] {
-    let mut h: [u64; 8] = [
-        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
-        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
-    ];
+fn sha512_core(data: &[u8], mut h: [u64; 8]) -> [u64; 8] {
     let mut msg = data.to_vec();
     let bitlen = (data.len() as u128).wrapping_mul(8);
     msg.push(0x80);
@@ -1476,8 +1472,26 @@ fn sha512_bytes(data: &[u8]) -> [u8; 64] {
         h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b); h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
         h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f); h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
     }
+    h
+}
+
+fn sha512_bytes(data: &[u8]) -> [u8; 64] {
+    let h = sha512_core(data, [
+        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+    ]);
     let mut out = [0u8; 64];
     for i in 0..8 { out[i*8..i*8+8].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+
+fn tls_sha384_bytes(data: &[u8]) -> [u8; 48] {
+    let h = sha512_core(data, [
+        0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+        0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+    ]);
+    let mut out = [0u8; 48];
+    for i in 0..6 { out[i*8..i*8+8].copy_from_slice(&h[i].to_be_bytes()); }
     out
 }
 
@@ -3587,131 +3601,12 @@ fn b_html_links(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(str_list(html_attr_values(html, "href")))
 }
 
-// ---------------- Built-in TLS client (runtime dynamic OpenSSL) ----------------
-// https:// uses libssl/libcrypto loaded at runtime via dlopen/LoadLibraryA
-// (no Cargo dependency, no external process). If OpenSSL is unavailable the
-// HTTP layer falls back to curl (preserving the old behavior). Certificate
-// and hostname verification are on by default; `verify_tls: false` disables
-// them explicitly for local/self-signed endpoints.
-
-struct OpenSslApi {
-    client_method: unsafe extern "C" fn() -> *const std::ffi::c_void,
-    server_method: Option<unsafe extern "C" fn() -> *const std::ffi::c_void>,
-    use_certificate_file: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, std::ffi::c_int) -> std::ffi::c_int>,
-    use_privatekey_file: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, std::ffi::c_int) -> std::ffi::c_int>,
-    check_privatekey: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int>,
-    accept: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int>,
-    ctx_new: unsafe extern "C" fn(*const std::ffi::c_void) -> *mut std::ffi::c_void,
-    ctx_free: unsafe extern "C" fn(*mut std::ffi::c_void),
-    ctx_set_verify: unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_void),
-    ctx_set_verify_depth: unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int),
-    ctx_set_default_verify_paths: unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int,
-    ctx_load_verify_locations: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, *const std::ffi::c_char) -> std::ffi::c_int>,
-    ssl_new: unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void,
-    ssl_free: unsafe extern "C" fn(*mut std::ffi::c_void),
-    set_fd: unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int,
-    ctrl: Option<unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, std::ffi::c_long, *mut std::ffi::c_void) -> std::ffi::c_long>,
-    set_tlsext_host_name: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> std::ffi::c_int>,
-    set1_host: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> std::ffi::c_int>,
-    get0_param: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void>,
-    connect: unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int,
-    get_error: unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int,
-    read: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int,
-    write: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int,
-    shutdown: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int>,
-    get_verify_result: unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_long,
-    err_get_error: Option<unsafe extern "C" fn() -> std::ffi::c_ulong>,
-    err_error_string_n: Option<unsafe extern "C" fn(std::ffi::c_ulong, *mut std::ffi::c_char, usize)>,
-    ip_set1_asc: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> std::ffi::c_int>,
-    set_alpn_protos: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const u8, u32) -> std::ffi::c_int>,
-    get0_alpn_selected: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut *const u8, *mut u32)>,
-    ctx_set_alpn_select_cb: Option<unsafe extern "C" fn(*mut std::ffi::c_void, Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut *const u8, *mut u8, *const u8, u32, *mut std::ffi::c_void) -> std::ffi::c_int>, *mut std::ffi::c_void)>,
-}
-
-static OPENSSL_API: OnceLock<Option<OpenSslApi>> = OnceLock::new();
-
-fn load_openssl_api() -> Option<OpenSslApi> {
-    let ssl_names: &[&[u8]] = if cfg!(target_os = "macos") {
-        &[b"libssl.3.dylib\0", b"libssl.1.1.dylib\0", b"libssl.dylib\0"]
-    } else if cfg!(windows) {
-        &[b"libssl-3-x64.dll\0", b"libssl-3.dll\0", b"libssl-1_1-x64.dll\0", b"libssl.dll\0", b"ssleay32.dll\0"]
-    } else {
-        &[b"libssl.so.3\0", b"libssl.so.1.1\0", b"libssl.so\0"]
-    };
-    let crypto_names: &[&[u8]] = if cfg!(target_os = "macos") {
-        &[b"libcrypto.3.dylib\0", b"libcrypto.1.1.dylib\0", b"libcrypto.dylib\0"]
-    } else if cfg!(windows) {
-        &[b"libcrypto-3-x64.dll\0", b"libcrypto-3.dll\0", b"libcrypto-1_1-x64.dll\0", b"libcrypto.dll\0", b"libeay32.dll\0"]
-    } else {
-        &[b"libcrypto.so.3\0", b"libcrypto.so.1.1\0", b"libcrypto.so\0"]
-    };
-    let ssl_h = dyn_open_names(ssl_names)?;
-    let crypto_h = dyn_open_names(crypto_names).unwrap_or(ssl_h);
-    unsafe fn sym<T: Copy>(h: usize, name: &str) -> Option<T> {
-        let p = dyn_sym(h, name)? as *const ();
-        if std::mem::size_of::<T>() != std::mem::size_of::<*const ()>() { return None; }
-        Some(std::mem::transmute_copy::<*const (), T>(&p))
-    }
-    unsafe fn sym_any<T: Copy>(a: usize, b: usize, name: &str) -> Option<T> {
-        sym(a, name).or_else(|| sym(b, name))
-    }
-    unsafe {
-        let client_method = sym_any(ssl_h, crypto_h, "TLS_client_method")
-            .or_else(|| sym_any(ssl_h, crypto_h, "SSLv23_client_method"))?;
-        Some(OpenSslApi {
-            client_method,
-            server_method: sym_any(ssl_h, crypto_h, "TLS_server_method"),
-            use_certificate_file: sym(ssl_h, "SSL_CTX_use_certificate_file"),
-            use_privatekey_file: sym(ssl_h, "SSL_CTX_use_PrivateKey_file"),
-            check_privatekey: sym(ssl_h, "SSL_CTX_check_private_key"),
-            accept: sym(ssl_h, "SSL_accept"),
-            ctx_new: sym(ssl_h, "SSL_CTX_new")?,
-            ctx_free: sym(ssl_h, "SSL_CTX_free")?,
-            ctx_set_verify: sym(ssl_h, "SSL_CTX_set_verify")?,
-            ctx_set_verify_depth: sym(ssl_h, "SSL_CTX_set_verify_depth")?,
-            ctx_set_default_verify_paths: sym(ssl_h, "SSL_CTX_set_default_verify_paths")?,
-            ctx_load_verify_locations: sym(ssl_h, "SSL_CTX_load_verify_locations"),
-            ssl_new: sym(ssl_h, "SSL_new")?,
-            ssl_free: sym(ssl_h, "SSL_free")?,
-            set_fd: sym(ssl_h, "SSL_set_fd")?,
-            ctrl: sym(ssl_h, "SSL_ctrl"),
-            set_tlsext_host_name: sym(ssl_h, "SSL_set_tlsext_host_name"),
-            set1_host: sym_any(ssl_h, crypto_h, "SSL_set1_host"),
-            get0_param: sym(ssl_h, "SSL_get0_param"),
-            connect: sym(ssl_h, "SSL_connect")?,
-            get_error: sym(ssl_h, "SSL_get_error")?,
-            read: sym(ssl_h, "SSL_read")?,
-            write: sym(ssl_h, "SSL_write")?,
-            shutdown: sym(ssl_h, "SSL_shutdown"),
-            get_verify_result: sym(ssl_h, "SSL_get_verify_result")?,
-            err_get_error: sym_any(ssl_h, crypto_h, "ERR_get_error"),
-            err_error_string_n: sym_any(ssl_h, crypto_h, "ERR_error_string_n"),
-            ip_set1_asc: sym_any(ssl_h, crypto_h, "X509_VERIFY_PARAM_set1_ip_asc"),
-            set_alpn_protos: sym(ssl_h, "SSL_set_alpn_protos"),
-            get0_alpn_selected: sym(ssl_h, "SSL_get0_alpn_selected"),
-            ctx_set_alpn_select_cb: sym(ssl_h, "SSL_CTX_set_alpn_select_cb"),
-        })
-    }
-}
-
-fn openssl_api() -> Option<&'static OpenSslApi> {
-    OPENSSL_API.get_or_init(load_openssl_api).as_ref()
-}
-
-fn tls_error_detail(api: &OpenSslApi, prefix: &str) -> String {
-    let mut msgs: Vec<String> = Vec::new();
-    if let (Some(get), Some(fmt)) = (api.err_get_error, api.err_error_string_n) {
-        for _ in 0..4 {
-            let e = unsafe { get() };
-            if e == 0 { break; }
-            let mut buf = [0i8; 256];
-            unsafe { fmt(e, buf.as_mut_ptr(), buf.len()); }
-            let cs = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
-            msgs.push(cs.to_string_lossy().into_owned());
-        }
-    }
-    if msgs.is_empty() { prefix.to_string() } else { format!("{prefix}: {}", msgs.join("; ")) }
-}
+// ---------------- Built-in TLS 1.3 (pure Rust) ----------------
+// https:// and wss:// use our own TLS 1.3 implementation (the tls13_* functions below): no OpenSSL,
+// no C libraries, no external crate. TLS_AES_128_GCM_SHA256 / TLS_AES_256_GCM_SHA384 with X25519 key
+// exchange, RSA (PKCS#1 / PSS) and ECDSA P-256 certificates, chain + hostname verification against
+// the system CA bundle or a custom ca_file / ca_path, ALPN (h2 / http/1.1) and mTLS.
+// `verify_tls: false` disables chain + hostname + CertificateVerify checks explicitly.
 
 #[derive(Clone)]
 struct TlsOptions {
@@ -3733,83 +3628,38 @@ fn tls_opts_from(m: Option<&crate::value::MapData>) -> TlsOptions {
 }
 
 struct TlsStream {
-    ssl: *mut std::ffi::c_void,
-    ctx: *mut std::ffi::c_void,
-    owns_ctx: bool,
-    _tcp: std::net::TcpStream,
-    api: &'static OpenSslApi,
+    tcp: std::net::TcpStream,
+    conn: TlsConn,
     timeout: std::time::Duration,
     alpn: Option<String>,
 }
 
 impl TlsStream {
-    fn set_poll_timeout(&mut self, d: std::time::Duration) {
-        self.timeout = d;
-        let _ = self._tcp.set_read_timeout(Some(d));
-        let _ = self._tcp.set_write_timeout(Some(d));
-    }
+    fn set_poll_timeout(&mut self, d: std::time::Duration) { self.timeout = d; }
+}
+
+impl std::io::Read for TlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.conn.read_app(&self.tcp, self.timeout, buf) }
+}
+
+impl std::io::Write for TlsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.conn.write_app(&self.tcp, self.timeout, buf) }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 impl Drop for TlsStream {
     fn drop(&mut self) {
-        unsafe {
-            if let Some(sd) = self.api.shutdown { let _ = sd(self.ssl); }
-            (self.api.ssl_free)(self.ssl);
-            if self.owns_ctx && !self.ctx.is_null() { (self.api.ctx_free)(self.ctx); }
-        }
+        self.conn.send_close(&self.tcp, self.timeout);
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
     }
 }
 
-fn tls_query_alpn(api: &OpenSslApi, ssl: *mut std::ffi::c_void) -> Option<String> {
-    let f = api.get0_alpn_selected?;
-    let mut ptr: *const u8 = std::ptr::null();
-    let mut len: u32 = 0;
-    unsafe { f(ssl, &mut ptr, &mut len); }
-    if ptr.is_null() || len == 0 { return None; }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    Some(String::from_utf8_lossy(bytes).into_owned())
-}
-
-unsafe extern "C" fn openssl_alpn_select_cb(_ssl: *mut std::ffi::c_void, out: *mut *const u8, outlen: *mut u8, input: *const u8, inlen: u32, _arg: *mut std::ffi::c_void) -> std::ffi::c_int {
-    if input.is_null() { return 3; }
-    let protos = std::slice::from_raw_parts(input, inlen as usize);
-    let mut p = 0usize;
-    let mut has_h2 = false;
-    let mut has_http11 = false;
-    while p < protos.len() {
-        let l = protos[p] as usize;
-        p += 1;
-        if p + l > protos.len() { break; }
-        let name = &protos[p..p + l];
-        if name == b"h2" { has_h2 = true; }
-        else if name == b"http/1.1" { has_http11 = true; }
-        p += l;
+fn tls_load_client_auth(tls: &TlsOptions) -> Result<Option<(Vec<Vec<u8>>, TlsPrivKey)>, String> {
+    match (&tls.cert_file, &tls.key_file) {
+        (Some(c), Some(k)) => Ok(Some((tls_load_cert_chain(c)?, tls_load_private_key(k)?))),
+        (Some(_), None) | (None, Some(_)) => Err("tls: cert_file and key_file must be set together".into()),
+        _ => Ok(None),
     }
-    if has_h2 {
-        *out = b"h2".as_ptr();
-        *outlen = 2;
-        return 0; // SSL_TLSEXT_ERR_OK
-    }
-    if has_http11 {
-        *out = b"http/1.1".as_ptr();
-        *outlen = 8;
-        return 0;
-    }
-    3 // SSL_TLSEXT_ERR_NOACK
-}
-
-fn tls_load_cert_key(api: &OpenSslApi, ctx: *mut std::ffi::c_void, cert_file: &str, key_file: &str) -> Result<(), String> {
-    use std::ffi::CString;
-    let cf = CString::new(cert_file).map_err(|_| "tls: invalid cert_file path".to_string())?;
-    let kf = CString::new(key_file).map_err(|_| "tls: invalid key_file path".to_string())?;
-    let use_cert = api.use_certificate_file.ok_or_else(|| "tls: SSL_CTX_use_certificate_file unavailable".to_string())?;
-    let use_key = api.use_privatekey_file.ok_or_else(|| "tls: SSL_CTX_use_PrivateKey_file unavailable".to_string())?;
-    let check = api.check_privatekey.ok_or_else(|| "tls: SSL_CTX_check_private_key unavailable".to_string())?;
-    // SSL_FILETYPE_PEM = 1
-    if unsafe { use_cert(ctx, cf.as_ptr(), 1) } != 1 { return Err(tls_error_detail(api, "tls: loading certificate file failed")); }
-    if unsafe { use_key(ctx, kf.as_ptr(), 1) } != 1 { return Err(tls_error_detail(api, "tls: loading private key file failed")); }
-    if unsafe { check(ctx) } != 1 { return Err(tls_error_detail(api, "tls: certificate and private key do not match")); }
-    Ok(())
 }
 
 fn tls_connect(tcp: std::net::TcpStream, host: &str, tls: &TlsOptions, timeout_s: i64) -> Result<TlsStream, String> {
@@ -3817,252 +3667,51 @@ fn tls_connect(tcp: std::net::TcpStream, host: &str, tls: &TlsOptions, timeout_s
 }
 
 fn tls_connect_alpn(tcp: std::net::TcpStream, host: &str, tls: &TlsOptions, timeout_s: i64, alpn: Option<&[u8]>) -> Result<TlsStream, String> {
-    use std::ffi::{CString, c_void};
-    let api = openssl_api().ok_or_else(|| "tls: OpenSSL libssl not found".to_string())?;
-    let verify = tls.verify;
-    let ca_file = tls.ca_file.as_deref();
-    let ca_path = tls.ca_path.as_deref();
-    let method = unsafe { (api.client_method)() };
-    let ctx = unsafe { (api.ctx_new)(method) };
-    if ctx.is_null() { return Err(tls_error_detail(api, "tls: SSL_CTX_new failed")); }
-    let cleanup_ctx = |ctx: *mut c_void| { unsafe { (api.ctx_free)(ctx); } };
-    if let Some(cf) = tls.cert_file.as_deref() {
-        let kf = match tls.key_file.as_deref() { Some(k) => k, None => { cleanup_ctx(ctx); return Err("tls: cert_file requires key_file".into()); } };
-        if let Err(e) = tls_load_cert_key(api, ctx, cf, kf) { cleanup_ctx(ctx); return Err(e); }
-    } else if tls.key_file.is_some() {
-        cleanup_ctx(ctx);
-        return Err("tls: key_file requires cert_file".into());
-    }
-    if verify {
-        unsafe { (api.ctx_set_verify)(ctx, 1, std::ptr::null()); (api.ctx_set_verify_depth)(ctx, 10); }
-        let env_set = std::env::var("SSL_CERT_FILE").is_ok() || std::env::var("SSL_CERT_DIR").is_ok();
-        let rc = if ca_file.is_some() || ca_path.is_some() {
-            match api.ctx_load_verify_locations {
-                Some(f) => {
-                    let cf = match ca_file { Some(p) => Some(CString::new(p).map_err(|_| "tls: invalid ca_file path".to_string())?), None => None };
-                    let cp = match ca_path { Some(p) => Some(CString::new(p).map_err(|_| "tls: invalid ca_path".to_string())?), None => None };
-                    unsafe { f(ctx, cf.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null()), cp.as_ref().map(|s| s.as_ptr()).unwrap_or(std::ptr::null())) }
-                }
-                None => { cleanup_ctx(ctx); return Err("tls: ca_file/ca_path requested but SSL_CTX_load_verify_locations unavailable".into()); }
-            }
-        } else {
-            let rc = unsafe { (api.ctx_set_default_verify_paths)(ctx) };
-            let _ = env_set;
-            rc
-        };
-        if rc != 1 {
-            cleanup_ctx(ctx);
-            return Err(tls_error_detail(api, "tls: loading CA trust store failed"));
-        }
-    } else {
-        unsafe { (api.ctx_set_verify)(ctx, 0, std::ptr::null()); }
-    }
-    let ssl = unsafe { (api.ssl_new)(ctx) };
-    if ssl.is_null() {
-        cleanup_ctx(ctx);
-        return Err(tls_error_detail(api, "tls: SSL_new failed"));
-    }
-    let cleanup_ssl = |ssl: *mut c_void, ctx: *mut c_void| { unsafe { (api.ssl_free)(ssl); (api.ctx_free)(ctx); } };
-    #[cfg(unix)]
-    let fd = {
-        use std::os::unix::io::AsRawFd;
-        tcp.as_raw_fd()
-    };
-    #[cfg(windows)]
-    let fd = {
-        use std::os::windows::io::AsRawSocket;
-        tcp.as_raw_socket() as std::ffi::c_int
-    };
-    #[cfg(not(any(unix, windows)))]
-    let fd = -1i32;
-    if unsafe { (api.set_fd)(ssl, fd as std::ffi::c_int) } != 1 {
-        cleanup_ssl(ssl, ctx);
-        return Err(tls_error_detail(api, "tls: SSL_set_fd failed"));
-    }
-    if let (Some(protos), Some(set_alpn)) = (alpn, api.set_alpn_protos) {
-        if unsafe { set_alpn(ssl, protos.as_ptr(), protos.len() as u32) } != 0 {
-            cleanup_ssl(ssl, ctx);
-            return Err("tls: SSL_set_alpn_protos failed".into());
-        }
-    }
-    let c_host = match CString::new(host) { Ok(c) => c, Err(_) => { cleanup_ssl(ssl, ctx); return Err("tls: invalid host name".into()); } };
-    let is_ip = host.parse::<std::net::IpAddr>().is_ok();
-    // SNI for DNS names (skip for IP literals).
-    if !is_ip {
-        let sni_rc = if let Some(f) = api.set_tlsext_host_name {
-            unsafe { f(ssl, c_host.as_ptr()) }
-        } else if cfg!(target_arch = "x86_64") || cfg!(windows) {
-            match api.ctrl {
-                Some(ctrl) => unsafe { ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0, c_host.as_ptr() as *mut c_void) as std::ffi::c_int },
-                None => 0,
-            }
-        } else { 1 };
-        if sni_rc != 1 {
-            let msg = tls_error_detail(api, "tls: setting SNI failed");
-            cleanup_ssl(ssl, ctx);
-            return Err(msg);
-        }
-    }
-    if verify {
-        if is_ip {
-            let ok = match (api.get0_param, api.ip_set1_asc) {
-                (Some(getp), Some(setip)) => unsafe { setip(getp(ssl), c_host.as_ptr()) == 1 },
-                _ => false,
-            };
-            if !ok {
-                cleanup_ssl(ssl, ctx);
-                return Err("tls: IP hostname verification unavailable".into());
-            }
-        } else {
-            let ok = match api.set1_host {
-                Some(f) => unsafe { f(ssl, c_host.as_ptr()) == 1 },
-                None => false,
-            };
-            if !ok {
-                cleanup_ssl(ssl, ctx);
-                return Err("tls: hostname verification unavailable".into());
-            }
-        }
-    }
-    let rc = unsafe { (api.connect)(ssl) };
-    if rc != 1 {
-        let msg = tls_error_detail(api, &format!("tls: handshake failed (ssl error {})", unsafe { (api.get_error)(ssl, rc) }));
-        cleanup_ssl(ssl, ctx);
-        return Err(msg);
-    }
-    if verify {
-        let vr = unsafe { (api.get_verify_result)(ssl) };
-        if vr != 0 {
-            let msg = tls_error_detail(api, &format!("tls: certificate verification failed (code {vr})"));
-            cleanup_ssl(ssl, ctx);
-            return Err(msg);
-        }
-    }
-    let alpn_sel = tls_query_alpn(api, ssl);
-    Ok(TlsStream { ssl, ctx, owns_ctx: true, _tcp: tcp, api, timeout: std::time::Duration::from_secs(timeout_s.max(1) as u64), alpn: alpn_sel })
+    let timeout = std::time::Duration::from_secs(timeout_s.max(1) as u64);
+    let _ = tcp.set_nodelay(true);
+    let client_auth = tls_load_client_auth(tls)?;
+    let (conn, alpn_sel) = tls13_client_handshake(&tcp, host, tls.verify, tls.ca_file.as_deref(), tls.ca_path.as_deref(), client_auth.as_ref(), alpn, timeout)?;
+    Ok(TlsStream { tcp, conn, timeout, alpn: alpn_sel })
 }
 
 struct TlsServerCtx {
-    ctx: *mut std::ffi::c_void,
-    api: &'static OpenSslApi,
+    cfg: TlsServerConfig,
 }
 unsafe impl Send for TlsServerCtx {}
 unsafe impl Sync for TlsServerCtx {}
-impl Drop for TlsServerCtx {
-    fn drop(&mut self) { unsafe { (self.api.ctx_free)(self.ctx); } }
-}
 
 fn tls_server_ctx_create(cert_file: &str, key_file: &str, client_ca: Option<&str>) -> Result<TlsServerCtx, String> {
     tls_server_ctx_create_mode(cert_file, key_file, client_ca, false)
 }
 
 fn tls_server_ctx_create_mode(cert_file: &str, key_file: &str, client_ca: Option<&str>, http2_alpn: bool) -> Result<TlsServerCtx, String> {
-    use std::ffi::{CString, c_void};
-    let api = openssl_api().ok_or_else(|| "tls: OpenSSL libssl not found".to_string())?;
-    let method = unsafe { (api.server_method.ok_or_else(|| "tls: TLS_server_method unavailable".to_string())?)() };
-    let ctx = unsafe { (api.ctx_new)(method) };
-    if ctx.is_null() { return Err(tls_error_detail(api, "tls: SSL_CTX_new failed")); }
-    let fail = |e: String| -> Result<TlsServerCtx, String> { unsafe { (api.ctx_free)(ctx); } Err(e) };
-    if let Err(e) = tls_load_cert_key(api, ctx, cert_file, key_file) { return fail(e); }
-    if let Some(ca) = client_ca {
-        unsafe { (api.ctx_set_verify)(ctx, 3 /* PEER | FAIL_IF_NO_PEER_CERT */, std::ptr::null()); (api.ctx_set_verify_depth)(ctx, 10); }
-        let load = match api.ctx_load_verify_locations { Some(f) => f, None => return fail("tls: client CA loading unavailable".into()) };
-        let cf = match CString::new(ca) { Ok(c) => c, Err(_) => return fail("tls: invalid tls_client_ca path".into()) };
-        if unsafe { load(ctx, cf.as_ptr(), std::ptr::null()) } != 1 { return fail(tls_error_detail(api, "tls: loading client CA failed")); }
-    } else {
-        unsafe { (api.ctx_set_verify)(ctx, 0, std::ptr::null()); }
-    }
-    if http2_alpn {
-        if let Some(cb) = api.ctx_set_alpn_select_cb {
-            unsafe { cb(ctx, Some(openssl_alpn_select_cb), std::ptr::null_mut()); }
+    let chain = tls_load_cert_chain(cert_file)?;
+    if chain.is_empty() { return Err(format!("tls: certificate file {cert_file} is empty")); }
+    let key = tls_load_private_key(key_file)?;
+    let leaf = x509_parse_cert(&chain[0]).map_err(|e| format!("tls: cannot parse leaf certificate {cert_file}: {e}"))?;
+    let trim = |v: &[u32]| { let mut v = v.to_vec(); while v.len() > 1 && *v.last().unwrap() == 0 { v.pop(); } v };
+    match (&leaf.spki, &key) {
+        (TlsPubKey::EcP256 { x, y }, TlsPrivKey::EcP256 { x: kx, y: ky, .. }) => {
+            if x != kx || y != ky { return Err("tls: private key does not match the certificate".into()); }
         }
+        (TlsPubKey::Rsa { n: cn, .. }, TlsPrivKey::Rsa { n: kn, .. }) => {
+            if trim(cn) != trim(kn) { return Err("tls: private key does not match the certificate".into()); }
+        }
+        (TlsPubKey::Unsupported(t), _) => return Err(format!("tls: unsupported certificate key type {t}")),
+        _ => return Err("tls: private key does not match the certificate".into()),
     }
-    Ok(TlsServerCtx { ctx, api })
+    let client_roots = match client_ca {
+        Some(p) => Some(tls_roots_cached(Some(p), None)?),
+        None => None,
+    };
+    Ok(TlsServerCtx { cfg: TlsServerConfig { chain, key, client_roots, alpn_protos: Vec::new(), http2_alpn } })
 }
 
 fn tls_accept(server: &TlsServerCtx, tcp: std::net::TcpStream, timeout_ms: i64) -> Result<TlsStream, String> {
-    use std::ffi::c_void;
-    let api = server.api;
-    let ssl = unsafe { (api.ssl_new)(server.ctx) };
-    if ssl.is_null() { return Err(tls_error_detail(api, "tls: SSL_new failed")); }
-    #[cfg(unix)]
-    let fd = { use std::os::unix::io::AsRawFd; tcp.as_raw_fd() };
-    #[cfg(windows)]
-    let fd = { use std::os::windows::io::AsRawSocket; tcp.as_raw_socket() as std::ffi::c_int };
-    #[cfg(not(any(unix, windows)))]
-    let fd = -1i32;
-    if unsafe { (api.set_fd)(ssl, fd as std::ffi::c_int) } != 1 {
-        unsafe { (api.ssl_free)(ssl); }
-        return Err(tls_error_detail(api, "tls: SSL_set_fd failed"));
-    }
-    let accept = match api.accept { Some(f) => f, None => { unsafe { (api.ssl_free)(ssl); } return Err("tls: SSL_accept unavailable".into()); } };
-    let rc = unsafe { accept(ssl) };
-    if rc != 1 {
-        let msg = tls_error_detail(api, &format!("tls: server handshake failed (ssl error {})", unsafe { (api.get_error)(ssl, rc) }));
-        unsafe { (api.ssl_free)(ssl); }
-        return Err(msg);
-    }
-    let alpn_sel = tls_query_alpn(api, ssl);
-    Ok(TlsStream { ssl, ctx: std::ptr::null_mut(), owns_ctx: false, _tcp: tcp, api, timeout: std::time::Duration::from_millis(timeout_ms.max(1) as u64), alpn: alpn_sel })
-}
-
-impl std::io::Read for TlsStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        let start = std::time::Instant::now();
-        let len = buf.len().min(i32::MAX as usize) as std::ffi::c_int;
-        loop {
-            let rc = unsafe { (self.api.read)(self.ssl, buf.as_mut_ptr() as *mut std::ffi::c_void, len) };
-            if rc > 0 { return Ok(rc as usize); }
-            let err = unsafe { (self.api.get_error)(self.ssl, rc) };
-            match err {
-                2 | 3 => {
-                    let os = std::io::Error::last_os_error();
-                    if matches!(os.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { return Err(os); }
-                    if start.elapsed() >= self.timeout { return Err(Error::new(ErrorKind::TimedOut, "TLS read timed out")); }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                6 => return Ok(0),
-                5 => {
-                    if rc == 0 { return Ok(0); }
-                    let os = std::io::Error::last_os_error();
-                    if matches!(os.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { return Err(os); }
-                    let msg = tls_error_detail(self.api, "TLS syscall error");
-                    return Err(Error::new(ErrorKind::UnexpectedEof, msg));
-                }
-                _ => {
-                    let msg = tls_error_detail(self.api, &format!("TLS read failed (ssl error {err})"));
-                    return Err(Error::new(ErrorKind::Other, msg));
-                }
-            }
-        }
-    }
-}
-
-impl std::io::Write for TlsStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        let start = std::time::Instant::now();
-        let len = buf.len().min(i32::MAX as usize) as std::ffi::c_int;
-        loop {
-            let rc = unsafe { (self.api.write)(self.ssl, buf.as_ptr() as *const std::ffi::c_void, len) };
-            if rc > 0 { return Ok(rc as usize); }
-            let err = unsafe { (self.api.get_error)(self.ssl, rc) };
-            match err {
-                2 | 3 => {
-                    let os = std::io::Error::last_os_error();
-                    if matches!(os.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { return Err(os); }
-                    if start.elapsed() >= self.timeout { return Err(Error::new(ErrorKind::TimedOut, "TLS write timed out")); }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                _ => {
-                    let msg = tls_error_detail(self.api, &format!("TLS write failed (ssl error {err})"));
-                    return Err(Error::new(ErrorKind::Other, msg));
-                }
-            }
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    let timeout = std::time::Duration::from_millis(timeout_ms.max(1) as u64);
+    let _ = tcp.set_nodelay(true);
+    let (conn, alpn_sel) = tls13_server_handshake(&tcp, &server.cfg, timeout)?;
+    Ok(TlsStream { tcp, conn, timeout, alpn: alpn_sel })
 }
 
 enum HttpStream {
@@ -6116,7 +5765,7 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
     let scheme_supported = |u: &str| -> bool {
         let l = u.to_ascii_lowercase();
         if l.starts_with("http://") { true }
-        else if l.starts_with("https://") { openssl_api().is_some() }
+        else if l.starts_with("https://") { true }
         else { false }
     };
     if !scheme_supported(&url) {
@@ -6131,7 +5780,7 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
         }
         let (scheme, host, port, path) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_request: {e}"), node))?;
         let (status, resp_headers, resp_body) = http_native_once(&host, port, &path, &scheme, &cur_method, &headers, cur_body.as_deref(), timeout, &tls, http2_opt)
-            .map_err(|e| if e.starts_with("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
+            .map_err(|e| if e.starts_with("tls:") || e.contains("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
         let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
         if follow && is_redirect {
             if let Some(loc) = resp_headers.get("location") {
@@ -6293,7 +5942,7 @@ fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String,
     let scheme_supported = |u: &str| -> bool {
         let l = u.to_ascii_lowercase();
         if l.starts_with("http://") { true }
-        else if l.starts_with("https://") { openssl_api().is_some() }
+        else if l.starts_with("https://") { true }
         else { false }
     };
     for hop in 0..=max_redirects {
@@ -6302,7 +5951,7 @@ fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String,
         }
         let (scheme, host, port, upath) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_download: {e}"), node))?;
         let (mut stream, status, resp_headers, work) = http_connect_and_head(&host, port, &upath, &scheme, &cur_method, headers, cur_body.as_deref(), timeout_s, tls)
-            .map_err(|e| if e.starts_with("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
+            .map_err(|e| if e.starts_with("tls:") || e.contains("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
         if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp_headers.get("location") {
                 if hop >= max_redirects { return Err(err("E_HTTP", format!("http_download: too many redirects (max {max_redirects})"), node)); }
@@ -6454,7 +6103,7 @@ fn b_http_download(args: &[Value], node: &str) -> Result<Value, AilError> {
         }
     }
     let lower = url.to_ascii_lowercase();
-    let native_ok = lower.starts_with("http://") || (lower.starts_with("https://") && openssl_api().is_some());
+    let native_ok = lower.starts_with("http://") || lower.starts_with("https://");
     if native_ok {
         http_native_download(&url, &path, &method, &headers, body, timeout, follow, max_redirects, &tls, node)
     } else {
@@ -14200,12 +13849,12 @@ fn server_stream_drain_close(s: &mut ServerStream) {
             }
         }
         ServerStream::Tls(ts) => {
-            if let Some(sd) = ts.api.shutdown { unsafe { let _ = sd(ts.ssl); } }
-            let _ = ts._tcp.shutdown(std::net::Shutdown::Write);
-            let _ = ts._tcp.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+            ts.conn.send_close(&ts.tcp, ts.timeout);
+            let _ = ts.tcp.shutdown(std::net::Shutdown::Write);
+            let _ = ts.tcp.set_read_timeout(Some(std::time::Duration::from_millis(50)));
             let mut b = [0u8; 1024];
             for _ in 0..20 {
-                match ts._tcp.read(&mut b) {
+                match (&ts.tcp).read(&mut b) {
                     Ok(0) => break,
                     Ok(_) => continue,
                     Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
@@ -15958,3 +15607,2164 @@ fn b_net_unix_listen(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 #[cfg(not(unix))]
 fn b_net_unix_listen(_args: &[Value], node: &str) -> Result<Value, AilError> { Err(err("E_NET", "net_unix_listen: unix sockets are not supported on this platform", node)) }
+
+// ======================= pure-Rust TLS 1.3: cryptography =======================
+// Everything below is self-contained: SHA-256/384, HMAC, HKDF, X25519, a generic Montgomery
+// bignum, ECDSA P-256 (verify + sign), RSA (PKCS#1 v1.5 verify, PSS verify + sign). No C
+// libraries, no external crates.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TlsHash { Sha256, Sha384 }
+
+impl TlsHash {
+    fn len(self) -> usize { match self { TlsHash::Sha256 => 32, TlsHash::Sha384 => 48 } }
+    fn block(self) -> usize { match self { TlsHash::Sha256 => 64, TlsHash::Sha384 => 128 } }
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            TlsHash::Sha256 => sha256_bytes(data).to_vec(),
+            TlsHash::Sha384 => tls_sha384_bytes(data).to_vec(),
+        }
+    }
+}
+
+fn tls_hmac(h: TlsHash, key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let bs = h.block();
+    let mut k = if key.len() > bs { h.digest(key) } else { key.to_vec() };
+    k.resize(bs, 0);
+    let mut ipad = vec![0x36u8; bs];
+    let mut opad = vec![0x5cu8; bs];
+    for i in 0..bs { ipad[i] ^= k[i]; opad[i] ^= k[i]; }
+    let mut inner = ipad;
+    inner.extend_from_slice(msg);
+    let ih = h.digest(&inner);
+    let mut outer = opad;
+    outer.extend_from_slice(&ih);
+    h.digest(&outer)
+}
+
+fn tls_hkdf_extract(h: TlsHash, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    let s = if salt.is_empty() { vec![0u8; h.len()] } else { salt.to_vec() };
+    tls_hmac(h, &s, ikm)
+}
+
+fn tls_hkdf_expand(h: TlsHash, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut t: Vec<u8> = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < len {
+        let mut m = t.clone();
+        m.extend_from_slice(info);
+        m.push(counter);
+        t = tls_hmac(h, prk, &m);
+        out.extend_from_slice(&t);
+        counter = counter.wrapping_add(1);
+        if counter == 0 { break; }
+    }
+    out.truncate(len);
+    out
+}
+
+fn tls_hkdf_expand_label(h: TlsHash, secret: &[u8], label: &str, ctx: &[u8], len: usize) -> Vec<u8> {
+    let full = format!("tls13 {label}");
+    let mut info = Vec::new();
+    info.extend_from_slice(&(len as u16).to_be_bytes());
+    info.push(full.len() as u8);
+    info.extend_from_slice(full.as_bytes());
+    info.push(ctx.len() as u8);
+    info.extend_from_slice(ctx);
+    tls_hkdf_expand(h, secret, &info, len)
+}
+
+fn tls_derive_secret(h: TlsHash, secret: &[u8], label: &str, transcript_hash: &[u8]) -> Vec<u8> {
+    tls_hkdf_expand_label(h, secret, label, transcript_hash, h.len())
+}
+
+// ---- X25519 (curve25519 scalar multiplication, RFC 7748) ----
+
+type XGf = [i64; 16];
+
+fn x_car25519(o: &mut XGf) {
+    for i in 0..16 {
+        o[i] += 1 << 16;
+        let c = o[i] >> 16;
+        if i < 15 { o[i + 1] += c - 1; } else { o[0] += 38 * (c - 1); }
+        o[i] -= c << 16;
+    }
+}
+
+fn x_sel25519(p: &mut XGf, q: &mut XGf, b: i64) {
+    let c = !(b - 1);
+    for i in 0..16 {
+        let t = c & (p[i] ^ q[i]);
+        p[i] ^= t;
+        q[i] ^= t;
+    }
+}
+
+fn x_pack25519(n: &XGf) -> [u8; 32] {
+    let mut t = *n;
+    x_car25519(&mut t); x_car25519(&mut t); x_car25519(&mut t);
+    let mut m: XGf = [0; 16];
+    for _ in 0..2 {
+        m[0] = t[0] - 0xffed;
+        for i in 1..15 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+            m[i - 1] &= 0xffff;
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        let b = (m[15] >> 16) & 1;
+        m[14] &= 0xffff;
+        x_sel25519(&mut t, &mut m, 1 - b);
+    }
+    let mut o = [0u8; 32];
+    for i in 0..16 {
+        o[2 * i] = (t[i] & 0xff) as u8;
+        o[2 * i + 1] = ((t[i] >> 8) & 0xff) as u8;
+    }
+    o
+}
+
+fn x_unpack25519(n: &[u8; 32]) -> XGf {
+    let mut o: XGf = [0; 16];
+    for i in 0..16 { o[i] = n[2 * i] as i64 + ((n[2 * i + 1] as i64) << 8); }
+    o[15] &= 0x7fff;
+    o
+}
+
+fn x_add(a: &XGf, b: &XGf) -> XGf { let mut o: XGf = [0; 16]; for i in 0..16 { o[i] = a[i] + b[i]; } o }
+fn x_sub(a: &XGf, b: &XGf) -> XGf { let mut o: XGf = [0; 16]; for i in 0..16 { o[i] = a[i] - b[i]; } o }
+
+fn x_mul(a: &XGf, b: &XGf) -> XGf {
+    let mut t = [0i64; 31];
+    for i in 0..16 {
+        for j in 0..16 { t[i + j] += a[i] * b[j]; }
+    }
+    for i in 0..15 { t[i] += 38 * t[i + 16]; }
+    let mut r: XGf = [0; 16];
+    r.copy_from_slice(&t[..16]);
+    x_car25519(&mut r);
+    x_car25519(&mut r);
+    r
+}
+
+fn x_sq(a: &XGf) -> XGf { x_mul(a, a) }
+
+fn x_inv(i: &XGf) -> XGf {
+    let mut c = *i;
+    for a in (0..=253).rev() {
+        c = x_sq(&c);
+        if a != 2 && a != 4 { c = x_mul(&c, i); }
+    }
+    c
+}
+
+fn x25519_scalarmult(k: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
+    let mut z = *k;
+    z[31] = (z[31] & 127) | 64;
+    z[0] &= 248;
+    let x = x_unpack25519(u);
+    let mut a: XGf = [0; 16]; a[0] = 1;
+    let mut b = x;
+    let mut c: XGf = [0; 16];
+    let mut d: XGf = [0; 16]; d[0] = 1;
+    let a24: XGf = [0xdb41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for i in (0..=254).rev() {
+        let r = ((z[i >> 3] >> (i & 7)) & 1) as i64;
+        x_sel25519(&mut a, &mut b, r);
+        x_sel25519(&mut c, &mut d, r);
+        let e = x_add(&a, &c);
+        let a1 = x_sub(&a, &c);
+        let c1 = x_add(&b, &d);
+        let b1 = x_sub(&b, &d);
+        let d1 = x_sq(&e);
+        let f1 = x_sq(&a1);
+        let a2 = x_mul(&c1, &a1);
+        let c2 = x_mul(&b1, &e);
+        let e2 = x_add(&a2, &c2);
+        let a3 = x_sub(&a2, &c2);
+        let b2 = x_sq(&a3);
+        let c3 = x_sub(&d1, &f1);
+        let a4 = x_mul(&c3, &a24);
+        let a5 = x_add(&a4, &d1);
+        let c4 = x_mul(&c3, &a5);
+        let a6 = x_mul(&d1, &f1);
+        let d2 = x_mul(&b2, &x);
+        let b3 = x_sq(&e2);
+        a = a6;
+        b = b3;
+        c = c4;
+        d = d2;
+        x_sel25519(&mut a, &mut b, r);
+        x_sel25519(&mut c, &mut d, r);
+    }
+    let r = x_mul(&a, &x_inv(&c));
+    x_pack25519(&r)
+}
+
+fn x25519_base(k: &[u8; 32]) -> [u8; 32] {
+    let mut u = [0u8; 32];
+    u[0] = 9;
+    x25519_scalarmult(k, &u)
+}
+
+// ---- generic Montgomery bignum (u32 limbs, little-endian) ----
+
+fn big_from_be(bytes: &[u8]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i = bytes.len();
+    while i > 0 {
+        let lo = i.saturating_sub(4);
+        let mut v = 0u32;
+        for &b in &bytes[lo..i] { v = (v << 8) | b as u32; }
+        out.push(v);
+        i = lo;
+    }
+    if out.is_empty() { out.push(0); }
+    while out.len() > 1 && *out.last().unwrap() == 0 { out.pop(); }
+    out
+}
+
+fn big_from_be_fixed(bytes: &[u8], n: usize) -> Vec<u32> {
+    let mut v = big_from_be(bytes);
+    v.resize(n, 0);
+    v
+}
+
+fn big_to_be(v: &[u32], nbytes: usize) -> Vec<u8> {
+    let mut out = vec![0u8; nbytes];
+    for i in 0..nbytes {
+        let limb = i / 4;
+        let byte = i % 4;
+        let w = if limb < v.len() { v[limb] } else { 0 };
+        out[nbytes - 1 - i] = ((w >> (8 * byte)) & 0xff) as u8;
+    }
+    out
+}
+
+fn big_cmp(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+    let n = a.len().max(b.len());
+    for i in (0..n).rev() {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        if x != y { return x.cmp(&y); }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn big_is_zero(a: &[u32]) -> bool { a.iter().all(|&w| w == 0) }
+
+fn big_add(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let n = a.len().max(b.len());
+    let mut out = vec![0u32; n + 1];
+    let mut carry = 0u64;
+    for i in 0..n {
+        let x = if i < a.len() { a[i] as u64 } else { 0 };
+        let y = if i < b.len() { b[i] as u64 } else { 0 };
+        let s = x + y + carry;
+        out[i] = s as u32;
+        carry = s >> 32;
+    }
+    out[n] = carry as u32;
+    out
+}
+
+fn big_sub(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let n = a.len().max(b.len());
+    let mut out = vec![0u32; n];
+    let mut borrow = 0i64;
+    for i in 0..n {
+        let x = if i < a.len() { a[i] as i64 } else { 0 };
+        let y = if i < b.len() { b[i] as i64 } else { 0 };
+        let mut d = x - y - borrow;
+        if d < 0 { d += 1i64 << 32; borrow = 1; } else { borrow = 0; }
+        out[i] = d as u32;
+    }
+    out
+}
+
+fn big_shl1_mod(a: &[u32], m: &[u32]) -> Vec<u32> {
+    let n = m.len();
+    let mut r = vec![0u32; n];
+    let mut carry = 0u32;
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let v = ((x as u64) << 1) | carry as u64;
+        r[i] = v as u32;
+        carry = (v >> 32) as u32;
+    }
+    if carry != 0 || big_cmp(&r, m) != std::cmp::Ordering::Less {
+        let mut borrow = 0i64;
+        for i in 0..n {
+            let d = r[i] as i64 - m[i] as i64 - borrow;
+            if d < 0 { r[i] = (d + (1i64 << 32)) as u32; borrow = 1; } else { r[i] = d as u32; borrow = 0; }
+        }
+    }
+    r
+}
+
+struct Mont { n: usize, m: Vec<u32>, n0: u32, r2: Vec<u32> }
+
+impl Mont {
+    fn new(m_in: &[u32]) -> Mont {
+        let mut m = m_in.to_vec();
+        while m.len() > 1 && *m.last().unwrap() == 0 { m.pop(); }
+        let n = m.len();
+        let m0 = m[0];
+        let mut inv = 1u32;
+        for _ in 0..5 { inv = inv.wrapping_mul(2u32.wrapping_sub(m0.wrapping_mul(inv))); }
+        let n0 = inv.wrapping_neg();
+        let mut r = vec![0u32; n];
+        r[0] = 1;
+        for _ in 0..(32 * n) { r = big_shl1_mod(&r, &m); }
+        let mut r2 = r;
+        for _ in 0..(32 * n) { r2 = big_shl1_mod(&r2, &m); }
+        Mont { n, m, n0, r2 }
+    }
+
+    /// CIOS Montgomery multiply: returns a * b * R^-1 mod m (inputs/outputs n limbs).
+    fn mul(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        let n = self.n;
+        let mut t = vec![0u32; n + 2];
+        for i in 0..n {
+            let mut c = 0u64;
+            let bi = if i < b.len() { b[i] as u64 } else { 0 };
+            for j in 0..n {
+                let aj = if j < a.len() { a[j] as u64 } else { 0 };
+                let v = t[j] as u64 + aj * bi + c;
+                t[j] = v as u32;
+                c = v >> 32;
+            }
+            let v = t[n] as u64 + c;
+            t[n] = v as u32;
+            t[n + 1] = (v >> 32) as u32;
+            let mi = t[0].wrapping_mul(self.n0);
+            let mut c2 = 0u64;
+            let mi64 = mi as u64;
+            for j in 0..n {
+                let v = t[j] as u64 + mi64 * self.m[j] as u64 + c2;
+                t[j] = v as u32;
+                c2 = v >> 32;
+            }
+            let v1 = t[n] as u64 + c2;
+            t[n] = v1 as u32;
+            t[n + 1] = t[n + 1].wrapping_add((v1 >> 32) as u32);
+            for j in 0..=n { t[j] = t[j + 1]; }
+            t[n + 1] = 0;
+        }
+        let mut r = t[0..n].to_vec();
+        if t[n] != 0 || big_cmp(&r, &self.m) != std::cmp::Ordering::Less {
+            let mut borrow = 0i64;
+            for i in 0..n {
+                let d = r[i] as i64 - self.m[i] as i64 - borrow;
+                if d < 0 { r[i] = (d + (1i64 << 32)) as u32; borrow = 1; } else { r[i] = d as u32; borrow = 0; }
+            }
+        }
+        r
+    }
+
+    fn pad(&self, a: &[u32]) -> Vec<u32> {
+        let mut x = vec![0u32; self.n];
+        let k = a.len().min(self.n);
+        x[..k].copy_from_slice(&a[..k]);
+        x
+    }
+
+    fn add_mod(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        let n = self.n;
+        let mut r = vec![0u32; n];
+        let mut carry = 0u64;
+        for i in 0..n {
+            let x = if i < a.len() { a[i] as u64 } else { 0 };
+            let y = if i < b.len() { b[i] as u64 } else { 0 };
+            let s = x + y + carry;
+            r[i] = s as u32;
+            carry = s >> 32;
+        }
+        if carry != 0 || big_cmp(&r, &self.m) != std::cmp::Ordering::Less {
+            let mut borrow = 0i64;
+            for i in 0..n {
+                let d = r[i] as i64 - self.m[i] as i64 - borrow;
+                if d < 0 { r[i] = (d + (1i64 << 32)) as u32; borrow = 1; } else { r[i] = d as u32; borrow = 0; }
+            }
+        }
+        r
+    }
+
+    fn sub_mod(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        let n = self.n;
+        let mut r = vec![0u32; n];
+        let mut borrow = 0i64;
+        for i in 0..n {
+            let x = if i < a.len() { a[i] as i64 } else { 0 };
+            let y = if i < b.len() { b[i] as i64 } else { 0 };
+            let mut d = x - y - borrow;
+            if d < 0 { d += 1i64 << 32; borrow = 1; } else { borrow = 0; }
+            r[i] = d as u32;
+        }
+        if borrow != 0 {
+            // add modulus back
+            let mut carry = 0u64;
+            for i in 0..n {
+                let s = r[i] as u64 + self.m[i] as u64 + carry;
+                r[i] = s as u32;
+                carry = s >> 32;
+            }
+        }
+        r
+    }
+
+    fn to_mont(&self, a: &[u32]) -> Vec<u32> { let x = self.pad(a); let r2 = self.r2.clone(); self.mul(&x, &r2) }
+    fn from_mont(&self, a: &[u32]) -> Vec<u32> {
+        let mut one = vec![0u32; self.n];
+        one[0] = 1;
+        self.mul(a, &one)
+    }
+    fn mul_mod(&self, a: &[u32], b: &[u32]) -> Vec<u32> { let x = self.pad(a); let y = self.pad(b); let p = self.mul(&x, &y); let r2 = self.r2.clone(); self.mul(&p, &r2) }
+    fn sq_mod(&self, a: &[u32]) -> Vec<u32> { self.mul_mod(a, a) }
+
+    fn pow_mod(&self, base: &[u32], exp: &[u32]) -> Vec<u32> {
+        let bm = self.to_mont(base);
+        let mut one = vec![0u32; self.n];
+        one[0] = 1;
+        let mut r = self.to_mont(&one);
+        let top = exp.len() * 32;
+        for i in (0..top).rev() {
+            r = self.mul(&r, &r);
+            if ((exp[i / 32] >> (i % 32)) & 1) == 1 { r = self.mul(&r, &bm); }
+        }
+        self.from_mont(&r)
+    }
+
+    fn inv_mod(&self, a: &[u32]) -> Vec<u32> {
+        let mut two = vec![0u32; self.n];
+        two[0] = 2;
+        let exp = big_sub(&self.m, &two);
+        self.pow_mod(a, &exp)
+    }
+}
+
+// ---- P-256 (secp256r1) ECDSA ----
+
+fn tls_hex(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let hi = (b[i] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (b[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+fn p256_cfg() -> &'static (Mont, Mont, Vec<u32>, Vec<u32>, Vec<u32>) {
+    static C: OnceLock<(Mont, Mont, Vec<u32>, Vec<u32>, Vec<u32>)> = OnceLock::new();
+    C.get_or_init(|| {
+        let p = big_from_be(&tls_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"));
+        let n = big_from_be(&tls_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"));
+        let gx = big_from_be(&tls_hex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"));
+        let gy = big_from_be(&tls_hex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"));
+        let pad8 = |v: Vec<u32>| { let mut v = v; v.resize(8, 0); v };
+        let pp = pad8(p);
+        let nn = pad8(n);
+        let g1 = pad8(gx);
+        let g2 = pad8(gy);
+        (Mont::new(&pp), Mont::new(&nn), g1, g2, pp)
+    })
+}
+
+fn p256_n_limbs() -> Vec<u32> { big_from_be_fixed(&tls_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"), 8) }
+fn p256_fadd(a: &[u32], b: &[u32]) -> Vec<u32> { p256_cfg().0.add_mod(a, b) }
+fn p256_fsub(a: &[u32], b: &[u32]) -> Vec<u32> { p256_cfg().0.sub_mod(a, b) }
+fn p256_fmul(a: &[u32], b: &[u32]) -> Vec<u32> { p256_cfg().0.mul_mod(a, b) }
+fn p256_fsq(a: &[u32]) -> Vec<u32> { p256_cfg().0.sq_mod(a) }
+fn p256_finv(a: &[u32]) -> Vec<u32> { p256_cfg().0.inv_mod(a) }
+fn p256_fdouble(a: &[u32]) -> Vec<u32> { p256_fadd(a, a) }
+fn p256_mul_n(a: &[u32], b: &[u32]) -> Vec<u32> { p256_cfg().1.mul_mod(a, b) }
+fn p256_red_n(a: &[u32]) -> Vec<u32> {
+    let n = p256_n_limbs();
+    let mut r = a.to_vec();
+    r.resize(8, 0);
+    if big_cmp(&r, &n) != std::cmp::Ordering::Less {
+        r = big_sub(&r, &n);
+        r.resize(8, 0);
+    }
+    r
+}
+
+#[derive(Clone)]
+struct P256Jac { x: Vec<u32>, y: Vec<u32>, z: Vec<u32> }
+
+fn p256_one() -> Vec<u32> { let mut z = vec![0u32; 8]; z[0] = 1; z }
+fn p256_inf() -> P256Jac { P256Jac { x: vec![0u32; 8], y: vec![0u32; 8], z: vec![0u32; 8] } }
+fn p256_is_inf(p: &P256Jac) -> bool { big_is_zero(&p.z) }
+fn p256_gen() -> P256Jac { let c = p256_cfg(); P256Jac { x: c.2.clone(), y: c.3.clone(), z: p256_one() } }
+
+fn p256_double(p: &P256Jac) -> P256Jac {
+    if p256_is_inf(p) { return p.clone(); }
+    let delta = p256_fsq(&p.z);
+    let gamma = p256_fsq(&p.y);
+    let beta = p256_fmul(&p.x, &gamma);
+    let alpha_t = p256_fmul(&p256_fsub(&p.x, &delta), &p256_fadd(&p.x, &delta));
+    let alpha = p256_fadd(&p256_fdouble(&alpha_t), &alpha_t);
+    let beta2 = p256_fdouble(&beta);
+    let beta4 = p256_fdouble(&beta2);
+    let beta8 = p256_fdouble(&beta4);
+    let x3 = p256_fsub(&p256_fsq(&alpha), &beta8);
+    let g2 = p256_fsq(&gamma);
+    let g2_8 = p256_fdouble(&p256_fdouble(&p256_fdouble(&g2)));
+    let y3 = p256_fsub(&p256_fmul(&alpha, &p256_fsub(&beta4, &x3)), &g2_8);
+    let zsum = p256_fadd(&p.y, &p.z);
+    let z3 = p256_fsub(&p256_fsub(&p256_fsq(&zsum), &gamma), &delta);
+    P256Jac { x: x3, y: y3, z: z3 }
+}
+
+fn p256_add(p: &P256Jac, q: &P256Jac) -> P256Jac {
+    if p256_is_inf(p) { return q.clone(); }
+    if p256_is_inf(q) { return p.clone(); }
+    let z1z1 = p256_fsq(&p.z);
+    let z2z2 = p256_fsq(&q.z);
+    let u1 = p256_fmul(&p.x, &z2z2);
+    let u2 = p256_fmul(&q.x, &z1z1);
+    let s1 = p256_fmul(&p.y, &p256_fmul(&q.z, &z2z2));
+    let s2 = p256_fmul(&q.y, &p256_fmul(&p.z, &z1z1));
+    let h = p256_fsub(&u2, &u1);
+    let rr = p256_fsub(&s2, &s1);
+    if big_is_zero(&h) {
+        if big_is_zero(&rr) { return p256_double(p); }
+        return p256_inf();
+    }
+    let h2 = p256_fdouble(&h);
+    let i = p256_fsq(&h2);
+    let j = p256_fmul(&h, &i);
+    let r2 = p256_fdouble(&rr);
+    let v = p256_fmul(&u1, &i);
+    let v2 = p256_fdouble(&v);
+    let x3 = p256_fsub(&p256_fsub(&p256_fsq(&r2), &j), &v2);
+    let t = p256_fdouble(&p256_fmul(&s1, &j));
+    let y3 = p256_fsub(&p256_fmul(&r2, &p256_fsub(&v, &x3)), &t);
+    let zsum = p256_fadd(&p.z, &q.z);
+    let z3 = p256_fmul(&p256_fsub(&p256_fsub(&p256_fsq(&zsum), &z1z1), &z2z2), &h);
+    P256Jac { x: x3, y: y3, z: z3 }
+}
+
+fn p256_scalar_mul(k: &[u32], p: &P256Jac) -> P256Jac {
+    let mut r = p256_inf();
+    let kk = k.to_vec();
+    for i in (0..256).rev() {
+        r = p256_double(&r);
+        let limb = i / 32;
+        let w = if limb < kk.len() { kk[limb] } else { 0 };
+        if (w >> (i % 32)) & 1 == 1 { r = p256_add(&r, p); }
+    }
+    r
+}
+
+fn p256_to_affine(p: &P256Jac) -> Option<(Vec<u32>, Vec<u32>)> {
+    if p256_is_inf(p) { return None; }
+    let zi = p256_finv(&p.z);
+    let z2 = p256_fsq(&zi);
+    let z3 = p256_fmul(&z2, &zi);
+    Some((p256_fmul(&p.x, &z2), p256_fmul(&p.y, &z3)))
+}
+
+fn p256_on_curve(x: &[u32], y: &[u32]) -> bool {
+    let b = big_from_be_fixed(&tls_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"), 8);
+    let lhs = p256_fsq(y);
+    let x3 = p256_fmul(&p256_fsq(x), x);
+    let three_x = p256_fadd(&p256_fdouble(x), x);
+    let rhs = p256_fadd(&p256_fsub(&x3, &three_x), &b);
+    lhs == rhs
+}
+
+fn ecdsa_p256_verify(x: &[u32], y: &[u32], digest: &[u8], r: &[u32], s: &[u32]) -> Result<(), String> {
+    let rr = p256_red_n(r);
+    let ss = p256_red_n(s);
+    if big_is_zero(&rr) || big_is_zero(&ss) { return Err("ecdsa: zero r or s".into()); }
+    if !p256_on_curve(&{ let mut v = x.to_vec(); v.resize(8, 0); v }, &{ let mut v = y.to_vec(); v.resize(8, 0); v }) {
+        return Err("ecdsa: public key not on curve".into());
+    }
+    let take = digest.len().min(32);
+    let z = p256_red_n(&big_from_be_fixed(&digest[..take], 8));
+    let w = p256_cfg().1.inv_mod(&ss);
+    let u1 = p256_mul_n(&z, &w);
+    let u2 = p256_mul_n(&rr, &w);
+    let q = P256Jac { x: { let mut v = x.to_vec(); v.resize(8, 0); v }, y: { let mut v = y.to_vec(); v.resize(8, 0); v }, z: p256_one() };
+    let pt = p256_add(&p256_scalar_mul(&u1, &p256_gen()), &p256_scalar_mul(&u2, &q));
+    let (px, _) = p256_to_affine(&pt).ok_or_else(|| "ecdsa: point at infinity".to_string())?;
+    if p256_red_n(&px) == rr { Ok(()) } else { Err("ecdsa: signature does not verify".into()) }
+}
+
+fn ecdsa_p256_sign(d: &[u32], digest: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let dd = p256_red_n(d);
+    if big_is_zero(&dd) { return Err("ecdsa: zero private key".into()); }
+    let take = digest.len().min(32);
+    let z = p256_red_n(&big_from_be_fixed(&digest[..take], 8));
+    for _ in 0..64 {
+        let kb = random_bytes_raw(32)?;
+        let mut k = big_from_be_fixed(&kb, 8);
+        k.resize(32, 0);
+        let k = p256_red_n(&k[..8]);
+        if big_is_zero(&k) { continue; }
+        let Some((rx, _)) = p256_to_affine(&p256_scalar_mul(&k, &p256_gen())) else { continue };
+        let rr = p256_red_n(&rx);
+        if big_is_zero(&rr) { continue; }
+        let kinv = p256_cfg().1.inv_mod(&k);
+        let rd = p256_mul_n(&rr, &dd);
+        let zd = p256_cfg().1.add_mod(&rd, &z);
+        let ss = p256_mul_n(&kinv, &zd);
+        if big_is_zero(&ss) { continue; }
+        return Ok((big_to_be(&rr, 32), big_to_be(&ss, 32)));
+    }
+    Err("ecdsa: could not generate a valid nonce".into())
+}
+
+fn ecdsa_p256_public_from_priv(d: &[u32]) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let dd = p256_red_n(d);
+    if big_is_zero(&dd) { return Err("ecdsa: zero private key".into()); }
+    p256_to_affine(&p256_scalar_mul(&dd, &p256_gen())).ok_or_else(|| "ecdsa: bad private key".to_string())
+}
+
+// ---- RSA (PKCS#1 v1.5 verify, PSS verify + sign) ----
+
+fn rsa_mgf1(h: TlsHash, seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut c = 0u32;
+    while out.len() < len {
+        let mut m = seed.to_vec();
+        m.extend_from_slice(&c.to_be_bytes());
+        out.extend_from_slice(&h.digest(&m));
+        c += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+fn rsa_mod_bits(n: &[u32]) -> usize {
+    for i in (0..n.len()).rev() {
+        if n[i] != 0 { return i * 32 + (32 - n[i].leading_zeros() as usize); }
+    }
+    0
+}
+
+fn rsa_pow_mod(n: &[u32], input_be: &[u8], exp: &[u32]) -> Result<Vec<u8>, String> {
+    let k = n.len() * 4;
+    let mont = Mont::new(n);
+    let base = big_from_be_fixed(input_be, n.len());
+    if big_cmp(&base, n) != std::cmp::Ordering::Less { return Err("rsa: input >= modulus".into()); }
+    let res = mont.pow_mod(&base, exp);
+    Ok(big_to_be(&res, k))
+}
+
+fn rsa_sha_prefix(h: TlsHash) -> Vec<u8> {
+    match h {
+        TlsHash::Sha256 => tls_hex("3031300d060960864801650304020105000420"),
+        TlsHash::Sha384 => tls_hex("3041300d060960864801650304020205000430"),
+    }
+}
+
+fn rsa_verify_pkcs1(n: &[u32], e: &[u32], h: TlsHash, msg: &[u8], sig: &[u8]) -> Result<(), String> {
+    let k = n.len() * 4;
+    if sig.len() != k { return Err(format!("rsa: signature must be {k} bytes, got {}", sig.len())); }
+    let em = rsa_pow_mod(n, sig, e)?;
+    let digest = h.digest(msg);
+    let prefix = rsa_sha_prefix(h);
+    let tlen = prefix.len() + digest.len();
+    if k < tlen + 11 { return Err("rsa: modulus too small".into()); }
+    let ps_len = k - tlen - 3;
+    if em[0] != 0 || em[1] != 1 { return Err("rsa: bad PKCS#1 padding".into()); }
+    if em[2..2 + ps_len].iter().any(|&b| b != 0xff) { return Err("rsa: bad PKCS#1 padding".into()); }
+    if em[2 + ps_len] != 0 { return Err("rsa: bad PKCS#1 padding".into()); }
+    let mut want = prefix;
+    want.extend_from_slice(&digest);
+    if !ct_equal_raw(&em[3 + ps_len..], &want) { return Err("rsa: digest mismatch".into()); }
+    Ok(())
+}
+
+fn rsa_verify_pss(n: &[u32], e: &[u32], h: TlsHash, msg: &[u8], sig: &[u8], salt_len: usize) -> Result<(), String> {
+    let k = n.len() * 4;
+    if sig.len() != k { return Err(format!("rsa-pss: signature must be {k} bytes, got {}", sig.len())); }
+    let em_full = rsa_pow_mod(n, sig, e)?;
+    let modbits = rsa_mod_bits(n);
+    let em_bits = modbits - 1;
+    let em_len = (em_bits + 7) / 8;
+    if em_len > k { return Err("rsa-pss: unsupported modulus/em length combination".into()); }
+    let em = &em_full[k - em_len..];
+    let hl = h.len();
+    if em_len < hl + salt_len + 2 { return Err("rsa-pss: em too short".into()); }
+    if em[em_len - 1] != 0xbc { return Err("rsa-pss: bad trailer byte".into()); }
+    let db_len = em_len - hl - 1;
+    let masked_db = &em[..db_len];
+    let hh = &em[db_len..em_len - 1];
+    let top_bits = 8 * em_len - em_bits;
+    if top_bits > 0 && (em[0] >> (8 - top_bits)) != 0 { return Err("rsa-pss: non-zero unused bits".into()); }
+    let db_mask = rsa_mgf1(h, hh, db_len);
+    let mut db: Vec<u8> = masked_db.iter().zip(db_mask.iter()).map(|(a, b)| a ^ b).collect();
+    if top_bits > 0 { db[0] &= 0xffu8 >> top_bits; }
+    let ps_len = db_len - salt_len - 1;
+    if ps_len < 0 { return Err("rsa-pss: salt too long".into()); }
+    if db[..ps_len].iter().any(|&b| b != 0) { return Err("rsa-pss: bad padding".into()); }
+    if db[ps_len] != 0x01 { return Err("rsa-pss: bad separator".into()); }
+    let salt = &db[ps_len + 1..];
+    let mhash = h.digest(msg);
+    let mut m2 = vec![0u8; 8];
+    m2.extend_from_slice(&mhash);
+    m2.extend_from_slice(salt);
+    let h2 = h.digest(&m2);
+    if ct_equal_raw(&h2, hh) { Ok(()) } else { Err("rsa-pss: hash mismatch".into()) }
+}
+
+fn rsa_sign_pss(n: &[u32], d: &[u32], h: TlsHash, msg: &[u8]) -> Result<Vec<u8>, String> {
+    let k = n.len() * 4;
+    let modbits = rsa_mod_bits(n);
+    let em_bits = modbits - 1;
+    let em_len = (em_bits + 7) / 8;
+    if em_len > k { return Err("rsa-pss: unsupported modulus size".into()); }
+    let hl = h.len();
+    let salt = random_bytes_raw(hl)?;
+    let mhash = h.digest(msg);
+    let mut m2 = vec![0u8; 8];
+    m2.extend_from_slice(&mhash);
+    m2.extend_from_slice(&salt);
+    let hh = h.digest(&m2);
+    let db_len = em_len - hl - 1;
+    let ps_len = db_len - hl - 1;
+    let mut db = vec![0u8; ps_len];
+    db.push(0x01);
+    db.extend_from_slice(&salt);
+    let db_mask = rsa_mgf1(h, &hh, db_len);
+    let mut masked: Vec<u8> = db.iter().zip(db_mask.iter()).map(|(a, b)| a ^ b).collect();
+    let top_bits = 8 * em_len - em_bits;
+    if top_bits > 0 { masked[0] &= 0xffu8 >> top_bits; }
+    let mut em = masked;
+    em.extend_from_slice(&hh);
+    em.push(0xbc);
+    let mut full = vec![0u8; k - em_len];
+    full.extend_from_slice(&em);
+    rsa_pow_mod(n, &full, d)
+}
+
+// ---- PEM / DER / X.509 ----
+
+#[derive(Clone, Copy)]
+struct DerTlv { tag: u8, start: usize, vs: usize, ve: usize }
+
+fn der_tlv(d: &[u8], off: usize) -> Result<DerTlv, String> {
+    if off + 2 > d.len() { return Err("der: truncated".into()); }
+    let tag = d[off];
+    let b1 = d[off + 1];
+    let (len, hdr) = if b1 & 0x80 == 0 { (b1 as usize, 2usize) } else {
+        let nb = (b1 & 0x7f) as usize;
+        if nb == 0 || nb > 4 || off + 2 + nb > d.len() { return Err("der: bad length".into()); }
+        let mut l = 0usize;
+        for i in 0..nb { l = (l << 8) | d[off + 2 + i] as usize; }
+        (l, 2 + nb)
+    };
+    let vs = off + hdr;
+    let ve = vs + len;
+    if ve > d.len() { return Err("der: length out of range".into()); }
+    Ok(DerTlv { tag, start: off, vs, ve })
+}
+
+fn der_kids(d: &[u8], start: usize, end: usize) -> Result<Vec<DerTlv>, String> {
+    let mut out = Vec::new();
+    let mut off = start;
+    while off < end {
+        let t = der_tlv(d, off)?;
+        if t.ve > end { return Err("der: child out of range".into()); }
+        off = t.ve;
+        out.push(t);
+    }
+    Ok(out)
+}
+
+fn der_oid_str(v: &[u8]) -> String {
+    if v.is_empty() { return String::new(); }
+    let mut out = format!("{}.{}", v[0] / 40, v[0] % 40);
+    let mut val = 0u64;
+    for &b in &v[1..] {
+        val = (val << 7) | (b & 0x7f) as u64;
+        if b & 0x80 == 0 { out.push_str(&format!(".{val}")); val = 0; }
+    }
+    out
+}
+
+fn der_alg_hash(d: &[u8], t: DerTlv) -> Option<TlsHash> {
+    let kids = der_kids(d, t.vs, t.ve).ok()?;
+    let oid = der_oid_str(&d[kids.first()?.vs..kids.first()?.ve]);
+    match oid.as_str() {
+        "2.16.840.1.101.3.4.2.1" => Some(TlsHash::Sha256),
+        "2.16.840.1.101.3.4.2.2" => Some(TlsHash::Sha384),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+enum TlsPubKey {
+    Rsa { n: Vec<u32>, e: Vec<u32> },
+    EcP256 { x: Vec<u32>, y: Vec<u32> },
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug)]
+enum TlsSigAlg {
+    RsaPkcs1(TlsHash),
+    RsaPss(TlsHash),
+    EcdsaP256(TlsHash),
+    Unsupported(String),
+}
+
+impl TlsSigAlg {
+    fn tls_code(&self) -> u16 {
+        match self {
+            TlsSigAlg::EcdsaP256(TlsHash::Sha256) => 0x0403,
+            TlsSigAlg::EcdsaP256(TlsHash::Sha384) => 0x0503,
+            TlsSigAlg::RsaPkcs1(TlsHash::Sha256) => 0x0401,
+            TlsSigAlg::RsaPkcs1(TlsHash::Sha384) => 0x0501,
+            TlsSigAlg::RsaPss(TlsHash::Sha256) => 0x0804,
+            TlsSigAlg::RsaPss(TlsHash::Sha384) => 0x0805,
+            TlsSigAlg::Unsupported(_) => 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct X509Cert {
+    tbs: Vec<u8>,
+    sig_alg: TlsSigAlg,
+    sig: Vec<u8>,
+    issuer: Vec<u8>,
+    subject: Vec<u8>,
+    spki: TlsPubKey,
+    not_before: i64,
+    not_after: i64,
+    is_ca: bool,
+    san_dns: Vec<String>,
+    san_ip: Vec<String>,
+    der: Vec<u8>,
+}
+
+fn x509_alg_id(d: &[u8], t: DerTlv) -> Result<TlsSigAlg, String> {
+    let kids = der_kids(d, t.vs, t.ve)?;
+    if kids.is_empty() { return Err("x509: empty algorithm".into()); }
+    let oid = der_oid_str(&d[kids[0].vs..kids[0].ve]);
+    let alg = match oid.as_str() {
+        "1.2.840.113549.1.1.11" => TlsSigAlg::RsaPkcs1(TlsHash::Sha256),
+        "1.2.840.113549.1.1.12" => TlsSigAlg::RsaPkcs1(TlsHash::Sha384),
+        "1.2.840.10045.4.3.2" => TlsSigAlg::EcdsaP256(TlsHash::Sha256),
+        "1.2.840.10045.4.3.3" => TlsSigAlg::EcdsaP256(TlsHash::Sha384),
+        "1.2.840.113549.1.1.10" => {
+            let mut hash = TlsHash::Sha256;
+            let mut salt = 32usize;
+            if kids.len() > 1 && kids[1].tag == 0x30 {
+                for p in der_kids(d, kids[1].vs, kids[1].ve)? {
+                    if p.tag == 0xa0 {
+                        let inner = der_tlv(d, p.vs)?;
+                        if let Some(h) = der_alg_hash(d, inner) { hash = h; salt = h.len(); }
+                    } else if p.tag == 0xa1 {
+                        let inner = der_tlv(d, p.vs)?;
+                        let mk = der_kids(d, inner.vs, inner.ve)?;
+                        if mk.len() > 1 {
+                            if let Some(h) = der_alg_hash(d, mk[1]) { salt = h.len(); }
+                        }
+                    } else if p.tag == 0xa2 {
+                        let inner = der_tlv(d, p.vs)?;
+                        let bytes = &d[inner.vs..inner.ve];
+                        let mut v = 0usize;
+                        for &b in bytes { v = (v << 8) | b as usize; }
+                        salt = v;
+                    }
+                }
+            }
+            let _ = salt;
+            TlsSigAlg::RsaPss(hash)
+        }
+        other => TlsSigAlg::Unsupported(other.to_string()),
+    };
+    Ok(alg)
+}
+
+fn x509_parse_time(d: &[u8], tag: u8, vs: usize, ve: usize) -> Result<i64, String> {
+    let s = std::str::from_utf8(&d[vs..ve]).map_err(|_| "x509: bad time".to_string())?;
+    let digits: Vec<u8> = s.bytes().filter(|b| b.is_ascii_digit()).collect();
+    let num = |a: usize, b: usize| -> i64 { std::str::from_utf8(&digits[a..b]).ok().and_then(|x| x.parse().ok()).unwrap_or(0) };
+    let (year, rest) = if tag == 0x17 {
+        let yy = num(0, 2);
+        ((if yy < 50 { 2000 } else { 1900 }) + yy, 2usize)
+    } else if tag == 0x18 {
+        (num(0, 4), 4usize)
+    } else {
+        return Err("x509: bad time tag".into());
+    };
+    let (mo, da, hh, mi, ss) = (num(rest, rest + 2), num(rest + 2, rest + 4), num(rest + 4, rest + 6), num(rest + 6, rest + 8), num(rest + 8, rest + 10));
+    let y = year - if mo <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + da - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Ok(days * 86400 + hh * 3600 + mi * 60 + ss)
+}
+
+fn x509_parse_spki(d: &[u8], t: DerTlv) -> Result<TlsPubKey, String> {
+    let kids = der_kids(d, t.vs, t.ve)?;
+    if kids.len() < 2 { return Err("x509: bad SPKI".into()); }
+    let alg = der_kids(d, kids[0].vs, kids[0].ve)?;
+    if alg.is_empty() { return Err("x509: bad SPKI algorithm".into()); }
+    let oid = der_oid_str(&d[alg[0].vs..alg[0].ve]);
+    if kids[1].tag != 0x03 || kids[1].ve <= kids[1].vs + 1 { return Err("x509: bad public key bits".into()); }
+    let bits = &d[kids[1].vs + 1..kids[1].ve];
+    match oid.as_str() {
+        "1.2.840.113549.1.1.1" => {
+            let seq = der_tlv(bits, 0)?;
+            if seq.tag != 0x30 { return Err("x509: bad RSA key".into()); }
+            let rk = der_kids(bits, seq.vs, seq.ve)?;
+            if rk.len() < 2 { return Err("x509: bad RSA key".into()); }
+            let n = big_from_be(&bits[rk[0].vs..rk[0].ve]);
+            let e = big_from_be(&bits[rk[1].vs..rk[1].ve]);
+            Ok(TlsPubKey::Rsa { n, e })
+        }
+        "1.2.840.10045.2.1" => {
+            let curve = if alg.len() > 1 { der_oid_str(&d[alg[1].vs..alg[1].ve]) } else { String::new() };
+            if curve != "1.2.840.10045.3.1.7" { return Ok(TlsPubKey::Unsupported(format!("ec curve {curve}"))); }
+            if bits.len() != 65 || bits[0] != 4 { return Err("x509: bad EC point".into()); }
+            Ok(TlsPubKey::EcP256 { x: big_from_be_fixed(&bits[1..33], 8), y: big_from_be_fixed(&bits[33..65], 8) })
+        }
+        other => Ok(TlsPubKey::Unsupported(other.to_string())),
+    }
+}
+
+fn x509_parse_cert(der: &[u8]) -> Result<X509Cert, String> {
+    let top = der_tlv(der, 0)?;
+    if top.tag != 0x30 { return Err("x509: certificate is not a SEQUENCE".into()); }
+    let kids = der_kids(der, top.vs, top.ve)?;
+    if kids.len() < 3 { return Err("x509: certificate too short".into()); }
+    let tbs = &der[kids[0].start..kids[0].ve];
+    let sig_alg = x509_alg_id(der, kids[1])?;
+    if kids[2].tag != 0x03 || kids[2].ve <= kids[2].vs + 1 { return Err("x509: bad signature".into()); }
+    let sig = der[kids[2].vs + 1..kids[2].ve].to_vec();
+    let tbs_t = der_tlv(der, kids[0].start)?;
+    if tbs_t.tag != 0x30 { return Err("x509: bad tbsCertificate".into()); }
+    let tk = der_kids(der, tbs_t.vs, tbs_t.ve)?;
+    let mut i = 0usize;
+    if !tk.is_empty() && tk[0].tag == 0xa0 { i = 1; }
+    if tk.len() < i + 6 { return Err("x509: tbsCertificate too short".into()); }
+    i += 1; // serial
+    i += 1; // signature alg
+    let issuer_t = tk[i]; i += 1;
+    let validity_t = tk[i]; i += 1;
+    let subject_t = tk[i]; i += 1;
+    let spki_t = tk[i]; i += 1;
+    let issuer = der[issuer_t.start..issuer_t.ve].to_vec();
+    let subject = der[subject_t.start..subject_t.ve].to_vec();
+    let vk = der_kids(der, validity_t.vs, validity_t.ve)?;
+    if vk.len() < 2 { return Err("x509: bad validity".into()); }
+    let not_before = x509_parse_time(der, vk[0].tag, vk[0].vs, vk[0].ve)?;
+    let not_after = x509_parse_time(der, vk[1].tag, vk[1].vs, vk[1].ve)?;
+    let spki = x509_parse_spki(der, spki_t)?;
+    let mut is_ca = false;
+    let mut san_dns = Vec::new();
+    let mut san_ip = Vec::new();
+    for k in tk.iter().skip(i) {
+        if k.tag != 0xa3 { continue; }
+        let seq = der_tlv(der, k.vs)?;
+        if seq.tag != 0x30 { continue; }
+        for ext in der_kids(der, seq.vs, seq.ve)? {
+            if ext.tag != 0x30 { continue; }
+            let ek = der_kids(der, ext.vs, ext.ve)?;
+            if ek.len() < 2 { continue; }
+            let oid = der_oid_str(&der[ek[0].vs..ek[0].ve]);
+            let val_t = ek[ek.len() - 1];
+            if val_t.tag != 0x04 { continue; }
+            let val = &der[val_t.vs..val_t.ve];
+            if oid == "2.5.29.19" {
+                if let Ok(s) = der_tlv(val, 0) {
+                    if s.tag == 0x30 {
+                        if let Ok(ck) = der_kids(val, s.vs, s.ve) {
+                            for c in ck { if c.tag == 0x01 { is_ca = val[c.vs] != 0; } }
+                        }
+                    }
+                }
+            } else if oid == "2.5.29.17" {
+                if let Ok(s) = der_tlv(val, 0) {
+                    if s.tag == 0x30 {
+                        if let Ok(gns) = der_kids(val, s.vs, s.ve) {
+                            for gn in gns {
+                                if gn.tag == 0x82 {
+                                    san_dns.push(String::from_utf8_lossy(&val[gn.vs..gn.ve]).to_string());
+                                } else if gn.tag == 0x87 {
+                                    let ipb = &val[gn.vs..gn.ve];
+                                    if ipb.len() == 4 {
+                                        san_ip.push(std::net::Ipv4Addr::new(ipb[0], ipb[1], ipb[2], ipb[3]).to_string());
+                                    } else if ipb.len() == 16 {
+                                        let mut a = [0u8; 16];
+                                        a.copy_from_slice(ipb);
+                                        san_ip.push(std::net::Ipv6Addr::from(a).to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(X509Cert { tbs: tbs.to_vec(), sig_alg, sig, issuer, subject, spki, not_before, not_after, is_ca, san_dns, san_ip, der: der.to_vec() })
+}
+
+fn tls_pem_blocks(text: &str, label: &str) -> Result<Vec<Vec<u8>>, String> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(&begin) {
+        let after = &rest[i + begin.len()..];
+        let Some(j) = after.find(&end) else { return Err(format!("pem: missing END {label}")); };
+        let body: String = after[..j].chars().filter(|c| !c.is_whitespace()).collect();
+        out.push(b64_decode_bytes(&body)?);
+        rest = &after[j + end.len()..];
+    }
+    Ok(out)
+}
+
+fn tls_load_cert_chain(path: &str) -> Result<Vec<Vec<u8>>, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("tls: cannot read certificate file {path}: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let cers = tls_pem_blocks(&text, "CERTIFICATE")?;
+    if !cers.is_empty() { return Ok(cers); }
+    if raw.len() > 2 && raw[0] == 0x30 { return Ok(vec![raw]); }
+    Err(format!("tls: no CERTIFICATE blocks in {path}"))
+}
+
+#[derive(Clone)]
+enum TlsPrivKey {
+    EcP256 { d: Vec<u32>, x: Vec<u32>, y: Vec<u32> },
+    Rsa { n: Vec<u32>, e: Vec<u32>, d: Vec<u32> },
+}
+
+fn tls_parse_rsa_pkcs1(der: &[u8]) -> Result<TlsPrivKey, String> {
+    let t = der_tlv(der, 0)?;
+    if t.tag != 0x30 { return Err("pem: bad RSA private key".into()); }
+    let k = der_kids(der, t.vs, t.ve)?;
+    if k.len() < 4 { return Err("pem: short RSA private key".into()); }
+    let n = big_from_be(&der[k[1].vs..k[1].ve]);
+    let e = big_from_be(&der[k[2].vs..k[2].ve]);
+    let d = big_from_be(&der[k[3].vs..k[3].ve]);
+    Ok(TlsPrivKey::Rsa { n, e, d })
+}
+
+fn tls_parse_sec1_ec(der: &[u8]) -> Result<TlsPrivKey, String> {
+    let t = der_tlv(der, 0)?;
+    if t.tag != 0x30 { return Err("pem: bad EC private key".into()); }
+    let k = der_kids(der, t.vs, t.ve)?;
+    if k.len() < 2 || k[1].tag != 0x04 { return Err("pem: bad EC private key".into()); }
+    let d = big_from_be_fixed(&der[k[1].vs..k[1].ve], 8);
+    let (x, y) = ecdsa_p256_public_from_priv(&d)?;
+    Ok(TlsPrivKey::EcP256 { d, x, y })
+}
+
+fn tls_load_private_key(path: &str) -> Result<TlsPrivKey, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("tls: cannot read private key file {path}: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    for b in tls_pem_blocks(&text, "PRIVATE KEY")? {
+        let t = der_tlv(&b, 0)?;
+        if t.tag != 0x30 { continue; }
+        let k = der_kids(&b, t.vs, t.ve)?;
+        if k.len() < 3 { continue; }
+        let alg = der_kids(&b, k[1].vs, k[1].ve)?;
+        let oid = alg.first().map(|a| der_oid_str(&b[a.vs..a.ve])).unwrap_or_default();
+        if k[2].tag != 0x04 { return Err("pem: bad PKCS#8 key".into()); }
+        let inner = &b[k[2].vs..k[2].ve];
+        return match oid.as_str() {
+            "1.2.840.113549.1.1.1" => tls_parse_rsa_pkcs1(inner),
+            "1.2.840.10045.2.1" => tls_parse_sec1_ec(inner),
+            other => Err(format!("tls: unsupported private key algorithm {other}")),
+        };
+    }
+    if let Some(b) = tls_pem_blocks(&text, "RSA PRIVATE KEY")?.into_iter().next() { return tls_parse_rsa_pkcs1(&b); }
+    if let Some(b) = tls_pem_blocks(&text, "EC PRIVATE KEY")?.into_iter().next() { return tls_parse_sec1_ec(&b); }
+    Err(format!("tls: no supported private key block in {path}"))
+}
+
+fn tls_verify_sig(pk: &TlsPubKey, alg: &TlsSigAlg, msg: &[u8], sig: &[u8]) -> Result<(), String> {
+    match (pk, alg) {
+        (TlsPubKey::Rsa { n, e }, TlsSigAlg::RsaPkcs1(h)) => rsa_verify_pkcs1(n, e, *h, msg, sig),
+        (TlsPubKey::Rsa { n, e }, TlsSigAlg::RsaPss(h)) => rsa_verify_pss(n, e, *h, msg, sig, h.len()),
+        (TlsPubKey::EcP256 { x, y }, TlsSigAlg::EcdsaP256(h)) => {
+            let dig = h.digest(msg);
+            let t = der_tlv(sig, 0)?;
+            if t.tag != 0x30 { return Err("ecdsa: bad DER signature".into()); }
+            let kk = der_kids(sig, t.vs, t.ve)?;
+            if kk.len() < 2 { return Err("ecdsa: bad DER signature".into()); }
+            let r = big_from_be_fixed(&sig[kk[0].vs..kk[0].ve], 8);
+            let s = big_from_be_fixed(&sig[kk[1].vs..kk[1].ve], 8);
+            ecdsa_p256_verify(x, y, &dig, &r, &s)
+        }
+        (_, TlsSigAlg::Unsupported(a)) => Err(format!("tls: unsupported signature algorithm {a}")),
+        (TlsPubKey::Unsupported(a), _) => Err(format!("tls: unsupported public key type {a}")),
+        _ => Err("tls: signature algorithm does not match key type".into()),
+    }
+}
+
+fn tls_privkey_alg(key: &TlsPrivKey) -> TlsSigAlg {
+    match key {
+        TlsPrivKey::EcP256 { .. } => TlsSigAlg::EcdsaP256(TlsHash::Sha256),
+        TlsPrivKey::Rsa { .. } => TlsSigAlg::RsaPss(TlsHash::Sha256),
+    }
+}
+
+fn tls_privkey_sign(key: &TlsPrivKey, alg: &TlsSigAlg, msg: &[u8]) -> Result<Vec<u8>, String> {
+    match (key, alg) {
+        (TlsPrivKey::EcP256 { d, .. }, TlsSigAlg::EcdsaP256(h)) => {
+            let dig = h.digest(msg);
+            let (r, s) = ecdsa_p256_sign(d, &dig)?;
+            let int_der = |v: &[u8]| -> Vec<u8> {
+                let mut body = v.to_vec();
+                while body.len() > 1 && body[0] == 0 { body.remove(0); }
+                if body[0] & 0x80 != 0 { body.insert(0, 0); }
+                let mut out = vec![0x02, body.len() as u8];
+                out.extend_from_slice(&body);
+                out
+            };
+            let mut body = int_der(&r);
+            body.extend_from_slice(&int_der(&s));
+            let mut out = vec![0x30, body.len() as u8];
+            out.extend_from_slice(&body);
+            Ok(out)
+        }
+        (TlsPrivKey::Rsa { n, d, .. }, TlsSigAlg::RsaPss(h)) => rsa_sign_pss(n, d, *h, msg),
+        _ => Err("tls: private key cannot sign with the requested algorithm".into()),
+    }
+}
+
+fn tls_hostname_match(pattern: &str, host: &str) -> bool {
+    let p = pattern.to_ascii_lowercase();
+    let h = host.to_ascii_lowercase();
+    if p == h { return true; }
+    if let Some(rest) = p.strip_prefix("*.") {
+        if let Some(dot) = h.find('.') {
+            if &h[dot + 1..] == rest { return true; }
+        }
+    }
+    false
+}
+
+type TlsRootCache = Vec<(String, Arc<Vec<X509Cert>>)>;
+static TLS_ROOTS: OnceLock<std::sync::Mutex<TlsRootCache>> = OnceLock::new();
+fn tls_roots_cached(ca_file: Option<&str>, ca_path: Option<&str>) -> Result<Arc<Vec<X509Cert>>, String> {
+    let key = format!("{:?}|{:?}", ca_file, ca_path);
+    let cache = TLS_ROOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((_, v)) = g.iter().find(|(k, _)| k == &key) { return Ok(Arc::clone(v)); }
+    }
+    let mut ders: Vec<Vec<u8>> = Vec::new();
+    if let Some(p) = ca_file { ders.extend(tls_load_cert_chain(p)?); }
+    if let Some(p) = ca_path {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if !path.is_file() { continue; }
+                if let Ok(raw) = std::fs::read(&path) {
+                    let text = String::from_utf8_lossy(&raw);
+                    if let Ok(blocks) = tls_pem_blocks(&text, "CERTIFICATE") { ders.extend(blocks); }
+                }
+            }
+        }
+    }
+    if ca_file.is_none() && ca_path.is_none() {
+        for p in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-certificates.crt", "/etc/ssl/cert.pem", "/usr/share/ca-certificates/ca-certificates.crt"] {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Ok(blocks) = tls_pem_blocks(&raw, "CERTIFICATE") {
+                    if !blocks.is_empty() { ders = blocks; break; }
+                }
+            }
+        }
+    }
+    let mut parsed: Vec<X509Cert> = Vec::new();
+    for d in ders {
+        if let Ok(c) = x509_parse_cert(&d) { parsed.push(c); }
+    }
+    if parsed.is_empty() && ca_file.is_some() {
+        return Err("tls: CA file contains no parsable certificates".into());
+    }
+    let arc = Arc::new(parsed);
+    if let Ok(mut g) = cache.lock() { g.push((key, Arc::clone(&arc))); }
+    Ok(arc)
+}
+
+fn tls_verify_chain(leaf_der: &[u8], intermediates: &[Vec<u8>], roots: &[X509Cert], host: Option<&str>, now_unix: i64) -> Result<X509Cert, String> {
+    let leaf = x509_parse_cert(leaf_der)?;
+    let mut chain: Vec<X509Cert> = vec![leaf.clone()];
+    for i in intermediates { chain.push(x509_parse_cert(i)?); }
+    for c in &chain {
+        if now_unix < c.not_before { return Err("tls: certificate is not valid yet".into()); }
+        if now_unix > c.not_after { return Err("tls: certificate has expired".into()); }
+    }
+    if let Some(h) = host {
+        let hclean = h.trim_start_matches('[').trim_end_matches(']');
+        let is_ip = hclean.parse::<std::net::IpAddr>().is_ok();
+        let matched = chain.iter().any(|c| {
+            c.san_dns.iter().any(|d| tls_hostname_match(d, hclean)) || (is_ip && c.san_ip.iter().any(|ip| ip == hclean))
+        });
+        if !matched { return Err(format!("tls: certificate does not match hostname {h}")); }
+    }
+    let mut cur = leaf.clone();
+    let mut used = vec![false; intermediates.len()];
+    for _ in 0..12 {
+        if roots.iter().any(|r| r.der == cur.der) { return Ok(leaf); }
+        let mut issuer: Option<X509Cert> = None;
+        for (i, c) in chain.iter().enumerate().skip(1) {
+            if used[i - 1] { continue; }
+            if c.subject == cur.issuer { issuer = Some(c.clone()); used[i - 1] = true; break; }
+        }
+        if issuer.is_none() {
+            for r in roots {
+                if r.subject == cur.issuer { issuer = Some(r.clone()); break; }
+            }
+        }
+        let Some(iss) = issuer else {
+            return Err("tls: unable to find issuer certificate in trust store (unknown CA)".into());
+        };
+        tls_verify_sig(&iss.spki, &cur.sig_alg.clone(), &cur.tbs, &cur.sig)
+            .map_err(|e| format!("tls: certificate signature invalid: {e}"))?;
+        if roots.iter().any(|r| r.der == iss.der) { return Ok(leaf); }
+        cur = iss;
+    }
+    Err("tls: certificate chain too long".into())
+}
+
+#[cfg(test)]
+mod tls_crypto_tests {
+    use super::*;
+
+    fn h(s: &str) -> Vec<u8> { tls_hex(s) }
+
+    #[test]
+    fn x25519_rfc7748_vectors() {
+        let alice_priv: [u8; 32] = h("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a").try_into().unwrap();
+        let bob_priv: [u8; 32] = h("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb").try_into().unwrap();
+        let alice_pub = x25519_base(&alice_priv);
+        let bob_pub = x25519_base(&bob_priv);
+        assert_eq!(alice_pub.to_vec(), h("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
+        assert_eq!(bob_pub.to_vec(), h("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"));
+        assert_eq!(x25519_scalarmult(&alice_priv, &bob_pub), x25519_scalarmult(&bob_priv, &alice_pub));
+        assert_eq!(x25519_scalarmult(&alice_priv, &bob_pub).to_vec(), h("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"));
+        let k: [u8; 32] = h("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4").try_into().unwrap();
+        let u: [u8; 32] = h("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c").try_into().unwrap();
+        assert_eq!(x25519_scalarmult(&k, &u).to_vec(), h("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"));
+    }
+
+    #[test]
+    fn hkdf_sha384_and_hmac_vectors() {
+        let ikm = h("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+        let salt = h("000102030405060708090a0b0c");
+        let info = h("f0f1f2f3f4f5f6f7f8f9");
+        let prk = tls_hkdf_extract(TlsHash::Sha256, &salt, &ikm);
+        assert_eq!(prk, h("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"));
+        assert_eq!(tls_hkdf_expand(TlsHash::Sha256, &prk, &info, 42), h("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
+        assert_eq!(tls_sha384_bytes(b"abc").to_vec(), h("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"));
+        // RFC 4231 test case 1 for HMAC-SHA-384
+        let mac = tls_hmac(TlsHash::Sha384, &h("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), b"Hi There");
+        assert_eq!(mac, h("afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"));
+        // HKDF-Expand-Label shape (TLS 1.3): known vector from RFC 8448-derived smoke: self-consistency of label encoding
+        let d = tls_derive_secret(TlsHash::Sha256, &[7u8; 32], "s ap traffic", &[3u8; 32]);
+        assert_eq!(d.len(), 32);
+        assert_ne!(d, vec![0u8; 32]);
+    }
+
+    #[test]
+    fn p256_ecdsa_rfc6979_and_roundtrip() {
+        // RFC 6979 A.2.5 (P-256, SHA-256, message "sample")
+        let ux = big_from_be_fixed(&h("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"), 8);
+        let uy = big_from_be_fixed(&h("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"), 8);
+        assert!(p256_on_curve(&ux, &uy));
+        let dig = sha256_bytes(b"sample");
+        let r = big_from_be_fixed(&h("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"), 8);
+        let s = big_from_be_fixed(&h("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"), 8);
+        ecdsa_p256_verify(&ux, &uy, &dig, &r, &s).unwrap();
+        assert!(ecdsa_p256_verify(&ux, &uy, &sha256_bytes(b"sampl3"), &r, &s).is_err());
+        // sign/verify roundtrip
+        let d = big_from_be_fixed(&h("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"), 8);
+        let (x, y) = ecdsa_p256_public_from_priv(&d).unwrap();
+        let (sr, ss) = ecdsa_p256_sign(&d, &dig).unwrap();
+        ecdsa_p256_verify(&x, &y, &dig, &big_from_be_fixed(&sr, 8), &big_from_be_fixed(&ss, 8)).unwrap();
+    }
+
+    #[test]
+    fn rsa_pkcs1_verify_openssl_vector() {
+        // 1024-bit key + PKCS#1 v1.5 SHA-256 signature over "hello rsa test" generated with openssl
+        let n = big_from_be(&h("b823741d1df86cc9961bef8501c08e85e1281e2cc1029a7e154af905eb1cede4aa3c197c40de0f402e0a5c6f3a99eae9093543a90734e96547258a765a7ab55551533ea308dfd98cda40e70dc1bfe4cd7a3706c5ab4510a385a2696996dd012043bf44b4a9d66cedf776b819f474ab8d0148d3c4b271e623f6c51000ba80cbdb"));
+        let e = big_from_be(&h("010001"));
+        let sig = h("881f3ef3d215d2624ae1981e07a8737dec48a58af8d74b7ba944ef1f9934615572e1af3659cea3117eb059a258a2a5bf2b8d6dfeadee111b1c77dc190b6abfe41eb2653983160d056ea546ac73f5366efd7cda79e7fd71a021c457a05f062a8ced362d2e0d4e3d98266d540dad433d926fe250c190ecb5bc63902ee79eb65b48");
+        rsa_verify_pkcs1(&n, &e, TlsHash::Sha256, b"hello rsa test", &sig).unwrap();
+        assert!(rsa_verify_pkcs1(&n, &e, TlsHash::Sha256, b"hello rsa tesT", &sig).is_err());
+    }
+
+    #[test]
+    fn rsa_pss_sign_verify_and_openssl_interop() {
+        let key = tls_load_private_key(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls_key.pem")).unwrap();
+        let (n, d) = match &key { TlsPrivKey::Rsa { n, d, .. } => (n.clone(), d.clone()), _ => panic!("rsa key expected") };
+        let msg = b"TLS 1.3, server CertificateVerify test";
+        let sig = rsa_sign_pss(&n, &d, TlsHash::Sha256, msg).unwrap();
+        assert_eq!(sig.len(), n.len() * 4);
+        let e = big_from_be(&[1, 0, 1]);
+        rsa_verify_pss(&n, &e, TlsHash::Sha256, msg, &sig, 32).unwrap();
+        let dir = std::env::temp_dir().join(format!("ail2_rsapss_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("msg"), msg).unwrap();
+        std::fs::write(dir.join("sig"), &sig).unwrap();
+        let pubpem = dir.join("pub.pem");
+        let out = std::process::Command::new("openssl").args(["rsa", "-in", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls_key.pem"), "-pubout", "-out", pubpem.to_str().unwrap()]).output().unwrap();
+        assert!(out.status.success(), "openssl pubout: {}", String::from_utf8_lossy(&out.stderr));
+        let v = std::process::Command::new("openssl").args(["dgst", "-sha256", "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:32", "-verify", pubpem.to_str().unwrap(), "-signature", dir.join("sig").to_str().unwrap(), dir.join("msg").to_str().unwrap()]).output().unwrap();
+        assert!(v.status.success(), "openssl verify failed: {} {}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
+    }
+
+}
+
+// ---- TLS 1.3 protocol: record layer + client/server handshake ----
+
+#[derive(Clone, Copy, PartialEq)]
+enum TlsSuite { Aes128GcmSha256, Aes256GcmSha384 }
+
+impl TlsSuite {
+    fn id(self) -> u16 { match self { TlsSuite::Aes128GcmSha256 => 0x1301, TlsSuite::Aes256GcmSha384 => 0x1302 } }
+    fn hash(self) -> TlsHash { match self { TlsSuite::Aes128GcmSha256 => TlsHash::Sha256, TlsSuite::Aes256GcmSha384 => TlsHash::Sha384 } }
+    fn key_len(self) -> usize { match self { TlsSuite::Aes128GcmSha256 => 16, TlsSuite::Aes256GcmSha384 => 32 } }
+    fn from_id(id: u16) -> Option<TlsSuite> {
+        match id { 0x1301 => Some(TlsSuite::Aes128GcmSha256), 0x1302 => Some(TlsSuite::Aes256GcmSha384), _ => None }
+    }
+}
+
+#[derive(Clone)]
+struct TlsTrafficKeys { suite: TlsSuite, key: Vec<u8>, iv: [u8; 12], seq: u64 }
+
+fn tls_keys_from_secret(suite: TlsSuite, secret: &[u8]) -> Result<TlsTrafficKeys, String> {
+    let h = suite.hash();
+    let key = tls_hkdf_expand_label(h, secret, "key", &[], suite.key_len());
+    let ivv = tls_hkdf_expand_label(h, secret, "iv", &[], 12);
+    if key.len() != suite.key_len() || ivv.len() != 12 { return Err("tls: key schedule produced bad lengths".into()); }
+    let mut iv = [0u8; 12];
+    iv.copy_from_slice(&ivv);
+    Ok(TlsTrafficKeys { suite, key, iv, seq: 0 })
+}
+
+fn tls_nonce(iv: &[u8; 12], seq: u64) -> [u8; 12] {
+    let mut n = *iv;
+    let sb = seq.to_be_bytes();
+    for i in 0..8 { n[4 + i] ^= sb[i]; }
+    n
+}
+
+fn tls_encrypt_record(k: &mut TlsTrafficKeys, content: &[u8], inner_type: u8) -> Result<Vec<u8>, String> {
+    let mut pt = content.to_vec();
+    pt.push(inner_type);
+    let total = pt.len() + 16;
+    if total > 0x4400 { return Err("tls: record too large".into()); }
+    let hdr = [0x17u8, 0x03, 0x03, (total >> 8) as u8, total as u8];
+    let nonce = tls_nonce(&k.iv, k.seq);
+    let (ct, tag) = aes_gcm_encrypt_raw(&k.key, &pt, &hdr, &nonce)?;
+    k.seq += 1;
+    let mut out = Vec::with_capacity(5 + ct.len() + 16);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+fn tls_decrypt_record(k: &mut TlsTrafficKeys, hdr: &[u8; 5], body: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    if body.len() < 17 { return Err("tls: encrypted record too short".into()); }
+    let ct = &body[..body.len() - 16];
+    let tag = &body[body.len() - 16..];
+    let nonce = tls_nonce(&k.iv, k.seq);
+    let pt = aes_gcm_decrypt_raw(&k.key, &nonce, ct, tag, hdr)?;
+    k.seq += 1;
+    let mut end = pt.len();
+    while end > 0 && pt[end - 1] == 0 { end -= 1; }
+    if end == 0 { return Err("tls: empty inner plaintext".into()); }
+    let inner = pt[end - 1];
+    Ok((inner, pt[..end - 1].to_vec()))
+}
+
+fn tls_alert_name(code: u8) -> &'static str {
+    match code {
+        0 => "close_notify", 10 => "unexpected_message", 20 => "bad_record_mac", 40 => "handshake_failure",
+        42 => "bad_certificate", 43 => "unsupported_certificate", 44 => "certificate_revoked",
+        45 => "certificate_expired", 46 => "certificate_unknown", 47 => "illegal_parameter",
+        48 => "unknown_ca", 50 => "decode_error", 51 => "decrypt_error", 70 => "protocol_version",
+        71 => "insufficient_security", 80 => "internal_error", 109 => "missing_extension",
+        110 => "unsupported_extension", 112 => "unrecognized_name", 116 => "certificate_required",
+        120 => "no_application_protocol", _ => "alert",
+    }
+}
+
+fn tls_read_exact(tcp: &std::net::TcpStream, buf: &mut [u8], timeout: std::time::Duration) -> std::io::Result<()> {
+    use std::io::Read;
+    tcp.set_read_timeout(Some(timeout))?;
+    let mut off = 0usize;
+    while off < buf.len() {
+        match (&*tcp).read(&mut buf[off..]) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "tls: connection closed")),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn tls_write_bytes(tcp: &std::net::TcpStream, data: &[u8], timeout: std::time::Duration) -> std::io::Result<()> {
+    use std::io::Write;
+    tcp.set_write_timeout(Some(timeout))?;
+    (&*tcp).write_all(data)
+}
+
+/// Reads one raw TLS record: returns (content_type, body). Legacy CCS records are returned too (callers skip them).
+fn tls_read_record_raw(tcp: &std::net::TcpStream, timeout: std::time::Duration) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    tls_read_exact(tcp, &mut hdr, timeout)?;
+    if hdr[0] != 20 && hdr[0] != 21 && hdr[0] != 22 && hdr[0] != 23 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: unexpected record type {} (is this a TLS 1.2 or older server?)", hdr[0])));
+    }
+    let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    if len > 16640 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: record too large ({len} bytes)"))); }
+    let mut body = vec![0u8; len];
+    tls_read_exact(tcp, &mut body, timeout)?;
+    Ok((hdr[0], body))
+}
+
+fn tls_alert_msg_text(body: &[u8]) -> String {
+    if body.len() >= 2 { format!("tls: peer sent fatal alert {} ({})", tls_alert_name(body[1]), body[1]) }
+    else { "tls: peer sent alert".to_string() }
+}
+
+fn tls_put_u16(v: &mut Vec<u8>, x: u16) { v.extend_from_slice(&x.to_be_bytes()); }
+fn tls_put_u24(v: &mut Vec<u8>, x: usize) { v.push((x >> 16) as u8); v.push((x >> 8) as u8); v.push(x as u8); }
+
+fn tls_push_ext(exts: &mut Vec<u8>, typ: u16, data: &[u8]) {
+    tls_put_u16(exts, typ);
+    tls_put_u16(exts, data.len() as u16);
+    exts.extend_from_slice(data);
+}
+
+fn tls_parse_exts(body: &[u8]) -> Result<Vec<(u16, &[u8])>, String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < body.len() {
+        if i + 4 > body.len() { return Err("tls: truncated extension list".into()); }
+        let typ = u16::from_be_bytes([body[i], body[i + 1]]);
+        let len = u16::from_be_bytes([body[i + 2], body[i + 3]]) as usize;
+        i += 4;
+        if i + len > body.len() { return Err("tls: truncated extension body".into()); }
+        out.push((typ, &body[i..i + len]));
+        i += len;
+    }
+    Ok(out)
+}
+
+fn tls_sigalg_from_code(code: u16) -> Option<TlsSigAlg> {
+    match code {
+        0x0403 => Some(TlsSigAlg::EcdsaP256(TlsHash::Sha256)),
+        0x0503 => Some(TlsSigAlg::EcdsaP256(TlsHash::Sha384)),
+        0x0401 => Some(TlsSigAlg::RsaPkcs1(TlsHash::Sha256)),
+        0x0501 => Some(TlsSigAlg::RsaPkcs1(TlsHash::Sha384)),
+        0x0804 => Some(TlsSigAlg::RsaPss(TlsHash::Sha256)),
+        0x0805 => Some(TlsSigAlg::RsaPss(TlsHash::Sha384)),
+        _ => None,
+    }
+}
+
+struct HsOut { buf: Vec<u8> }
+
+impl HsOut {
+    fn new() -> HsOut { HsOut { buf: Vec::new() } }
+    fn msg(&mut self, typ: u8, body: &[u8]) {
+        self.buf.push(typ);
+        tls_put_u24(&mut self.buf, body.len());
+        self.buf.extend_from_slice(body);
+    }
+    fn flush_plain(&mut self, tcp: &std::net::TcpStream, timeout: std::time::Duration) -> Result<(), String> {
+        for chunk in self.buf.chunks(16384) {
+            let mut rec = Vec::with_capacity(5 + chunk.len());
+            rec.push(22);
+            rec.extend_from_slice(&[0x03, 0x01]);
+            tls_put_u16(&mut rec, chunk.len() as u16);
+            rec.extend_from_slice(chunk);
+            tls_write_bytes(tcp, &rec, timeout).map_err(|e| format!("tls: write failed: {e}"))?;
+        }
+        self.buf.clear();
+        Ok(())
+    }
+    fn flush_enc(&mut self, keys: &mut TlsTrafficKeys, tcp: &std::net::TcpStream, timeout: std::time::Duration) -> Result<(), String> {
+        for chunk in self.buf.chunks(16384) {
+            let rec = tls_encrypt_record(keys, chunk, 22)?;
+            tls_write_bytes(tcp, &rec, timeout).map_err(|e| format!("tls: write failed: {e}"))?;
+        }
+        self.buf.clear();
+        Ok(())
+    }
+}
+
+fn tls_has_hs_frame(buf: &[u8]) -> bool {
+    buf.len() >= 4 && buf.len() >= 4 + ((buf[1] as usize) << 16 | (buf[2] as usize) << 8 | buf[3] as usize)
+}
+fn tls_take_hs_frame(buf: &mut Vec<u8>) -> Vec<u8> {
+    let l = (buf[1] as usize) << 16 | (buf[2] as usize) << 8 | buf[3] as usize;
+    let frame: Vec<u8> = buf[..4 + l].to_vec();
+    buf.drain(..4 + l);
+    frame
+}
+
+fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let mut exts = Vec::new();
+    if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
+        let hb = host.as_bytes();
+        let mut sni = Vec::new();
+        tls_put_u16(&mut sni, (hb.len() + 3) as u16);
+        sni.push(0);
+        tls_put_u16(&mut sni, hb.len() as u16);
+        sni.extend_from_slice(hb);
+        tls_push_ext(&mut exts, 0x0000, &sni);
+    }
+    tls_push_ext(&mut exts, 0x000a, &[0, 2, 0, 0x1d]);
+    let sigalgs: [u16; 4] = [0x0403, 0x0804, 0x0401, 0x0503];
+    let mut sa = Vec::new();
+    tls_put_u16(&mut sa, (sigalgs.len() * 2) as u16);
+    for s in sigalgs { tls_put_u16(&mut sa, s); }
+    tls_push_ext(&mut exts, 0x000d, &sa);
+    tls_push_ext(&mut exts, 0x002b, &[2, 0x03, 0x04]);
+    let mut ks = Vec::new();
+    tls_put_u16(&mut ks, 36);
+    tls_put_u16(&mut ks, 0x001d);
+    tls_put_u16(&mut ks, 32);
+    ks.extend_from_slice(x_pub);
+    tls_push_ext(&mut exts, 0x0033, &ks);
+    if let Some(a) = alpn {
+        if !a.is_empty() {
+            // callers pass OpenSSL-style protocol list without the outer 2-byte length
+            let mut d = Vec::new();
+            tls_put_u16(&mut d, a.len() as u16);
+            d.extend_from_slice(a);
+            tls_push_ext(&mut exts, 0x0010, &d);
+        }
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&random_bytes_raw(32)?);
+    let sid = random_bytes_raw(32)?;
+    body.push(sid.len() as u8);
+    body.extend_from_slice(&sid);
+    body.extend_from_slice(&[0, 4, 0x13, 0x01, 0x13, 0x02]);
+    body.extend_from_slice(&[1, 0]);
+    tls_put_u16(&mut body, exts.len() as u16);
+    body.extend_from_slice(&exts);
+    Ok(body)
+}
+
+struct TlsConn {
+    read: TlsTrafficKeys,
+    write: TlsTrafficKeys,
+    plain: Vec<u8>,
+    eof: bool,
+    closed: bool,
+}
+
+impl TlsConn {
+    fn read_app(&mut self, tcp: &std::net::TcpStream, timeout: std::time::Duration, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if !self.plain.is_empty() {
+                let n = self.plain.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.plain[..n]);
+                self.plain.drain(..n);
+                return Ok(n);
+            }
+            if self.eof { return Ok(0); }
+            let (hdr, body) = tls_read_wire_record(tcp, timeout)?;
+            match hdr[0] {
+                20 => continue,
+                21 => { // plaintext alert
+                    if body.len() >= 2 && body[1] == 0 { self.eof = true; return Ok(0); }
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, tls_alert_msg_text(&body)));
+                }
+                23 => {
+                    let (inner, pt) = match tls_decrypt_record(&mut self.read, &hdr, &body) {
+                        Ok(v) => v,
+                        Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: decrypt failed: {e}"))),
+                    };
+                    match inner {
+                        23 => { self.plain.extend_from_slice(&pt); }
+                        21 => {
+                            if pt.len() >= 2 && pt[1] == 0 { self.eof = true; return Ok(0); }
+                            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, tls_alert_msg_text(&pt)));
+                        }
+                        22 => { /* post-handshake messages (NewSessionTicket / KeyUpdate) ignored */ }
+                        _ => { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: unexpected inner content type {inner}"))); }
+                    }
+                }
+                other => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: unexpected record type {other}"))),
+            }
+        }
+    }
+
+    fn write_app(&mut self, tcp: &std::net::TcpStream, timeout: std::time::Duration, data: &[u8]) -> std::io::Result<usize> {
+        for chunk in data.chunks(16384) {
+            let rec = match tls_encrypt_record(&mut self.write, chunk, 23) {
+                Ok(r) => r,
+                Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            };
+            tls_write_bytes(tcp, &rec, timeout)?;
+        }
+        Ok(data.len())
+    }
+
+    fn send_close(&mut self, tcp: &std::net::TcpStream, timeout: std::time::Duration) {
+        if self.closed { return; }
+        self.closed = true;
+        if let Ok(rec) = tls_encrypt_record(&mut self.write, &[1, 0], 21) {
+            let _ = tls_write_bytes(tcp, &rec, timeout);
+        }
+    }
+}
+
+fn tls_read_wire_record(tcp: &std::net::TcpStream, timeout: std::time::Duration) -> std::io::Result<([u8; 5], Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    tls_read_exact(tcp, &mut hdr, timeout)?;
+    if hdr[0] != 20 && hdr[0] != 21 && hdr[0] != 22 && hdr[0] != 23 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: unexpected record type {}", hdr[0])));
+    }
+    let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    if len > 16640 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: record too large ({len} bytes)"))); }
+    let mut body = vec![0u8; len];
+    tls_read_exact(tcp, &mut body, timeout)?;
+    Ok((hdr, body))
+}
+
+fn tls_parse_cert_msg(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    if body.is_empty() { return Err("tls: bad Certificate message".into()); }
+    let ct = body[0];
+    let _ = ct;
+    if body.len() < 4 { return Err("tls: bad Certificate message".into()); }
+    let total = (body[1] as usize) << 16 | (body[2] as usize) << 8 | body[3] as usize;
+    let mut i = 4usize;
+    let end = (4 + total).min(body.len());
+    let mut out = Vec::new();
+    while i + 3 <= end {
+        let l = (body[i] as usize) << 16 | (body[i + 1] as usize) << 8 | body[i + 2] as usize;
+        i += 3;
+        if i + l > end { return Err("tls: truncated certificate entry".into()); }
+        out.push(body[i..i + l].to_vec());
+        i += l;
+        // skip per-cert extensions (2-byte len)
+        if i + 2 <= end {
+            let el = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
+            if i + 2 + el <= end { i += 2 + el; } else { break; }
+        }
+    }
+    Ok(out)
+}
+
+fn tls_build_cert_msg(certs: &[Vec<u8>]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for c in certs {
+        tls_put_u24(&mut list, c.len());
+        list.extend_from_slice(c);
+        list.extend_from_slice(&[0, 0]);
+    }
+    let mut body = Vec::new();
+    body.push(0);
+    tls_put_u24(&mut body, list.len());
+    body.extend_from_slice(&list);
+    body
+}
+
+fn tls_cv_content(server: bool, transcript_hash: &[u8]) -> Vec<u8> {
+    let mut c = vec![0x20u8; 64];
+    c.extend_from_slice(if server { b"TLS 1.3, server CertificateVerify" } else { b"TLS 1.3, client CertificateVerify" });
+    c.push(0);
+    c.extend_from_slice(transcript_hash);
+    c
+}
+
+fn tls_cv_body(alg: &TlsSigAlg, sig: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    tls_put_u16(&mut b, alg.tls_code());
+    tls_put_u16(&mut b, sig.len() as u16);
+    b.extend_from_slice(sig);
+    b
+}
+
+fn tls13_handshake_keys(suite: TlsSuite, shared: &[u8], transcript: &[u8]) -> Result<(TlsTrafficKeys, TlsTrafficKeys, Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    let h = suite.hash();
+    let zeros = vec![0u8; h.len()];
+    let empty_hash = h.digest(&[]);
+    let early = tls_hkdf_extract(h, &zeros, &zeros);
+    let derived1 = tls_derive_secret(h, &early, "derived", &empty_hash);
+    let hs_secret = tls_hkdf_extract(h, &derived1, shared);
+    let th = h.digest(transcript);
+    let c_hs = tls_derive_secret(h, &hs_secret, "c hs traffic", &th);
+    let s_hs = tls_derive_secret(h, &hs_secret, "s hs traffic", &th);
+    let c_keys = tls_keys_from_secret(suite, &c_hs)?;
+    let s_keys = tls_keys_from_secret(suite, &s_hs)?;
+    Ok((c_keys, s_keys, hs_secret, c_hs, s_hs))
+}
+
+fn tls13_app_keys(suite: TlsSuite, hs_secret: &[u8], transcript_finished: &[u8]) -> Result<(TlsTrafficKeys, TlsTrafficKeys), String> {
+    let h = suite.hash();
+    let zeros = vec![0u8; h.len()];
+    let empty_hash = h.digest(&[]);
+    let derived = tls_derive_secret(h, hs_secret, "derived", &empty_hash);
+    let master = tls_hkdf_extract(h, &derived, &zeros);
+    let th = h.digest(transcript_finished);
+    let c_ap = tls_derive_secret(h, &master, "c ap traffic", &th);
+    let s_ap = tls_derive_secret(h, &master, "s ap traffic", &th);
+    Ok((tls_keys_from_secret(suite, &c_ap)?, tls_keys_from_secret(suite, &s_ap)?))
+}
+
+fn tls_finished_mac(h: TlsHash, base_secret: &[u8], transcript_before_finished: &[u8]) -> Vec<u8> {
+    let fin_key = tls_hkdf_expand_label(h, base_secret, "finished", &[], h.len());
+    tls_hmac(h, &fin_key, &h.digest(transcript_before_finished))
+}
+
+fn tls_parse_alpn_selected(d: &[u8]) -> Option<String> {
+    // ProtocolNameList with exactly one protocol
+    if d.len() < 4 { return None; }
+    let total = u16::from_be_bytes([d[0], d[1]]) as usize;
+    if total + 2 > d.len() || total < 2 { return None; }
+    let pl = d[2] as usize;
+    if 3 + pl > d.len() { return None; }
+    Some(String::from_utf8_lossy(&d[3..3 + pl]).to_string())
+}
+
+fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: bool, ca_file: Option<&str>, ca_path: Option<&str>, client_auth: Option<&(Vec<Vec<u8>>, TlsPrivKey)>, alpn: Option<&[u8]>, timeout: std::time::Duration) -> Result<(TlsConn, Option<String>), String> {
+    let priv_bytes_v = random_bytes_raw(32)?;
+    let mut priv_bytes = [0u8; 32];
+    priv_bytes.copy_from_slice(&priv_bytes_v);
+    let pub_bytes = x25519_base(&priv_bytes);
+    let ch_body = tls_build_client_hello(host, alpn, &pub_bytes)?;
+    let mut out = HsOut::new();
+    out.msg(1, &ch_body);
+    let mut transcript: Vec<u8> = out.buf.clone();
+    out.flush_plain(tcp, timeout)?;
+
+    // read ServerHello
+    let mut inbuf: Vec<u8> = Vec::new();
+    while !tls_has_hs_frame(&inbuf) {
+        let (typ, body) = tls_read_record_raw(tcp, timeout).map_err(|e| format!("tls: handshake read failed: {e}"))?;
+        match typ {
+            20 => continue,
+            21 => return Err(tls_alert_msg_text(&body)),
+            22 => inbuf.extend_from_slice(&body),
+            other => return Err(format!("tls: unexpected record type {other} during ServerHello")),
+        }
+    }
+    let sh_frame = tls_take_hs_frame(&mut inbuf);
+    if sh_frame[0] != 2 { return Err(format!("tls: expected ServerHello (2), got handshake type {}", sh_frame[0])); }
+    let sh_body = &sh_frame[4..];
+    if sh_body.len() < 2 + 32 + 1 { return Err("tls: ServerHello too short".into()); }
+    let mut i = 2 + 32;
+    let sid_len = sh_body[i] as usize;
+    i += 1 + sid_len;
+    if i + 3 > sh_body.len() { return Err("tls: ServerHello truncated".into()); }
+    let suite_id = u16::from_be_bytes([sh_body[i], sh_body[i + 1]]);
+    i += 3;
+    let mut server_pub: Option<[u8; 32]> = None;
+    let mut version_ok = false;
+    if i + 2 <= sh_body.len() {
+        let exts_len = u16::from_be_bytes([sh_body[i], sh_body[i + 1]]) as usize;
+        i += 2;
+        let exts_end = (i + exts_len).min(sh_body.len());
+        while i + 4 <= exts_end {
+            let et = u16::from_be_bytes([sh_body[i], sh_body[i + 1]]);
+            let el = u16::from_be_bytes([sh_body[i + 2], sh_body[i + 3]]) as usize;
+            i += 4;
+            if i + el > exts_end { break; }
+            let d = &sh_body[i..i + el];
+            if et == 0x002b && el == 2 && d[0] == 0x03 && d[1] == 0x04 { version_ok = true; }
+            if et == 0x0033 && el >= 36 {
+                let g = u16::from_be_bytes([d[0], d[1]]);
+                let kl = u16::from_be_bytes([d[2], d[3]]) as usize;
+                if g == 0x001d && kl == 32 { let mut p = [0u8; 32]; p.copy_from_slice(&d[4..36]); server_pub = Some(p); }
+                else { return Err("tls: server picked an unsupported key exchange group".into()); }
+            }
+            i += el;
+        }
+    }
+    if !version_ok { return Err("tls: server did not negotiate TLS 1.3 (is the server TLS 1.2 only?)".into()); }
+    let server_pub = server_pub.ok_or_else(|| "tls: server sent no x25519 key share".to_string())?;
+    let suite = TlsSuite::from_id(suite_id).ok_or_else(|| format!("tls: server chose unsupported cipher suite 0x{suite_id:04x} (only AES-128-GCM-SHA256 and AES-256-GCM-SHA384 are supported)"))?;
+    transcript.extend_from_slice(&sh_frame);
+    let shared = x25519_scalarmult(&priv_bytes, &server_pub);
+    if shared.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+    let (mut c_keys, mut s_keys, hs_secret, c_hs, s_hs) = tls13_handshake_keys(suite, &shared, &transcript)?;
+    let h = suite.hash();
+
+    // server flight (encrypted with s_keys)
+    let mut peer_certs: Vec<Vec<u8>> = Vec::new();
+    let mut peer_cv: Option<(u16, Vec<u8>, Vec<u8>)> = None; // (scheme, sig, transcript-before-cv)
+    let mut cert_req = false;
+    let mut alpn_sel: Option<String> = None;
+    let mut finished_ok = false;
+    while !finished_ok {
+        while !tls_has_hs_frame(&inbuf) {
+            let (hdr, body) = tls_read_wire_record(tcp, timeout).map_err(|e| format!("tls: handshake read failed: {e}"))?;
+            match hdr[0] {
+                20 => continue,
+                21 => return Err(tls_alert_msg_text(&body)),
+                23 => {
+                    let (inner, pt) = tls_decrypt_record(&mut s_keys, &hdr, &body)?;
+                    match inner {
+                        22 => inbuf.extend_from_slice(&pt),
+                        21 => return Err(tls_alert_msg_text(&pt)),
+                        20 => {}
+                        _ => return Err(format!("tls: unexpected inner content type {inner} in handshake")),
+                    }
+                }
+                other => return Err(format!("tls: unexpected record type {other} in handshake")),
+            }
+        }
+        let frame = tls_take_hs_frame(&mut inbuf);
+        let typ = frame[0];
+        let body = &frame[4..];
+        match typ {
+            8 => { // EncryptedExtensions
+                if body.len() >= 2 {
+                    let el = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let eend = (2 + el).min(body.len());
+                    for (et, d) in tls_parse_exts(&body[2..eend])? {
+                        if et == 0x0010 { alpn_sel = tls_parse_alpn_selected(d); }
+                    }
+                }
+            }
+            13 => { cert_req = true; }
+            11 => { peer_certs = tls_parse_cert_msg(body)?; }
+            15 => {
+                if body.len() < 4 { return Err("tls: bad CertificateVerify".into()); }
+                let scheme = u16::from_be_bytes([body[0], body[1]]);
+                let sl = u16::from_be_bytes([body[2], body[3]]) as usize;
+                if 4 + sl > body.len() { return Err("tls: truncated CertificateVerify".into()); }
+                peer_cv = Some((scheme, body[4..4 + sl].to_vec(), transcript.clone()));
+            }
+            20 => {
+                let want = tls_finished_mac(h, &s_hs, &transcript);
+                if !ct_equal_raw(&want, body) { return Err("tls: server Finished verify_data mismatch (possible MITM or protocol error)".into()); }
+                finished_ok = true;
+            }
+            4 => {}
+            other => { return Err(format!("tls: unexpected handshake message type {other}")); }
+        }
+        transcript.extend_from_slice(&frame);
+    }
+    if verify_tls {
+        if peer_certs.is_empty() { return Err("tls: server presented no certificate".into()); }
+        let roots = tls_roots_cached(ca_file, ca_path)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let leaf = tls_verify_chain(&peer_certs[0], &peer_certs[1..], &roots, Some(host), now)?;
+        let (scheme, sig, th_before) = peer_cv.ok_or_else(|| "tls: server sent no CertificateVerify".to_string())?;
+        let alg = tls_sigalg_from_code(scheme).ok_or_else(|| format!("tls: unsupported CertificateVerify algorithm 0x{scheme:04x}"))?;
+        let content = tls_cv_content(true, &h.digest(&th_before));
+        tls_verify_sig(&leaf.spki, &alg, &content, &sig)?;
+    }
+
+    // app keys derived from transcript through server Finished
+    let (c_ap, s_ap) = tls13_app_keys(suite, &hs_secret, &transcript)?;
+
+    // client flight (encrypted with c_keys)
+    let mut cout = HsOut::new();
+    if cert_req {
+        let (certs, key) = match client_auth {
+            Some((c, k)) => (c.clone(), k.clone()),
+            None => (Vec::new(), TlsPrivKey::Rsa { n: vec![1], e: vec![1], d: vec![1] }),
+        };
+        cout.msg(11, &tls_build_cert_msg(&certs));
+        if !certs.is_empty() {
+            let alg = tls_privkey_alg(&key);
+            let content = tls_cv_content(false, &h.digest(&{
+                let mut t2 = transcript.clone();
+                t2.extend_from_slice(&cout.buf);
+                t2
+            }));
+            let sig = tls_privkey_sign(&key, &alg, &content)?;
+            cout.msg(15, &tls_cv_body(&alg, &sig));
+        }
+    }
+    let fin_c = tls_finished_mac(h, &c_hs, &{
+        let mut t2 = transcript.clone();
+        t2.extend_from_slice(&cout.buf);
+        t2
+    });
+    cout.msg(20, &fin_c);
+    cout.flush_enc(&mut c_keys, tcp, timeout)?;
+    // c_keys.seq advanced; handshake done
+    let _ = &mut s_keys;
+    let conn = TlsConn { read: s_ap, write: c_ap, plain: Vec::new(), eof: false, closed: false };
+    Ok((conn, alpn_sel))
+}
+
+struct TlsServerConfig {
+    chain: Vec<Vec<u8>>,
+    key: TlsPrivKey,
+    client_roots: Option<Arc<Vec<X509Cert>>>,
+    alpn_protos: Vec<String>,
+    http2_alpn: bool,
+}
+
+fn tls13_select_alpn(client: &[(u8, &[u8])], cfg: &TlsServerConfig) -> Option<String> {
+    if !cfg.http2_alpn { return None; }
+    if client.iter().any(|(_, p)| *p == b"h2") { return Some("h2".to_string()); }
+    if client.iter().any(|(_, p)| *p == b"http/1.1") { return Some("http/1.1".to_string()); }
+    None
+}
+
+fn tls_send_alert_enc(keys: &mut TlsTrafficKeys, tcp: &std::net::TcpStream, timeout: std::time::Duration, level: u8, desc: u8) {
+    if let Ok(rec) = tls_encrypt_record(keys, &[level, desc], 21) {
+        let _ = tls_write_bytes(tcp, &rec, timeout);
+    }
+}
+
+fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, timeout: std::time::Duration) -> Result<(TlsConn, Option<String>), String> {
+    let mut inbuf: Vec<u8> = Vec::new();
+    while !tls_has_hs_frame(&inbuf) {
+        let (typ, body) = tls_read_record_raw(tcp, timeout).map_err(|e| format!("tls: handshake read failed: {e}"))?;
+        match typ {
+            20 => continue,
+            21 => return Err(tls_alert_msg_text(&body)),
+            22 => inbuf.extend_from_slice(&body),
+            other => return Err(format!("tls: unexpected record type {other} during ClientHello")),
+        }
+    }
+    let ch_frame = tls_take_hs_frame(&mut inbuf);
+    if ch_frame[0] != 1 { return Err(format!("tls: expected ClientHello (1), got handshake type {}", ch_frame[0])); }
+    let ch = &ch_frame[4..];
+    if ch.len() < 2 + 32 + 1 { return Err("tls: ClientHello too short".into()); }
+    let mut i = 2 + 32;
+    let sid_len = ch[i] as usize;
+    if i + 1 + sid_len > ch.len() { return Err("tls: ClientHello truncated".into()); }
+    let session_id = ch[i + 1..i + 1 + sid_len].to_vec();
+    i += 1 + sid_len;
+    if i + 2 > ch.len() { return Err("tls: ClientHello truncated".into()); }
+    let cs_len = u16::from_be_bytes([ch[i], ch[i + 1]]) as usize;
+    i += 2;
+    if i + cs_len > ch.len() || cs_len % 2 != 0 { return Err("tls: bad cipher suite list".into()); }
+    let mut offered: Vec<u16> = Vec::new();
+    for k in (0..cs_len).step_by(2) { offered.push(u16::from_be_bytes([ch[i + k], ch[i + k + 1]])); }
+    i += cs_len;
+    if i >= ch.len() { return Err("tls: ClientHello has no extensions".into()); }
+    let comp_len = ch[i] as usize;
+    i += 1 + comp_len;
+    if i + 2 > ch.len() { return Err("tls: ClientHello truncated".into()); }
+    let exts_len = u16::from_be_bytes([ch[i], ch[i + 1]]) as usize;
+    i += 2;
+    let exts_end = (i + exts_len).min(ch.len());
+    let mut tls13 = false;
+    let mut client_pub: Option<[u8; 32]> = None;
+    let mut client_alpn: Vec<(u8, &[u8])> = Vec::new();
+    for (et, d) in tls_parse_exts(&ch[i..exts_end])? {
+        match et {
+            0x002b => {
+                if d.len() >= 1 {
+                    let l = d[0] as usize;
+                    for k in 0..(l / 2) {
+                        if k * 2 + 2 < d.len() && u16::from_be_bytes([d[1 + k * 2], d[2 + k * 2]]) == 0x0304 { tls13 = true; }
+                    }
+                }
+            }
+            0x0033 => {
+                if d.len() >= 2 {
+                    let l = u16::from_be_bytes([d[0], d[1]]) as usize;
+                    let mut k = 2usize;
+                    let end = (2 + l).min(d.len());
+                    while k + 4 <= end {
+                        let g = u16::from_be_bytes([d[k], d[k + 1]]);
+                        let kl = u16::from_be_bytes([d[k + 2], d[k + 3]]) as usize;
+                        k += 4;
+                        if k + kl > end { break; }
+                        if g == 0x001d && kl == 32 && client_pub.is_none() {
+                            let mut p = [0u8; 32];
+                            p.copy_from_slice(&d[k..k + 32]);
+                            client_pub = Some(p);
+                        }
+                        k += kl;
+                    }
+                }
+            }
+            0x0010 => {
+                if d.len() >= 2 {
+                    let l = u16::from_be_bytes([d[0], d[1]]) as usize;
+                    let mut k = 2usize;
+                    let end = (2 + l).min(d.len());
+                    while k < end {
+                        let pl = d[k] as usize;
+                        k += 1;
+                        if k + pl > end { break; }
+                        client_alpn.push((pl as u8, &d[k..k + pl]));
+                        k += pl;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !tls13 { return Err("tls: client does not support TLS 1.3 (TLS 1.2 is not supported)".into()); }
+    let client_pub = client_pub.ok_or_else(|| "tls: client sent no x25519 key share".to_string())?;
+    // choose suite: prefer 0x1301
+    let suite = if offered.contains(&0x1301) { TlsSuite::Aes128GcmSha256 }
+        else if offered.contains(&0x1302) { TlsSuite::Aes256GcmSha384 }
+        else { return Err("tls: client offered no supported cipher suite (need TLS_AES_128_GCM_SHA256 or TLS_AES_256_GCM_SHA384)".into()); };
+    let alpn_sel = tls13_select_alpn(&client_alpn, cfg);
+    // server key share
+    let spriv_v = random_bytes_raw(32)?;
+    let mut spriv = [0u8; 32];
+    spriv.copy_from_slice(&spriv_v);
+    let spub = x25519_base(&spriv);
+    let shared = x25519_scalarmult(&spriv, &client_pub);
+    if shared.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+
+    // ServerHello
+    let mut sh_body = Vec::new();
+    sh_body.extend_from_slice(&[0x03, 0x03]);
+    sh_body.extend_from_slice(&random_bytes_raw(32)?);
+    sh_body.push(session_id.len() as u8);
+    sh_body.extend_from_slice(&session_id);
+    tls_put_u16(&mut sh_body, suite.id());
+    sh_body.push(0);
+    let mut sh_exts = Vec::new();
+    tls_push_ext(&mut sh_exts, 0x002b, &[0x03, 0x04]);
+    let mut ks = Vec::new();
+    tls_put_u16(&mut ks, 0x001d);
+    tls_put_u16(&mut ks, 32);
+    ks.extend_from_slice(&spub);
+    tls_push_ext(&mut sh_exts, 0x0033, &ks);
+    tls_put_u16(&mut sh_body, sh_exts.len() as u16);
+    sh_body.extend_from_slice(&sh_exts);
+
+    let mut out = HsOut::new();
+    out.msg(2, &sh_body);
+    let mut transcript: Vec<u8> = ch_frame.clone();
+    transcript.extend_from_slice(&out.buf);
+    out.flush_plain(tcp, timeout)?;
+
+    let (mut c_keys, mut s_keys, hs_secret, _c_hs, s_hs) = tls13_handshake_keys(suite, &shared, &transcript)?;
+    let h = suite.hash();
+
+    // encrypted server flight
+    let mut enc = HsOut::new();
+    let mut ee_exts = Vec::new();
+    if let Some(a) = &alpn_sel {
+        let mut d = Vec::new();
+        tls_put_u16(&mut d, (a.len() + 1) as u16);
+        d.push(a.len() as u8);
+        d.extend_from_slice(a.as_bytes());
+        tls_push_ext(&mut ee_exts, 0x0010, &d);
+    }
+    let mut ee = Vec::new();
+    tls_put_u16(&mut ee, ee_exts.len() as u16);
+    ee.extend_from_slice(&ee_exts);
+    let n0 = enc.buf.len();
+    enc.msg(8, &ee);
+    if cfg.client_roots.is_some() {
+        let mut cr = Vec::new();
+        cr.push(0);
+        let mut crexts = Vec::new();
+        let algs: [u16; 4] = [0x0403, 0x0804, 0x0401, 0x0503];
+        let mut sa = Vec::new();
+        tls_put_u16(&mut sa, (algs.len() * 2) as u16);
+        for a in algs { tls_put_u16(&mut sa, a); }
+        tls_push_ext(&mut crexts, 0x000d, &sa);
+        tls_put_u16(&mut cr, crexts.len() as u16);
+        cr.extend_from_slice(&crexts);
+        enc.msg(13, &cr);
+    }
+    transcript.extend_from_slice(&enc.buf[n0..]);
+    let n1 = enc.buf.len();
+    enc.msg(11, &tls_build_cert_msg(&cfg.chain));
+    transcript.extend_from_slice(&enc.buf[n1..]);
+    let key_alg = tls_privkey_alg(&cfg.key);
+    let cv_content = tls_cv_content(true, &h.digest(&transcript));
+    let cv_sig = tls_privkey_sign(&cfg.key, &key_alg, &cv_content)?;
+    let cv_msg = tls_cv_body(&key_alg, &cv_sig);
+    let n2 = enc.buf.len();
+    enc.msg(15, &cv_msg);
+    transcript.extend_from_slice(&enc.buf[n2..]);
+    let fin_s = tls_finished_mac(h, &s_hs, &transcript);
+    let n3 = enc.buf.len();
+    enc.msg(20, &fin_s);
+    transcript.extend_from_slice(&enc.buf[n3..]);
+    enc.flush_enc(&mut s_keys, tcp, timeout)?;
+
+    let (c_ap, mut s_ap) = tls13_app_keys(suite, &hs_secret, &transcript)?;
+
+    // client flight (encrypted with c_keys): optional Certificate/CertificateVerify, then Finished
+    let mut got_cert: Option<Vec<Vec<u8>>> = None;
+    let mut got_cv: Option<(u16, Vec<u8>, Vec<u8>)> = None;
+    let mut finished_ok = false;
+    while !finished_ok {
+        while !tls_has_hs_frame(&inbuf) {
+            let (hdr, body) = tls_read_wire_record(tcp, timeout).map_err(|e| format!("tls: handshake read failed: {e}"))?;
+            match hdr[0] {
+                20 => continue,
+                21 => return Err(tls_alert_msg_text(&body)),
+                23 => {
+                    let (inner, pt) = tls_decrypt_record(&mut c_keys, &hdr, &body)?;
+                    match inner {
+                        22 => inbuf.extend_from_slice(&pt),
+                        21 => return Err(tls_alert_msg_text(&pt)),
+                        20 => {}
+                        _ => return Err(format!("tls: unexpected inner content type {inner} in client flight")),
+                    }
+                }
+                other => return Err(format!("tls: unexpected record type {other} in client flight")),
+            }
+        }
+        let frame = tls_take_hs_frame(&mut inbuf);
+        let typ = frame[0];
+        let body = &frame[4..];
+        match typ {
+            11 => got_cert = Some(tls_parse_cert_msg(body)?),
+            15 => {
+                if body.len() < 4 { return Err("tls: bad client CertificateVerify".into()); }
+                let scheme = u16::from_be_bytes([body[0], body[1]]);
+                let sl = u16::from_be_bytes([body[2], body[3]]) as usize;
+                if 4 + sl > body.len() { return Err("tls: truncated client CertificateVerify".into()); }
+                got_cv = Some((scheme, body[4..4 + sl].to_vec(), transcript.clone()));
+            }
+            20 => {
+                let want = tls_finished_mac(h, &_c_hs, &transcript);
+                if !ct_equal_raw(&want, body) { return Err("tls: client Finished verify_data mismatch".into()); }
+                finished_ok = true;
+            }
+            other => return Err(format!("tls: unexpected handshake message type {other} in client flight")),
+        }
+        transcript.extend_from_slice(&frame);
+    }
+    if let Some(roots) = &cfg.client_roots {
+        let Some(certs) = got_cert else {
+            tls_send_alert_enc(&mut s_ap, tcp, timeout, 2, 116);
+            return Err("tls: client sent no Certificate (mTLS required)".into());
+        };
+        if certs.is_empty() {
+            tls_send_alert_enc(&mut s_ap, tcp, timeout, 2, 116);
+            return Err("tls: client sent an empty certificate list (mTLS required)".into());
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let leaf = match tls_verify_chain(&certs[0], &certs[1..], roots, None, now) {
+            Ok(l) => l,
+            Err(e) => { tls_send_alert_enc(&mut s_ap, tcp, timeout, 2, 42); return Err(e); }
+        };
+        let Some((scheme, sig, th_before)) = got_cv else {
+            tls_send_alert_enc(&mut s_ap, tcp, timeout, 2, 42);
+            return Err("tls: client sent no CertificateVerify".into());
+        };
+        let Some(alg) = tls_sigalg_from_code(scheme) else {
+            tls_send_alert_enc(&mut s_ap, tcp, timeout, 2, 47);
+            return Err(format!("tls: unsupported client CertificateVerify algorithm 0x{scheme:04x}"));
+        };
+        let content = tls_cv_content(false, &h.digest(&th_before));
+        if let Err(e) = tls_verify_sig(&leaf.spki, &alg, &content, &sig) {
+            tls_send_alert_enc(&mut s_ap, tcp, timeout, 2, 42);
+            return Err(e);
+        }
+    }
+    let conn = TlsConn { read: c_ap, write: s_ap, plain: Vec::new(), eof: false, closed: false };
+    Ok((conn, alpn_sel))
+}

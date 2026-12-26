@@ -3225,3 +3225,59 @@ print("net ok", _rm2, len(ips), str(dport > 0), str(ddone), str(udone))
     assert_eq!(o.status.code().unwrap_or(-1), 0, "net aot stderr: {}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(iout.trim(), String::from_utf8_lossy(&o.stdout).trim(), "AOT net output must match interp");
 }
+
+#[test]
+fn pure_rust_tls_ecdsa_mtls_and_hostname_checks() {
+    let dir = tmp_dir("puretls");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let (ca, srvpem, srvkey, clipem, clikey, peer) = (
+        fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"),
+        fx("pure_tls_cli.pem"), fx("pure_tls_cli.key"), fx("pure_tls_peer.py"),
+    );
+    let base: u16 = 45000 + (std::process::id() % 1000) as u16;
+    let (p1, p2, p3) = (base, base + 1, base + 2);
+    let mut s1 = Command::new("python3").args([peer.as_str(), "server", &p1.to_string(), &srvpem, &srvkey])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut s2 = Command::new("python3").args([peer.as_str(), "server_mtls", &p2.to_string(), &srvpem, &srvkey, &ca])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    for p in [p1, p2] {
+        let mut ok = false;
+        for _ in 0..120 { if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() { ok = true; break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+        assert!(ok, "pure tls peer server on {p} did not start");
+    }
+    let src = r#"ca = "__CA__"
+srvpem = "__SRVPEM__"
+srvkey = "__SRVKEY__"
+clipem = "__CLIPEM__"
+clikey = "__CLIKEY__"
+peer = "__PEER__"
+# 1) our client against an OpenSSL TLS 1.3 server with an ECDSA P-256 certificate
+r1 = http_request("https://localhost:__P1__/x", {ca_file: ca})
+v1 = verify(r1["status"] == 200 and contains(r1["body"], "hello TLS_"), "ecdsa server ok")
+# hostname mismatch (cert SAN is DNS:localhost only)
+e1 = attempt(fn() => http_request("https://127.0.0.1:__P1__/x", {ca_file: ca}), e => e["msg"])
+v2 = verify(contains(e1, "does not match hostname") and attempt(fn() => http_request("https://127.0.0.1:__P1__/x", {ca_file: ca}), e => e["code"]) == "E_TLS", "hostname mismatch rejected")
+# verify_tls:false skips hostname + chain checks
+r2 = http_request("https://127.0.0.1:__P1__/x", {ca_file: ca, verify_tls: false})
+v3 = verify(r2["status"] == 200 and contains(r2["body"], "hello TLS_"), "verify_tls false")
+# 2) mTLS against an OpenSSL server that requires a client certificate
+e2 = attempt(fn() => http_request("https://localhost:__P2__/x", {ca_file: ca}), e => e["code"])
+v4 = verify(e2 == "E_TLS", "mtls without client cert rejected")
+r3 = http_request("https://localhost:__P2__/x", {ca_file: ca, cert_file: clipem, key_file: clikey})
+v5 = verify(r3["status"] == 200 and contains(r3["body"], "peer=ail-client"), "mtls client cert accepted by openssl server")
+# 3) our TLS server (ECDSA key, mTLS required) against an OpenSSL client that verifies us
+srv = task(fn() => http_serve(__P3__, req => {status: 200, body: "ail ecdsa tls"}, {max_requests: 1, timeout_ms: 5000, tls_cert: srvpem, tls_key: srvkey, tls_client_ca: ca}))
+pc = sh("python3 " + peer + " client localhost __P3__ " + ca + " " + clipem + " " + clikey)
+sd = when pc { _ => await(srv) }
+v6 = verify(contains(pc["out"], "ail ecdsa tls") and sd["served"] == 1, "openssl client verifies our ecdsa server + mtls")
+"#.replace("__CA__", &ca).replace("__SRVPEM__", &srvpem).replace("__SRVKEY__", &srvkey)
+   .replace("__CLIPEM__", &clipem).replace("__CLIKEY__", &clikey).replace("__PEER__", &peer)
+   .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string());
+    let plan = dir.join("pure_tls.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    let _ = s1.kill(); let _ = s1.wait();
+    let _ = s2.kill(); let _ = s2.wait();
+    assert_eq!(code, 0, "pure tls interp stderr: {err}");
+}

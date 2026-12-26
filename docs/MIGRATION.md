@@ -52,7 +52,7 @@ python3 examples/migrations/compare.py
    (`use "mod" as m`, `m::name`), and vendoring via `ail2 add` + `ail2.json`.
    Anything outside built-ins must be local or invoked through `sh`/`exec`.
 10. **Native TLS/networking**: HTTP/1.1 and HTTP/2 (TLS ALPN h2 + h2c prior
-    knowledge), HTTPS client/server and mTLS are native (dynamic OpenSSL with
+    knowledge), HTTPS client/server and mTLS are native (pure-Rust TLS 1.3 (was dynamic OpenSSL) with
     cert/hostname/IP verification; Windows auto-discovers OpenSSL DLLs; curl
     fallback only when OpenSSL is absent), plus WebSocket (permessage-deflate,
     subprotocols), multipart, ZIP64 + ZipCrypto-encrypted ZIP, TAR, YAML
