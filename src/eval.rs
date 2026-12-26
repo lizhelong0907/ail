@@ -173,7 +173,7 @@ fn try_match(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> {
             }); } }
         if let Some(xs) = __v.as_strs() { if xs.len() == ps.len() { break '__m ({
                 for (p, s) in ps.iter().zip(xs.iter()) {
-                    let x = Value::Str(s.clone());
+                    let x = Value::str(s);
                     for (k, val) in try_match(p, &x)? { binds.insert(k, val); }
                 }
             }); } }
@@ -828,12 +828,14 @@ pub fn optimize_plan(plan: &Plan) -> Plan {
     let mut occ: Vec<String> = Vec::new();
     for n in &ranged.nodes { collect_free_occ(&n.expr, &mut Vec::new(), &mut occ); }
     let mut candidate: HashMap<String, Expr> = HashMap::new();
+    let mut all_maps: HashMap<String, Expr> = HashMap::new();
     for n in &ranged.nodes {
         if n.contract.is_some() || expr_has_hole(&n.expr) { continue; }
         if let Expr::Call(c, args) = &n.expr {
             if matches!(&**c, Expr::Ident(nm) if nm == "map") && args.len() == 2 {
                 if let Expr::Lambda { params, body } = &args[1] {
                     if params.len() == 1 && expr_is_pure_arith(body, false) {
+                        all_maps.insert(n.name.clone(), n.expr.clone());
                         let count = occ.iter().filter(|x| *x == &n.name).count();
                         if count == 1 { candidate.insert(n.name.clone(), n.expr.clone()); }
                     }
@@ -841,17 +843,20 @@ pub fn optimize_plan(plan: &Plan) -> Plan {
             }
         }
     }
-    if candidate.is_empty() {
+    if candidate.is_empty() && all_maps.is_empty() {
         let mut ctr = 0usize;
         let nodes = ranged.nodes.iter().map(|n| { let mut nn = n.clone(); nn.expr = fuse_fold_map(&n.expr, &mut ctr); nn }).collect();
         return Plan { uses: ranged.uses.clone(), nodes };
     }
-    // substitute candidates into other nodes
+    // substitute single-use candidates into other nodes, and inline multi-use map nodes into fold(...) arguments
     let mut new_nodes = Vec::with_capacity(ranged.nodes.len());
     for n in &ranged.nodes {
         let mut nn = n.clone();
         if !candidate.contains_key(&n.name) {
             nn.expr = replace_idents(&n.expr, &candidate);
+            if !all_maps.is_empty() {
+                nn.expr = inline_map_in_fold(&nn.expr, &all_maps);
+            }
         }
         new_nodes.push(nn);
     }
@@ -859,7 +864,7 @@ pub fn optimize_plan(plan: &Plan) -> Plan {
     for n in &new_nodes {
         for r in node_dep_refs(n) { still.insert(r); }
     }
-    new_nodes.retain(|n| !(candidate.contains_key(&n.name) && !still.contains(&n.name)));
+    new_nodes.retain(|n| !((candidate.contains_key(&n.name) || all_maps.contains_key(&n.name)) && !still.contains(&n.name)));
     let mut ctr = 0usize;
     for n in new_nodes.iter_mut() { n.expr = fuse_fold_map(&n.expr, &mut ctr); }
     Plan { uses: ranged.uses.clone(), nodes: new_nodes }
@@ -894,6 +899,53 @@ fn replace_idents(e: &Expr, subs: &HashMap<String, Expr>) -> Expr {
             }).collect(),
         },
         _ => e.clone(),
+    }
+}
+
+fn inline_map_in_fold(e: &Expr, maps: &HashMap<String, Expr>) -> Expr {
+    match e {
+        Expr::Ident(_) | Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Num(_) | Expr::Str(_) | Expr::Hole { .. } => e.clone(),
+        Expr::List(xs) => Expr::List(xs.iter().map(|x| inline_map_in_fold(x, maps)).collect()),
+        Expr::Map(ps) => Expr::Map(ps.iter().map(|(k, v)| (k.clone(), inline_map_in_fold(v, maps))).collect()),
+        Expr::Call(f, args) => {
+            let is_fold = matches!(&**f, Expr::Ident(n) if n == "fold");
+            let new_args: Vec<Expr> = args.iter().enumerate().map(|(i, a)| {
+                if is_fold && i == 0 {
+                    if let Expr::Ident(n) = a {
+                        if let Some(me) = maps.get(n) { return me.clone(); }
+                    }
+                }
+                inline_map_in_fold(a, maps)
+            }).collect();
+            Expr::Call(Box::new(inline_map_in_fold(f, maps)), new_args)
+        }
+        Expr::Index(a, b) => Expr::Index(Box::new(inline_map_in_fold(a, maps)), Box::new(inline_map_in_fold(b, maps))),
+        Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(inline_map_in_fold(x, maps))),
+        Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(inline_map_in_fold(a, maps)), Box::new(inline_map_in_fold(b, maps))),
+        Expr::Lambda { params, body } => {
+            let mut sub = maps.clone();
+            for p in params { sub.remove(p); }
+            Expr::Lambda { params: params.clone(), body: Box::new(inline_map_in_fold(body, &sub)) }
+        }
+        Expr::Let(name, val, body) => {
+            let v2 = inline_map_in_fold(val, maps);
+            let mut sub = maps.clone(); sub.remove(name);
+            Expr::Let(name.clone(), Box::new(v2), Box::new(inline_map_in_fold(body, &sub)))
+        }
+        Expr::When { subject, arms } => Expr::When {
+            subject: Box::new(inline_map_in_fold(subject, maps)),
+            arms: arms.iter().map(|a| {
+                let mut sub = maps.clone();
+                let mut bs = Vec::new();
+                pattern_binds(&a.pattern, &mut bs);
+                for b in bs { sub.remove(&b); }
+                crate::ast::Arm {
+                    pattern: a.pattern.clone(),
+                    guard: a.guard.as_ref().map(|g| inline_map_in_fold(g, &sub)),
+                    body: inline_map_in_fold(&a.body, &sub),
+                }
+            }).collect(),
+        },
     }
 }
 
@@ -1294,7 +1346,7 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
                     } else if let Some(xs) = v.as_ints_ref() {
                         for (i, x) in xs.iter().enumerate() { validate_value(&Value::Int(*x), item_schema, &format!("{path}[{i}]"), errs); }
                     } else if let Some(xs) = v.as_strs_ref() {
-                        for (i, x) in xs.iter().enumerate() { validate_value(&Value::Str(x.clone()), item_schema, &format!("{path}[{i}]"), errs); }
+                        for (i, x) in xs.iter().enumerate() { validate_value(&Value::str(x), item_schema, &format!("{path}[{i}]"), errs); }
                     } else if let Some(xs) = v.as_floats_ref() {
                         for (i, x) in xs.iter().enumerate() { validate_value(&Value::Num(*x), item_schema, &format!("{path}[{i}]"), errs); }
                     } else if let Some(r) = v.as_recs_ref() {
@@ -1351,10 +1403,10 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         return x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| a == b);
     }
     if let (Some(x), Some(y)) = (a.as_strs_ref(), b.as_list_ref()) {
-        return x.len() == y.len() && x.iter().zip(y.iter()).all(|(s, v)| values_equal(&Value::Str(s.clone()), v));
+        return x.len() == y.len() && x.iter().zip(y.iter()).all(|(s, v)| values_equal(&Value::str(s), v));
     }
     if let (Some(x), Some(y)) = (b.as_strs_ref(), a.as_list_ref()) {
-        return x.len() == y.len() && x.iter().zip(y.iter()).all(|(s, v)| values_equal(&Value::Str(s.clone()), v));
+        return x.len() == y.len() && x.iter().zip(y.iter()).all(|(s, v)| values_equal(&Value::str(s), v));
     }
     if let (Some(x), Some(y)) = (a.as_floats_ref(), b.as_floats_ref()) {
         return x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| a == b);
@@ -1425,7 +1477,7 @@ fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
         if let Some(n) = idx_of(&bv) {
             let idx = n as isize;
             if idx < 0 || idx as usize >= xs.len() { return Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)); }
-            return Ok(Value::Str(xs[idx as usize].clone()));
+            return Ok(Value::str(xs.get_str(idx as usize)));
         }
     }
     if let Some(xs) = av.as_floats_ref() {
@@ -1945,6 +1997,28 @@ fn build_range_list(rs: i64, re: i64, node: &str) -> Result<Value, AilError> {
     call_builtin("range", vec![Value::Int(rs), Value::Int(re)], node, &HashMap::new())
 }
 
+enum StrPart { Lit(String), Num(Option<Vec<FOp>>) }
+
+fn parse_str_template(e: &Expr, params: &[String]) -> Option<Vec<StrPart>> {
+    match e {
+        Expr::Str(s) => Some(vec![StrPart::Lit(s.clone())]),
+        Expr::Call(callee, args) if args.len() == 1 => {
+            if !matches!(&**callee, Expr::Ident(n) if n == "str") { return None; }
+            if matches!(&args[0], Expr::Ident(p) if p == &params[0]) {
+                return Some(vec![StrPart::Num(None)]);
+            }
+            if let Expr::Str(s) = &args[0] { return Some(vec![StrPart::Lit(s.clone())]); }
+            parse_num_expr(&args[0], params).map(|f| vec![StrPart::Num(Some(f))])
+        }
+        Expr::Binary(op, a, b) if op == "+" => {
+            let mut v = parse_str_template(a, params)?;
+            v.extend(parse_str_template(b, params)?);
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
 fn try_fast_range_call(
     fname: &str, args: &[Expr],
     globals: &Arc<BTreeMap<String, Value>>, locals: &[(&str, Value)],
@@ -2003,6 +2077,31 @@ fn try_fast_range_call(
                         if let Some(out) = map_poly_iter(rs..re, p, cap) {
                             return Some(Ok(Value::ints(out)));
                         }
+                    }
+                    if let Some(parts) = parse_str_template(&l.body, &l.params) {
+                        let mut est = 1usize;
+                        for p in &parts { match p { StrPart::Lit(s) => est += s.len(), StrPart::Num(_) => est += 6 } }
+                        let mut data = String::with_capacity(cap.saturating_mul(est).saturating_add(1));
+                        let mut offsets: Vec<usize> = Vec::with_capacity(cap.saturating_add(1));
+                        offsets.push(0);
+                        let mut ok = true;
+                        for k in rs..re {
+                            for part in &parts {
+                                match part {
+                                    StrPart::Lit(s) => data.push_str(s),
+                                    StrPart::Num(None) => { use std::fmt::Write; let _ = write!(&mut data, "{k}"); }
+                                    StrPart::Num(Some(fe)) => {
+                                        match eval_num_expr(fe, &[k as i128]) {
+                                            Some(v) => { use std::fmt::Write; let _ = write!(&mut data, "{}", v as i64); }
+                                            None => { ok = false; break; }
+                                        }
+                                    }
+                                }
+                            }
+                            if !ok { break; }
+                            offsets.push(data.len());
+                        }
+                        if ok { return Some(Ok(Value::strs_from_raw(data, offsets))); }
                     }
                     if let Expr::Map(pairs) = &l.body {
                         if pairs.iter().all(|(_, e)| expr_is_pure_arith(e, false)) {
@@ -2903,7 +3002,7 @@ fn try_str_list_builtin(name: &str, args: &[Value], node: &str, holes: &HashMap<
             let n = if let Some(i) = args[1].as_int() { Some(i as f64) } else { args[1].as_num() };
             if let Some(n) = n {
                 let idx = n as isize;
-                if idx < 0 || idx as usize >= xs.len() { Some(Ok(Value::Nil)) } else { Some(Ok(Value::Str(xs[idx as usize].clone()))) }
+                if idx < 0 || idx as usize >= xs.len() { Some(Ok(Value::Nil)) } else { Some(Ok(Value::str(xs.get_str(idx as usize)))) }
             } else {
                 Some(Err(err("E_TYPE", "get: cannot index list", node)))
             }
@@ -3596,25 +3695,25 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
             let mut entries = Vec::new();
             collect_entries(std::path::Path::new(&base), "", &mut entries).map_err(|e| err("E_IO", format!("glob {base}: {e}"), node))?;
             entries.sort();
-            let mut out: Vec<Arc<String>> = Vec::new();
+            let mut out: Vec<String> = Vec::new();
             for rel in entries {
                 if glob_match(&pattern, &rel) {
                     let full = if root.is_empty() { rel.clone() } else { std::path::Path::new(&root).join(&rel).to_string_lossy().to_string() };
-                    out.push(Arc::new(full));
+                    out.push(full);
                 }
             }
-            Ok(Value::strs(out))
+            Ok(Value::strs_from_strings(out))
         }
         "lines" => {
             need_args("lines", &args, 1, 1, node)?;
             let s = as_str(&args[0], "lines", node)?;
-            Ok(Value::strs(s.lines().map(|l| Arc::new(l.to_string())).collect()))
+            Ok(Value::strs_from_str_iter(s.lines()))
         }
         "split" => {
             need_args("split", &args, 2, 2, node)?;
             let s = as_str(&args[0], "split", node)?;
             let sep = as_str(&args[1], "split", node)?;
-            Ok(Value::strs(s.split(&sep).map(|p| Arc::new(p.to_string())).collect()))
+            Ok(Value::strs_from_str_iter(s.split(&sep)))
         }
         "join" => {
             need_args("join", &args, 2, 2, node)?;
@@ -4279,7 +4378,7 @@ pub mod rt {
         }
         if let Some(xs) = v.as_strs_ref() {
             if idx < 0 || idx as usize >= xs.len() { return Err(AilError::new("E_INDEX", format!("index {n} out of range (len {})", xs.len())).with_node(node)); }
-            return Ok(Value::Str(xs[idx as usize].clone()));
+            return Ok(Value::str(xs.get_str(idx as usize)));
         }
         if let Some(xs) = v.as_floats_ref() {
             if idx < 0 || idx as usize >= xs.len() { return Err(AilError::new("E_INDEX", format!("index {n} out of range (len {})", xs.len())).with_node(node)); }

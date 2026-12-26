@@ -899,7 +899,9 @@ fn aot_parallel_layers_and_error_exit_codes() {
     assert_eq!(code, 0, "build stderr: {err}");
     let r = Command::new(&vf_bin).output().unwrap();
     assert_eq!(r.status.code(), Some(10));
-    assert!(String::from_utf8_lossy(&r.stderr).contains("E_VERIFY"));
+    let vf_err = String::from_utf8_lossy(&r.stderr).to_string();
+    assert!(vf_err.contains("E_VERIFY"), "stderr: {vf_err}");
+    assert!(vf_err.contains("\"line\":1"), "AOT error should carry source line: {vf_err}");
 
     // unresolved hole -> exit 13 E_HOLE.
     let hole = dir.join("hole.ail2");
@@ -1196,6 +1198,16 @@ ys: list<string> = xs
 v12 = verify(len(ys) == 3, "contract list<string>")
 v13 = verify(str(split("a,b", ",")) == "[\"a\", \"b\"]", "str display")
 v14 = verify(fold(split("a,b,c", ","), "", (acc, x) => acc + x) == "abc", "fold materialize")
+zs = map(range(0, 4), i => str(i))
+v15 = verify(zs == ["0", "1", "2", "3"] && len(zs) == 4 && zs[3] == "3" && json(zs) == "[\"0\",\"1\",\"2\",\"3\"]", "range str table")
+zs2 = map(range(1, 4), i => str(i * 2 + 1))
+v16 = verify(zs2 == ["3", "5", "7"] && zs2[1] == "5", "range str expr table")
+zs3 = map(range(0, 3), i => str(i * 2))
+v17 = verify(zs3 == ["0", "2", "4"], "range str expr one arg")
+tpl1 = map(range(0, 3), i => "row-" + str(i))
+v18 = verify(tpl1 == ["row-0", "row-1", "row-2"], "range str template")
+tpl2 = map(range(1, 4), i => str(i) + "/" + str(i * i))
+v19 = verify(tpl2 == ["1/1", "2/4", "3/9"], "range str multi template")
 "#);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "interp stderr: {err}");
@@ -1292,6 +1304,13 @@ acc = 100
 c = map(range(0, 3), i => i + acc)
 v7 = verify(fold(c, 0, (acc, p) => p + acc) == 303, "capture names")
 v8 = verify(fold(map(range(0, 5), i => [i, i]), 0, (a, q) => a + q[1]) == 10, "direct fusion")
+mr = map(range(0, 100), i => {id: i, score: i % 17})
+mt = fold(mr, 0, (acc, r) => acc + r["score"])
+mn = len(mr)
+v9 = verify(mt == 785 && mn == 100 && mr[7]["score"] == 7, "multi-use rows fold + table")
+ml = map(range(0, 10), i => [i, i + 1])
+ms = fold(ml, 0, (acc, p) => acc + p[0])
+v10 = verify(ms == 45 && len(ml) == 10 && ml[3][1] == 4, "multi-use nested fold + table")
 "#);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "interp stderr: {err}");

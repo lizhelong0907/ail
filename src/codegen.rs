@@ -106,7 +106,7 @@ fn value_code(v: &Value) -> Result<String, AilError> {
         return Ok(format!("Value::ints(vec![{}])", parts.join(", ")));
     }
     if let Some(xs) = v.as_strs_ref() {
-        let parts: Vec<String> = xs.iter().map(|s| format!("Value::str({:?})", s.as_str())).collect();
+        let parts: Vec<String> = xs.iter().map(|s| format!("Value::str({:?})", s)).collect();
         return Ok(format!("Value::list(vec![{}])", parts.join(", ")));
     }
     if let Some(xs) = v.as_floats_ref() {
@@ -303,6 +303,51 @@ fn recs_map_template(
     }
 }
 
+enum StrPartCode { Lit(String), Num(Option<String>) }
+
+fn parse_str_template_code(e: &Expr, params: &[String]) -> Option<Vec<StrPartCode>> {
+    match e {
+        Expr::Str(s) => Some(vec![StrPartCode::Lit(s.clone())]),
+        Expr::Call(callee, args) if args.len() == 1 => {
+            if !matches!(&**callee, Expr::Ident(n) if n == "str") { return None; }
+            if matches!(&args[0], Expr::Ident(p) if p == &params[0]) { return Some(vec![StrPartCode::Num(None)]); }
+            if let Expr::Str(s) = &args[0] { return Some(vec![StrPartCode::Lit(s.clone())]); }
+            compile_num2(&args[0], params, &["__ki"]).map(|ne| vec![StrPartCode::Num(Some(ne))])
+        }
+        Expr::Binary(op, a, b) if op == "+" => {
+            let mut v = parse_str_template_code(a, params)?;
+            v.extend(parse_str_template_code(b, params)?);
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+fn strs_map_template(
+    a: &str, b: &str, one_arg: bool, parts: &[StrPartCode], lambda_code: &str, nl: &str,
+) -> String {
+    let mut est: usize = 1;
+    let mut body = String::new();
+    for p in parts {
+        match p {
+            StrPartCode::Lit(s) => { est += s.len(); body.push_str(&format!("__data.push_str({});", rust_str(s))); }
+            StrPartCode::Num(None) => {
+                est += 6;
+                body.push_str("let _ = std::fmt::Write::write_fmt(&mut __data, format_args!(\"{}\", __k));");
+            }
+            StrPartCode::Num(Some(expr)) => {
+                est += 6;
+                body.push_str(&format!("let __calc = (|| -> Option<i128> {{ Some({expr}) }})(); match __calc {{ Some(__v) => {{ if __v < i64::MIN as i128 || __v > i64::MAX as i128 {{ __ok = false; break; }} let _ = std::fmt::Write::write_fmt(&mut __data, format_args!(\"{{}}\", __v as i64)); }} None => {{ __ok = false; break; }} }}"));
+            }
+        }
+    }
+    if one_arg {
+        format!("let __re = ({b})?; match __re.as_int() {{ Some(__re) => {{ let __cap = if __re > 0 {{ (__re as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __data = String::with_capacity(__cap.saturating_mul({est}).saturating_add(1)); let mut __offs: Vec<usize> = Vec::with_capacity(__cap.saturating_add(1)); __offs.push(0); let mut __ok = true; if 0 < __re {{ for __k in 0i64..__re {{ let __ki = __k as i128; {body} __offs.push(__data.len()); }} }} if __ok {{ Ok(Value::strs_from_raw(__data, __offs)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(__re)], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__re], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+    } else {
+        format!("let __ra = ({a})?; let __rb = ({b})?; match (__ra.as_int(), __rb.as_int()) {{ (Some(__rs), Some(__re)) => {{ let __cap = if __re > __rs {{ (__re as i128 - __rs as i128).min(50_000_000) as usize }} else {{ 0 }}; let mut __data = String::with_capacity(__cap.saturating_mul({est}).saturating_add(1)); let mut __offs: Vec<usize> = Vec::with_capacity(__cap.saturating_add(1)); __offs.push(0); let mut __ok = true; if __rs < __re {{ for __k in __rs..__re {{ let __ki = __k as i128; {body} __offs.push(__data.len()); }} }} if __ok {{ Ok(Value::strs_from_raw(__data, __offs)) }} else {{ let __list = eval::rt::builtin(\"range\", vec![Value::Int(__rs), Value::Int(__re)], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }} _ => {{ let __list = eval::rt::builtin(\"range\", vec![__ra, __rb], {nl})?; eval::rt::builtin(\"map\", vec![__list, ({lambda_code})?], {nl}) }} }}")
+    }
+}
+
 fn matrix_map_template(
     g: &mut Gen, items: &[Expr], params: &[String],
     scope: &HashMap<String, String>, node: &str, a: &str, b: &str,
@@ -487,11 +532,14 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     let mat_items: Option<Vec<Expr>> = if let Expr::List(items) = &**body {
                                         if (1..=4).contains(&items.len()) && items.iter().all(expr_pure_field) { Some(items.clone()) } else { None }
                                     } else { None };
+                                    let str_builder: Option<Vec<StrPartCode>> = parse_str_template_code(&**body, &params);
                                     let rcode = if rargs.len() == 2 {
                                         let a = expr_code(g, &rargs[0], scope, node)?;
                                         let b = expr_code(g, &rargs[1], scope, node)?;
                                         if let Some(items) = &mat_items {
                                             matrix_map_template(g, items, &params, scope, node, &a, &b, false, &lambda_code, &nl)?
+                                        } else if let Some(sb) = &str_builder {
+                                            strs_map_template(&a, &b, false, sb, &lambda_code, &nl)
                                         } else if let Some(fields) = &rec_fields {
                                             recs_map_template(g, fields, &params, scope, node, &a, &b, false, &lambda_code, &nl)?
                                         } else if let Some(fe) = &fexpr {
@@ -505,6 +553,8 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                         let b = expr_code(g, &rargs[0], scope, node)?;
                                         if let Some(items) = &mat_items {
                                             matrix_map_template(g, items, &params, scope, node, "", &b, true, &lambda_code, &nl)?
+                                        } else if let Some(sb) = &str_builder {
+                                            strs_map_template("", &b, true, sb, &lambda_code, &nl)
                                         } else if let Some(fields) = &rec_fields {
                                             recs_map_template(g, fields, &params, scope, node, "", &b, true, &lambda_code, &nl)?
                                         } else if let Some(fe) = &fexpr {
@@ -930,10 +980,11 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
             for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
             let ec = node_expr_code(&mut g, node, &scope)?;
             let var = format!("v_{idx}");
-            body_code.push_str(&format!("    let {var}: Value = ({ec})?;\n"));
+            let line = node.line;
+            body_code.push_str(&format!("    let {var}: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}))?;\n"));
             if let Some(ct) = &node.contract {
                 body_code.push_str(&format!(
-                    "    eval::rt::check_contract(&{var}, &{}, {})?;\n",
+                    "    eval::rt::check_contract(&{var}, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}))?;\n",
                     type_code(ct), rust_str(&node.name)
                 ));
             }
@@ -952,15 +1003,16 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
                 for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
                 let ec = node_expr_code(&mut g, node, &scope)?;
                 let handle = format!("__h_{idx}");
+                let line = node.line;
                 let checks = match &node.contract {
                     Some(ct) => format!(
-                        "eval::rt::check_contract(&__v, &{}, {})?; ",
+                        "eval::rt::check_contract(&__v, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}))?; ",
                         type_code(ct), rust_str(&node.name)
                     ),
                     None => String::new(),
                 };
                 body_code.push_str(&format!(
-                    "        let {handle} = __scope_{layer_idx}.spawn(|| -> Result<Value, eval::AilError> {{ let __v: Value = ({ec})?; {checks}Ok(__v) }});\n"
+                    "        let {handle} = __scope_{layer_idx}.spawn(|| -> Result<Value, eval::AilError> {{ let __v: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}))?; {checks}Ok(__v) }});\n"
                 ));
                 spawned.push(handle);
             }

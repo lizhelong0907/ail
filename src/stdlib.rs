@@ -44,7 +44,7 @@ fn iarg(name: &str, args: &[Value], i: usize, node: &str) -> Result<i64, AilErro
 fn list_of(v: &Value) -> Option<Vec<Value>> {
     if let Some(xs) = v.as_list_ref() { return Some(xs.to_vec()); }
     if let Some(xs) = v.as_ints_ref() { return Some(xs.iter().map(|i| Value::Int(*i)).collect()); }
-    if let Some(xs) = v.as_strs_ref() { return Some(xs.iter().map(|s| Value::Str(s.clone())).collect()); }
+    if let Some(xs) = v.as_strs_ref() { return Some(xs.iter().map(|s| Value::str(s)).collect()); }
     if let Some(xs) = v.as_floats_ref() { return Some(xs.iter().map(|f| Value::Num(*f)).collect()); }
     if let Some(r) = v.as_recs_ref() {
         let n = r.ncols;
@@ -61,7 +61,7 @@ fn list_of(v: &Value) -> Option<Vec<Value>> {
 }
 
 fn str_list(xs: Vec<String>) -> Value {
-    Value::strs(xs.into_iter().map(Arc::new).collect())
+    Value::strs_from_strings(xs)
 }
 
 fn map_of(entries: Vec<(&str, Value)>) -> Value {
@@ -1243,7 +1243,7 @@ fn b_csv_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
     let (headers, data) = csv_table(args, node)?;
     let row_vals: Vec<Value> = data.into_iter().map(|r| {
         if !types && r.iter().all(|v| v.as_str_ref().is_some()) {
-            Value::strs(r.into_iter().map(|v| v.str_arc().unwrap()).collect())
+            Value::strs_from_strings(r.into_iter().map(|v| v.as_str_ref().unwrap().to_string()).collect())
         } else { Value::list(r) }
     }).collect();
     Ok(map_of(vec![

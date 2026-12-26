@@ -192,6 +192,53 @@ impl MatrixData {
     }
 }
 
+pub struct StrsData {
+    pub data: String,
+    pub offsets: Vec<usize>,
+}
+
+impl StrsData {
+    #[inline]
+    pub fn len(&self) -> usize { self.offsets.len().saturating_sub(1) }
+    #[inline]
+    pub fn get_str(&self, i: usize) -> &str {
+        let s = self.offsets[i];
+        let e = self.offsets[i + 1];
+        &self.data[s..e]
+    }
+    #[inline]
+    pub fn get_string(&self, i: usize) -> String { self.get_str(i).to_string() }
+    #[inline]
+    pub fn iter(&self) -> StrsIter<'_> { StrsIter { data: &self.data, offsets: &self.offsets, i: 0 } }
+    pub fn to_arc_strings(&self) -> Vec<Arc<String>> {
+        self.iter().map(|s| Arc::new(s.to_string())).collect()
+    }
+    pub fn to_strings(&self) -> Vec<String> {
+        self.iter().map(|s| s.to_string()).collect()
+    }
+}
+
+pub struct StrsIter<'a> {
+    data: &'a str,
+    offsets: &'a [usize],
+    i: usize,
+}
+
+impl<'a> Iterator for StrsIter<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        if self.i + 1 >= self.offsets.len() { return None; }
+        let s = self.offsets[self.i];
+        let e = self.offsets[self.i + 1];
+        self.i += 1;
+        Some(&self.data[s..e])
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.offsets.len().saturating_sub(1).saturating_sub(self.i);
+        (n, Some(n))
+    }
+}
+
 pub struct RecsData {
     pub keys: Arc<Vec<Arc<String>>>,
     pub ncols: usize,
@@ -281,7 +328,7 @@ impl Clone for Value {
                 T_STR | T_BUILTIN => inc_arc::<String>(bits),
                 T_LIST => inc_arc::<ListData>(bits),
                 T_INTS => inc_arc::<Vec<i64>>(bits),
-                T_STRS => inc_arc::<Vec<Arc<String>>>(bits),
+                T_STRS => inc_arc::<StrsData>(bits),
                 T_MAP => inc_arc::<MapData>(bits),
                 T_LAMBDA => inc_arc::<Lambda>(bits),
                 T_NATIVE => inc_arc::<NativeFn>(bits),
@@ -306,7 +353,7 @@ impl Drop for Value {
                 T_STR | T_BUILTIN => dec_arc::<String>(bits),
                 T_LIST => dec_arc::<ListData>(bits),
                 T_INTS => dec_arc::<Vec<i64>>(bits),
-                T_STRS => dec_arc::<Vec<Arc<String>>>(bits),
+                T_STRS => dec_arc::<StrsData>(bits),
                 T_MAP => dec_arc::<MapData>(bits),
                 T_LAMBDA => dec_arc::<Lambda>(bits),
                 T_NATIVE => dec_arc::<NativeFn>(bits),
@@ -340,7 +387,7 @@ impl Value {
     pub fn Str(s: Arc<String>) -> Value { from_arc(T_STR, s) }
     pub fn List(xs: Arc<ListData>) -> Value { from_arc(T_LIST, xs) }
     pub fn Ints(xs: Arc<Vec<i64>>) -> Value { from_arc(T_INTS, xs) }
-    pub fn Strs(xs: Arc<Vec<Arc<String>>>) -> Value { from_arc(T_STRS, xs) }
+    pub fn Strs(xs: Arc<StrsData>) -> Value { from_arc(T_STRS, xs) }
     pub fn Floats(xs: Arc<Vec<f64>>) -> Value { from_arc(T_FLOATS, xs) }
     pub fn Recs(r: Arc<RecsData>) -> Value { from_arc(T_RECS, r) }
     pub fn Matrix(m: Arc<MatrixData>) -> Value { from_arc(T_MATRIX, m) }
@@ -379,7 +426,27 @@ impl Value {
         Value::small_list(4, items)
     }
     pub fn ints(xs: Vec<i64>) -> Value { Value::Ints(Arc::new(xs)) }
-    pub fn strs(xs: Vec<Arc<String>>) -> Value { Value::Strs(Arc::new(xs)) }
+    pub fn strs(xs: Vec<Arc<String>>) -> Value {
+        Value::strs_from_str_iter(xs.iter().map(|s| s.as_str()))
+    }
+    pub fn strs_from_strings(xs: Vec<String>) -> Value {
+        Value::strs_from_str_iter(xs.iter().map(|s| s.as_str()))
+    }
+    pub fn strs_from_str_iter<'a, I: IntoIterator<Item = &'a str>>(xs: I) -> Value {
+        let it = xs.into_iter();
+        let (lo, _) = it.size_hint();
+        let mut data = String::new();
+        let mut offsets = Vec::with_capacity(lo + 1);
+        offsets.push(0usize);
+        for s in it {
+            data.push_str(s);
+            offsets.push(data.len());
+        }
+        Value::strs_from_raw(data, offsets)
+    }
+    pub fn strs_from_raw(data: String, offsets: Vec<usize>) -> Value {
+        Value::Strs(Arc::new(StrsData { data, offsets }))
+    }
     pub fn floats(xs: Vec<f64>) -> Value { Value::Floats(Arc::new(xs)) }
     pub fn recs(keys: Vec<Arc<String>>, flat: Vec<Value>) -> Value {
         let keys = Arc::new(keys);
@@ -438,7 +505,7 @@ impl Value {
         if let Some(xs) = self.as_ints_ref() {
             Value::list(xs.iter().map(|i| Value::Int(*i)).collect())
         } else if let Some(xs) = self.as_strs_ref() {
-            Value::list(xs.iter().map(|s| Value::Str(s.clone())).collect())
+            Value::list(xs.iter().map(|s| Value::str(s)).collect())
         } else if let Some(xs) = self.as_floats_ref() {
             Value::list(xs.iter().map(|f| Value::Num(*f)).collect())
         } else if let Some(r) = self.as_recs_ref() {
@@ -514,12 +581,12 @@ impl Value {
         if tag_of(self.0) == T_INTS { Some(clone_arc::<Vec<i64>>(self.0)) } else { None }
     }
     #[inline(always)]
-    pub fn as_strs_ref(&self) -> Option<&Vec<Arc<String>>> {
-        if tag_of(self.0) == T_STRS { Some(arc_raw::<Vec<Arc<String>>>(self.0)) } else { None }
+    pub fn as_strs_ref(&self) -> Option<&StrsData> {
+        if tag_of(self.0) == T_STRS { Some(arc_raw::<StrsData>(self.0)) } else { None }
     }
     #[inline(always)]
-    pub fn as_strs(&self) -> Option<Arc<Vec<Arc<String>>>> {
-        if tag_of(self.0) == T_STRS { Some(clone_arc::<Vec<Arc<String>>>(self.0)) } else { None }
+    pub fn as_strs(&self) -> Option<Arc<StrsData>> {
+        if tag_of(self.0) == T_STRS { Some(clone_arc::<StrsData>(self.0)) } else { None }
     }
     #[inline(always)]
     pub fn as_floats_ref(&self) -> Option<&Vec<f64>> {
@@ -842,7 +909,7 @@ impl TypeExpr {
             TypeExpr::List(Some(t)) => {
                 if let Some(xs) = v.as_list_ref() { xs.iter().all(|x| t.matches(x)) }
                 else if let Some(xs) = v.as_ints_ref() { xs.iter().all(|i| t.matches(&Value::Int(*i))) }
-                else if let Some(xs) = v.as_strs_ref() { xs.iter().all(|s| t.matches(&Value::Str(s.clone()))) }
+                else if let Some(xs) = v.as_strs_ref() { xs.iter().all(|s| t.matches(&Value::str(s))) }
                 else if let Some(xs) = v.as_floats_ref() { xs.iter().all(|f| t.matches(&Value::Num(*f))) }
                 else if let Some(r) = v.as_recs_ref() {
                     let n = r.ncols;
