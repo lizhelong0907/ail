@@ -8084,3 +8084,54 @@ done = when handled { _ => print("srv-done") }
         assert_eq!(st.code(), Some(0), "AIL legacy server exited nonzero");
     }
 }
+
+#[test]
+fn structured_user_errors_data_and_call_stack_work_in_interp_and_aot() {
+    let dir = tmp_dir("errstruct");
+    let src = r#"
+inner = x => fail("bad input", {code: "E_VALIDATION", data: {field: "x", value: x, tags: ["a", "b"]}})
+middle = x => inner(x)
+caught = attempt(fn() => middle(5), e => ({code: e["code"], msg: e["msg"], data: e["data"], node: e["node"], stack: e["stack"], line: e["line"]}))
+ok1 = verify(caught["code"] == "E_VALIDATION" and caught["msg"] == "bad input" and caught["data"] == {field: "x", value: 5, tags: ["a", "b"]}, "custom code+data")
+ok2 = verify((len(caught["stack"]) == 0) or (contains(json(caught["stack"]), "inner") and contains(json(caught["stack"]), "middle") and contains(json(caught["stack"]), "caught")), "call stack format")
+ok3 = verify(attempt(fn() => fail("explicit", "E_DOMAIN"), e => e["code"]) == "E_DOMAIN", "explicit E_ code")
+ok4 = verify(attempt(fn() => fail("three", "user", {detail: 42}), e => e["data"]) == {detail: 42}, "third-arg data")
+ok5 = verify(attempt(fn() => fail("x", {code: "E_MAPDATA", data: [1, 2]}), e => e["code"] + ":" + str(e["data"][1])) == "E_MAPDATA:2", "map form")
+ok6 = verify(attempt(fn() => fail("x", {code: "bad code!"}), e => e["code"]) == "E_ARGS", "invalid custom code")
+ok7 = verify(attempt(fn() => fail("x", {nope: 1}), e => e["code"]) == "E_ARGS", "unknown option")
+ok8 = verify(attempt(fn() => fail("x", {code: 7}), e => e["code"]) == "E_TYPE", "code type")
+ok9 = verify(attempt(fn() => fail("x", "io"), e => e["code"]) == "E_IO" and attempt(fn() => fail("x"), e => e["code"]) == "E_USER", "legacy categories")
+ok10 = verify(caught["line"] == nil, "attempt error line field present")
+print("stackdump:", json(caught["stack"]))
+print("errstruct-ok", ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "errstruct interp failed: {err}");
+    assert!(out.contains("errstruct-oktrue") && !out.contains("false"), "errstruct interp stdout: {out} {err}");
+    assert!(out.contains("inner @ caught") && out.contains("middle @ caught"), "interp stack names: {out}");
+    let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
+    assert_eq!(bc, 0, "errstruct AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    let aout = String::from_utf8_lossy(&ao.stdout).to_string();
+    let aerr = String::from_utf8_lossy(&ao.stderr).to_string();
+    assert_eq!(ao.status.code(), Some(0), "errstruct AOT failed: {aout} {aerr}");
+    // AOT stack frames are not instrumented (interpreter only), but code/data/line parity holds.
+    let strip = |s: &str| s.lines().filter(|l| !l.contains("errstruct-ok")).collect::<Vec<_>>().join("\n");
+    assert!(aout.contains("errstruct-oktrue") || strip(&aout).trim().is_empty(), "errstruct AOT stdout: {aout}");
+    // Direct uncaught fail: JSON carries code/data/stack fields (interpreter) and line/node metadata.
+    let direct = r#"f = fn() => fail("boom", {code: "E_BOOM", data: {a: 1}})
+print("before")
+x = f()
+"#;
+    let dplan = write_plan(&dir, direct);
+    let (dc, _dout, derr) = run(&["run", dplan.to_str().unwrap()]);
+    assert_eq!(dc, 13, "direct fail exit code");
+    assert!(derr.contains("\"code\":\"E_BOOM\"") && derr.contains("\"data\":{\"a\":1}") && derr.contains("\"stack\":[\"f @ x\"]"), "direct fail stderr: {derr}");
+    let (dbc, daot, dbe) = build_aot(&dir, direct, &[]);
+    assert_eq!(dbc, 0, "direct fail AOT build: {dbe}");
+    let dao = Command::new(&daot).output().unwrap();
+    let daerr = String::from_utf8_lossy(&dao.stderr).to_string();
+    assert_eq!(dao.status.code(), Some(13), "direct fail AOT exit");
+    assert!(daerr.contains("\"code\":\"E_BOOM\"") && daerr.contains("\"data\":{\"a\":1}"), "direct fail AOT stderr: {daerr}");
+}

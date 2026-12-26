@@ -1553,26 +1553,68 @@ fn b_sandbox_get(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(sb_policy_value(&st))
 }
 
+fn fail_user_code(s: &str, node: &str) -> Result<&'static str, AilError> {
+    if s.is_empty() || s.len() > 64 || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(err("E_ARGS", "fail: error code must be 1..=64 ASCII letters/digits/_/-", node));
+    }
+    let valid = s.starts_with("E_") || s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !valid { return Err(err("E_ARGS", "fail: custom error code must start with E_ or be uppercase", node)); }
+    Ok(Box::leak(s.to_string().into_boxed_str()))
+}
+
+fn fail_data_json(v: &Value, node: &str) -> Result<String, AilError> {
+    v.to_json().map_err(|e| err("E_TYPE", format!("fail: data is not JSON-serializable: {e}"), node))
+}
+
 fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
-    need("fail", args, 1, 2, node)?;
+    need("fail", args, 1, 3, node)?;
     let msg = match args.get(0) {
         Some(v) if v.as_str_ref().is_some() => v.as_str_ref().unwrap().to_string(),
         Some(v) => v.display(),
         None => "failure".into(),
     };
-    let code: &'static str = match args.get(1).and_then(|v| v.as_str_ref()) {
-        Some("io") => "E_IO", Some("type") => "E_TYPE", Some("user") | None => "E_USER",
-        Some("args") => "E_ARGS", Some("db") => "E_DB", Some("http") => "E_HTTP",
-        Some("csv") => "E_CSV", Some("ini") => "E_INI", Some("date") => "E_DATE", Some("regex") => "E_REGEX",
-        Some("smtp") => "E_SMTP", Some("redis") => "E_REDIS", Some("mqtt") => "E_MQTT", Some("net") => "E_NET",
-        Some("ftp") => "E_FTP", Some("pop3") => "E_POP3", Some("imap") => "E_IMAP",
-        Some("protobuf") => "E_PROTOBUF", Some("grpc") => "E_GRPC",
-        Some("ssh") => "E_SSH", Some("sftp") => "E_SFTP", Some("amqp") => "E_AMQP", Some("kafka") => "E_KAFKA",
-        Some("sandbox") => "E_SANDBOX", Some("image") => "E_IMAGE", Some("linalg") => "E_LINALG", Some("stats") => "E_STATS", Some("ml") => "E_ML", Some("gui") => "E_GUI",
-        Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL", Some("mongo") => "E_MONGO",
-        Some(_) => "E_USER",
-    };
-    Err(err(code, msg, node))
+    let mut code: &'static str = "E_USER";
+    let mut data: Option<String> = None;
+    match args.get(1) {
+        None => {}
+        Some(v) if v.as_str_ref().is_some() => {
+            let cat = v.as_str_ref().unwrap();
+            code = match cat {
+                "io" => "E_IO", "type" => "E_TYPE", "user" => "E_USER",
+                "args" => "E_ARGS", "db" => "E_DB", "http" => "E_HTTP",
+                "csv" => "E_CSV", "ini" => "E_INI", "date" => "E_DATE", "regex" => "E_REGEX",
+                "smtp" => "E_SMTP", "redis" => "E_REDIS", "mqtt" => "E_MQTT", "net" => "E_NET",
+                "ftp" => "E_FTP", "pop3" => "E_POP3", "imap" => "E_IMAP",
+                "protobuf" => "E_PROTOBUF", "grpc" => "E_GRPC",
+                "ssh" => "E_SSH", "sftp" => "E_SFTP", "amqp" => "E_AMQP", "kafka" => "E_KAFKA",
+                "sandbox" => "E_SANDBOX", "image" => "E_IMAGE", "linalg" => "E_LINALG", "stats" => "E_STATS", "ml" => "E_ML", "gui" => "E_GUI",
+                "postgres" => "E_POSTGRES", "mysql" => "E_MYSQL", "mongo" => "E_MONGO",
+                other if other.starts_with("E_") => fail_user_code(other, node)?,
+                _ => "E_USER",
+            };
+        }
+        Some(v) if v.as_map_ref().is_some() => {
+            let m = v.as_map_ref().unwrap();
+            if let Some(cv) = m.get("code") {
+                match cv.as_str_ref() {
+                    Some(cs) => code = fail_user_code(cs, node)?,
+                    None if cv.is_nil() => {}
+                    None => return Err(err("E_TYPE", "fail: opts.code must be a string", node)),
+                }
+            }
+            if let Some(dv) = m.get("data") { data = Some(fail_data_json(dv, node)?); }
+            for (k, _) in m.entries().iter() {
+                if k.as_str() != "code" && k.as_str() != "data" {
+                    return Err(err("E_ARGS", format!("fail: unknown option `{k}` (expected code, data)"), node));
+                }
+            }
+        }
+        Some(_) => return Err(err("E_TYPE", "fail: second arg must be a category string or {code?, data?} map", node)),
+    }
+    if let Some(dv) = args.get(2) { data = Some(fail_data_json(dv, node)?); }
+    let mut e = err(code, msg, node);
+    e.data = data;
+    Err(e)
 }
 
 fn b_exit(args: &[Value], node: &str) -> Result<Value, AilError> {

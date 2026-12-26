@@ -21,10 +21,13 @@ special test syntax.
 
 Every runtime/static JSON error now includes `"deps":[...]`: the transitive
 plan-node dependencies of the failing node (sorted). Interpreter and AOT both
-populate it. Example:
+populate it. Errors also include `"stack":[...]` (lambda call frames, innermost
+first, collected while unwinding in the interpreter; AOT currently reports an
+empty stack) and `"data":null|<json>` from user-defined `fail(msg, {code, data})`.
+Example:
 
 ```json
-{"code":"E_VERIFY","node":"c","line":3,"deps":["a","b"],"msg":"verification failed: bad"}
+{"code":"E_VERIFY","node":"c","line":3,"deps":["a","b"],"msg":"verification failed: bad","stack":["inner @ c"],"data":null}
 ```
 
 ## `ail2 add` and `ail2 pack` (local + remote packages)

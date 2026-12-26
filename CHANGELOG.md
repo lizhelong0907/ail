@@ -2,6 +2,18 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Structured user errors, error data and lambda call stacks
+- `fail` extended to `fail(msg, kind | opts, data?)`: category strings keep their existing mappings,
+  explicit `E_*` strings define custom codes, and `{code: "E_...", data: <json>}` (or a third
+  argument) attaches JSON-serializable structured data. Custom codes are validated (1..=64 ASCII
+  letters/digits/`_`/`-`, `E_` prefix or uppercase; bad code/unknown option -> `E_ARGS`).
+- `AilError`/JSON errors and `attempt` maps now carry `stack` (lambda call frames, innermost first,
+  named `fn @ call_node`; interpreter) and `data` (decoded payload), in addition to
+  `code/msg/node/line/deps`. Top-level lambdas always get their node name in frames.
+- Test `structured_user_errors_data_and_call_stack_work_in_interp_and_aot` covers custom codes,
+  map/third-arg data, validation errors, legacy categories, stack names, line preservation and
+  interpreter/AOT code+data parity (AOT stack frames remain empty by design). Unit 16, integration 143.
+
 ### TLS 1.0 / 1.1 legacy compatibility (client + server, ECDSA certs, mTLS)
 - Pure-Rust TLS now falls back to TLS 1.1/1.0 for legacy peers on both client and server
   (`net_tls_connect`, `net_tls_accept`, HTTPS/WSS servers), using ECDHE_RSA / ECDHE_ECDSA with

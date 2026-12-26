@@ -17,7 +17,8 @@ for any programming task **without** growing traditional-language anatomy:
   global state. `buffer` is a value; `loop_while` is a function; FFI is a plain builtin call.
 - **Effect order stays dataflow**: no implicit statement order; nodes connect by names, parallel by
   default, `seq`/`transaction` when order is explicit.
-- **Errors serve self-repair**: JSON errors with `code`/`node`/`line`/`deps` and a concrete fix hint;
+- **Errors serve self-repair**: JSON errors with `code`/`node`/`line`/`deps`/`stack`/`data` and a concrete fix hint;
+  user-defined error types via `fail(msg, {code: "E_...", data: {...}})` (custom `code` + structured `data`);
   failures must be catchable (`attempt`) — never a process abort (stack overflow, segfault of our own
   making). A model should be able to read the error and fix its own plan.
 - **Machine-checkable from day one**: every feature ships with interp + AOT tests and a worked example;

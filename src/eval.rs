@@ -13,11 +13,18 @@ pub struct AilError {
     pub node: Option<String>,
     pub line: Option<usize>,
     pub deps: Vec<String>,
+    /// Lambda call frames, innermost first (`name @ node`), filled while an error unwinds.
+    pub stack: Vec<String>,
+    /// Optional user-defined structured data (already JSON-serialized) from `fail`.
+    pub data: Option<String>,
 }
 
 impl AilError {
     pub fn new(code: &'static str, msg: impl Into<String>) -> Self {
-        AilError { code, msg: msg.into(), node: None, line: None, deps: Vec::new() }
+        AilError { code, msg: msg.into(), node: None, line: None, deps: Vec::new(), stack: Vec::new(), data: None }
+    }
+    pub fn push_frame(&mut self, frame: String) {
+        if self.stack.len() < 64 { self.stack.push(frame); }
     }
     pub fn with_node(mut self, n: &str) -> Self {
         if self.node.is_none() { self.node = Some(n.to_string()); }
@@ -46,7 +53,9 @@ impl AilError {
         };
         let line = match self.line { Some(l) => l.to_string(), None => "null".into() };
         let deps: Vec<String> = self.deps.iter().map(|d| json_quote(d)).collect();
-        format!("{{\"code\":{},\"node\":{},\"line\":{},\"deps\":[{}],\"msg\":{}}}", json_quote(self.code), node, line, deps.join(","), json_quote(&self.msg))
+        let stack: Vec<String> = self.stack.iter().map(|s| json_quote(s)).collect();
+        let data = match &self.data { Some(d) => d.clone(), None => "null".into() };
+        format!("{{\"code\":{},\"node\":{},\"line\":{},\"deps\":[{}],\"msg\":{},\"stack\":[{}],\"data\":{}}}", json_quote(self.code), node, line, deps.join(","), json_quote(&self.msg), stack.join(","), data)
     }
 }
 
@@ -270,7 +279,7 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "eprint" => (1, 1),
         "debug" => (1, 2),
         "log" => (2, 3),
-        "fail" => (1, 2),
+        "fail" => (1, 3),
         "exit" => (1, 1),
         "ffi_open" => (0, 1),
         "ffi_call" => (3, 4),
@@ -2534,7 +2543,11 @@ fn call_lambda(l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes:
         }
     }
     if let Some(proto) = &l.proto {
-        return run_proto(proto, l, args, node, holes);
+        return run_proto(proto, l, args, node, holes).map_err(|mut e| {
+            let fname = l.self_name.as_deref().unwrap_or("<lambda>");
+            e.push_frame(format!("{fname} @ {node}"));
+            e
+        });
     }
     let mut frame: Vec<(&str, Value)> = l.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     if let Some(sn) = &l.self_name {
@@ -2548,7 +2561,11 @@ fn call_lambda(l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes:
     for (p, v) in l.params.iter().zip(args.iter()) {
         frame.push((p.as_str(), v.clone()));
     }
-    eval_expr(&l.body, &l.globals, &frame, node, holes)
+    eval_expr(&l.body, &l.globals, &frame, node, holes).map_err(|mut e| {
+        let fname = l.self_name.as_deref().unwrap_or("<lambda>");
+        e.push_frame(format!("{fname} @ {node}"));
+        e
+    })
 }
 
 pub fn eval_expr<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, locals: &[(&'a str, Value)], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
@@ -2619,9 +2636,8 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
         Expr::Lambda { params, ptypes, body } => {
             let mut self_name: Option<String> = None;
             if top {
-                let mut refs = BTreeSet::new();
-                collect_refs(body, &mut params.clone(), &mut refs);
-                if refs.contains(node) { self_name = Some(node.to_string()); }
+                // The node binding itself names the function; recursion also resolves through it.
+                self_name = Some(node.to_string());
             }
             let proto = compile_lambda(params, locals, body, globals, self_name.as_deref(), &[]).map(Arc::new);
             Ok(Value::Lambda(Arc::new(crate::value::Lambda {
@@ -6406,6 +6422,12 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                     m.insert("code".into(), Value::str(e.code.to_string()));
                     m.insert("msg".into(), Value::str(e.msg.clone()));
                     m.insert("node".into(), match &e.node { Some(n) => Value::str(n.clone()), None => Value::Nil });
+                    m.insert("line".into(), match e.line { Some(l) => Value::Int(l as i64), None => Value::Nil });
+                    m.insert("stack".into(), Value::list(e.stack.iter().map(|s| Value::str(s.clone())).collect()));
+                    m.insert("data".into(), match &e.data {
+                        Some(d) => crate::value::parse_json(d).unwrap_or_else(|_| Value::str(d.clone())),
+                        None => Value::Nil,
+                    });
                     call_value(handler, &[Value::map(m)], node, holes)
                 }
             }

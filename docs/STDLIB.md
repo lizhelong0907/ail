@@ -94,7 +94,7 @@ Number literals accept exponents (`1.5e3`, `2e-3`) — lexed as `Num`.
 | `eprint(x)` | print display form to stderr |
 | `log(level, msg, fields?)` | write one JSON line to stderr with `ts` (UTC ISO ms), `level`, `msg`, merged `fields` |
 | `debug(label, value)` | write `{"debug": label, "value": <json>}` to stderr; returns `value` unchanged |
-| `fail(msg [, kind])` | raise `E_USER` (or kind `io/type/args/db/http`) |
+| `fail(msg [, kind_or_opts [, data]])` | raise a structured error: `kind` is a category string (`io/type/args/db/http/...`) or an explicit custom code starting `E_` (e.g. `"E_VALIDATION"`); `opts = {code?: "E_...", data?: <json>}` defines a user error type + structured payload; optional third arg attaches `data` (must be JSON-serializable). Error maps/JSON carry `{code, msg, node, line, deps, stack, data}`; custom codes are limited to 1..=64 ASCII letters/digits/`_`/`-`, start with `E_` or be uppercase, invalid code/option -> `E_ARGS`. |
 | `exit(code)` | exit process with code |
 
 ## Files
@@ -1059,5 +1059,7 @@ r = await(t)
 AIL-2 plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`
 exit 10 on failure with the node/line; `validate(value, schema)` checks shapes;
 `attempt(fn() => expr, e => fallback)` captures structured error maps
-`{code, msg, node}`; `debug`/`log` inspect intermediate values without changing
-results. Run tests with `ail2 run tests.ail2 --trace trace.jsonl`.
+`{code, msg, node, line, stack, data}`; `stack` lists lambda call frames
+(innermost first, interpreter; formatted `name @ call_node`), `data` is the
+JSON-decoded payload from `fail(msg, {code, data})` / third arg. `debug`/`log`
+inspect intermediate values without changing results. Run tests with `ail2 run tests.ail2 --trace trace.jsonl`.
