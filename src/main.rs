@@ -1,4 +1,5 @@
 mod aesni;
+mod sha256ni;
 mod ast;
 mod codegen;
 mod eval;

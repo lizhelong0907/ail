@@ -169,3 +169,23 @@ numbers are always truthy (`!0` is false, `loop_while(0.0, x => x, ...)` loops u
 Outer captures in mixed AOT loops, non-literal init lists, `when` in the body, int/int `/`, and
 division/modulo by zero fall back to the generic loop with identical results. Interpreter and AOT
 return identical values (parity checked in `float_loop_fast_path_matches_generic`).
+
+## SHA-256 (x86 SHA-NI)
+
+Portable SHA-256 (byte-oriented schedule/compression in `stdlib.rs`) vs the runtime-detected
+SHA-NI path (`src/sha256ni.rs`: `sha256rnds2` + `sha256msg1`/`sha256msg2` message schedule, state
+held in reversed-lane X=[F,E,B,A]/Y=[H,G,D,C] registers, padding added without copying the whole
+message). Same binary, switched with `AIL2_NO_SHANI=1`. 1 MiB payload hashed 1024 times (1 GiB
+total) via `map(range(1024), i => sha256(big))`:
+
+| runtime | portable | SHA-NI | speedup |
+|---|---|---|---|
+| interpreter | 3.51 s (~290 MB/s) | **0.57 s (~1.8 GB/s)** | 6.2× |
+| AOT binary | 5.98 s (~170 MB/s) | **0.61 s (~1.7 GB/s)** | 9.8× |
+
+Numbers include the 1 MiB file read once and building the 1024-element result list. The builtin
+`sha256`, `hmac_sha256`, `pbkdf2_hmac("sha256", ...)` and TLS 1.2/1.3 transcript hashing all go
+through `sha256_bytes`, so TLS handshake throughput improves too. Correctness:
+`sha256ni_matches_software_sha256` cross-checks 33 lengths (0..200 000 bytes) plus NIST CAVS
+vectors; `sha256_ni_hardware_path_matches_software_vectors` checks builtin/HMAC outputs in
+interpreter and AOT with and without `AIL2_NO_SHANI=1`.

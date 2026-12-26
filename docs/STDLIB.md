@@ -559,6 +559,9 @@ entities decoded) both return a document node:
   `sha1(s) -> hex` (legacy checksums), `hmac_sha256(key, s) -> hex`,
   `hmac_sha512(key, s) -> hex`, `ct_equal(a, b) -> bool` (constant-time
   comparison for bytes/strings); hash inputs accept strings or `bytes`.
+  SHA-256 (builtin, `hmac_sha256`, `pbkdf2_hmac("sha256", ...)`, TLS transcript
+  hashing) uses the x86 SHA-NI instructions when the CPU supports them (~6–10×
+  faster than the portable path); `AIL2_NO_SHANI=1` forces software.
 - `pbkdf2_hmac(algo, password, salt, iterations [, dklen]) -> bytes` with
   `algo` `sha256`/`sha512`/`sha1` (iterations 1..10M, default dklen = hash size),
   `uuid()` (random v4), `random_int(lo, hi)` (inclusive, OS CSPRNG),

@@ -13,6 +13,7 @@ const RUNTIME_VALUE: &str = include_str!("value.rs");
 const RUNTIME_EVAL: &str = include_str!("eval.rs");
 const RUNTIME_STDLIB: &str = include_str!("stdlib.rs");
 const RUNTIME_AESNI: &str = include_str!("aesni.rs");
+const RUNTIME_SHA256NI: &str = include_str!("sha256ni.rs");
 
 
 fn rust_str(s: &str) -> String {
@@ -1852,6 +1853,7 @@ pub fn runtime_source() -> String {
     out.push_str(&format!("pub mod eval {{\n{RUNTIME_EVAL}\n}}\n"));
     out.push_str(&format!("pub mod stdlib {{\n{RUNTIME_STDLIB}\n}}\n"));
     out.push_str(&format!("pub mod aesni {{\n{RUNTIME_AESNI}\n}}\n"));
+    out.push_str(&format!("pub mod sha256ni {{\n{RUNTIME_SHA256NI}\n}}\n"));
     out
 }
 

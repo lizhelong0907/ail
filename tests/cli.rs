@@ -5326,6 +5326,37 @@ print("floatloop-ok", ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, b[0], m2[1])
 }
 
 #[test]
+fn sha256_ni_hardware_path_matches_software_vectors() {
+    let dir = tmp_dir("shani");
+    let src = r#"a = sha256("abc")
+b = sha256("")
+c = hmac_sha256("key", "The quick brown fox jumps over the lazy dog")
+big = fold(range(1000), "", fn(acc, i) => acc + str(i % 10))
+d = sha256(big)
+e = sha512("abc")
+print("sha", a, b, c, d, len(e))
+"#;
+    let plan = write_plan(&dir, src);
+    let expect = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let hmac = "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {ierr}");
+    assert!(iout.contains(expect) && iout.contains(empty) && iout.contains(hmac), "interp out: {iout}");
+    let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/ail2");
+    let sw = Command::new(&exe).env("AIL2_NO_SHANI", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
+    assert_eq!(sw.status.code(), Some(0), "sw interp stderr: {}", String::from_utf8_lossy(&sw.stderr));
+    assert_eq!(String::from_utf8_lossy(&sw.stdout).trim(), iout.trim(), "interp hardware/software parity");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "sha build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
+    let asw = Command::new(&aot_bin).env("AIL2_NO_SHANI", "1").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&asw.stdout).trim(), iout.trim(), "AOT hardware/software parity");
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

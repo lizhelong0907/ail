@@ -2,6 +2,23 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### SHA-256 SHA-NI acceleration (`src/sha256ni.rs`)
+- x86_64 runtime-detected SHA-NI path (`is_x86_feature_detected!("sha"/"ssse3"/"sse4.1")`,
+  `AIL2_NO_SHANI=1` forces software; stubs on other architectures). State is held in the SHA-NI
+  reversed-lane layout X=[F,E,B,A] / Y=[H,G,D,C] (derived and verified empirically against manual
+  rounds): `rnds2(y, x, wk)` returns the next X and the next Y is the previous X; message schedule
+  uses `sha256msg1(a, prev)` + `sha256msg2(next, cur)` with raw (K-free) schedule registers and
+  K added only to the round-key copy; padding adds at most two tail blocks without copying the
+  whole message.
+- Wired at the head of `sha256_bytes` (so `sha256`, `hmac_sha256`, `pbkdf2_hmac("sha256")`, TLS
+  transcript hashing all accelerate); `sha256_soft_bytes` kept as the portable fallback.
+  `codegen::runtime_source()` embeds the module as `pub mod sha256ni` for AOT builds.
+- Benchmark (1 GiB, 1024 × 1 MiB hashes): interpreter 3.51 s → 0.57 s (6.2×, ~290 MB/s →
+  ~1.8 GB/s), AOT 5.98 s → 0.61 s (9.8×).
+- Unit test `sha256ni_matches_software_sha256` (33 lengths up to 200 000 bytes + NIST CAVS
+  vectors); integration test `sha256_ni_hardware_path_matches_software_vectors` (builtin + HMAC +
+  `sha512` in interpreter and AOT, with and without `AIL2_NO_SHANI=1`, parity checked).
+
 ### Typed `loop_while` state slots (int/float/bool) + truthiness fix
 - The float fast path now compiles **typed per-slot registers**: scalar floats, all-float lists,
   and mixed lists `[1.5, 0]`, `[0.0, 0, true]` unboxed into i128 / f64 / bool slots. Interpreter:

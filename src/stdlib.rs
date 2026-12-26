@@ -1317,6 +1317,11 @@ fn b_hex_decode(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    if let Some(h) = crate::sha256ni::sha256(data) { return h; }
+    sha256_soft_bytes(data)
+}
+
+fn sha256_soft_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
         0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -19692,6 +19697,35 @@ fn tls_verify_chain(leaf_der: &[u8], intermediates: &[Vec<u8>], roots: &[X509Cer
 
 #[cfg(test)]
 mod tls_crypto_tests {
+
+    #[test]
+    fn sha256ni_matches_software_sha256() {
+        let mut data = Vec::with_capacity(200_000);
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        for i in 0..200_000u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            data.push(((seed >> 33) as u8) ^ (i as u8));
+        }
+        for len in [0usize, 1, 2, 7, 15, 16, 31, 32, 55, 56, 57, 63, 64, 65, 66, 111, 112, 119, 120, 121,
+                    127, 128, 129, 191, 192, 193, 255, 256, 257, 1000, 4096, 65535, 200_000] {
+            let slice = &data[..len];
+            let sw = sha256_soft_bytes(slice);
+            if let Some(hw) = crate::sha256ni::sha256(slice) {
+                assert_eq!(hw, sw, "sha256ni mismatch at len {len}");
+            }
+            assert_eq!(sha256_bytes(slice), sw, "dispatch mismatch at len {len}");
+        }
+        // NIST CAVS vectors (empty, "abc", 448-bit two-block message).
+        assert_eq!(hex_of(&sha256_bytes(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex_of(&sha256_bytes(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex_of(&sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        if crate::sha256ni::available() {
+            assert_eq!(crate::sha256ni::sha256(b"abc"), Some(sha256_soft_bytes(b"abc")));
+        }
+    }
 
     #[test]
     fn aesni_matches_software_aes_gcm_cbc() {
