@@ -151,8 +151,21 @@ iteration count, generic inlined loop):
 | interpreter | 18.05 s | **1.38 s** | 13× |
 | AOT binary | 8.41 s | **0.28 s** | 30× |
 
-AOT is now ~180M iterations/s for a two-register float state. Mixed int/float lists (e.g.
-`[1.5, 0]`), non-float state, `when` in body, integer literals/outer ints outside ±2^53, and
-division/modulo by zero fall back to the generic loop with identical results (division by zero
-still raises `E_TYPE`). Interpreter and AOT return identical values (parity checked in
-`float_loop_fast_path_matches_generic`).
+AOT is now ~180M iterations/s for a two-register float state.
+
+Mixed int/float/bool tuple state (`[1.5, 0]`) is also unboxed into per-slot i128 / f64 / bool
+registers (interpreter typed slot compiler + AOT `NcCtx` mixed template, 50M-iteration
+`loop_while([1.5, 0], p => p[1] < 50000000, p => [p[0] + p[1] % 7 * 0.1, p[1] + 1])`):
+
+| runtime | generic loop (`sqrt(p[1] % 7)` body) | mixed register loop | speedup |
+|---|---|---|---|
+| interpreter | 17.55 s | **2.29 s** | 7.7× |
+| AOT binary | 6.47 s | **0.38 s** | 17× |
+
+Semantics match the generic loop: int slots stay exact i128 counters (checked i64 range; overflow
+bails to generic which promotes to float), int/int `%` stays int, mixed arithmetic converts ints
+to f64, int/int `==`/`!=` are exact, relational comparisons use f64 like `eval_binary`, and
+numbers are always truthy (`!0` is false, `loop_while(0.0, x => x, ...)` loops until cancelled).
+Outer captures in mixed AOT loops, non-literal init lists, `when` in the body, int/int `/`, and
+division/modulo by zero fall back to the generic loop with identical results. Interpreter and AOT
+return identical values (parity checked in `float_loop_fast_path_matches_generic`).

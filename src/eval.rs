@@ -4982,74 +4982,130 @@ fn lf_str_pieces_outer(c: &mut LfComp, e: &Expr, pieces: &mut Vec<LfStrPiece>, b
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum FfOp {
-    Const(f64),
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NKind { Int, Float, Bool }
+
+#[derive(Clone, Copy)]
+enum NVal { I(i128), F(f64), B(bool) }
+
+#[derive(Clone, Copy)]
+enum NOp {
+    ConstI(i128),
+    ConstF(f64),
+    ConstB(bool),
     Val(u8),
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
+    ToF,
+    /// AIL truthiness in value position: numbers are always truthy (only false/nil are falsy).
+    Truthy,
     Neg,
     Not,
-    ToBool,
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    And,
-    Or,
+    AddI, SubI, MulI, RemI,
+    AddF, SubF, MulF, DivF, RemF,
+    EqI, NeI,
+    EqF, NeF,
+    /// 0 lt, 1 le, 2 gt, 3 ge on f64 operands
+    CmpF(u8),
+    EqB, NeB,
+    And, Or,
 }
 
-/// Register-stack evaluator for pure float expressions. Booleans are carried as 1.0 / 0.0;
-/// NaN comparisons follow IEEE 754, matching the generic `eval_binary` paths.
-fn fexec(ops: &[FfOp], vals: &[f64], out: &mut [f64; 8]) -> Option<usize> {
-    let mut st = [0f64; 32];
+const NK_SAFE: i128 = 9007199254740992; // 2^53
+
+#[inline]
+fn nv_range_ok(v: i128) -> bool { v >= i64::MIN as i128 && v <= i64::MAX as i128 }
+
+/// Register-stack evaluator for typed numeric/bool state loops (int, float and bool slots).
+/// Any overflow / division by zero / unsupported op returns None so the generic loop replays the
+/// iteration (expressions are pure, so replay is always safe) and raises the real error.
+fn neval(ops: &[NOp], vals: &[NVal], out: &mut [NVal; 8]) -> Option<usize> {
+    let mut st = [NVal::I(0); 32];
     let mut sp: usize = 0;
+    macro_rules! push { ($v:expr) => {{ if sp >= 32 { return None; } st[sp] = $v; sp += 1; }}; }
     for op in ops {
         match *op {
-            FfOp::Const(x) => { if sp >= 32 { return None; } st[sp] = x; sp += 1; }
-            FfOp::Val(i) => { if sp >= 32 { return None; } st[sp] = *vals.get(i as usize)?; sp += 1; }
-            FfOp::Neg => { if sp == 0 { return None; } st[sp - 1] = -st[sp - 1]; }
-            FfOp::Not => { if sp == 0 { return None; } st[sp - 1] = if st[sp - 1] == 0.0 { 1.0 } else { 0.0 }; }
-            FfOp::ToBool => { if sp == 0 { return None; } st[sp - 1] = if st[sp - 1] != 0.0 { 1.0 } else { 0.0 }; }
-            FfOp::Add | FfOp::Sub | FfOp::Mul | FfOp::Div | FfOp::Rem => {
-                if sp < 2 { return None; }
-                let b = st[sp - 1];
-                let a = st[sp - 2];
-                sp -= 1;
-                st[sp - 1] = match *op {
-                    FfOp::Add => a + b,
-                    FfOp::Sub => a - b,
-                    FfOp::Mul => a * b,
-                    FfOp::Div => { if b == 0.0 { return None; } a / b }
-                    FfOp::Rem => { if b == 0.0 { return None; } a % b }
-                    _ => unreachable!(),
+            NOp::ConstI(i) => push!(NVal::I(i)),
+            NOp::ConstF(f) => push!(NVal::F(f)),
+            NOp::ConstB(b) => push!(NVal::B(b)),
+            NOp::Val(k) => { let v = *vals.get(k as usize)?; push!(v); }
+            NOp::ToF => {
+                if sp == 0 { return None; }
+                st[sp - 1] = match st[sp - 1] {
+                    NVal::I(i) => NVal::F(i as f64),
+                    NVal::F(f) => NVal::F(f),
+                    NVal::B(_) => return None,
                 };
             }
-            FfOp::Eq | FfOp::Ne | FfOp::Lt | FfOp::Le | FfOp::Gt | FfOp::Ge => {
+            NOp::Truthy => {
+                if sp == 0 { return None; }
+                st[sp - 1] = match st[sp - 1] { NVal::B(b) => NVal::B(b), _ => NVal::B(true) };
+            }
+            NOp::Neg => {
+                if sp == 0 { return None; }
+                st[sp - 1] = match st[sp - 1] {
+                    NVal::I(i) => { if i == i64::MIN as i128 { return None; } NVal::I(-i) }
+                    NVal::F(f) => NVal::F(-f),
+                    NVal::B(_) => return None,
+                };
+            }
+            NOp::Not => {
+                if sp == 0 { return None; }
+                st[sp - 1] = match st[sp - 1] { NVal::B(b) => NVal::B(!b), _ => return None };
+            }
+            NOp::AddI | NOp::SubI | NOp::MulI | NOp::RemI => {
                 if sp < 2 { return None; }
-                let b = st[sp - 1];
-                let a = st[sp - 2];
+                let (a, b) = match (st[sp - 2], st[sp - 1]) { (NVal::I(a), NVal::I(b)) => (a, b), _ => return None };
                 sp -= 1;
                 let r = match *op {
-                    FfOp::Eq => a == b, FfOp::Ne => a != b,
-                    FfOp::Lt => a < b, FfOp::Le => a <= b,
-                    FfOp::Gt => a > b, FfOp::Ge => a >= b,
-                    _ => unreachable!(),
+                    NOp::AddI => a.checked_add(b)?,
+                    NOp::SubI => a.checked_sub(b)?,
+                    NOp::MulI => a.checked_mul(b)?,
+                    _ => { if b == 0 { return None; } a.checked_rem(b)? }
                 };
-                st[sp - 1] = if r { 1.0 } else { 0.0 };
+                if !nv_range_ok(r) { return None; }
+                st[sp - 1] = NVal::I(r);
             }
-            FfOp::And | FfOp::Or => {
+            NOp::AddF | NOp::SubF | NOp::MulF | NOp::DivF | NOp::RemF => {
                 if sp < 2 { return None; }
-                let b = st[sp - 1];
-                let a = st[sp - 2];
+                let (a, b) = match (st[sp - 2], st[sp - 1]) { (NVal::F(a), NVal::F(b)) => (a, b), _ => return None };
                 sp -= 1;
-                let r = if matches!(*op, FfOp::And) { a != 0.0 && b != 0.0 } else { a != 0.0 || b != 0.0 };
-                st[sp - 1] = if r { 1.0 } else { 0.0 };
+                st[sp - 1] = NVal::F(match *op {
+                    NOp::AddF => a + b,
+                    NOp::SubF => a - b,
+                    NOp::MulF => a * b,
+                    NOp::DivF => { if b == 0.0 { return None; } a / b }
+                    _ => { if b == 0.0 { return None; } a % b }
+                });
+            }
+            NOp::EqI | NOp::NeI => {
+                if sp < 2 { return None; }
+                let (a, b) = match (st[sp - 2], st[sp - 1]) { (NVal::I(a), NVal::I(b)) => (a, b), _ => return None };
+                sp -= 1;
+                st[sp - 1] = NVal::B(if matches!(*op, NOp::EqI) { a == b } else { a != b });
+            }
+            NOp::EqF | NOp::NeF => {
+                if sp < 2 { return None; }
+                let (a, b) = match (st[sp - 2], st[sp - 1]) { (NVal::F(a), NVal::F(b)) => (a, b), _ => return None };
+                sp -= 1;
+                st[sp - 1] = NVal::B(if matches!(*op, NOp::EqF) { a == b } else { a != b });
+            }
+            NOp::CmpF(code) => {
+                if sp < 2 { return None; }
+                let (a, b) = match (st[sp - 2], st[sp - 1]) { (NVal::F(a), NVal::F(b)) => (a, b), _ => return None };
+                sp -= 1;
+                let r = match code { 0 => a < b, 1 => a <= b, 2 => a > b, _ => a >= b };
+                st[sp - 1] = NVal::B(r);
+            }
+            NOp::EqB | NOp::NeB => {
+                if sp < 2 { return None; }
+                let (a, b) = match (st[sp - 2], st[sp - 1]) { (NVal::B(a), NVal::B(b)) => (a, b), _ => return None };
+                sp -= 1;
+                st[sp - 1] = NVal::B(if matches!(*op, NOp::EqB) { a == b } else { a != b });
+            }
+            NOp::And | NOp::Or => {
+                if sp < 2 { return None; }
+                let (a, b) = match (st[sp - 2], st[sp - 1]) { (NVal::B(a), NVal::B(b)) => (a, b), _ => return None };
+                sp -= 1;
+                st[sp - 1] = NVal::B(if matches!(*op, NOp::And) { a && b } else { a || b });
             }
         }
     }
@@ -5058,179 +5114,251 @@ fn fexec(ops: &[FfOp], vals: &[f64], out: &mut [f64; 8]) -> Option<usize> {
     Some(sp)
 }
 
-const F_SAFE_INT: f64 = 9007199254740992.0; // 2^53: integers are exact in f64
-
 struct FfComp<'a> {
     param: &'a str,
     scalar: bool,
+    slot_kinds: Vec<NKind>,
     state_n: usize,
     base: usize,
     lam: &'a crate::value::Lambda,
     frame: Vec<(&'a str, Value)>,
-    // (name, constant value as f64, is_bool, raw slot index in vals base+idx)
-    outer: Vec<(String, f64, bool)>,
+    outer: Vec<(String, NVal, NKind)>,
 }
 
-/// Compile a pure numeric/boolean expression into float register ops. Returns whether the
-/// expression's result kind is bool (1.0/0.0) rather than a number.
-fn ff_compile(c: &mut FfComp, e: &Expr, ops: &mut Vec<FfOp>, want_bool: bool) -> Option<bool> {
-    if want_bool {
-        match e {
-            Expr::Bool(b) => { ops.push(FfOp::Const(if *b { 1.0 } else { 0.0 })); return Some(true); }
-            Expr::Unary(op, a) if op == "!" => {
-                if !ff_compile(c, a, ops, true)? { return None; }
-                ops.push(FfOp::Not);
-                return Some(true);
-            }
-            Expr::Binary(op, a, b) if matches!(op.as_str(), "&&" | "||") => {
-                if !ff_compile(c, a, ops, true)? || !ff_compile(c, b, ops, true)? { return None; }
-                ops.push(if op == "&&" { FfOp::And } else { FfOp::Or });
-                return Some(true);
-            }
-            Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
-                if ff_compile(c, a, ops, false)? || ff_compile(c, b, ops, false)? { return None; }
-                ops.push(match op.as_str() {
-                    "==" => FfOp::Eq, "!=" => FfOp::Ne, "<" => FfOp::Lt,
-                    "<=" => FfOp::Le, ">" => FfOp::Gt, _ => FfOp::Ge,
-                });
-                return Some(true);
-            }
-            _ => {
-                if ff_compile(c, e, ops, false)? { return None; }
-                ops.push(FfOp::ToBool);
-                return Some(true);
-            }
-        }
-    }
+/// Compile a pure expression over typed state slots (int / float / bool) into register ops.
+/// Mirrors `eval_binary` / `unary_value` semantics: mixed int/float arithmetic converts ints to
+/// f64, int/int equality is exact, relational comparisons convert to f64, and anything that would
+/// change a slot's kind (int/int `/`, overflow) returns None to let the generic loop handle it.
+fn nk_compile(c: &mut FfComp, e: &Expr, ops: &mut Vec<NOp>) -> Option<NKind> {
     match e {
-        Expr::Num(n) => { ops.push(FfOp::Const(*n)); Some(false) }
-        Expr::Int(i) => {
-            if *i > 9007199254740992i64 || *i < -9007199254740992i64 { return None; }
-            ops.push(FfOp::Const(*i as f64));
-            Some(false)
-        }
+        Expr::Int(i) => { ops.push(NOp::ConstI(*i as i128)); Some(NKind::Int) }
+        Expr::Num(n) => { ops.push(NOp::ConstF(*n)); Some(NKind::Float) }
+        Expr::Bool(b) => { ops.push(NOp::ConstB(*b)); Some(NKind::Bool) }
         Expr::Ident(n) => {
             if n == c.param {
-                if c.scalar { ops.push(FfOp::Val(0)); return Some(false); }
+                if c.scalar { ops.push(NOp::Val(0)); return Some(c.slot_kinds[0]); }
                 return None;
             }
             if is_builtin(n) { return None; }
             if let Some(pos) = c.outer.iter().position(|(nm, _, _)| nm == n) {
-                if c.outer[pos].2 { return None; }
-                ops.push(FfOp::Val((c.base + pos) as u8));
-                return Some(false);
+                ops.push(NOp::Val((c.base + pos) as u8));
+                return Some(c.outer[pos].2);
             }
             let v = lookup(n, &c.lam.globals, &c.frame)?;
-            let (f, is_bool) = if let Some(x) = v.as_num() {
-                (x, false)
+            let (nv, k) = if let Some(b) = v.as_bool() {
+                (NVal::B(b), NKind::Bool)
             } else if let Some(i) = v.as_int() {
-                if i > 9007199254740992i64 || i < -9007199254740992i64 { return None; }
-                (i as f64, false)
-            } else if let Some(b) = v.as_bool() {
-                (if b { 1.0 } else { 0.0 }, true)
+                (NVal::I(i as i128), NKind::Int)
+            } else if let Some(f) = v.as_num() {
+                (NVal::F(f), NKind::Float)
             } else { return None };
-            if is_bool { return None; }
             let idx = c.outer.len();
-            c.outer.push((n.clone(), f, is_bool));
-            ops.push(FfOp::Val((c.base + idx) as u8));
-            Some(false)
+            c.outer.push((n.clone(), nv, k));
+            ops.push(NOp::Val((c.base + idx) as u8));
+            Some(k)
         }
         Expr::Index(base, idx) => {
             if let (Expr::Ident(n), Expr::Int(k)) = (&**base, &**idx) {
                 if n == c.param && !c.scalar && *k >= 0 && (*k as usize) < c.state_n {
-                    ops.push(FfOp::Val(*k as u8));
-                    return Some(false);
+                    ops.push(NOp::Val(*k as u8));
+                    return Some(c.slot_kinds[*k as usize]);
                 }
             }
             None
         }
         Expr::Unary(op, a) if op == "-" => {
-            if ff_compile(c, a, ops, false)? { return None; }
-            ops.push(FfOp::Neg);
-            Some(false)
+            let k = nk_compile(c, a, ops)?;
+            if k == NKind::Bool { return None; }
+            ops.push(NOp::Neg);
+            Some(k)
         }
-        Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") => {
-            if ff_compile(c, a, ops, false)? || ff_compile(c, b, ops, false)? { return None; }
-            ops.push(match op.as_str() {
-                "+" => FfOp::Add, "-" => FfOp::Sub, "*" => FfOp::Mul,
-                "/" => FfOp::Div, _ => FfOp::Rem,
-            });
-            Some(false)
+        Expr::Unary(op, a) if op == "!" => {
+            let k = nk_compile(c, a, ops)?;
+            if k != NKind::Bool { ops.push(NOp::Truthy); }
+            ops.push(NOp::Not);
+            Some(NKind::Bool)
+        }
+        Expr::Binary(op, a, b) => {
+            let mut oa: Vec<NOp> = Vec::new();
+            let mut ob: Vec<NOp> = Vec::new();
+            let ka = nk_compile(c, a, &mut oa)?;
+            let kb = nk_compile(c, b, &mut ob)?;
+            // Convert an int operand to float right after its own ops so the stack order stays [a, b].
+            let emit_num = |ops: &mut Vec<NOp>, ka: NKind, kb: NKind| {
+                ops.extend_from_slice(&oa);
+                if ka == NKind::Int { ops.push(NOp::ToF); }
+                ops.extend_from_slice(&ob);
+                if kb == NKind::Int { ops.push(NOp::ToF); }
+            };
+            match op.as_str() {
+                "+" | "-" | "*" | "%" | "/" => {
+                    if ka == NKind::Bool || kb == NKind::Bool { return None; }
+                    if ka == NKind::Int && kb == NKind::Int {
+                        let inst = match op.as_str() {
+                            "+" => NOp::AddI, "-" => NOp::SubI, "*" => NOp::MulI, "%" => NOp::RemI,
+                            // int/int `/` may yield int or float dynamically: let the generic loop do it
+                            _ => return None,
+                        };
+                        ops.extend_from_slice(&oa);
+                        ops.extend_from_slice(&ob);
+                        ops.push(inst);
+                        return Some(NKind::Int);
+                    }
+                    emit_num(ops, ka, kb);
+                    ops.push(match op.as_str() {
+                        "+" => NOp::AddF, "-" => NOp::SubF, "*" => NOp::MulF, "/" => NOp::DivF, _ => NOp::RemF,
+                    });
+                    Some(NKind::Float)
+                }
+                "==" | "!=" => {
+                    match (ka, kb) {
+                        (NKind::Bool, NKind::Bool) => {
+                            ops.extend_from_slice(&oa);
+                            ops.extend_from_slice(&ob);
+                            ops.push(if op == "==" { NOp::EqB } else { NOp::NeB });
+                            Some(NKind::Bool)
+                        }
+                        (NKind::Int, NKind::Int) => {
+                            ops.extend_from_slice(&oa);
+                            ops.extend_from_slice(&ob);
+                            ops.push(if op == "==" { NOp::EqI } else { NOp::NeI });
+                            Some(NKind::Bool)
+                        }
+                        (NKind::Bool, _) | (_, NKind::Bool) => None,
+                        _ => {
+                            emit_num(ops, ka, kb);
+                            ops.push(if op == "==" { NOp::EqF } else { NOp::NeF });
+                            Some(NKind::Bool)
+                        }
+                    }
+                }
+                "<" | "<=" | ">" | ">=" => {
+                    if ka == NKind::Bool || kb == NKind::Bool { return None; }
+                    emit_num(ops, ka, kb);
+                    ops.push(NOp::CmpF(match op.as_str() { "<" => 0, "<=" => 1, ">" => 2, _ => 3 }));
+                    Some(NKind::Bool)
+                }
+                "&&" | "||" => {
+                    if ka == NKind::Bool { ops.extend_from_slice(&oa); } else { ops.extend_from_slice(&oa); ops.push(NOp::Truthy); }
+                    if kb == NKind::Bool { ops.extend_from_slice(&ob); } else { ops.extend_from_slice(&ob); ops.push(NOp::Truthy); }
+                    ops.push(if op == "&&" { NOp::And } else { NOp::Or });
+                    Some(NKind::Bool)
+                }
+                _ => None,
+            }
         }
         _ => None,
     }
 }
 
-/// Float loop fast path: scalar float state or a list of 1..=8 floats, with pure arithmetic
-/// condition/body. Keeps state in registers instead of re-allocating a float list per iteration.
-/// Pure: any bailout (non-float init/state, unsupported expression, division by zero, cancel)
-/// returns None and the generic loop handles it.
+/// Typed loop fast path: scalar float state or a fixed 1..=8 slot list whose slots are numbers
+/// (int or float) or bools, held in registers (i128 / f64 / bool) instead of allocating a Value
+/// list per iteration. Triggers only when the state contains at least one float (pure int/bool
+/// loops use the dedicated int path). Any mismatch (unsupported expression, overflow, division by
+/// zero, cancellation) returns None to the generic loop — identical results and errors.
 fn try_lw_fast_float(args: &[Value]) -> Option<LwOutcome> {
     let cl = args[1].as_lambda()?;
     let bl = args[2].as_lambda()?;
     if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
     let init = &args[0];
-    let (mut vals, state_n, scalar): (Vec<f64>, usize, bool);
+    let (mut vals, slot_kinds, state_n, scalar): (Vec<NVal>, Vec<NKind>, usize, bool);
     if let Some(f) = init.as_num() {
-        vals = vec![f]; state_n = 1; scalar = true;
+        vals = vec![NVal::F(f)]; slot_kinds = vec![NKind::Float]; state_n = 1; scalar = true;
     } else if let Some(xs) = init.as_floats_ref() {
         let n = xs.len();
         if n == 0 || n > 8 { return None; }
-        vals = xs.clone(); state_n = n; scalar = false;
+        vals = xs.iter().map(|f| NVal::F(*f)).collect();
+        slot_kinds = vec![NKind::Float; n]; state_n = n; scalar = false;
+    } else if init.as_ints_ref().is_some() {
+        return None; // all-int lists use the dedicated int fast path
     } else if let Some(xs) = init.as_list_ref() {
         let n = xs.len();
         if n == 0 || n > 8 { return None; }
         let mut v = Vec::with_capacity(n);
-        for x in xs.iter() { v.push(x.as_num()?); }
-        vals = v; state_n = n; scalar = false;
+        let mut ks = Vec::with_capacity(n);
+        let mut any_float = false;
+        for x in xs.iter() {
+            if let Some(b) = x.as_bool() { v.push(NVal::B(b)); ks.push(NKind::Bool); }
+            else if let Some(i) = x.as_int() { v.push(NVal::I(i as i128)); ks.push(NKind::Int); }
+            else if let Some(f) = x.as_num() { v.push(NVal::F(f)); ks.push(NKind::Float); any_float = true; }
+            else { return None; }
+        }
+        if !any_float { return None; }
+        vals = v; slot_kinds = ks; state_n = n; scalar = false;
     } else {
         return None;
     }
-    let mut cops: Vec<FfOp> = Vec::new();
+    let mut cops: Vec<NOp> = Vec::new();
     let cond_outer_len;
     {
         let mut cc = FfComp {
-            param: cl.params[0].as_str(), scalar, state_n, base: state_n, lam: &cl,
+            param: cl.params[0].as_str(), scalar, slot_kinds: slot_kinds.clone(), state_n, base: state_n, lam: &cl,
             frame: cl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
             outer: Vec::new(),
         };
-        if !ff_compile(&mut cc, &cl.body, &mut cops, true)? { return None; }
-        for (_, f, _) in &cc.outer { vals.push(*f); }
+        let k = nk_compile(&mut cc, &cl.body, &mut cops)?;
+        if k != NKind::Bool { cops.push(NOp::Truthy); }
+        for (_, nv, _) in &cc.outer { vals.push(*nv); }
         cond_outer_len = cc.outer.len();
     }
-    let mut bops: Vec<FfOp> = Vec::new();
+    let mut bops: Vec<NOp> = Vec::new();
     {
         let mut bc = FfComp {
-            param: bl.params[0].as_str(), scalar, state_n, base: state_n + cond_outer_len, lam: &bl,
+            param: bl.params[0].as_str(), scalar, slot_kinds: slot_kinds.clone(), state_n, base: state_n + cond_outer_len, lam: &bl,
             frame: bl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
             outer: Vec::new(),
         };
         if scalar {
-            if ff_compile(&mut bc, &bl.body, &mut bops, false)? { return None; }
+            let k = nk_compile(&mut bc, &bl.body, &mut bops)?;
+            if k != slot_kinds[0] { return None; }
         } else {
             let items = match &bl.body { Expr::List(items) if items.len() == state_n => items, _ => return None };
-            for it in items {
-                if ff_compile(&mut bc, it, &mut bops, false)? { return None; }
+            for (i, it) in items.iter().enumerate() {
+                let k = nk_compile(&mut bc, it, &mut bops)?;
+                if k != slot_kinds[i] { return None; }
             }
         }
-        for (_, f, _) in &bc.outer { vals.push(*f); }
+        for (_, nv, _) in &bc.outer { vals.push(*nv); }
     }
-    let mut res = [0f64; 8];
+    let mut res = [NVal::I(0); 8];
     let mut tick: u32 = 0;
     loop {
         tick = tick.wrapping_add(1);
         if (tick & 0xff) == 0 && crate::stdlib::task_cancelled() { return None; }
-        let sp = fexec(&cops, &vals, &mut res)?;
+        let sp = neval(&cops, &vals, &mut res)?;
         if sp != 1 { return None; }
-        if res[0] == 0.0 { break; }
-        let sp = fexec(&bops, &vals, &mut res)?;
+        match res[0] {
+            NVal::B(true) => {}
+            NVal::B(false) => break,
+            _ => return None,
+        }
+        let sp = neval(&bops, &vals, &mut res)?;
         if sp != state_n { return None; }
+        for k in 0..state_n {
+            let ok = match (&res[k], &slot_kinds[k]) {
+                (NVal::I(v), NKind::Int) => nv_range_ok(*v),
+                (NVal::F(_), NKind::Float) | (NVal::B(_), NKind::Bool) => true,
+                _ => false,
+            };
+            if !ok { return None; }
+        }
         vals[..state_n].copy_from_slice(&res[..state_n]);
     }
     if scalar {
-        Some(LwOutcome::Done(Value::Num(vals[0])))
+        match vals[0] { NVal::F(f) => Some(LwOutcome::Done(Value::Num(f))), _ => None }
+    } else if slot_kinds.iter().all(|k| *k == NKind::Float) {
+        Some(LwOutcome::Done(Value::floats(vals[..state_n].iter().map(|v| match v { NVal::F(f) => *f, _ => 0.0 }).collect())))
     } else {
-        Some(LwOutcome::Done(Value::floats(vals[..state_n].to_vec())))
+        let mut out = Vec::with_capacity(state_n);
+        for (i, v) in vals[..state_n].iter().enumerate() {
+            match (v, &slot_kinds[i]) {
+                (NVal::I(x), NKind::Int) => out.push(Value::Int(*x as i64)),
+                (NVal::F(f), NKind::Float) => out.push(Value::Num(*f)),
+                (NVal::B(b), NKind::Bool) => out.push(Value::Bool(*b)),
+                _ => return None,
+            }
+        }
+        Some(LwOutcome::Done(Value::list(out)))
     }
 }
 
@@ -6688,6 +6816,18 @@ pub mod rt {
     pub fn fast_rem(a: i128, b: i128) -> Option<i128> { if b == 0 { None } else { fast_keep(a.checked_rem(b)) } }
     pub fn fast_fdiv(a: f64, b: f64) -> Option<f64> { if b == 0.0 { None } else { Some(a / b) } }
     pub fn fast_frem(a: f64, b: f64) -> Option<f64> { if b == 0.0 { None } else { Some(a % b) } }
+    /// Length of a loop state that is an int list, float list or ordinary list.
+    pub fn lw_len(v: &Value) -> Option<usize> {
+        if let Some(xs) = v.as_ints_ref() { Some(xs.len()) }
+        else if let Some(xs) = v.as_floats_ref() { Some(xs.len()) }
+        else { v.as_list_ref().map(|xs| xs.len()) }
+    }
+    /// Slot `k` of an int list, float list or ordinary list as a fresh Value.
+    pub fn lw_slot(v: &Value, k: usize) -> Option<Value> {
+        if let Some(xs) = v.as_ints_ref() { return xs.get(k).map(|x| Value::Int(*x)); }
+        if let Some(xs) = v.as_floats_ref() { return xs.get(k).map(|x| Value::Num(*x)); }
+        v.as_list_ref().and_then(|xs| xs.get(k).cloned())
+    }
     pub fn fast_neg(a: i128) -> Option<i128> { fast_keep(a.checked_neg()) }
     pub fn ensure_list(v: Value) -> Value { v.materialize_ints() }
     pub fn key_get(lock: &std::sync::OnceLock<std::sync::Arc<String>>, s: &str) -> std::sync::Arc<String> {

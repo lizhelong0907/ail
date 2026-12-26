@@ -5294,12 +5294,30 @@ cl = seq([
   fn() => attempt(fn() => await(t), er => er["code"])
 ])
 ok6 = verify(cl[2] == "E_CANCELLED", "float loop honours cancellation")
-print("floatloop-ok", ok1, ok2, ok3, ok4, ok5, ok6, b[0])
+tt1 = loop_while(0.0, fn(x) => !x, fn(x) => x + 1)
+tt2 = loop_while(1.0, fn(x) => !x, fn(x) => x)
+t2 = task(fn() => seq([fn() => loop_while(0.0, fn(x) => x, fn(x) => x)]))
+cl2 = seq([
+  fn() => sleep_ms(30),
+  fn() => cancel(t2),
+  fn() => attempt(fn() => await(t2), er => er["code"])
+])
+ok7 = verify(tt1 == 0.0 and tt2 == 1.0 and cl2[2] == "E_CANCELLED", "numeric truthiness (0 is truthy) " + str(tt1) + str(tt2))
+m1 = loop_while([0.5, 0], fn(p) => p[1] < 10, fn(p) => [p[0] + 0.5, p[1] + 1])
+m2 = loop_while([0.5, 9007199254740992], fn(p) => p[1] != 9007199254740996, fn(p) => [p[0] + 0.25, p[1] + 1])
+lim2 = 3.25
+k2 = 1
+m3 = loop_while([0.25, 0], fn(p) => p[0] < lim2 and p[1] < 10 * k2, fn(p) => [p[0] + 0.5, p[1] + k2])
+ok8 = verify(m1 == [5.5, 10] and m2 == [1.5, 9007199254740996] and m3 == [3.25, 6], "mixed int/float state " + str(m1) + str(m2) + str(m3))
+b1 = loop_while([0.0, 0, true], fn(p) => p[2], fn(p) => [p[0] + 1.5, p[1] + 1, p[1] < 2])
+ok9 = verify(b1 == [4.5, 3, false], "bool/int/float state " + str(b1))
+print("floatloop-ok", ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, b[0], m2[1])
 "#;
     let plan = write_plan(&dir, src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "floatloop interp stderr: {ierr}");
-    assert!(iout.contains("floatloop-oktruetruetruetruetruetrue"), "stdout: {iout}");
+    assert!(iout.contains("floatloop-oktruetruetruetruetruetruetruetruetrue"), "stdout: {iout}");
+    assert!(iout.contains("9007199254740996"), "exact big int counter preserved: {iout}");
     let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
     assert_eq!(bcode, 0, "floatloop build failed: {berr}");
     let aout = Command::new(&aot_bin).output().unwrap();

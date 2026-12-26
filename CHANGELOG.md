@@ -2,6 +2,28 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Typed `loop_while` state slots (int/float/bool) + truthiness fix
+- The float fast path now compiles **typed per-slot registers**: scalar floats, all-float lists,
+  and mixed lists `[1.5, 0]`, `[0.0, 0, true]` unboxed into i128 / f64 / bool slots. Interpreter:
+  `NOp`/`NVal`/`NKind` register stack (`neval`), `nk_compile` mirrors `eval_binary` (mixed
+  arithmetic converts ints to f64, int/int `%`/`+`/`-`/`*` stay exact i128 with i64-range checks
+  that bail to generic on overflow, int/int `==`/`!=` exact, relational compares through f64, bool
+  `==`/`!=`/`&&`/`||`/`!`). AOT: `NK`/`literal_slot_kinds`/`NcCtx` (`nc_num`, `nc_bool`) emit a
+  typed Rust tuple loop for literal list state with at least one int/bool slot, decoding slots via
+  new `eval::rt::lw_len` / `lw_slot` and bailing to generic on any mismatch. Int/int `/`, `when` in
+  the body, non-literal mixed init and outer captures in mixed AOT loops stay on the generic loop.
+- **Truthiness fix**: AIL `truthy()` treats every number as truthy (`!0.0` is false; a numeric
+  condition loops until cancelled). The previous float-only fast path treated `0.0` as false; both
+  interpreter and AOT now convert numbers in boolean position to `true` after evaluating them
+  (errors still propagate via bail-to-generic).
+- Exact big-int counters are preserved in mixed state: `[0.5, 9007199254740992]` with `!=
+  9007199254740996` counts exactly (int/int equality stays in i128).
+- Benchmark (50M iterations, `[1.5, 0]` with `p[0] + p[1] % 7 * 0.1`): interpreter 17.55 s → 2.29 s
+  (7.7×), AOT 6.47 s → 0.38 s (17×).
+- `float_loop_fast_path_matches_generic` extended with numeric truthiness, `!0`/`!1`, cancellation
+  of a numeric-condition loop, mixed int/float state, exact big-int counter, mixed state with
+  outer captures, and bool/int/float state (interp + AOT parity).
+
 ### Float `loop_while` fast path: f64 register state in interpreter + AOT
 - Interpreter (`try_lw_fast_float` in `src/eval.rs`): scalar float state (`Value::Num`) or a list
   state whose slots are all floats (`Value::floats` or a list of floats) is held in an f64 register

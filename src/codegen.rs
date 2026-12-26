@@ -496,8 +496,9 @@ fn fc_bool(e: &Expr, cx: &mut FcCtx) -> Option<String> {
             Some(format!("(({av}) {op} ({bv}))"))
         }
         _ => {
+            // AIL truthiness: numbers (even 0) are always truthy; only false/nil are falsy.
             let v = fc_num(e, cx)?;
-            Some(format!("(({v}) != 0.0)"))
+            Some(format!("({{ let _ = ({v}); true }})"))
         }
     }
 }
@@ -506,6 +507,140 @@ fn fc_ext_decls(ext: &[(String, String)]) -> String {
     ext.iter().map(|(reg, src)| format!(
         "let {reg}: f64 = match ({src}).as_num() {{ Some(__x) => __x, None => match ({src}).as_int() {{ Some(__i) => {{ if __i > 9007199254740992i64 || __i < -9007199254740992i64 {{ return None; }} __i as f64 }}, None => return None }} }};"
     )).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NK { Int, Float, Bool }
+
+/// Statically classify a literal list state `[a, b, ...]` (int / float / bool literals, with
+/// optional unary minus) into per-slot kinds. Returns None for non-literal initial state.
+fn literal_slot_kinds(e: &Expr) -> Option<Vec<NK>> {
+    let items = match e { Expr::List(items) => items, _ => return None };
+    let mut ks = Vec::new();
+    for it in items {
+        let k = match it {
+            Expr::Int(_) => NK::Int,
+            Expr::Num(_) => NK::Float,
+            Expr::Bool(_) => NK::Bool,
+            Expr::Unary(op, x) if op == "-" => match &**x {
+                Expr::Int(_) => NK::Int,
+                Expr::Num(_) => NK::Float,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        ks.push(k);
+    }
+    Some(ks)
+}
+
+struct NcCtx<'a> {
+    param: &'a str,
+    kinds: &'a [NK],
+}
+
+/// Typed expression compiler for mixed int/float/bool tuple loop state. Mirrors `eval_binary`:
+/// mixed arithmetic converts ints to f64, int/int equality is exact, relational compares go
+/// through f64, and kinds that could change a slot's type (int/int `/`, overflow, bool arithmetic)
+/// return None so the generic loop handles that case.
+fn nc_num(e: &Expr, cx: &NcCtx) -> Option<(String, NK)> {
+    let to_f = |v: String, k: NK| -> String { if k == NK::Int { format!("(({v}) as f64)") } else { v } };
+    match e {
+        Expr::Int(i) => Some((format!("({i}i128)"), NK::Int)),
+        Expr::Num(n) => Some((format!("({:?}f64)", n), NK::Float)),
+        Expr::Bool(b) => Some((b.to_string(), NK::Bool)),
+        Expr::Index(base, idx) => {
+            if let (Expr::Ident(n), Expr::Int(k)) = (&**base, &**idx) {
+                if n == cx.param && *k >= 0 && (*k as usize) < cx.kinds.len() {
+                    let kk = *k as usize;
+                    return Some((format!("(__lwv{kk})"), cx.kinds[kk]));
+                }
+            }
+            None
+        }
+        Expr::Unary(op, a) if op == "-" => {
+            let (av, ka) = nc_num(a, cx)?;
+            match ka {
+                NK::Int => Some((format!("eval::rt::fast_neg(({av}))?"), NK::Int)),
+                NK::Float => Some((format!("(-({av}))"), NK::Float)),
+                NK::Bool => None,
+            }
+        }
+        Expr::Binary(op, a, b) => {
+            let (av, ka) = nc_num(a, cx)?;
+            let (bv, kb) = nc_num(b, cx)?;
+            match op.as_str() {
+                "+" | "-" | "*" | "%" | "/" => {
+                    if ka == NK::Bool || kb == NK::Bool { return None; }
+                    if ka == NK::Int && kb == NK::Int {
+                        return match op.as_str() {
+                            "+" => Some((format!("eval::rt::fast_add(({av}), ({bv}))?"), NK::Int)),
+                            "-" => Some((format!("eval::rt::fast_sub(({av}), ({bv}))?"), NK::Int)),
+                            "*" => Some((format!("eval::rt::fast_mul(({av}), ({bv}))?"), NK::Int)),
+                            "%" => Some((format!("eval::rt::fast_rem(({av}), ({bv}))?"), NK::Int)),
+                            _ => None,
+                        };
+                    }
+                    let af = to_f(av, ka);
+                    let bf = to_f(bv, kb);
+                    Some((match op.as_str() {
+                        "+" => format!("(({af}) + ({bf}))"),
+                        "-" => format!("(({af}) - ({bf}))"),
+                        "*" => format!("(({af}) * ({bf}))"),
+                        "/" => format!("eval::rt::fast_fdiv(({af}), ({bf}))?"),
+                        _ => format!("eval::rt::fast_frem(({af}), ({bf}))?"),
+                    }, NK::Float))
+                }
+                "==" | "!=" => {
+                    let opstr = if op == "==" { "==" } else { "!=" };
+                    if ka == NK::Bool || kb == NK::Bool {
+                        if ka == NK::Bool && kb == NK::Bool {
+                            return Some((format!("(({av}) {opstr} ({bv}))"), NK::Bool));
+                        }
+                        return None;
+                    }
+                    if ka == NK::Int && kb == NK::Int {
+                        return Some((format!("(({av}) {opstr} ({bv}))"), NK::Bool));
+                    }
+                    let af = to_f(av, ka);
+                    let bf = to_f(bv, kb);
+                    Some((format!("(({af}) {opstr} ({bf}))"), NK::Bool))
+                }
+                "<" | "<=" | ">" | ">=" => {
+                    if ka == NK::Bool || kb == NK::Bool { return None; }
+                    let af = to_f(av, ka);
+                    let bf = to_f(bv, kb);
+                    Some((format!("(({af}) {op} ({bf}))"), NK::Bool))
+                }
+                "&&" | "||" => {
+                    let ab = if ka == NK::Bool { av } else { format!("({{ let _ = ({av}); true }})") };
+                    let bb = if kb == NK::Bool { bv } else { format!("({{ let _ = ({bv}); true }})") };
+                    Some((format!("(({ab}) {op} ({bb}))"), NK::Bool))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn nc_bool(e: &Expr, cx: &NcCtx) -> Option<String> {
+    match e {
+        Expr::Unary(op, a) if op == "!" => {
+            let (av, ka) = nc_num(a, cx)?;
+            let ab = if ka == NK::Bool { av } else { format!("({{ let _ = ({av}); true }})") };
+            Some(format!("(!({ab}))"))
+        }
+        Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
+            let ab = nc_bool(a, cx)?;
+            let bb = nc_bool(b, cx)?;
+            Some(format!("(({ab}) {op} ({bb}))"))
+        }
+        _ => {
+            let (v, k) = nc_num(e, cx)?;
+            if k == NK::Bool { Some(v) } else { Some(format!("({{ let _ = ({v}); true }})")) }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -953,6 +1088,63 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                                     let assigns: String = (0..n).map(|k| format!("__lwv{k} = __lw_pre[{k}];")).collect();
                                                     return Ok(format!(
                                                         "{{ let __lw_init = ({initc})?; let mut __lw_next: Value = __lw_init.clone(); let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} {ext_decls} let mut __lw_t: u32 = 0; loop {{ __lw_t = __lw_t.wrapping_add(1); if (__lw_t & 0xff) == 0 && eval::rt::task_cancelled() {{ __lw_next = Value::ints(vec![{ret}]); return None; }} let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => {{ __lw_next = Value::ints(vec![{ret}]); return Some(Value::ints(vec![{ret}])); }}, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }} let __lw_pre = (|| -> Option<[i128; {n}]> {{ Some([{pre_arr}]) }})(); let __lw_pre = match __lw_pre {{ Some(__v) => __v, None => {{ __lw_next = Value::ints(vec![{ret}]); return None; }} }}; let __lw_cok = (|| -> Option<bool> {{ Some(({call}).is_ok()) }})(); if !matches!(__lw_cok, Some(true)) {{ __lw_next = Value::ints(vec![{ret}]); return None; }} if __lw_pre.iter().any(|__x| *__x < i64::MIN as i128 || *__x > i64::MAX as i128) {{ __lw_next = Value::ints(vec![{ret}]); return None; }} {assigns} }} }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {{ let __lw_init = __lw_next; {generic} }} }} }}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Mixed numeric/bool tuple fast path: literal list state `[1.5, 0]`
+                                // unboxed into per-slot i128 / f64 / bool registers. Only literal
+                                // initial lists (kinds known statically) with at least one int or bool
+                                // slot; outer captures / other shapes fall through to the float/generic path.
+                                if let Expr::List(items) = &**bbody {
+                                    let n = items.len();
+                                    if (2..=8).contains(&n) {
+                                        if let Some(ks) = literal_slot_kinds(&args[0]) {
+                                            if ks.len() == n && !ks.iter().all(|k| *k == NK::Float) {
+                                                let ccx = NcCtx { param: cparams[0].as_str(), kinds: &ks };
+                                                let bcx = NcCtx { param: bparams[0].as_str(), kinds: &ks };
+                                                let cb = nc_bool(cbody, &ccx);
+                                                let mut barr: Vec<String> = Vec::new();
+                                                let mut bok = cb.is_some();
+                                                if bok {
+                                                    for (i, it) in items.iter().enumerate() {
+                                                        match nc_num(it, &bcx) {
+                                                            Some((code, k)) if k == ks[i] => barr.push(code),
+                                                            _ => { bok = false; break; }
+                                                        }
+                                                    }
+                                                }
+                                                if let (true, Some(cb)) = (bok, cb) {
+                                                    let mut decls = String::new();
+                                                    let mut tys: Vec<&str> = Vec::new();
+                                                    let mut rets: Vec<String> = Vec::new();
+                                                    for (k, kind) in ks.iter().enumerate() {
+                                                        match kind {
+                                                            NK::Int => {
+                                                                decls.push_str(&format!("let mut __lwv{k}: i128 = match eval::rt::lw_slot(&__lw_init, {k}).and_then(|__v| __v.as_int()) {{ Some(__x) => __x as i128, None => return None }}; "));
+                                                                tys.push("i128");
+                                                                rets.push(format!("Value::Int(__lwv{k} as i64)"));
+                                                            }
+                                                            NK::Float => {
+                                                                decls.push_str(&format!("let mut __lwv{k}: f64 = match eval::rt::lw_slot(&__lw_init, {k}).and_then(|__v| __v.as_num()) {{ Some(__x) => __x, None => return None }}; "));
+                                                                tys.push("f64");
+                                                                rets.push(format!("Value::Num(__lwv{k})"));
+                                                            }
+                                                            NK::Bool => {
+                                                                decls.push_str(&format!("let mut __lwv{k}: bool = match eval::rt::lw_slot(&__lw_init, {k}).and_then(|__v| __v.as_bool()) {{ Some(__x) => __x, None => return None }}; "));
+                                                                tys.push("bool");
+                                                                rets.push(format!("Value::Bool(__lwv{k})"));
+                                                            }
+                                                        }
+                                                    }
+                                                    let ty = format!("({})", tys.join(", "));
+                                                    let lhs: String = (0..n).map(|k| format!("__lwv{k}")).collect::<Vec<_>>().join(", ");
+                                                    let arr: String = barr.join(", ");
+                                                    let ret: String = rets.join(", ");
+                                                    return Ok(format!(
+                                                        "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ if eval::rt::lw_len(&__lw_init)? != {n} {{ return None; }} {decls} let mut __lw_t: u32 = 0; loop {{ __lw_t = __lw_t.wrapping_add(1); if (__lw_t & 0xff) == 0 && eval::rt::task_cancelled() {{ return None; }} let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} let __lw_next: {ty} = (|| -> Option<{ty}> {{ Some(({arr})) }})()?; ({lhs}) = __lw_next; }} Some(Value::list(vec![{ret}])) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
                                                     ));
                                                 }
                                             }
