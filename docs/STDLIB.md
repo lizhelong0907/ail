@@ -47,6 +47,23 @@ Added: `append_file(path, value)` (returns path), `list_dir(path)` (sorted names
 `remove_file(path)`, `rename(old, new)` (returns new), `copy_file(src, dst)`
 (returns dst), `temp_dir()`, `file_size(path)`.
 
+Streaming/random-access helpers:
+- `file_stat(path) -> {exists, is_file, is_dir, size, mtime_ms, path}` (missing
+  path returns `exists: false`, not an error).
+- `read_bytes_range(path, offset [, length]) -> bytes` (offset >= 0; length capped 256 MiB; beyond EOF returns empty).
+- `write_bytes_at(path, offset, data) -> path` (creates/overwrites range; returns path).
+- `read_lines(path) -> list<string>` (splits `\n`, strips `\r`, no trailing empty line).
+- `read_stdin_bytes([max]) -> bytes` (optional byte limit; unbounded by default).
+
+Process streaming (`exec_stream`, `sh_stream`):
+- `exec_stream(prog, args? , opts?) -> {code, out, err, out_bytes, err_bytes}`
+  runs `prog` with piped stdin/stdout/stderr; `sh_stream(script, opts?)` runs via
+  `sh -c` (Windows `cmd /C`). opts `{input?: string|bytes, env?: map (nil removes), cwd?: string, on_line?: fn({stream, line})}`.
+  stdin is closed after `input`; stdout/stderr are drained concurrently to avoid
+  deadlocks; `on_line` is called for each complete line (event `stream` is
+  `"stdout"`/`"stderr"`, `line` is lossy text); callback errors fail the call
+  after child cleanup. Binary output is in `out_bytes`/`err_bytes`.
+
 ## Text and regex (pure Rust engine, no external crate)
 
 `re_test(pattern, text) -> bool`, `re_find(pattern, text) -> string|nil`,
@@ -157,6 +174,11 @@ entities decoded) both return a document node:
   Content-Length/chunked responses, binary bodies, case-normalized `headers`,
   redirect resolution including relative/dot-segment URLs. Response `url` is the
   final URL after redirects; `body` is lossy UTF-8 and `body_bytes` is raw.
+- `http_download(url, path, opts?) -> {status, path, bytes, headers, url}` streams
+  a response body directly to a file (no full-body buffering; cap 4 GiB;
+  plain `http://` native, `https://` via curl `-o`); opts are the same as
+  `http_request` (`method`, `headers`, `body`, `timeout_s`, `follow_redirects`,
+  `max_redirects`). Creates parent directories. Redirects keep the final URL.
 - `http_serve(port, handler, opts?)` blocks accepting connections:
   opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000}`.
   Thread-per-connection HTTP/1.1 server with keep-alive (honors
@@ -165,7 +187,11 @@ entities decoded) both return a document node:
   timeout `timeout_ms`, body cap 16 MB. Handler receives `req = {method, path,
   query, raw_path, version, headers: {...lowercase}, body, body_bytes}` and
   returns:
-  - map `{status?: 200, headers?: {...}, body?: ...}` — string body is sent raw
+  - map `{status?: 200, headers?: {...}, body?: ..., body_file?: path}` — if
+    `body_file` is a string path, the response streams that file (chunked copy,
+    `Content-Length` from metadata, default `application/octet-stream`; read
+    errors become 500 JSON); otherwise:
+    string body is sent raw
     (default `text/plain`), `bytes` body is raw `application/octet-stream`,
     map/list/number/bool body is JSON-encoded (default `application/json`),
     `nil` body empty;

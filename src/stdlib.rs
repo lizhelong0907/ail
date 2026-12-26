@@ -107,6 +107,13 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "copy_file" => Some(b_copy_file(args, node)),
         "temp_dir" => Some(b_temp_dir(args, node)),
         "file_size" => Some(b_file_size(args, node)),
+        "file_stat" => Some(b_file_stat(args, node)),
+        "read_bytes_range" => Some(b_read_bytes_range(args, node)),
+        "write_bytes_at" => Some(b_write_bytes_at(args, node)),
+        "read_lines" => Some(b_read_lines(args, node)),
+        "exec_stream" => Some(b_exec_stream(args, node, holes)),
+        "sh_stream" => Some(b_sh_stream(args, node, holes)),
+        "http_download" => Some(b_http_download(args, node)),
         "bytes_from_text" => Some(b_bytes_from_text(args, node)),
         "bytes_to_text" => Some(b_bytes_to_text(args, node, false)),
         "bytes_to_text_lossy" => Some(b_bytes_to_text(args, node, true)),
@@ -339,6 +346,230 @@ fn bytes_only_arg<'a>(name: &str, args: &'a [Value], i: usize, node: &str) -> Re
     }
 }
 
+fn b_file_stat(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("file_stat", args, 1, 1, node)?;
+    let p = sarg("file_stat", args, 0, node)?;
+    match std::fs::metadata(p) {
+        Ok(md) => {
+            let mtime_ms = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| Value::Int(d.as_millis() as i64)).unwrap_or(Value::Nil);
+            Ok(map_of(vec![
+                ("exists", Value::Bool(true)),
+                ("is_file", Value::Bool(md.is_file())),
+                ("is_dir", Value::Bool(md.is_dir())),
+                ("size", Value::Int(md.len() as i64)),
+                ("mtime_ms", mtime_ms),
+                ("path", Value::str(p)),
+            ]))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(map_of(vec![
+            ("exists", Value::Bool(false)),
+            ("is_file", Value::Bool(false)),
+            ("is_dir", Value::Bool(false)),
+            ("size", Value::Int(0)),
+            ("mtime_ms", Value::Nil),
+            ("path", Value::str(p)),
+        ])),
+        Err(e) => Err(err("E_IO", format!("file_stat {p}: {e}"), node)),
+    }
+}
+
+fn b_read_bytes_range(args: &[Value], node: &str) -> Result<Value, AilError> {
+    use std::io::{Read, Seek, SeekFrom};
+    need("read_bytes_range", args, 2, 3, node)?;
+    let p = sarg("read_bytes_range", args, 0, node)?;
+    let off = iarg("read_bytes_range", args, 1, node)?;
+    if off < 0 { return Err(err("E_ARGS", "read_bytes_range: offset must be >= 0", node)); }
+    let limit = if args.len() == 3 {
+        let n = iarg("read_bytes_range", args, 2, node)?;
+        if n < 0 || n > 256 * 1024 * 1024 { return Err(err("E_ARGS", "read_bytes_range: length must be 0..=256MiB", node)); }
+        Some(n as u64)
+    } else { None };
+    let mut f = std::fs::File::open(p).map_err(|e| err("E_IO", format!("read_bytes_range {p}: {e}"), node))?;
+    f.seek(SeekFrom::Start(off as u64)).map_err(|e| err("E_IO", format!("read_bytes_range seek {p}: {e}"), node))?;
+    let mut out = Vec::new();
+    if let Some(n) = limit {
+        f.take(n).read_to_end(&mut out).map_err(|e| err("E_IO", format!("read_bytes_range {p}: {e}"), node))?;
+    } else {
+        f.read_to_end(&mut out).map_err(|e| err("E_IO", format!("read_bytes_range {p}: {e}"), node))?;
+    }
+    Ok(Value::bytes(out))
+}
+
+fn b_write_bytes_at(args: &[Value], node: &str) -> Result<Value, AilError> {
+    use std::io::{Seek, SeekFrom, Write};
+    need("write_bytes_at", args, 3, 3, node)?;
+    let p = sarg("write_bytes_at", args, 0, node)?;
+    let off = iarg("write_bytes_at", args, 1, node)?;
+    if off < 0 { return Err(err("E_ARGS", "write_bytes_at: offset must be >= 0", node)); }
+    let data = bytes_arg("write_bytes_at", args, 2, node)?;
+    if let Some(parent) = std::path::Path::new(p).parent() {
+        if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).write(true).open(p).map_err(|e| err("E_IO", format!("write_bytes_at {p}: {e}"), node))?;
+    f.seek(SeekFrom::Start(off as u64)).map_err(|e| err("E_IO", format!("write_bytes_at seek {p}: {e}"), node))?;
+    f.write_all(data).map_err(|e| err("E_IO", format!("write_bytes_at {p}: {e}"), node))?;
+    f.flush().map_err(|e| err("E_IO", format!("write_bytes_at {p}: {e}"), node))?;
+    Ok(Value::str(p))
+}
+
+fn split_text_lines(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in s.split('\n') {
+        let part = part.strip_suffix('\r').unwrap_or(part);
+        out.push(part.to_string());
+    }
+    if s.ends_with('\n') { out.pop(); }
+    if s.is_empty() { out.clear(); }
+    out
+}
+
+fn b_read_lines(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("read_lines", args, 1, 1, node)?;
+    let p = sarg("read_lines", args, 0, node)?;
+    let raw = std::fs::read(p).map_err(|e| err("E_IO", format!("read_lines {p}: {e}"), node))?;
+    let text = String::from_utf8_lossy(&raw);
+    Ok(str_list(split_text_lines(&text)))
+}
+
+fn stream_process(mut cmd: std::process::Command, opts: Option<&Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let mut input: Option<Vec<u8>> = None;
+    let mut on_line: Option<Value> = None;
+    if let Some(m) = opts.and_then(|v| v.as_map_ref()) {
+        if let Some(cwd) = m.get("cwd") {
+            if !cwd.is_nil() {
+                let c = cwd.as_str_ref().ok_or_else(|| err("E_TYPE", "stream: opts.cwd must be a string", node))?;
+                cmd.current_dir(c);
+            }
+        }
+        if let Some(envm) = m.get("env").and_then(|v| v.as_map_ref()) {
+            for (k, v) in envm.iter() {
+                if v.is_nil() { cmd.env_remove(k.to_string()); }
+                else { cmd.env(k.to_string(), csv_cell_text(v)); }
+            }
+        }
+        if let Some(iv) = m.get("input") {
+            if iv.is_nil() { input = None; }
+            else if let Some(b) = iv.as_bytes_ref() { input = Some(b.to_vec()); }
+            else if let Some(t) = iv.as_str_ref() { input = Some(t.as_bytes().to_vec()); }
+            else { input = Some(iv.to_json().unwrap_or_else(|_| iv.display()).into_bytes()); }
+        }
+        if let Some(h) = m.get("on_line") {
+            if !h.is_nil() {
+                if h.as_lambda().is_none() && h.as_native().is_none() && h.as_builtin().is_none() {
+                    return Err(err("E_TYPE", "stream: opts.on_line must be a function", node));
+                }
+                on_line = Some(h.clone());
+            }
+        }
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| err("E_IO", format!("stream spawn failed: {e}"), node))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let writer = stdin.map(|mut sin| {
+        let data = input.unwrap_or_default();
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+            let _ = sin.flush();
+        })
+    });
+    let (tx, rx) = std::sync::mpsc::channel::<(u8, Vec<u8>)>();
+    let reader = |stream: Option<Box<dyn Read + Send>>, id: u8, tx: std::sync::mpsc::Sender<(u8, Vec<u8>)>| -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut all: Vec<u8> = Vec::new();
+            let mut linebuf: Vec<u8> = Vec::new();
+            if let Some(mut rd) = stream {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match rd.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            all.extend_from_slice(&buf[..n]);
+                            for &b in &buf[..n] {
+                                if b == b'\n' {
+                                    let mut l = std::mem::take(&mut linebuf);
+                                    if l.last() == Some(&b'\r') { l.pop(); }
+                                    let _ = tx.send((id, l));
+                                } else { linebuf.push(b); }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            if !linebuf.is_empty() {
+                if linebuf.last() == Some(&b'\r') { linebuf.pop(); }
+                let _ = tx.send((id, linebuf));
+            }
+            all
+        })
+    };
+    let out_handle = reader(stdout.map(|s| Box::new(s) as Box<dyn Read + Send>), 1, tx.clone());
+    let err_handle = reader(stderr.map(|s| Box::new(s) as Box<dyn Read + Send>), 2, tx);
+    let mut cb_err: Option<AilError> = None;
+    while let Ok((id, line_bytes)) = rx.recv() {
+        if let Some(h) = &on_line {
+            if cb_err.is_none() {
+                let line = String::from_utf8_lossy(&line_bytes).into_owned();
+                let mut ev = BTreeMap::new();
+                ev.insert("stream".to_string(), Value::str(if id == 1 { "stdout" } else { "stderr" }));
+                ev.insert("line".to_string(), Value::str(line));
+                if let Err(e) = crate::eval::rt::apply_holes(h, &[Value::map(ev)], node, holes) { cb_err = Some(e); }
+            }
+        }
+    }
+    let out = out_handle.join().unwrap_or_default();
+    let er = err_handle.join().unwrap_or_default();
+    if let Some(w) = writer { let _ = w.join(); }
+    let status = child.wait().map_err(|e| err("E_IO", format!("stream wait failed: {e}"), node))?;
+    if let Some(e) = cb_err { return Err(e); }
+    let code = status.code().unwrap_or(-1) as i64;
+    Ok(map_of(vec![
+        ("code", Value::Int(code)),
+        ("out", Value::str(String::from_utf8_lossy(&out).into_owned())),
+        ("err", Value::str(String::from_utf8_lossy(&er).into_owned())),
+        ("out_bytes", Value::bytes(out)),
+        ("err_bytes", Value::bytes(er)),
+    ]))
+}
+
+fn b_exec_stream(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("exec_stream", args, 1, 3, node)?;
+    let prog = sarg("exec_stream", args, 0, node)?;
+    let mut cmd = std::process::Command::new(prog);
+    let mut opts: Option<&Value> = None;
+    if args.len() >= 2 {
+        if let Some(xs) = list_of(&args[1]) {
+            for x in xs.iter() { cmd.arg(csv_cell_text(x)); }
+            if args.len() == 3 { opts = Some(&args[2]); }
+        } else if args.len() == 2 && args[1].as_map_ref().is_some() {
+            opts = Some(&args[1]);
+        } else {
+            return Err(err("E_TYPE", "exec_stream: argument 2 must be a list of args (or a map of opts)", node));
+        }
+    }
+    stream_process(cmd, opts, node, holes)
+}
+
+fn b_sh_stream(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("sh_stream", args, 1, 2, node)?;
+    let script = sarg("sh_stream", args, 0, node)?;
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", script]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", script]);
+        c
+    };
+    let _ = &mut cmd;
+    stream_process(cmd, args.get(1), node, holes)
+}
+
 fn b_bytes_from_text(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("bytes_from_text", args, 1, 1, node)?;
     Ok(Value::bytes(sarg("bytes_from_text", args, 0, node)?.as_bytes().to_vec()))
@@ -421,10 +652,16 @@ fn b_append_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 fn b_read_stdin_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
-    need("read_stdin_bytes", args, 0, 0, node)?;
+    need("read_stdin_bytes", args, 0, 1, node)?;
     use std::io::Read;
     let mut out = Vec::new();
-    std::io::stdin().read_to_end(&mut out).map_err(|e| err("E_IO", format!("read_stdin_bytes: {e}"), node))?;
+    if args.len() == 1 {
+        let n = iarg("read_stdin_bytes", args, 0, node)?;
+        if n < 0 || n > 256 * 1024 * 1024 { return Err(err("E_ARGS", "read_stdin_bytes: max bytes must be 0..=256MiB", node)); }
+        std::io::stdin().take(n as u64).read_to_end(&mut out).map_err(|e| err("E_IO", format!("read_stdin_bytes: {e}"), node))?;
+    } else {
+        std::io::stdin().read_to_end(&mut out).map_err(|e| err("E_IO", format!("read_stdin_bytes: {e}"), node))?;
+    }
     Ok(Value::bytes(out))
 }
 
@@ -1862,6 +2099,258 @@ fn http_curl_request(url: &str, method: &str, headers: &[(String, String)], body
         }
     }
     Ok(http_response_map(status, resp_headers, resp_body, url))
+}
+
+fn http_decode_chunked_sink(stream: &mut std::net::TcpStream, work: &mut Vec<u8>, total_cap: u64, total: &mut u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    let mut cur = 0usize;
+    loop {
+        let line = loop {
+            if let Some(rel) = http_find_bytes(&work[cur..], b"\r\n") {
+                let l = String::from_utf8_lossy(&work[cur..cur + rel]).to_string();
+                cur += rel + 2;
+                break l;
+            }
+            let n = http_io_read(stream, work, "chunked body", 8 * 1024 * 1024)?;
+            if n == 0 { return Err("unexpected EOF in chunked body".into()); }
+        };
+        let size_s = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_s, 16).map_err(|_| format!("bad chunk size: {size_s}"))?;
+        if size == 0 {
+            loop {
+                if let Some(rel) = http_find_bytes(&work[cur..], b"\r\n") {
+                    cur += rel + 2;
+                    if rel == 0 { break; }
+                    continue;
+                }
+                let n = http_io_read(stream, work, "chunked trailers", 8 * 1024 * 1024)?;
+                if n == 0 { return Err("unexpected EOF in chunked trailers".into()); }
+            }
+            break;
+        }
+        if *total + size as u64 > total_cap { return Err(format!("response body exceeds limit ({total_cap} bytes)")); }
+        while work.len() < cur + size + 2 {
+            let n = http_io_read(stream, work, "chunked body", 8 * 1024 * 1024)?;
+            if n == 0 { return Err("unexpected EOF in chunk data".into()); }
+        }
+        sink(&work[cur..cur + size])?;
+        *total += size as u64;
+        if &work[cur + size..cur + size + 2] != b"\r\n" { return Err("malformed chunk terminator".into()); }
+        cur += size + 2;
+        work.drain(..cur);
+        cur = 0;
+    }
+    work.drain(..cur);
+    Ok(())
+}
+
+fn http_connect_and_head(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64) -> Result<(std::net::TcpStream, u16, BTreeMap<String, String>, Vec<u8>), String> {
+    use std::io::Write;
+    use std::net::ToSocketAddrs;
+    let timeout = std::time::Duration::from_secs(timeout_s.max(1) as u64);
+    let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("resolve {host}:{port}: {e}"))?.collect();
+    if addrs.is_empty() { return Err(format!("resolve {host}:{port}: no addresses")); }
+    let mut stream = None;
+    let mut last_err = String::new();
+    for a in addrs {
+        match std::net::TcpStream::connect_timeout(&a, timeout) {
+            Ok(s) => { stream = Some(s); break; }
+            Err(e) => last_err = format!("connect {host}:{port}: {e}"),
+        }
+    }
+    let mut stream = stream.ok_or(last_err)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail2\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
+    for (k, v) in headers {
+        let lk = k.to_ascii_lowercase();
+        if lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" { continue; }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if body.is_some() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str(&format!("Content-Length: {}\r\n", body.map(|b| b.len()).unwrap_or(0)));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| format!("write request: {e}"))?;
+    if let Some(b) = body { stream.write_all(b).map_err(|e| format!("write request body: {e}"))?; }
+    stream.flush().map_err(|e| format!("flush request: {e}"))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let header_end;
+    loop {
+        if let Some(pos) = http_find_bytes(&buf, b"\r\n\r\n") {
+            if pos > 65536 { return Err("response headers too large".into()); }
+            header_end = pos;
+            break;
+        }
+        if buf.len() > 65536 { return Err("response headers too large".into()); }
+        let n = http_io_read(&mut stream, &mut buf, "response headers", 8 * 1024 * 1024)?;
+        if n == 0 { return Err("unexpected EOF while reading response headers".into()); }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let (status, resp_headers) = http_parse_response_headers(&head)?;
+    Ok((stream, status, resp_headers, buf[header_end + 4..].to_vec()))
+}
+
+fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<Vec<u8>>, timeout_s: i64, follow: bool, max_redirects: usize, node: &str) -> Result<Value, AilError> {
+    use std::io::Write;
+    let mut cur_url = url.to_string();
+    let mut cur_method = method.to_string();
+    let mut cur_body = body;
+    for hop in 0..=max_redirects {
+        let (scheme, host, port, upath) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_download: {e}"), node))?;
+        if scheme != "http" {
+            return http_curl_download(&cur_url, path, &cur_method, headers, cur_body.as_deref(), timeout_s, node);
+        }
+        let (mut stream, status, resp_headers, work) = http_connect_and_head(&host, port, &upath, &scheme, &cur_method, headers, cur_body.as_deref(), timeout_s)
+            .map_err(|e| err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node))?;
+        if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = resp_headers.get("location") {
+                if hop >= max_redirects { return Err(err("E_HTTP", format!("http_download: too many redirects (max {max_redirects})"), node)); }
+                let next = http_resolve_redirect(&cur_url, loc).map_err(|e| err("E_HTTP", format!("http_download: redirect: {e}"), node))?;
+                if matches!(status, 303) || (matches!(status, 301 | 302) && cur_method != "GET" && cur_method != "HEAD") {
+                    cur_method = "GET".to_string();
+                    cur_body = None;
+                }
+                cur_url = next;
+                continue;
+            }
+        }
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+        }
+        let mut file = std::fs::File::create(path).map_err(|e| err("E_IO", format!("http_download: create {path}: {e}"), node))?;
+        let cap: u64 = 4 * 1024 * 1024 * 1024;
+        let mut total: u64 = 0;
+        let chunked = resp_headers.get("transfer-encoding").map(|v| v.to_ascii_lowercase().contains("chunked")).unwrap_or(false);
+        let clen = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+        if cur_method == "HEAD" {
+            // no body
+        } else if chunked {
+            let mut work = work;
+            let mut sink = |chunk: &[u8]| -> Result<(), String> {
+                file.write_all(chunk).map_err(|e| format!("write {path}: {e}"))
+            };
+            http_decode_chunked_sink(&mut stream, &mut work, cap, &mut total, &mut sink)
+                .map_err(|e| err("E_HTTP", format!("http_download: {e}"), node))?;
+        } else if let Some(n) = clen {
+            if n > cap { return Err(err("E_HTTP", "http_download: response body exceeds 4 GiB", node)); }
+            let first = work.len().min(n as usize);
+            file.write_all(&work[..first]).map_err(|e| err("E_IO", format!("write {path}: {e}"), node))?;
+            total = first as u64;
+            let mut rest_work = work[first..].to_vec();
+            rest_work.clear();
+            let mut buf = [0u8; 16384];
+            while total < n {
+                use std::io::Read;
+                let want = ((n - total) as usize).min(buf.len());
+                let got = stream.read(&mut buf[..want]).map_err(|e| err("E_HTTP", format!("read {cur_url}: {e}"), node))?;
+                if got == 0 { return Err(err("E_HTTP", "http_download: unexpected EOF in body", node)); }
+                file.write_all(&buf[..got]).map_err(|e| err("E_IO", format!("write {path}: {e}"), node))?;
+                total += got as u64;
+            }
+        } else {
+            let mut first = work;
+            file.write_all(&first).map_err(|e| err("E_IO", format!("write {path}: {e}"), node))?;
+            total += first.len() as u64;
+            first.clear();
+            let mut buf = [0u8; 16384];
+            loop {
+                use std::io::Read;
+                let got = stream.read(&mut buf).map_err(|e| err("E_HTTP", format!("read {cur_url}: {e}"), node))?;
+                if got == 0 { break; }
+                if total + got as u64 > cap { return Err(err("E_HTTP", "http_download: response body exceeds 4 GiB", node)); }
+                file.write_all(&buf[..got]).map_err(|e| err("E_IO", format!("write {path}: {e}"), node))?;
+                total += got as u64;
+            }
+        }
+        file.flush().map_err(|e| err("E_IO", format!("write {path}: {e}"), node))?;
+        let hmap: BTreeMap<String, Value> = resp_headers.into_iter().map(|(k, v)| (k, Value::str(v))).collect();
+        return Ok(map_of(vec![
+            ("status", Value::Int(status as i64)),
+            ("path", Value::str(path)),
+            ("bytes", Value::Int(total as i64)),
+            ("headers", Value::map(hmap)),
+            ("url", Value::str(cur_url.as_str())),
+        ]));
+    }
+    Err(err("E_HTTP", "http_download: redirect loop", node))
+}
+
+fn http_curl_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, node: &str) -> Result<Value, AilError> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = std::env::temp_dir().join(format!("ail2_dl_{}_{}", std::process::id(), stamp));
+    let hdr_path = base.with_extension("hdr");
+    let in_path = base.with_extension("in");
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+    }
+    if let Some(b) = body { std::fs::write(&in_path, b).map_err(|e| err("E_IO", format!("http_download: temp file: {e}"), node))?; }
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sS", "-L", "--max-time", &timeout_s.max(1).to_string(), "-X", method, "-D", hdr_path.to_str().unwrap_or(""), "-o", path, "-w", "%{http_code}"]);
+    for (k, v) in headers { cmd.args(["-H", &format!("{k}: {v}")]); }
+    if body.is_some() { cmd.args(["--data-binary", &format!("@{}", in_path.to_string_lossy())]); }
+    cmd.arg(url);
+    let out = cmd.output().map_err(|e| { let _ = std::fs::remove_file(&in_path); err("E_IO", format!("curl not available (needed for https): {e}"), node) })?;
+    let status = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().unwrap_or(0);
+    let hdr_text = std::fs::read(&hdr_path).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+    let _ = std::fs::remove_file(&hdr_path);
+    let _ = std::fs::remove_file(&in_path);
+    if status == 0 && !out.status.success() {
+        return Err(err("E_HTTP", format!("{method} {url} failed: {}", String::from_utf8_lossy(&out.stderr).trim()), node));
+    }
+    let bytes = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+    let mut resp_headers: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(last) = hdr_text.split("\r\n\r\n").filter(|b| !b.trim().is_empty()).last() {
+        let mut lines = last.split("\r\n");
+        lines.next();
+        for line in lines {
+            if let Some(i) = line.find(':') {
+                let k = line[..i].trim().to_ascii_lowercase();
+                let val = line[i + 1..].trim().to_string();
+                resp_headers.entry(k).and_modify(|old| { old.push_str(", "); old.push_str(&val); }).or_insert(val);
+            }
+        }
+    }
+    let hmap: BTreeMap<String, Value> = resp_headers.into_iter().map(|(k, v)| (k, Value::str(v))).collect();
+    Ok(map_of(vec![
+        ("status", Value::Int(status as i64)),
+        ("path", Value::str(path)),
+        ("bytes", Value::Int(bytes)),
+        ("headers", Value::map(hmap)),
+        ("url", Value::str(url)),
+    ]))
+}
+
+fn b_http_download(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("http_download", args, 2, 3, node)?;
+    let url = sarg("http_download", args, 0, node)?.to_string();
+    let path = sarg("http_download", args, 1, node)?.to_string();
+    let opts = args.get(2).and_then(|v| v.as_map_ref());
+    let method = opt_str(args, 2, "method", "GET").to_ascii_uppercase();
+    let timeout = opt_int(args, 2, "timeout_s", 30).max(1);
+    let follow = opts.and_then(|m| m.get("follow_redirects")).and_then(|v| v.as_bool()).unwrap_or(true);
+    let max_redirects = opts.and_then(|m| m.get("max_redirects")).and_then(|v| v.as_int()).unwrap_or(5).max(0) as usize;
+    let mut body: Option<Vec<u8>> = None;
+    if let Some(bv) = opts.and_then(|m| m.get("body")) {
+        if bv.is_nil() { body = None; }
+        else if let Some(sv) = bv.as_str_ref() { body = Some(sv.as_bytes().to_vec()); }
+        else if let Some(bb) = bv.as_bytes_ref() { body = Some(bb.to_vec()); }
+        else { body = Some(bv.to_json().unwrap_or_else(|_| bv.display()).into_bytes()); }
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(hs) = opts.and_then(|m| m.get("headers")).and_then(|v| v.as_map_ref()) {
+        for (k, v) in hs.iter() {
+            let val = csv_cell_text(v);
+            if k.contains('\r') || k.contains('\n') || val.contains('\r') || val.contains('\n') {
+                return Err(err("E_HTTP", "http_download: header names/values must not contain CR/LF", node));
+            }
+            headers.push((k.to_string(), val));
+        }
+    }
+    if url.to_ascii_lowercase().starts_with("http://") {
+        http_native_download(&url, &path, &method, &headers, body, timeout, follow, max_redirects, node)
+    } else {
+        http_curl_download(&url, &path, &method, &headers, body.as_deref(), timeout, node)
+    }
 }
 
 fn b_http_get(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -3999,7 +4488,8 @@ fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
             }
         }
         let nilv = Value::Nil;
-        let bv = m.get("body").unwrap_or(&nilv);
+        let body_file_mode = m.get("body_file").map(|v| !v.is_nil()).unwrap_or(false);
+        let bv = if body_file_mode { &nilv } else { m.get("body").unwrap_or(&nilv) };
         if bv.is_nil() {
             body_bytes = Vec::new();
         } else if bv.as_str_ref().is_some() {
@@ -4031,6 +4521,31 @@ fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
         headers.push(("Content-Type".into(), "text/plain; charset=utf-8".into()));
     }
     (status, headers, body_bytes)
+}
+
+fn http_write_file_response(stream: &mut std::net::TcpStream, status: u16, headers: &[(String, String)], path: &str, keep_alive: bool) -> std::io::Result<u64> {
+    use std::io::{Read, Write};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", http_reason(status));
+    let mut has_ct = false;
+    for (k, v) in headers {
+        let lk = k.to_ascii_lowercase();
+        if lk == "connection" || lk == "content-length" || lk == "transfer-encoding" { continue; }
+        if lk == "content-type" { has_ct = true; }
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_ct { head.push_str("Content-Type: application/octet-stream\r\n"); }
+    head.push_str(&format!("Content-Length: {len}\r\nConnection: {}\r\n\r\n", if keep_alive { "keep-alive" } else { "close" }));
+    stream.write_all(head.as_bytes())?;
+    let mut buf = [0u8; 16384];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 { break; }
+        stream.write_all(&buf[..n])?;
+    }
+    stream.flush()?;
+    Ok(len)
 }
 
 fn http_write_response(stream: &mut std::net::TcpStream, status: u16, headers: &[(String, String)], body: &[u8], keep_alive: bool) -> std::io::Result<()> {
@@ -4072,17 +4587,32 @@ fn http_serve_conn(mut stream: std::net::TcpStream, handler: Value, node: String
                     break;
                 }
                 let result = crate::eval::rt::apply_holes(&handler, &[req], &node, holes.as_ref());
-                let (status, headers, body) = match result {
-                    Ok(v) => http_build_response(&v),
+                let (status, headers, body, body_file) = match result {
+                    Ok(v) => {
+                        let bf = v.as_map_ref().and_then(|m| m.get("body_file")).and_then(|x| x.as_str_ref()).map(|s| s.to_string());
+                        let (st, hs, b) = http_build_response(&v);
+                        (st, hs, b, bf)
+                    }
                     Err(e) => {
                         let body = e.to_json().into_bytes();
-                        (500u16, vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())], body)
+                        (500u16, vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())], body, None)
                     }
                 };
                 let stop_after = max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests;
                 let keep = req_keep && !stop_after;
-                let wrote = http_write_response(&mut conn.stream, status, &headers, &body, keep);
-                if wrote.is_err() || !keep { break; }
+                let wrote = if let Some(fp) = body_file {
+                    match http_write_file_response(&mut conn.stream, status, &headers, &fp, keep) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            let body = format!("{{\"code\":\"E_IO\",\"msg\":{}}}", crate::value::json_quote(&format!("body_file {fp}: {e}")));
+                            let hs = vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())];
+                            http_write_response(&mut conn.stream, 500, &hs, body.as_bytes(), false).is_ok() && false
+                        }
+                    }
+                } else {
+                    http_write_response(&mut conn.stream, status, &headers, &body, keep).is_ok()
+                };
+                if !wrote || !keep { break; }
             }
         }
     }

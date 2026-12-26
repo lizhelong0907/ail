@@ -1484,6 +1484,24 @@ xitems = xml_find(xdoc, "item")
 v59 = verify(len(xitems) == 2 && node_attr(xitems[0], "id") == "a" && node_text(xitems[0]) == "One bold" && node_text(xitems[1]) == "<raw> & text", "xml parse/select")
 v60 = verify(attempt(fn() => xml_parse("<a><b></a></b>"), (e) => e["code"] == "E_XML") && attempt(fn() => xml_parse("<a>"), (e) => e["code"] == "E_XML") && attempt(fn() => xml_parse("<a x=\"1\" x=\"2\"/>"), (e) => e["code"] == "E_XML"), "xml errors")
 v61 = verify(len(xml_find(xml_parse("<a><b>&lt;x&gt;</b></a>"), "b")) == 1 && node_text(xml_parse("<a><b>&lt;x&gt;</b></a>")) == "<x>", "xml entities")
+# streaming file/process I/O
+iod = "__IODIR__"
+iof = join_path(iod, "s.bin")
+iol = join_path(iod, "lines.txt")
+io_r = seq([
+  fn() => write_bytes(iof, bytes_from_ints(range(0, 10))),
+  fn() => verify(file_stat(iof)["exists"] == true && file_stat(iof)["is_file"] == true && file_stat(iof)["is_dir"] == false && file_stat(iof)["size"] == 10 && type(file_stat(iof)["mtime_ms"]) == "number" && file_stat(join_path(iod, "nope"))["exists"] == false && read_bytes_range(iof, 3, 4) == bytes_from_ints([3, 4, 5, 6]) && read_bytes_range(iof, 8) == bytes_from_ints([8, 9]) && read_bytes_range(iof, 99) == bytes_from_ints([]), "file_stat/range"),
+  fn() => let _ = write_bytes_at(iof, 4, bytes_from_ints([40, 41])) in verify(read_bytes_range(iof, 0) == bytes_from_ints([0, 1, 2, 3, 40, 41, 6, 7, 8, 9]), "write_bytes_at"),
+  fn() => let _ = write_file(iol, "one\r\ntwo\n\nthree") in verify(read_lines(iol) == ["one", "two", "", "three"] && read_lines(write_file(join_path(iod, "empty.txt"), "")) == [], "read_lines"),
+  fn() => exec_stream("cat", [], {input: "a\nb\n"}),
+  fn() => exec_stream("cat", [], {input: bytes_from_ints([0, 1, 2, 255])}),
+  fn() => sh_stream("printf 'one\\ntwo\\n'"),
+  fn() => sh_stream("printf $MYVAR", {env: {MYVAR: "hi"}}),
+  fn() => sh_stream("printf 'l1\\nl2\\n'", {on_line: fn(ev) => log("info", "line_evt", {stream: ev["stream"], line: ev["line"]})})
+])
+v73 = verify(io_r[4]["code"] == 0 && io_r[4]["out"] == "a\nb\n" && bytes_to_text(io_r[4]["out_bytes"]) == "a\nb\n", "exec_stream input")
+v74 = verify(io_r[5]["code"] == 0 && io_r[5]["out_bytes"] == bytes_from_ints([0, 1, 2, 255]), "exec_stream binary")
+v75 = verify(io_r[6]["code"] == 0 && io_r[6]["out"] == "one\ntwo\n" && io_r[7]["out"] == "hi" && io_r[8]["out"] == "l1\nl2\n", "sh_stream env/on_line")
 # sqlite (seq gives explicit side-effect ordering)
 db = "__DB__"
 dbres = seq([
@@ -1514,7 +1532,8 @@ v42 = verify(debug("d", 42) == 42 && log("info", "hello", {k: 1}) == nil, "debug
 v43 = verify(attempt(fn() => fail("boom"), (e) => e["code"] == "E_USER" && e["msg"] == "boom"), "fail")
 "#;
     let binfile = dir.join("test.bin");
-    let src = plan_src.replace("__DB__", db.to_str().unwrap()).replace("__BYTEFILE__", binfile.to_str().unwrap());
+    let iodir = dir.join("io");
+    let src = plan_src.replace("__DB__", db.to_str().unwrap()).replace("__BYTEFILE__", binfile.to_str().unwrap()).replace("__IODIR__", iodir.to_str().unwrap());
     let plan = write_plan(&dir, &src);
     let mut child = Command::new(bin()).args(["run", plan.to_str().unwrap(), "--", "--port=8123", "--verbose", "alpha", "beta"])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
@@ -1523,7 +1542,7 @@ v43 = verify(attempt(fn() => fail("boom"), (e) => e["code"] == "E_USER" && e["ms
     let out = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(out.status.code().unwrap_or(-1), 0, "interp stderr: {stderr}");
-    assert!(stderr.contains("\"debug\":\"d\"") && stderr.contains("\"level\":\"info\""), "stderr: {stderr}");
+    assert!(stderr.contains("\"debug\":\"d\"") && stderr.contains("\"level\":\"info\"") && stderr.contains("line_evt"), "stderr: {stderr}");
     let out_bin = dir.join("bin");
     let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out_bin.to_str().unwrap()]);
     assert_eq!(code, 0, "build stderr: {err}");
@@ -1534,6 +1553,7 @@ v43 = verify(attempt(fn() => fail("boom"), (e) => e["code"] == "E_USER" && e["ms
     let o = child.wait_with_output().unwrap();
     let ae = String::from_utf8_lossy(&o.stderr).to_string();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {ae}");
+    assert!(ae.contains("line_evt"), "aot stderr missing on_line events: {ae}");
 }
 
 #[test]
@@ -1572,7 +1592,11 @@ cleanup = seq([fn() => v_file, fn() => remove_file(r), fn() => remove_file(a)])
     assert_eq!(code, 0, "file ops stderr: {err}");
     // HTTP server: GET, POST with headers, 404, handler error -> 500
     let port: u16 = 20000 + (std::process::id() % 10000) as u16;
-    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], blen: len(req["body_bytes"]), hdr: req["headers"]["x-test"]}}, "/bin" => {status: 200, body: bytes_from_ints([0, 1, 2, 255])}, "/redir" => {status: 302, headers: {"Location": "/hello"}, body: ""}, "/rel" => {status: 303, headers: {"Location": "./hello"}, body: ""}, "/boom" => fail("boom"), _ => nil }, {max_requests: 9, timeout_ms: 8000})
+    let dl_src = dir.join("dl_source.bin");
+    let dl_pat: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+    fs::write(&dl_src, &dl_pat).unwrap();
+    let dl_dst = dir.join("downloaded.bin");
+    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], blen: len(req["body_bytes"]), hdr: req["headers"]["x-test"]}}, "/bin" => {status: 200, body: bytes_from_ints([0, 1, 2, 255])}, "/file" => {status: 200, headers: {"Content-Type": "application/octet-stream"}, body_file: "__DLFILE__"}, "/redir" => {status: 302, headers: {"Location": "/hello"}, body: ""}, "/rel" => {status: 303, headers: {"Location": "./hello"}, body: ""}, "/boom" => fail("boom"), _ => nil }, {max_requests: 10, timeout_ms: 8000})
 client = seq([
   fn() => let _ = sleep_ms(800) in http_request("http://127.0.0.1:__PORT__/hello"),
   fn() => http_request("http://127.0.0.1:__PORT__/echo", {method: "POST", headers: {"X-Test": "yes"}, body: "abc"}),
@@ -1580,7 +1604,8 @@ client = seq([
   fn() => exec("curl", ["-sS", "http://127.0.0.1:__PORT__/boom"]),
   fn() => http_request("http://127.0.0.1:__PORT__/bin"),
   fn() => http_request("http://127.0.0.1:__PORT__/redir"),
-  fn() => http_request("http://127.0.0.1:__PORT__/rel")
+  fn() => http_request("http://127.0.0.1:__PORT__/rel"),
+  fn() => http_download("http://127.0.0.1:__PORT__/file", "__DLPATH__")
 ])
 v1 = verify(client[0]["status"] == 200 && client[0]["body"] == "hi" && client[0]["headers"]["content-type"] == "text/plain" && client[0]["url"] == "http://127.0.0.1:__PORT__/hello" && type(client[0]["body_bytes"]) == "bytes", "http hello")
 e = parse_json(client[1]["body"])
@@ -1590,7 +1615,8 @@ v4 = verify(parse_json(client[3]["out"])["code"] == "E_USER", "http 500")
 v5 = verify(client[4]["status"] == 200 && client[4]["body_bytes"] == bytes_from_ints([0, 1, 2, 255]), "http binary body")
 v6 = verify(client[5]["status"] == 200 && client[5]["body"] == "hi" && client[5]["url"] == "http://127.0.0.1:__PORT__/hello", "http redirect absolute")
 v7 = verify(client[6]["status"] == 200 && client[6]["body"] == "hi" && client[6]["url"] == "http://127.0.0.1:__PORT__/hello", "http redirect relative")
-"#.replace("__PORT__", &port.to_string());
+v8 = verify(client[7]["status"] == 200 && client[7]["bytes"] == 1024 && read_bytes("__DLPATH__") == read_bytes("__DLFILE__"), "http_download/body_file")
+"#.replace("__PORT__", &port.to_string()).replace("__DLFILE__", dl_src.to_str().unwrap()).replace("__DLPATH__", dl_dst.to_str().unwrap());
     let plan = write_plan(&dir, &src);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "http interp stderr: {err}");

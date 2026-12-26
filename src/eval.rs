@@ -57,6 +57,7 @@ pub const BUILTINS: &[&str] = &[
     "b64_decode_bytes", "hex_decode_bytes", "zlib_compress_bytes", "zlib_decompress_bytes",
     "sha512", "random_bytes", "ct_equal", "aes_gcm_encrypt", "aes_gcm_decrypt", "aes_cbc_encrypt", "aes_cbc_decrypt",
     "gzip_compress", "gzip_decompress", "gzip_compress_bytes", "gzip_decompress_bytes",
+    "file_stat", "read_bytes_range", "write_bytes_at", "read_lines", "exec_stream", "sh_stream", "http_download",
     "b64_encode", "b64_decode", "hex_encode", "hex_decode", "sha256", "hmac_sha256",
     "zlib_compress", "zlib_decompress", "html_escape", "html_unescape", "html_text", "html_links",
     "html_parse", "xml_parse", "html_select", "xml_find", "node_text", "node_attr", "http_request",
@@ -375,7 +376,7 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::Ident(name) => contracts.get(name).and_then(|c| c.as_ref()).and_then(simple_kind),
         Expr::Let(_, _, body) => infer_kind(body, contracts),
         Expr::Call(f, _) => match &**f {
-            Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes") => Some("bytes"),
+            Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "read_bytes_range" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes") => Some("bytes"),
             _ => None,
         },
         _ => None,
