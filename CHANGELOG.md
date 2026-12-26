@@ -2,6 +2,18 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### `std/autodiff` — symbolic differentiation and SGD/Adam optimizers
+- New embedded module `std/autodiff` (`STD_AUTODIFF`, `use "std/autodiff" as ad`, `fail(..., "autodiff")` →
+  `E_AUTODIFF`): expression trees constructed with `ad_var`, `ad_const`, `ad_add/sub/mul/div`, `ad_neg`,
+  `ad_pow(a, n)`, `ad_sin/cos/tan/exp/ln/tanh/relu/sigmoid`.
+- `ad_eval(expr, env)` evaluates with variable map; `ad_diff(expr, var)` returns exact symbolic derivative
+  expression (sum/product/quotient/power, trig/exp/ln/tanh/relu/sigmoid rules incl. relu subgradient op);
+  `ad_grads(expr, vars, env)` / `ad_grad_vector(...)` evaluate gradients.
+- Optimizers: `ad_sgd(expr, vars, env, {lr?, steps?, momentum?})` and `ad_adam(expr, vars, env, {lr?,
+  steps?, beta1?, beta2?, eps?})` return `{params, value, history}` (history records post-step loss).
+- New integration test `autodiff_module_works_in_interp_and_aot` (derivatives, gradients, relu/sigmoid,
+  quadratic minimization to (3, -1), `E_AUTODIFF` paths, interp + AOT parity) → integration 146.
+
 ### BMP palette, 16-bit and RLE decoding
 - Extended `bmp_decode` in `std/image.ail2`: 1/4/8-bit palette BI_RGB (BITMAPINFOHEADER `clr_used` palette
   extraction, DWORD-aligned rows, MSB-first 1-bit and nibble 4-bit unpacking), 16-bit 5-5-5 BI_RGB, existing

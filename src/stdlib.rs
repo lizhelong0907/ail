@@ -1587,7 +1587,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
                 "ftp" => "E_FTP", "pop3" => "E_POP3", "imap" => "E_IMAP",
                 "protobuf" => "E_PROTOBUF", "grpc" => "E_GRPC",
                 "ssh" => "E_SSH", "sftp" => "E_SFTP", "amqp" => "E_AMQP", "kafka" => "E_KAFKA",
-                "sandbox" => "E_SANDBOX", "image" => "E_IMAGE", "linalg" => "E_LINALG", "stats" => "E_STATS", "ml" => "E_ML", "gui" => "E_GUI", "audio" => "E_AUDIO", "dataframe" => "E_DATAFRAME",
+                "sandbox" => "E_SANDBOX", "image" => "E_IMAGE", "linalg" => "E_LINALG", "stats" => "E_STATS", "ml" => "E_ML", "gui" => "E_GUI", "audio" => "E_AUDIO", "dataframe" => "E_DATAFRAME", "autodiff" => "E_AUTODIFF",
                 "postgres" => "E_POSTGRES", "mysql" => "E_MYSQL", "mongo" => "E_MONGO",
                 other if other.starts_with("E_") => fail_user_code(other, node)?,
                 _ => "E_USER",

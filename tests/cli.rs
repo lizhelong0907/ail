@@ -8420,3 +8420,53 @@ print("df-ok", base_ok)
     assert_eq!(ao.status.code(), Some(0), "dataframe AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "dataframe interp/AOT mismatch");
 }
+
+#[test]
+fn autodiff_module_works_in_interp_and_aot() {
+    let dir = tmp_dir("autodiff");
+    let src = r##"use "std/autodiff" as ad
+x = ad::ad_var("x")
+y = ad::ad_var("y")
+poly = ad::ad_add(ad::ad_mul(x, x), ad::ad_mul(ad::ad_const(3), x))
+g1 = ad::ad_eval(ad::ad_diff(poly, "x"), {x: 2})
+g2 = ad::ad_eval(ad::ad_diff(ad::ad_sin(x), "x"), {x: 0})
+g3 = ad::ad_eval(ad::ad_diff(ad::ad_cos(x), "x"), {x: 0})
+g4 = ad::ad_eval(ad::ad_diff(ad::ad_exp(x), "x"), {x: 0})
+g5 = ad::ad_eval(ad::ad_diff(ad::ad_ln(x), "x"), {x: 2})
+g6 = ad::ad_eval(ad::ad_diff(ad::ad_tanh(x), "x"), {x: 0})
+g7 = ad::ad_eval(ad::ad_diff(ad::ad_pow(x, 3), "x"), {x: 2})
+f = ad::ad_add(ad::ad_mul(x, y), ad::ad_sin(x))
+gs = ad::ad_grads(f, ["x", "y"], {x: 2, y: 3})
+gv = ad::ad_grad_vector(f, ["x", "y"], {x: 2, y: 3})
+r1 = ad::ad_eval(ad::ad_diff(ad::ad_relu(x), "x"), {x: 2})
+r2 = ad::ad_eval(ad::ad_diff(ad::ad_relu(x), "x"), {x: -1})
+sig = ad::ad_eval(ad::ad_diff(ad::ad_sigmoid(x), "x"), {x: 0})
+loss = ad::ad_add(ad::ad_pow(ad::ad_sub(x, ad::ad_const(3)), 2), ad::ad_pow(ad::ad_add(y, ad::ad_const(1)), 2))
+sgd = ad::ad_sgd(loss, ["x", "y"], {x: 0, y: 0}, {lr: 0.1, steps: 100})
+adam = ad::ad_adam(loss, ["x", "y"], {x: 0, y: 0}, {lr: 0.1, steps: 300})
+ok = verify(
+  ad::ad_eval(poly, {x: 2}) == 10 and g1 == 7 and abs(g2 - 1) < 1e-9 and g3 == 0 and abs(g4 - 1) < 1e-9
+  and abs(g5 - 0.5) < 1e-9 and abs(g6 - 1) < 1e-9 and abs(g7 - 12) < 1e-9
+  and abs(gs["x"] - (3 + cos(2))) < 1e-9 and gs["y"] == 2 and abs(gv[0] - gs["x"]) < 1e-9 and gv[1] == 2
+  and r1 == 1 and r2 == 0 and abs(sig - 0.25) < 1e-9
+  and abs(sgd["params"]["x"] - 3) < 1e-4 and abs(sgd["params"]["y"] + 1) < 1e-4 and sgd["value"] < 1e-8
+  and len(sgd["history"]) == 100 and sgd["history"][0] < 10
+  and abs(adam["params"]["x"] - 3) < 1e-3 and abs(adam["params"]["y"] + 1) < 1e-3 and adam["value"] < 1e-8
+  and len(adam["history"]) == 300
+  and attempt(fn() => ad::ad_eval(ad::ad_var("z"), {}), e => e["code"]) == "E_AUTODIFF"
+  and attempt(fn() => ad::ad_eval({op: "nope"}, {}), e => e["code"]) == "E_AUTODIFF"
+  and attempt(fn() => ad::ad_eval(ad::ad_div(ad::ad_const(1), ad::ad_const(0)), {}), e => e["code"]) == "E_AUTODIFF",
+  "autodiff"
+)
+print("ad-ok", ok)
+"##;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "autodiff interp failed: {ierr}");
+    assert!(iout.contains("ad-oktrue"), "autodiff stdout: {iout}");
+    let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
+    assert_eq!(bc, 0, "autodiff AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "autodiff AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "autodiff interp/AOT mismatch");
+}
