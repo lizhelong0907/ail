@@ -4,6 +4,33 @@ Goal: an AI should be able to solve any problem in AIL alone — no `sh("python3
 escapes, no waiting for the author to add another builtin. Capability must come from primitives the AI
 can compose itself, not from a fixed builtin list.
 
+## Bottom line: AI-native, never a traditional language
+
+AIL-2 is a new language built for AI authors, not a Python/C homage. It must become powerful enough
+for any programming task **without** growing traditional-language anatomy:
+
+- **No statement syntax**: no `for`/`while`/`if` blocks, no braces/returns/breaks as statements, no
+  classes/objects/inheritance. Everything stays `name [: contract] = expr` nodes + expressions; loops
+  are values (`loop_while`, `fold_while`), branches are `when`, error handling is `attempt`.
+- **Values, not imperative rituals**: new capabilities arrive as values + function-shaped builtins
+  returning structured data (`{...}` maps/lists) — never as mutating call-by-reference APIs or hidden
+  global state. `buffer` is a value; `loop_while` is a function; FFI is a plain builtin call.
+- **Effect order stays dataflow**: no implicit statement order; nodes connect by names, parallel by
+  default, `seq`/`transaction` when order is explicit.
+- **Errors serve self-repair**: JSON errors with `code`/`node`/`line`/`deps` and a concrete fix hint;
+  failures must be catchable (`attempt`) — never a process abort (stack overflow, segfault of our own
+  making). A model should be able to read the error and fix its own plan.
+- **Machine-checkable from day one**: every feature ships with interp + AOT tests and a worked example;
+  `verify`/`verify_eq`/`ail2 test`/`--trace` are the AI's verification loop.
+- **Discoverable**: the builtin list, signatures and cheat sheet are the spec; keep `docs/AI_PROMPT.md`
+  short and complete so a model can write the language from it without guessing.
+- **Escapes are for capability, not for style**: FFI/buffer/loops exist so the AI never has to leave
+  the language (`sh("python3 ...")`), not so AIL can host C-style programs. If a feature only makes
+  AIL feel like C/Python, it does not belong in the core — it can be a stdlib function.
+
+When in doubt: does an AI author write shorter, more checkable, better-erroring plans with it? If not,
+cut it or keep it out of the core.
+
 ## Two layers
 
 - **Kernel (Rust, small)**: only what must touch the machine: memory/bytes, files, sockets, threads,
