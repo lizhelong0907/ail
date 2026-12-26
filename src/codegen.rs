@@ -515,6 +515,39 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
             // Inline loop specialization: map/filter/fold with a literal lambda callback.
             if let Expr::Ident(name) = &**callee {
                 if !scope.contains_key(name) && is_builtin(name) {
+                    // loop_while(init, fn(s) => cond, fn(s) => body) with literal lambdas: emit a real
+                    // Rust loop (no per-iteration closure/Value dispatch). Semantics identical to the
+                    // builtin: stop(v)/continue(v) markers and nil-as-stop are handled inline.
+                    if name == "loop_while" && args.len() == 3 {
+                        if let (Expr::Lambda { params: cparams, body: cbody }, Expr::Lambda { params: bparams, body: bbody }) = (&args[1], &args[2]) {
+                            if cparams.len() == 1 && bparams.len() == 1 {
+                                let initc = expr_code(g, &args[0], scope, node)?;
+                                let sp1 = g.fresh("lw_s");
+                                let mut cscope = scope.clone();
+                                cscope.insert(cparams[0].clone(), sp1.clone());
+                                let condc = expr_code(g, cbody, &cscope, node)?;
+                                let sp2 = g.fresh("lw_s");
+                                let mut bscope = scope.clone();
+                                bscope.insert(bparams[0].clone(), sp2.clone());
+                                let bodyc = expr_code(g, bbody, &bscope, node)?;
+                                let nlv = g.fresh("lw_out");
+                                let st = g.fresh("lw_state");
+                                let generic = format!(
+                                    "{{ let mut {st} = __lw_init; let {nlv} = loop {{ let {sp1} = {st}.clone(); let __lwc = ({condc})?; if !__lwc.truthy() {{ break {st}; }} let {sp2} = {st}.clone(); let __lwb = ({bodyc})?; if let Some(__lwm) = __lwb.as_map_ref() {{ if __lwm.len() == 1 {{ if let Some(__lws) = __lwm.get(\"__ail2_stop__\") {{ break __lws.clone(); }} if let Some(__lwc2) = __lwm.get(\"__ail2_continue__\") {{ {st} = __lwc2.clone(); continue; }} }} }} if __lwb.is_nil() {{ break {st}; }} {st} = __lwb; }}; Ok({nlv}) }}"
+                                );
+                                // Numeric fast path: pure-int cond/body lambdas run as an i128 register loop.
+                                if let (Some(cb), Some(nb)) = (
+                                    compile_bool2(cbody, cparams, &["__lwv"]),
+                                    compile_num2(bbody, bparams, &["__lwv"]),
+                                ) {
+                                    return Ok(format!(
+                                        "{{ let __lw_init = ({initc})?; let __lw_fast = if let Some(__lw_i0) = __lw_init.as_int() {{ let mut __lw_i: i128 = __lw_i0 as i128; let mut __lw_ok = true; loop {{ let __lwv: i128 = __lw_i; let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => {{ __lw_ok = false; break; }} }} let __lw_n = (|| -> Option<i128> {{ Some({nb}) }})(); match __lw_n {{ Some(__nv) => {{ if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __lw_ok = false; break; }} __lw_i = __nv; }}, None => {{ __lw_ok = false; break; }} }} }} if __lw_ok {{ Some(eval::rt::int_or_num_pub(__lw_i)) }} else {{ None }} }} else {{ None }}; match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                    ));
+                                }
+                                return Ok(format!("{{ let __lw_init = ({initc})?; {generic} }}"));
+                            }
+                        }
+                    }
                     if name == "map" && args.len() == 2 {
                         if let Expr::Lambda { params, body } = &args[1] {
                             if params.len() == 1 {

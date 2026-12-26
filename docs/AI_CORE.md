@@ -118,6 +118,9 @@ found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => s
   `loop_while`, recursion is for trees/parsers.
 - Raw `while`/`break` syntax was deliberately not added: dataflow + `loop_while` keeps the language
   expression-only and parallel-layer friendly.
+- Performance: AOT inlines literal-lambda `loop_while` into a native loop; pure-int cond/body run as an
+  i128 register loop (1e6 iterations: 1.09 ms vs 158 ms before; `BENCH.md`). Non-int state or overflow
+  falls back to the generic inlined loop — identical semantics.
 
 ## M4: Concurrency primitives — implemented (v1)
 

@@ -54,6 +54,18 @@ Median of 5–7 runs, process-inclusive ms (C -O2 reference builds flat arrays/s
 
 Map→fold rows/nested/floats now match or beat the C flat-array reference because fusion eliminates the intermediate list and projection simplification reduces field/index access to arithmetic. When a pure `map` node is also consumed elsewhere (`fold(rows, ...)` + `len`/indexing), the optimizer fuses a cloned map into the fold while keeping the map node for the other consumers, so the fold never materializes rows: 16.2→2.2 ms AOT / 22.3→3.1 ms interp. Unfused `map(range, record literal)` / `map(range, list literal)` builds are now single flat table allocations (`Recs`/`Matrix`) at 1.5–1.8× C's flat array instead of one `Arc` per row. String lists (`lines`/`split`/`glob`/`map(range, str)`) now use a contiguous `StrsData` table (one string buffer + offsets `Vec`, instead of one `Arc` per string); `map(range, i => str(expr))` and concatenation templates (`"item-" + str(i)`) are built directly in both interpreter and AOT: 2.07/2.60 ms AOT for 100k (vs 11.0 ms before), faster than the malloc/snprintf C reference. Arbitrary shapes outside the literal-record/list/str range builders still allocate per element. Compact `Value` alone (before the fusion pass) already sped these workloads 1.2–2.5×.
 
+## Control-flow loop (`loop_while`)
+
+Median of 7 runs, process-inclusive ms, 1e6 iterations.
+
+| loop | AOT before | AOT now | interpreter |
+|---|---|---|---|
+| scalar `loop_while(0, i => i < 1e6, i => i + 1)` | 16.5 ms (inlined) / 158 ms (builtin) | **1.09 ms** (i128 fast path) | 76 ms |
+| list state `loop_while([a, i], s => s[1] < 1e6, s => [s[0]+s[1], s[1]+1])` | 158 ms (builtin) | 110 ms (allocation-bound: one 2-element list per iteration) | 207 ms |
+
+AOT inlines literal-lambda `loop_while` into a native Rust `loop`; pure-int cond/body shapes run as an i128
+register loop with checked overflow → fallback. State allocating per iteration (list/record) stays Value-bound.
+
 ## Known limits
 
 - Integer overflow and non-exact division fall back to f64 silently (like JS number); exactness is guaranteed for i64-range integer arithmetic.

@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE perf — loop_while AOT fusion (literal lambdas)
+- AOT codegen now inlines `loop_while(init, fn(s) => cond, fn(s) => body)` when both callbacks are literal
+  lambdas: emits a real Rust `loop` (no per-iteration closure/Value dispatch; `stop(v)`/`continue(v)` markers
+  and `nil`-as-stop handled inline, identical semantics).
+- Numeric fast path: when the cond and body are pure-int arithmetic/comparisons over the state param
+  (`compile_bool2`/`compile_num2`), the loop runs as an i128 register loop; non-int states, float bodies or
+  overflow fall back to the generic inlined loop from `init` (same semantics as the interpreter).
+- Measured (1e6 iterations, median of 7): AOT scalar `loop_while(0, i => i < 1e6, i => i + 1)` was **16.5 ms**
+  after inlining, now **1.09 ms** (≈ C -O2 loop range); list-state loop 158 → 110 ms (allocation-bound: one
+  state list per iteration); interpreter scalar 76 ms (VM lambda dispatch — fast paths exist only in AOT for
+  this shape). Test: `loop_while_and_depth_guard_work_in_interp_and_aot` extended with scalar fast path +
+  non-int fallback.
+
 ### AI CORE M4 — concurrency (tasks, channels, cells) + AOT fold-range fallback fix
 - `task(fn) -> handle` (OS thread, 8 MiB stack), `await(h)` (joins, re-raises the task's error with its
   original code; double/unknown handle `E_CHANNEL`), `channel([capacity])` (unbounded or bounded mpsc),
