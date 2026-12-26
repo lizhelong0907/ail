@@ -667,6 +667,7 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "poly1305" => Some(b_poly1305(args, node)),
         "rsa_verify_sha256" => Some(b_rsa_verify_sha256(args, node)),
         "ecdsa_p256_verify" => Some(b_ecdsa_p256_verify(args, node)),
+        "ecdsa_p521_verify" => Some(b_ecdsa_p521_verify(args, node)),
         "aes_cbc_encrypt" => Some(b_aes_cbc_encrypt(args, node)),
         "aes_cbc_decrypt" => Some(b_aes_cbc_decrypt(args, node)),
         "zlib_compress" => Some(b_zlib_compress(args, node)),
@@ -2810,6 +2811,24 @@ fn b_ecdsa_p256_verify(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::Bool(ecdsa_p256_verify(&x, &y, &digest, &r, &s).is_ok()))
 }
 
+fn b_ecdsa_p521_verify(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ecdsa_p521_verify", args, 5, 5, node)?;
+    let xb = bytes_only_arg("ecdsa_p521_verify", args, 0, node)?;
+    let yb = bytes_only_arg("ecdsa_p521_verify", args, 1, node)?;
+    let msg = bytes_arg("ecdsa_p521_verify", args, 2, node)?;
+    let rb = bytes_only_arg("ecdsa_p521_verify", args, 3, node)?;
+    let sb = bytes_only_arg("ecdsa_p521_verify", args, 4, node)?;
+    if xb.len() != 66 || yb.len() != 66 || rb.len() > 66 || sb.len() > 66 || rb.is_empty() || sb.is_empty() {
+        return Err(err("E_ARGS", "ecdsa_p521_verify: expected 66-byte x, y and up to 66-byte big-endian r, s", node));
+    }
+    let x = big_from_be_fixed(xb, 17);
+    let y = big_from_be_fixed(yb, 17);
+    let digest = sha512_bytes(msg);
+    let r = big_from_be_fixed(rb, 17);
+    let s = big_from_be_fixed(sb, 17);
+    Ok(Value::Bool(ecdsa_p521_verify(&x, &y, &digest, &r, &s).is_ok()))
+}
+
 fn b_aes_cbc_encrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("aes_cbc_encrypt", args, 3, 3, node)?;
     let key = bytes_only_arg("aes_cbc_encrypt", args, 0, node)?;
@@ -4501,16 +4520,21 @@ struct TlsOptions {
     ca_path: Option<String>,
     cert_file: Option<String>,
     key_file: Option<String>,
+    offer_p521: bool,
 }
 
 impl Default for TlsOptions {
-    fn default() -> Self { TlsOptions { verify: true, ca_file: None, ca_path: None, cert_file: None, key_file: None } }
+    fn default() -> Self { TlsOptions { verify: true, ca_file: None, ca_path: None, cert_file: None, key_file: None, offer_p521: false } }
 }
 
 fn tls_opts_from(m: Option<&crate::value::MapData>) -> TlsOptions {
     let verify = m.and_then(|m| m.get("verify_tls")).and_then(|v| v.as_bool()).unwrap_or(true);
     let get = |k: &str| -> Option<String> { m.and_then(|m| m.get(k)).and_then(|v| v.as_str_ref()).map(|s| s.to_string()) };
-    TlsOptions { verify, ca_file: get("ca_file"), ca_path: get("ca_path"), cert_file: get("cert_file"), key_file: get("key_file") }
+    let offer_p521 = match get("curve").or_else(|| get("group")).or_else(|| get("groups")) {
+        Some(v) => { let l = v.to_ascii_lowercase(); l.contains("p521") || l.contains("secp521r1") || l.contains("521") }
+        None => false,
+    };
+    TlsOptions { verify, ca_file: get("ca_file"), ca_path: get("ca_path"), cert_file: get("cert_file"), key_file: get("key_file"), offer_p521 }
 }
 
 struct TlsStream {
@@ -4556,7 +4580,7 @@ fn tls_connect_alpn(tcp: std::net::TcpStream, host: &str, tls: &TlsOptions, time
     let timeout = std::time::Duration::from_secs(timeout_s.max(1) as u64);
     let _ = tcp.set_nodelay(true);
     let client_auth = tls_load_client_auth(tls)?;
-    let (conn, alpn_sel) = tls13_client_handshake(&tcp, host, tls.verify, tls.ca_file.as_deref(), tls.ca_path.as_deref(), client_auth.as_ref(), alpn, timeout)?;
+    let (conn, alpn_sel) = tls13_client_handshake(&tcp, host, tls.verify, tls.ca_file.as_deref(), tls.ca_path.as_deref(), client_auth.as_ref(), alpn, timeout, tls.offer_p521)?;
     Ok(TlsStream { tcp, conn, timeout, alpn: alpn_sel })
 }
 
@@ -4581,6 +4605,9 @@ fn tls_server_ctx_create_mode(cert_file: &str, key_file: &str, client_ca: Option
             if x != kx || y != ky { return Err("tls: private key does not match the certificate".into()); }
         }
         (TlsPubKey::EcP384 { x, y }, TlsPrivKey::EcP384 { x: kx, y: ky, .. }) => {
+            if trim(x) != trim(kx) || trim(y) != trim(ky) { return Err("tls: private key does not match the certificate".into()); }
+        }
+        (TlsPubKey::EcP521 { x, y }, TlsPrivKey::EcP521 { x: kx, y: ky, .. }) => {
             if trim(x) != trim(kx) || trim(y) != trim(ky) { return Err("tls: private key does not match the certificate".into()); }
         }
         (TlsPubKey::Ed25519(pk), TlsPrivKey::Ed25519 { public, .. }) => {
@@ -20809,15 +20836,16 @@ fn b_net_unix_listen(_args: &[Value], node: &str) -> Result<Value, AilError> { E
 // libraries, no external crates.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TlsHash { Sha256, Sha384 }
+enum TlsHash { Sha256, Sha384, Sha512 }
 
 impl TlsHash {
-    fn len(self) -> usize { match self { TlsHash::Sha256 => 32, TlsHash::Sha384 => 48 } }
-    fn block(self) -> usize { match self { TlsHash::Sha256 => 64, TlsHash::Sha384 => 128 } }
+    fn len(self) -> usize { match self { TlsHash::Sha256 => 32, TlsHash::Sha384 => 48, TlsHash::Sha512 => 64 } }
+    fn block(self) -> usize { match self { TlsHash::Sha256 => 64, TlsHash::Sha384 | TlsHash::Sha512 => 128 } }
     fn digest(self, data: &[u8]) -> Vec<u8> {
         match self {
             TlsHash::Sha256 => sha256_bytes(data).to_vec(),
             TlsHash::Sha384 => tls_sha384_bytes(data).to_vec(),
+            TlsHash::Sha512 => sha512_bytes(data).to_vec(),
         }
     }
 }
@@ -21833,6 +21861,203 @@ fn ecdsa_p384_verify(x: &[u32], y: &[u32], digest: &[u8], r: &[u32], s: &[u32]) 
     if p384_red_n(&px) == rr { Ok(()) } else { Err("ecdsa: signature does not verify".into()) }
 }
 
+
+// ---- P-521 (secp521r1) ECDSA + ECDHE ----
+
+fn ecdsa_p521_public_from_priv(d: &[u32]) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let dd = p521_red_n(d);
+    if big_is_zero(&dd) { return Err("ecdsa: zero private key".into()); }
+    p521_to_affine(&p521_scalar_mul(&dd, &p521_gen())).ok_or_else(|| "ecdsa: bad private key".to_string())
+}
+
+fn ecdsa_p521_sign(d: &[u32], digest: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let dd = p521_red_n(d);
+    if big_is_zero(&dd) { return Err("ecdsa: zero private key".into()); }
+    let take = digest.len().min(64);
+    let z = p521_red_n(&big_from_be_fixed(&digest[..take], 17));
+    for _ in 0..64 {
+        let kb = random_bytes_raw(66)?;
+        let k = p521_red_n(&big_from_be_fixed(&kb, 17));
+        if big_is_zero(&k) { continue; }
+        let Some((rx, _)) = p521_to_affine(&p521_scalar_mul(&k, &p521_gen())) else { continue };
+        let rr = p521_red_n(&rx);
+        if big_is_zero(&rr) { continue; }
+        let kinv = p521_cfg().1.inv_mod(&k);
+        let rd = p521_mul_n(&rr, &dd);
+        let zd = p521_cfg().1.add_mod(&rd, &z);
+        let ss = p521_mul_n(&kinv, &zd);
+        if big_is_zero(&ss) { continue; }
+        return Ok((big_to_be(&rr, 66), big_to_be(&ss, 66)));
+    }
+    Err("ecdsa: could not generate a valid nonce".into())
+}
+
+// ---- P-521 (secp521r1) curve arithmetic ----
+
+fn p521_cfg() -> &'static (Mont, Mont, Vec<u32>, Vec<u32>, Vec<u32>) {
+    static C: OnceLock<(Mont, Mont, Vec<u32>, Vec<u32>, Vec<u32>)> = OnceLock::new();
+    C.get_or_init(|| {
+        let p = big_from_be(&tls_hex("01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"));
+        let n = big_from_be(&tls_hex("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"));
+        let gx = big_from_be(&tls_hex("00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"));
+        let gy = big_from_be(&tls_hex("011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"));
+        let pad17 = |v: Vec<u32>| { let mut v = v; v.resize(17, 0); v };
+        let pp = pad17(p);
+        let nn = pad17(n);
+        (Mont::new(&pp), Mont::new(&nn), pad17(gx), pad17(gy), pp)
+    })
+}
+
+fn p521_n_limbs() -> Vec<u32> { big_from_be_fixed(&tls_hex("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"), 17) }
+fn p521_fadd(a: &[u32], b: &[u32]) -> Vec<u32> { p521_cfg().0.add_mod(a, b) }
+fn p521_fsub(a: &[u32], b: &[u32]) -> Vec<u32> { p521_cfg().0.sub_mod(a, b) }
+fn p521_fmul(a: &[u32], b: &[u32]) -> Vec<u32> { p521_cfg().0.mul_mod(a, b) }
+fn p521_fsq(a: &[u32]) -> Vec<u32> { p521_cfg().0.sq_mod(a) }
+fn p521_finv(a: &[u32]) -> Vec<u32> { p521_cfg().0.inv_mod(a) }
+fn p521_fdouble(a: &[u32]) -> Vec<u32> { p521_fadd(a, a) }
+fn p521_mul_n(a: &[u32], b: &[u32]) -> Vec<u32> { p521_cfg().1.mul_mod(a, b) }
+fn p521_red_n(a: &[u32]) -> Vec<u32> {
+    let n = p521_n_limbs();
+    let mut r = a.to_vec();
+    r.resize(17, 0);
+    if big_cmp(&r, &n) != std::cmp::Ordering::Less {
+        let mut bits = 17 * 32;
+        while bits > 0 && (r[(bits - 1) / 32] >> ((bits - 1) % 32)) & 1 == 0 { bits -= 1; }
+        let max_shift = bits.saturating_sub(521);
+        for shift in (0..=max_shift).rev() {
+            let ws = shift / 32;
+            let bs = shift % 32;
+            let mut ns = vec![0u32; 17];
+            for i in 0..17 {
+                if i < ws { continue; }
+                let src = i - ws;
+                let mut v = n[src] << bs;
+                if bs > 0 && src > 0 { v |= n[src - 1] >> (32 - bs); }
+                ns[i] = v;
+            }
+            if big_cmp(&r, &ns) != std::cmp::Ordering::Less {
+                r = big_sub(&r, &ns);
+                r.resize(17, 0);
+            }
+        }
+    }
+    r
+}
+
+#[derive(Clone)]
+struct P521Jac { x: Vec<u32>, y: Vec<u32>, z: Vec<u32> }
+
+fn p521_one() -> Vec<u32> { let mut z = vec![0u32; 17]; z[0] = 1; z }
+fn p521_inf() -> P521Jac { P521Jac { x: vec![0u32; 17], y: vec![0u32; 17], z: vec![0u32; 17] } }
+fn p521_is_inf(p: &P521Jac) -> bool { big_is_zero(&p.z) }
+fn p521_gen() -> P521Jac { let c = p521_cfg(); P521Jac { x: c.2.clone(), y: c.3.clone(), z: p521_one() } }
+
+fn p521_double(p: &P521Jac) -> P521Jac {
+    if p521_is_inf(p) { return p.clone(); }
+    let delta = p521_fsq(&p.z);
+    let gamma = p521_fsq(&p.y);
+    let beta = p521_fmul(&p.x, &gamma);
+    let alpha_t = p521_fmul(&p521_fsub(&p.x, &delta), &p521_fadd(&p.x, &delta));
+    let alpha = p521_fadd(&p521_fdouble(&alpha_t), &alpha_t);
+    let beta2 = p521_fdouble(&beta);
+    let beta4 = p521_fdouble(&beta2);
+    let beta8 = p521_fdouble(&beta4);
+    let x3 = p521_fsub(&p521_fsq(&alpha), &beta8);
+    let g2 = p521_fsq(&gamma);
+    let g2_8 = p521_fdouble(&p521_fdouble(&p521_fdouble(&g2)));
+    let y3 = p521_fsub(&p521_fmul(&alpha, &p521_fsub(&beta4, &x3)), &g2_8);
+    let zsum = p521_fadd(&p.y, &p.z);
+    let z3 = p521_fsub(&p521_fsub(&p521_fsq(&zsum), &gamma), &delta);
+    P521Jac { x: x3, y: y3, z: z3 }
+}
+
+fn p521_add(p: &P521Jac, q: &P521Jac) -> P521Jac {
+    if p521_is_inf(p) { return q.clone(); }
+    if p521_is_inf(q) { return p.clone(); }
+    let z1z1 = p521_fsq(&p.z);
+    let z2z2 = p521_fsq(&q.z);
+    let u1 = p521_fmul(&p.x, &z2z2);
+    let u2 = p521_fmul(&q.x, &z1z1);
+    let s1 = p521_fmul(&p.y, &p521_fmul(&q.z, &z2z2));
+    let s2 = p521_fmul(&q.y, &p521_fmul(&p.z, &z1z1));
+    let h = p521_fsub(&u2, &u1);
+    let rr = p521_fsub(&s2, &s1);
+    if big_is_zero(&h) {
+        if big_is_zero(&rr) { return p521_double(p); }
+        return p521_inf();
+    }
+    let h2 = p521_fdouble(&h);
+    let i = p521_fsq(&h2);
+    let j = p521_fmul(&h, &i);
+    let r2 = p521_fdouble(&rr);
+    let v = p521_fmul(&u1, &i);
+    let v2 = p521_fdouble(&v);
+    let x3 = p521_fsub(&p521_fsub(&p521_fsq(&r2), &j), &v2);
+    let t = p521_fdouble(&p521_fmul(&s1, &j));
+    let y3 = p521_fsub(&p521_fmul(&r2, &p521_fsub(&v, &x3)), &t);
+    let zsum = p521_fadd(&p.z, &q.z);
+    let z3 = p521_fmul(&p521_fsub(&p521_fsub(&p521_fsq(&zsum), &z1z1), &z2z2), &h);
+    P521Jac { x: x3, y: y3, z: z3 }
+}
+
+fn p521_scalar_mul(k: &[u32], p: &P521Jac) -> P521Jac {
+    let mut r = p521_inf();
+    let kk = k.to_vec();
+    for i in (0..521).rev() {
+        r = p521_double(&r);
+        let limb = i / 32;
+        let w = if limb < kk.len() { kk[limb] } else { 0 };
+        if (w >> (i % 32)) & 1 == 1 { r = p521_add(&r, p); }
+    }
+    r
+}
+
+fn p521_to_affine(p: &P521Jac) -> Option<(Vec<u32>, Vec<u32>)> {
+    if p521_is_inf(p) { return None; }
+    let zi = p521_finv(&p.z);
+    let z2 = p521_fsq(&zi);
+    let z3 = p521_fmul(&z2, &zi);
+    Some((p521_fmul(&p.x, &z2), p521_fmul(&p.y, &z3)))
+}
+
+fn p521_on_curve(x: &[u32], y: &[u32]) -> bool {
+    let b = big_from_be_fixed(&tls_hex("0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00"), 17);
+    let lhs = p521_fsq(y);
+    let x3 = p521_fmul(&p521_fsq(x), x);
+    let three_x = p521_fadd(&p521_fdouble(x), x);
+    let rhs = p521_fadd(&p521_fsub(&x3, &three_x), &b);
+    lhs == rhs
+}
+
+fn ecdsa_p521_verify(x: &[u32], y: &[u32], digest: &[u8], r: &[u32], s: &[u32]) -> Result<(), String> {
+    let rr = p521_red_n(r);
+    let ss = p521_red_n(s);
+    if big_is_zero(&rr) || big_is_zero(&ss) { return Err("ecdsa: zero r or s".into()); }
+    let xx = { let mut v = x.to_vec(); v.resize(17, 0); v };
+    let yy = { let mut v = y.to_vec(); v.resize(17, 0); v };
+    if !p521_on_curve(&xx, &yy) { return Err("ecdsa: public key not on curve".into()); }
+    let take = digest.len().min(64);
+    let z = p521_red_n(&big_from_be_fixed(&digest[..take], 17));
+    let w = p521_cfg().1.inv_mod(&ss);
+    let u1 = p521_mul_n(&z, &w);
+    let u2 = p521_mul_n(&rr, &w);
+    let q = P521Jac { x: xx, y: yy, z: p521_one() };
+    let pt = p521_add(&p521_scalar_mul(&u1, &p521_gen()), &p521_scalar_mul(&u2, &q));
+    let (px, _) = p521_to_affine(&pt).ok_or_else(|| "ecdsa: point at infinity".to_string())?;
+    if p521_red_n(&px) == rr { Ok(()) } else { Err("ecdsa: signature does not verify".into()) }
+}
+
+fn p521_ecdh_keypair() -> Result<(Vec<u32>, Vec<u32>, Vec<u32>), String> {
+    for _ in 0..16 {
+        let d = p521_red_n(&big_from_be_fixed(&random_bytes_raw(66)?, 17));
+        if big_is_zero(&d) { continue; }
+        if let Some((x, y)) = p521_to_affine(&p521_scalar_mul(&d, &p521_gen())) {
+            return Ok((d, x, y));
+        }
+    }
+    Err("ecdsa: could not generate a P-521 key".into())
+}
+
 fn rsa_mgf1(h: TlsHash, seed: &[u8], len: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut c = 0u32;
@@ -21866,6 +22091,7 @@ fn rsa_sha_prefix(h: TlsHash) -> Vec<u8> {
     match h {
         TlsHash::Sha256 => tls_hex("3031300d060960864801650304020105000420"),
         TlsHash::Sha384 => tls_hex("3041300d060960864801650304020205000430"),
+        TlsHash::Sha512 => tls_hex("3051300d060960864801650304020305000440"),
     }
 }
 
@@ -22008,6 +22234,7 @@ fn der_alg_hash(d: &[u8], t: DerTlv) -> Option<TlsHash> {
     match oid.as_str() {
         "2.16.840.1.101.3.4.2.1" => Some(TlsHash::Sha256),
         "2.16.840.1.101.3.4.2.2" => Some(TlsHash::Sha384),
+        "2.16.840.1.101.3.4.2.3" => Some(TlsHash::Sha512),
         _ => None,
     }
 }
@@ -22017,6 +22244,7 @@ enum TlsPubKey {
     Rsa { n: Vec<u32>, e: Vec<u32> },
     EcP256 { x: Vec<u32>, y: Vec<u32> },
     EcP384 { x: Vec<u32>, y: Vec<u32> },
+    EcP521 { x: Vec<u32>, y: Vec<u32> },
     Ed25519(Vec<u8>),
     Unsupported(String),
 }
@@ -22027,6 +22255,7 @@ enum TlsSigAlg {
     RsaPss(TlsHash),
     EcdsaP256(TlsHash),
     EcdsaP384(TlsHash),
+    EcdsaP521(TlsHash),
     Ed25519,
     Unsupported(String),
 }
@@ -22037,13 +22266,13 @@ impl TlsSigAlg {
             TlsSigAlg::EcdsaP256(TlsHash::Sha256) => 0x0403,
             TlsSigAlg::EcdsaP256(TlsHash::Sha384) => 0x0503,
             TlsSigAlg::EcdsaP384(TlsHash::Sha384) => 0x0503,
+            TlsSigAlg::EcdsaP521(TlsHash::Sha512) => 0x0603,
             TlsSigAlg::RsaPkcs1(TlsHash::Sha256) => 0x0401,
             TlsSigAlg::RsaPkcs1(TlsHash::Sha384) => 0x0501,
             TlsSigAlg::RsaPss(TlsHash::Sha256) => 0x0804,
             TlsSigAlg::RsaPss(TlsHash::Sha384) => 0x0805,
             TlsSigAlg::Ed25519 => 0x0807,
-            TlsSigAlg::Unsupported(_) => 0,
-            TlsSigAlg::EcdsaP384(_) => 0,
+            _ => 0,
         }
     }
 }
@@ -22073,6 +22302,7 @@ fn x509_alg_id(d: &[u8], t: DerTlv) -> Result<TlsSigAlg, String> {
         "1.2.840.113549.1.1.12" => TlsSigAlg::RsaPkcs1(TlsHash::Sha384),
         "1.2.840.10045.4.3.2" => TlsSigAlg::EcdsaP256(TlsHash::Sha256),
         "1.2.840.10045.4.3.3" => TlsSigAlg::EcdsaP384(TlsHash::Sha384),
+        "1.2.840.10045.4.3.4" => TlsSigAlg::EcdsaP521(TlsHash::Sha512),
         "1.3.101.112" => TlsSigAlg::Ed25519,
         "1.2.840.113549.1.1.10" => {
             let mut hash = TlsHash::Sha256;
@@ -22155,6 +22385,10 @@ fn x509_parse_spki(d: &[u8], t: DerTlv) -> Result<TlsPubKey, String> {
                 "1.3.132.0.34" => {
                     if bits.len() != 97 || bits[0] != 4 { return Err("x509: bad P-384 EC point".into()); }
                     Ok(TlsPubKey::EcP384 { x: big_from_be_fixed(&bits[1..49], 12), y: big_from_be_fixed(&bits[49..97], 12) })
+                }
+                "1.3.132.0.35" => {
+                    if bits.len() != 133 || bits[0] != 4 { return Err("x509: bad P-521 EC point".into()); }
+                    Ok(TlsPubKey::EcP521 { x: big_from_be_fixed(&bits[1..67], 17), y: big_from_be_fixed(&bits[67..133], 17) })
                 }
                 other => Ok(TlsPubKey::Unsupported(format!("ec curve {other}"))),
             }
@@ -22273,6 +22507,7 @@ fn tls_load_cert_chain(path: &str) -> Result<Vec<Vec<u8>>, String> {
 enum TlsPrivKey {
     EcP256 { d: Vec<u32>, x: Vec<u32>, y: Vec<u32> },
     EcP384 { d: Vec<u32>, x: Vec<u32>, y: Vec<u32> },
+    EcP521 { d: Vec<u32>, x: Vec<u32>, y: Vec<u32> },
     Ed25519 { seed: Vec<u8>, public: Vec<u8> },
     Rsa { n: Vec<u32>, e: Vec<u32>, d: Vec<u32> },
 }
@@ -22316,7 +22551,13 @@ fn tls_parse_sec1_ec_curve(der: &[u8], outer_curve: Option<&str>) -> Result<TlsP
             let (x, y) = ecdsa_p384_public_from_priv(&d)?;
             Ok(TlsPrivKey::EcP384 { d, x, y })
         }
-        other => Err(format!("tls: unsupported EC private key curve {other} (supported: P-256, P-384)")),
+        "1.3.132.0.35" => {
+            if scalar.len() != 66 { return Err("tls: P-521 EC private keys must have a 66-byte scalar".into()); }
+            let d = big_from_be_fixed(scalar, 17);
+            let (x, y) = ecdsa_p521_public_from_priv(&d)?;
+            Ok(TlsPrivKey::EcP521 { d, x, y })
+        }
+        other => Err(format!("tls: unsupported EC private key curve {other} (supported: P-256, P-384, P-521)")),
     }
 }
 
@@ -22383,6 +22624,11 @@ fn tls_verify_sig(pk: &TlsPubKey, alg: &TlsSigAlg, msg: &[u8], sig: &[u8]) -> Re
             let dig = h.digest(msg);
             ecdsa_p384_verify(x, y, &dig, &r, &s)
         }
+        (TlsPubKey::EcP521 { x, y }, TlsSigAlg::EcdsaP521(h)) | (TlsPubKey::EcP521 { x, y }, TlsSigAlg::EcdsaP384(h)) | (TlsPubKey::EcP521 { x, y }, TlsSigAlg::EcdsaP256(h)) => {
+            let (r, s) = ecdsa_der(17)?;
+            let dig = h.digest(msg);
+            ecdsa_p521_verify(x, y, &dig, &r, &s)
+        }
         (TlsPubKey::Ed25519(pk_bytes), TlsSigAlg::Ed25519) => ed25519_verify(pk_bytes, msg, sig),
         (_, TlsSigAlg::Unsupported(a)) => Err(format!("tls: unsupported signature algorithm {a}")),
         (TlsPubKey::Unsupported(a), _) => Err(format!("tls: unsupported public key type {a}")),
@@ -22410,6 +22656,10 @@ fn tls_verify_sig_digest(pk: &TlsPubKey, alg: &TlsSigAlg, digest: &[u8], sig: &[
             let (r, s) = ecdsa_der(12)?;
             ecdsa_p384_verify(x, y, digest, &r, &s)
         }
+        (TlsPubKey::EcP521 { x, y }, TlsSigAlg::EcdsaP521(_)) | (TlsPubKey::EcP521 { x, y }, TlsSigAlg::EcdsaP384(_)) | (TlsPubKey::EcP521 { x, y }, TlsSigAlg::EcdsaP256(_)) => {
+            let (r, s) = ecdsa_der(17)?;
+            ecdsa_p521_verify(x, y, digest, &r, &s)
+        }
         (_, TlsSigAlg::Unsupported(a)) => Err(format!("tls: unsupported signature algorithm {a}")),
         (TlsPubKey::Unsupported(a), _) => Err(format!("tls: unsupported public key type {a}")),
         _ => Err("tls: signature algorithm does not match key type".into()),
@@ -22423,7 +22673,7 @@ fn tls_verify_cv12(pk: &TlsPubKey, alg: &TlsSigAlg, transcript: &[u8], sig: &[u8
         (TlsPubKey::Ed25519(pk_bytes), TlsSigAlg::Ed25519) => ed25519_verify(pk_bytes, transcript, sig),
         _ => {
             let dig = match alg {
-                TlsSigAlg::RsaPkcs1(h) | TlsSigAlg::RsaPss(h) | TlsSigAlg::EcdsaP256(h) | TlsSigAlg::EcdsaP384(h) => h.digest(transcript),
+                TlsSigAlg::RsaPkcs1(h) | TlsSigAlg::RsaPss(h) | TlsSigAlg::EcdsaP256(h) | TlsSigAlg::EcdsaP384(h) | TlsSigAlg::EcdsaP521(h) => h.digest(transcript),
                 _ => return tls_verify_sig_digest(pk, alg, &[], sig),
             };
             tls_verify_sig_digest(pk, alg, &dig, sig)
@@ -22435,6 +22685,7 @@ fn tls_privkey_alg(key: &TlsPrivKey) -> TlsSigAlg {
     match key {
         TlsPrivKey::EcP256 { .. } => TlsSigAlg::EcdsaP256(TlsHash::Sha256),
         TlsPrivKey::EcP384 { .. } => TlsSigAlg::EcdsaP384(TlsHash::Sha384),
+        TlsPrivKey::EcP521 { .. } => TlsSigAlg::EcdsaP521(TlsHash::Sha512),
         TlsPrivKey::Ed25519 { .. } => TlsSigAlg::Ed25519,
         TlsPrivKey::Rsa { .. } => TlsSigAlg::RsaPss(TlsHash::Sha256),
     }
@@ -22467,6 +22718,11 @@ fn tls_privkey_sign(key: &TlsPrivKey, alg: &TlsSigAlg, msg: &[u8]) -> Result<Vec
         (TlsPrivKey::EcP384 { d, .. }, TlsSigAlg::EcdsaP384(h)) => {
             let dig = h.digest(msg);
             let (r, s) = ecdsa_p384_sign(d, &dig)?;
+            Ok(ecdsa_der_sig(&r, &s))
+        }
+        (TlsPrivKey::EcP521 { d, .. }, TlsSigAlg::EcdsaP521(h)) => {
+            let dig = h.digest(msg);
+            let (r, s) = ecdsa_p521_sign(d, &dig)?;
             Ok(ecdsa_der_sig(&r, &s))
         }
         (TlsPrivKey::Ed25519 { seed, .. }, TlsSigAlg::Ed25519) => {
@@ -22754,12 +23010,16 @@ mod tls_crypto_tests {
             Err(e) => e,
         };
         assert!(e.contains("private key does not match the certificate"), "{e}");
-        // an unsupported curve (P-521) is rejected with a clear error
-        let e = match tls_load_private_key(&format!("{dir}p521.key")) {
-            Ok(_) => panic!("p521.key should be rejected"),
-            Err(e) => e,
-        };
-        assert!(e.contains("unsupported EC private key curve") && e.contains("1.3.132.0.35"), "{e}");
+        // P-521 (secp521r1): load, sign, verify against its certificate, and key/cert match
+        let pk521 = tls_load_private_key(&format!("{dir}p521_srv.key")).unwrap();
+        let alg521 = tls_privkey_alg(&pk521);
+        let s521 = tls_privkey_sign(&pk521, &alg521, b"hello p521").unwrap();
+        let cert521 = x509_parse_cert(&tls_load_cert_chain(&format!("{dir}p521_srv.pem")).unwrap()[0]).unwrap();
+        tls_verify_sig(&cert521.spki, &alg521, b"hello p521", &s521).unwrap();
+        assert!(tls_verify_sig(&cert521.spki, &alg521, b"hello p521!", &s521).is_err());
+        tls_server_ctx_create(&format!("{dir}p521_srv.pem"), &format!("{dir}p521_srv.key"), None).unwrap();
+        let legacy = tls_load_private_key(&format!("{dir}p521.key")).unwrap();
+        assert!(matches!(legacy, TlsPrivKey::EcP521 { .. }));
     }
 
     #[test]
@@ -22991,6 +23251,7 @@ fn tls_sigalg_from_code(code: u16) -> Option<TlsSigAlg> {
     match code {
         0x0403 => Some(TlsSigAlg::EcdsaP256(TlsHash::Sha256)),
         0x0503 => Some(TlsSigAlg::EcdsaP384(TlsHash::Sha384)),
+        0x0603 => Some(TlsSigAlg::EcdsaP521(TlsHash::Sha512)),
         0x0401 => Some(TlsSigAlg::RsaPkcs1(TlsHash::Sha256)),
         0x0501 => Some(TlsSigAlg::RsaPkcs1(TlsHash::Sha384)),
         0x0804 => Some(TlsSigAlg::RsaPss(TlsHash::Sha256)),
@@ -23041,7 +23302,7 @@ fn tls_take_hs_frame(buf: &mut Vec<u8>) -> Vec<u8> {
     frame
 }
 
-fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> Result<(Vec<u8>, [u8; 32]), String> {
+fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32], p521_pub: Option<&[u8]>) -> Result<(Vec<u8>, [u8; 32]), String> {
     let mut exts = Vec::new();
     if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
         let hb = host.as_bytes();
@@ -23052,18 +23313,25 @@ fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> 
         sni.extend_from_slice(hb);
         tls_push_ext(&mut exts, 0x0000, &sni);
     }
-    tls_push_ext(&mut exts, 0x000a, &[0, 6, 0, 0x1d, 0, 0x17, 0, 0x18]); // supported_groups: x25519, secp256r1, secp384r1
-    let sigalgs: [u16; 7] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0501, 0x0805, 0x0807];
+    tls_push_ext(&mut exts, 0x000a, &[0, 8, 0, 0x1d, 0, 0x17, 0, 0x18, 0, 0x19]); // supported_groups: x25519, secp256r1, secp384r1, secp521r1
+    let sigalgs: [u16; 8] = [0x0403, 0x0603, 0x0804, 0x0401, 0x0503, 0x0501, 0x0805, 0x0807];
     let mut sa = Vec::new();
     tls_put_u16(&mut sa, (sigalgs.len() * 2) as u16);
     for s in sigalgs { tls_put_u16(&mut sa, s); }
     tls_push_ext(&mut exts, 0x000d, &sa);
     tls_push_ext(&mut exts, 0x002b, &[4, 0x03, 0x04, 0x03, 0x03]); // supported_versions: TLS 1.3, TLS 1.2
+    let mut ks_entries = Vec::new();
+    tls_put_u16(&mut ks_entries, 0x001d);
+    tls_put_u16(&mut ks_entries, 32);
+    ks_entries.extend_from_slice(x_pub);
+    if let Some(pp) = p521_pub {
+        tls_put_u16(&mut ks_entries, 0x0019);
+        tls_put_u16(&mut ks_entries, pp.len() as u16);
+        ks_entries.extend_from_slice(pp);
+    }
     let mut ks = Vec::new();
-    tls_put_u16(&mut ks, 36);
-    tls_put_u16(&mut ks, 0x001d);
-    tls_put_u16(&mut ks, 32);
-    ks.extend_from_slice(x_pub);
+    tls_put_u16(&mut ks, ks_entries.len() as u16);
+    ks.extend_from_slice(&ks_entries);
     tls_push_ext(&mut exts, 0x0033, &ks);
     if let Some(a) = alpn {
         if !a.is_empty() {
@@ -23469,12 +23737,20 @@ fn tls_parse_alpn_selected(d: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&d[3..3 + pl]).to_string())
 }
 
-fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: bool, ca_file: Option<&str>, ca_path: Option<&str>, client_auth: Option<&(Vec<Vec<u8>>, TlsPrivKey)>, alpn: Option<&[u8]>, timeout: std::time::Duration) -> Result<(TlsConn, Option<String>), String> {
+fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: bool, ca_file: Option<&str>, ca_path: Option<&str>, client_auth: Option<&(Vec<Vec<u8>>, TlsPrivKey)>, alpn: Option<&[u8]>, timeout: std::time::Duration, offer_p521: bool) -> Result<(TlsConn, Option<String>), String> {
     let priv_bytes_v = random_bytes_raw(32)?;
     let mut priv_bytes = [0u8; 32];
     priv_bytes.copy_from_slice(&priv_bytes_v);
     let pub_bytes = x25519_base(&priv_bytes);
-    let (ch_body, client_random) = tls_build_client_hello(host, alpn, &pub_bytes)?;
+    let p521_key: Option<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u8>)> = if offer_p521 {
+        let (d, x, y) = p521_ecdh_keypair()?;
+        let mut pt = Vec::with_capacity(133);
+        pt.push(4);
+        pt.extend_from_slice(&big_to_be(&x, 66));
+        pt.extend_from_slice(&big_to_be(&y, 66));
+        Some((d, x, y, pt))
+    } else { None };
+    let (ch_body, client_random) = tls_build_client_hello(host, alpn, &pub_bytes, p521_key.as_ref().map(|k| k.3.as_slice()))?;
     let mut out = HsOut::new();
     out.msg(1, &ch_body);
     let mut transcript: Vec<u8> = out.buf.clone();
@@ -23502,6 +23778,8 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
     let suite_id = u16::from_be_bytes([sh_body[i], sh_body[i + 1]]);
     i += 3;
     let mut server_pub: Option<[u8; 32]> = None;
+    let mut server_pub521: Option<Vec<u8>> = None;
+    let mut server_group: u16 = 0;
     let mut version_ok = false;
     let mut ver_ext: Option<u16> = None;
     let mut alpn12: Option<String> = None;
@@ -23524,7 +23802,8 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
             if et == 0x0033 && el >= 4 {
                 let g = u16::from_be_bytes([d[0], d[1]]);
                 let kl = u16::from_be_bytes([d[2], d[3]]) as usize;
-                if g == 0x001d && kl == 32 && el >= 36 { let mut p = [0u8; 32]; p.copy_from_slice(&d[4..36]); server_pub = Some(p); }
+                if g == 0x001d && kl == 32 && el >= 36 { let mut p = [0u8; 32]; p.copy_from_slice(&d[4..36]); server_pub = Some(p); server_group = 0x001d; }
+                else if g == 0x0019 && kl == 133 && el >= 137 { server_pub521 = Some(d[4..137].to_vec()); server_group = 0x0019; }
                 else { ks_bad = true; }
             }
             if et == 0x0010 { alpn12 = tls_parse_alpn_selected(d); }
@@ -23544,11 +23823,26 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
         return tls12_client_continue(tcp, host, verify_tls, ca_file, ca_path, client_auth, timeout, &client_random, &srand, suite12, transcript, inbuf, alpn12);
     }
     if ks_bad { return Err("tls: server picked an unsupported key exchange group".into()); }
-    let server_pub = server_pub.ok_or_else(|| "tls: server sent no x25519 key share".to_string())?;
     let suite = TlsSuite::from_id(suite_id).ok_or_else(|| format!("tls: server chose unsupported cipher suite 0x{suite_id:04x} (only AES-128-GCM-SHA256, AES-256-GCM-SHA384 and CHACHA20-POLY1305-SHA256 are supported)"))?;
     transcript.extend_from_slice(&sh_frame);
-    let shared = x25519_scalarmult(&priv_bytes, &server_pub);
-    if shared.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+    let shared: Vec<u8> = if server_group == 0x001d {
+        let server_pub = server_pub.ok_or_else(|| "tls: server sent no x25519 key share".to_string())?;
+        let sh = x25519_scalarmult(&priv_bytes, &server_pub);
+        if sh.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+        sh.to_vec()
+    } else if server_group == 0x0019 {
+        let (d, _, _, _) = p521_key.as_ref().ok_or_else(|| "tls: server selected secp521r1 but the client did not offer it (pass curve: p521)".to_string())?;
+        let sp = server_pub521.as_ref().ok_or_else(|| "tls: server sent no secp521r1 key share".to_string())?;
+        if sp.len() != 133 || sp[0] != 4 { return Err("tls: bad secp521r1 server key share".into()); }
+        let sx = big_from_be_fixed(&sp[1..67], 17);
+        let sy = big_from_be_fixed(&sp[67..133], 17);
+        if !p521_on_curve(&sx, &sy) { return Err("tls: server key share is not on secp521r1".into()); }
+        let spt = P521Jac { x: sx, y: sy, z: p521_one() };
+        let pt = p521_to_affine(&p521_scalar_mul(d, &spt)).ok_or("tls: ECDHE shared point is at infinity")?;
+        big_to_be(&pt.0, 66)
+    } else {
+        return Err("tls: server sent no key share".into());
+    };
     let (mut c_keys, mut s_keys, hs_secret, c_hs, s_hs) = tls13_handshake_keys(suite, &shared, &transcript)?;
     let h = suite.hash();
 
@@ -23769,6 +24063,22 @@ fn tls12_client_continue(
             body.extend_from_slice(&big_to_be(&pubpt.1, 32));
             (shared, body)
         }
+        0x0019 => {
+            if srv_pub.len() != 133 || srv_pub[0] != 4 { return Err("tls: bad secp521r1 ServerKeyExchange key".into()); }
+            let sx = big_from_be_fixed(&srv_pub[1..67], 17);
+            let sy = big_from_be_fixed(&srv_pub[67..133], 17);
+            if !p521_on_curve(&sx, &sy) { return Err("tls: server ECDHE point is not on secp521r1".into()); }
+            let (d, px, py) = p521_ecdh_keypair()?;
+            let srvpt = P521Jac { x: sx, y: sy, z: p521_one() };
+            let sharedpt = p521_to_affine(&p521_scalar_mul(&d, &srvpt)).ok_or("tls: ECDHE shared point is at infinity")?;
+            let shared = big_to_be(&sharedpt.0, 66);
+            let mut body = Vec::with_capacity(134);
+            body.push(133);
+            body.push(4);
+            body.extend_from_slice(&big_to_be(&px, 66));
+            body.extend_from_slice(&big_to_be(&py, 66));
+            (shared, body)
+        }
         other => return Err(format!("tls: unsupported TLS 1.2 ECDHE curve 0x{other:04x}")),
     };
     let mut seed = Vec::with_capacity(64);
@@ -23878,7 +24188,7 @@ fn tls12_server_pick_suite(key: &TlsPrivKey, offered: &[u16]) -> Option<(u16, Tl
             (0xC02F, TlsSuite::Aes128GcmSha256), (0xC030, TlsSuite::Aes256GcmSha384),
             (0xCCA8, TlsSuite::ChaCha20Poly1305Sha256),
         ],
-        TlsPrivKey::EcP256 { .. } | TlsPrivKey::EcP384 { .. } | TlsPrivKey::Ed25519 { .. } => &[
+        TlsPrivKey::EcP256 { .. } | TlsPrivKey::EcP384 { .. } | TlsPrivKey::EcP521 { .. } | TlsPrivKey::Ed25519 { .. } => &[
             (0xC02B, TlsSuite::Aes128GcmSha256), (0xC02C, TlsSuite::Aes256GcmSha384),
             (0xCCA9, TlsSuite::ChaCha20Poly1305Sha256),
         ],
@@ -23892,6 +24202,7 @@ fn tls12_server_pick_sigalg(key: &TlsPrivKey, offered: &[u16]) -> Option<(u16, T
         TlsPrivKey::Rsa { .. } => vec![(0x0804, TlsSigAlg::RsaPss(TlsHash::Sha256)), (0x0805, TlsSigAlg::RsaPss(TlsHash::Sha384))],
         TlsPrivKey::EcP256 { .. } => vec![(0x0403, TlsSigAlg::EcdsaP256(TlsHash::Sha256))],
         TlsPrivKey::EcP384 { .. } => vec![(0x0503, TlsSigAlg::EcdsaP384(TlsHash::Sha384))],
+        TlsPrivKey::EcP521 { .. } => vec![(0x0603, TlsSigAlg::EcdsaP521(TlsHash::Sha512))],
         TlsPrivKey::Ed25519 { .. } => vec![(0x0807, TlsSigAlg::Ed25519)],
     };
     if offered.is_empty() { return cands.into_iter().next(); }
@@ -23935,14 +24246,22 @@ fn tls12_server_handshake(
         .ok_or_else(|| "tls: no shared TLS 1.2 cipher suite (need ECDHE_RSA/ECDSA with AES-128/256-GCM or ChaCha20-Poly1305)".to_string())?;
     let (sigalg_code, sigalg) = tls12_server_pick_sigalg(&cfg.key, client_sigalgs)
         .ok_or_else(|| "tls: no TLS 1.2 signature algorithm offered by the client matches the server key".to_string())?;
-    if !client_groups.is_empty() && !client_groups.contains(&0x001d) {
-        return Err("tls: client does not offer the x25519 group required for TLS 1.2 ECDHE".into());
-    }
+    let group = if client_groups.is_empty() || client_groups.contains(&0x001d) { 0x001du16 }
+        else if client_groups.contains(&0x0019) { 0x0019u16 }
+        else { return Err("tls: client offers no supported TLS 1.2 ECDHE group (need x25519 or secp521r1)".into()); };
     let alpn_sel = tls13_select_alpn(client_alpn, cfg);
-    let spriv_v = random_bytes_raw(32)?;
     let mut spriv = [0u8; 32];
-    spriv.copy_from_slice(&spriv_v);
-    let spub = x25519_base(&spriv);
+    let mut spub = [0u8; 32];
+    let mut sp521_d: Vec<u32> = Vec::new();
+    let mut sp521_xy: (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    if group == 0x001d {
+        let spriv_v = random_bytes_raw(32)?;
+        spriv.copy_from_slice(&spriv_v);
+        spub = x25519_base(&spriv);
+    } else {
+        let (d, x, y) = p521_ecdh_keypair()?;
+        sp521_d = d; sp521_xy = (x, y);
+    }
     let srvrand_v = random_bytes_raw(32)?;
     let mut server_random = [0u8; 32];
     server_random.copy_from_slice(&srvrand_v);
@@ -23975,12 +24294,19 @@ fn tls12_server_handshake(
     // Certificate (TLS 1.2 layout: no per-entry extensions)
     tls_push_hs(&mut flight, 11, &tls_build_cert_msg12(&cfg.chain));
 
-    // ServerKeyExchange: ECDHE named_curve x25519 + signature
+    // ServerKeyExchange: ECDHE named_curve + signature
     let mut ske = Vec::new();
     ske.push(3); // named_curve
-    tls_put_u16(&mut ske, 0x001d);
-    ske.push(32);
-    ske.extend_from_slice(&spub);
+    tls_put_u16(&mut ske, group);
+    if group == 0x001d {
+        ske.push(32);
+        ske.extend_from_slice(&spub);
+    } else {
+        ske.push(133);
+        ske.push(4);
+        ske.extend_from_slice(&big_to_be(&sp521_xy.0, 66));
+        ske.extend_from_slice(&big_to_be(&sp521_xy.1, 66));
+    }
     let mut signed = Vec::with_capacity(64 + ske.len());
     signed.extend_from_slice(&client_random);
     signed.extend_from_slice(&server_random);
@@ -23997,7 +24323,7 @@ fn tls12_server_handshake(
         cr.push(2); // certificate_types: rsa_sign, ecdsa_sign
         cr.push(1);
         cr.push(64);
-        let calgs: [u16; 7] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0501, 0x0805, 0x0807];
+        let calgs: [u16; 8] = [0x0403, 0x0603, 0x0804, 0x0401, 0x0503, 0x0501, 0x0805, 0x0807];
         let mut sa = Vec::new();
         tls_put_u16(&mut sa, (calgs.len() * 2) as u16);
         for a in calgs { tls_put_u16(&mut sa, a); }
@@ -24038,9 +24364,11 @@ fn tls12_server_handshake(
                 16 => {
                     if body.len() < 2 { return Err("tls: bad ClientKeyExchange".into()); }
                     let plen = body[0] as usize;
-                    if plen != 32 || 1 + plen > body.len() {
-                        return Err("tls: unsupported ClientKeyExchange (only x25519 ECDHE)".into());
+                    let want = if group == 0x001d { 32 } else { 133 };
+                    if plen != want || 1 + plen > body.len() {
+                        return Err("tls: unsupported ClientKeyExchange point length".into());
                     }
+                    if group == 0x0019 && body[1] != 4 { return Err("tls: bad secp521r1 ClientKeyExchange point".into()); }
                     cke_pub = Some(body[1..1 + plen].to_vec());
                     transcript.extend_from_slice(&frame);
                     transcript_at_cke = transcript.clone();
@@ -24068,10 +24396,20 @@ fn tls12_server_handshake(
         }
     }
     let cke_pub = cke_pub.ok_or_else(|| "tls: client sent no ClientKeyExchange".to_string())?;
-    let mut cp = [0u8; 32];
-    cp.copy_from_slice(&cke_pub);
-    let shared = x25519_scalarmult(&spriv, &cp);
-    if shared.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+    let shared = if group == 0x001d {
+        let mut cp = [0u8; 32];
+        cp.copy_from_slice(&cke_pub);
+        let sh = x25519_scalarmult(&spriv, &cp);
+        if sh.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+        sh.to_vec()
+    } else {
+        let cx = big_from_be_fixed(&cke_pub[1..67], 17);
+        let cy = big_from_be_fixed(&cke_pub[67..133], 17);
+        if !p521_on_curve(&cx, &cy) { return Err("tls: client ECDHE point is not on secp521r1".into()); }
+        let cpt = P521Jac { x: cx, y: cy, z: p521_one() };
+        let sp = p521_to_affine(&p521_scalar_mul(&sp521_d, &cpt)).ok_or("tls: ECDHE shared point is at infinity")?;
+        big_to_be(&sp.0, 66)
+    };
 
     // mTLS: verify client certificate chain and CertificateVerify before accepting Finished
     if let Some(roots) = &cfg.client_roots {
@@ -24183,6 +24521,8 @@ fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, time
     let mut client_ems = false;
     let mut client_reneg = offered.contains(&0x00ff);
     let mut client_pub: Option<[u8; 32]> = None;
+    let mut client_pub521: Option<Vec<u8>> = None;
+    let mut client_group: u16 = 0x001d;
     let mut client_alpn: Vec<(u8, &[u8])> = Vec::new();
     for (et, d) in tls_parse_exts(&ch[i..exts_end])? {
         match et {
@@ -24239,6 +24579,8 @@ fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, time
                             let mut p = [0u8; 32];
                             p.copy_from_slice(&d[k..k + 32]);
                             client_pub = Some(p);
+                        } else if g == 0x0019 && kl == 133 && client_pub521.is_none() {
+                            client_pub521 = Some(d[k..k + kl].to_vec());
                         }
                         k += kl;
                     }
@@ -24268,7 +24610,10 @@ fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, time
         }
         return tls12_server_handshake(tcp, cfg, timeout, &ch_frame, &offered, &client_alpn, &client_sigalgs, &client_groups, client_ems, client_reneg, inbuf);
     }
-    let client_pub = client_pub.ok_or_else(|| "tls: client sent no x25519 key share".to_string())?;
+    if client_pub.is_none() && client_pub521.is_none() {
+        return Err("tls: client sent no supported key share (need x25519 or secp521r1)".into());
+    }
+    if client_pub.is_none() { client_group = 0x0019; }
     // choose suite: prefer AES-128-GCM, then AES-256-GCM, then ChaCha20-Poly1305
     let suite = if offered.contains(&0x1301) { TlsSuite::Aes128GcmSha256 }
         else if offered.contains(&0x1302) { TlsSuite::Aes256GcmSha384 }
@@ -24276,12 +24621,30 @@ fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, time
         else { return Err("tls: client offered no supported cipher suite (need TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256)".into()); };
     let alpn_sel = tls13_select_alpn(&client_alpn, cfg);
     // server key share
-    let spriv_v = random_bytes_raw(32)?;
-    let mut spriv = [0u8; 32];
-    spriv.copy_from_slice(&spriv_v);
-    let spub = x25519_base(&spriv);
-    let shared = x25519_scalarmult(&spriv, &client_pub);
-    if shared.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+    let (shared, server_ks): (Vec<u8>, Vec<u8>) = if client_group == 0x001d {
+        let spriv_v = random_bytes_raw(32)?;
+        let mut spriv = [0u8; 32];
+        spriv.copy_from_slice(&spriv_v);
+        let spub = x25519_base(&spriv);
+        let cp = client_pub.unwrap();
+        let sh = x25519_scalarmult(&spriv, &cp);
+        if sh.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+        (sh.to_vec(), spub.to_vec())
+    } else {
+        let cp = client_pub521.as_ref().unwrap();
+        if cp.len() != 133 || cp[0] != 4 { return Err("tls: bad secp521r1 key share".into()); }
+        let cx = big_from_be_fixed(&cp[1..67], 17);
+        let cy = big_from_be_fixed(&cp[67..133], 17);
+        if !p521_on_curve(&cx, &cy) { return Err("tls: client key share is not on secp521r1".into()); }
+        let (d, x, y) = p521_ecdh_keypair()?;
+        let cpt = P521Jac { x: cx, y: cy, z: p521_one() };
+        let sp = p521_to_affine(&p521_scalar_mul(&d, &cpt)).ok_or("tls: ECDHE shared point is at infinity")?;
+        let mut pt = Vec::with_capacity(133);
+        pt.push(4);
+        pt.extend_from_slice(&big_to_be(&x, 66));
+        pt.extend_from_slice(&big_to_be(&y, 66));
+        (big_to_be(&sp.0, 66), pt)
+    };
 
     // ServerHello
     let mut sh_body = Vec::new();
@@ -24294,9 +24657,9 @@ fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, time
     let mut sh_exts = Vec::new();
     tls_push_ext(&mut sh_exts, 0x002b, &[0x03, 0x04]);
     let mut ks = Vec::new();
-    tls_put_u16(&mut ks, 0x001d);
-    tls_put_u16(&mut ks, 32);
-    ks.extend_from_slice(&spub);
+    tls_put_u16(&mut ks, client_group);
+    tls_put_u16(&mut ks, server_ks.len() as u16);
+    ks.extend_from_slice(&server_ks);
     tls_push_ext(&mut sh_exts, 0x0033, &ks);
     tls_put_u16(&mut sh_body, sh_exts.len() as u16);
     sh_body.extend_from_slice(&sh_exts);
@@ -24329,7 +24692,7 @@ fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, time
         let mut cr = Vec::new();
         cr.push(0);
         let mut crexts = Vec::new();
-        let algs: [u16; 4] = [0x0403, 0x0804, 0x0401, 0x0503];
+        let algs: [u16; 5] = [0x0403, 0x0603, 0x0804, 0x0401, 0x0503];
         let mut sa = Vec::new();
         tls_put_u16(&mut sa, (algs.len() * 2) as u16);
         for a in algs { tls_put_u16(&mut sa, a); }

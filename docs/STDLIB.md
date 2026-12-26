@@ -425,7 +425,7 @@ entities decoded) both return a document node:
   implementation — no OpenSSL, no `dlopen`, no C library, no external crate, no curl. Suites
   `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`
   (ChaCha preferred when the CPU lacks AES-NI), X25519 key exchange, RSA (PKCS#1 v1.5 /
-  PSS), ECDSA P-256/P-384 and Ed25519 certificates, SHA-256/SHA-384/SHA-512/HMAC/HKDF, AES-GCM.
+  PSS), ECDSA P-256/P-384/P-521 and Ed25519 certificates, SHA-256/SHA-384/SHA-512/HMAC/HKDF, AES-GCM.
   Client-side verification
   checks the certificate chain against `ca_file` / `ca_path` or the system bundle
   (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-certificates.crt`,
@@ -439,21 +439,24 @@ entities decoded) both return a document node:
   ECDHE on x25519 or secp256r1, TLS 1.2 PRF (SHA-256 / SHA-384) and the RFC 5288 AES-GCM record format
   (4-byte salt + 8-byte explicit nonce), with the same certificate-chain / hostname verification,
   ServerKeyExchange signature check, server Finished verification and mTLS (`cert_file`/`key_file`).
-  Offered signature schemes: ECDSA P-256/SHA-256, ECDSA P-384/SHA-384, Ed25519, RSA-PSS and RSA-PKCS#1
-  (SHA-256/SHA-384); offered groups x25519, secp256r1, secp384r1. Certificate verification supports
-  RSA, ECDSA P-256, ECDSA P-384 and Ed25519 keys in the leaf and any chain certificate (certificate
-  signatures themselves may be Ed25519, ECDSA P-256/P-384 or RSA).
+  Offered signature schemes: ECDSA P-256/SHA-256, ECDSA P-384/SHA-384, ECDSA P-521/SHA-512, Ed25519,
+  RSA-PSS and RSA-PKCS#1 (SHA-256/SHA-384/512); offered groups x25519, secp256r1, secp384r1,
+  secp521r1. Certificate verification supports RSA, ECDSA P-256/P-384/P-521 and Ed25519 keys in the
+  leaf and any chain certificate (certificate signatures themselves may be Ed25519, ECDSA
+  P-256/P-384/P-521 or RSA). Client TLS 1.3 P-521 key exchange requires opts `curve: "p521"`
+  (also accepts keys `group`/`groups`; default sends x25519 only); TLS 1.2 ECDHE P-521 is automatic
+  when the server selects group 0x0019.
   **TLS 1.2 server side**: a TLS 1.3-capable client negotiates TLS 1.3; clients that only offer
   TLS 1.2 (legacy curl/OpenSSL/Python) are served over TLS 1.2 ECDHE (x25519) with
   `ECDHE_RSA_AES_128/256_GCM` / `ECDHE_ECDSA_AES_128/256_GCM` (plus `ECDHE_*_CHACHA20_POLY1305_SHA256`),
   ServerHello with ALPN and
   extended_master_secret (when offered), TLS 1.2 Certificate + ServerKeyExchange (RSA-PSS,
-  ECDSA P-256/P-384 or Ed25519 signature chosen from the client's signature_algorithms),
+  ECDSA P-256/P-384/P-521 or Ed25519 signature chosen from the client's signature_algorithms),
   optional `CertificateRequest` / client-certificate chain + CertificateVerify verification
   (`client_ca`), RFC 5288 AES-GCM records and both Finished checks. Applies to `net_tls_accept`,
   HTTPS/WSS servers and every other TLS server builtin.
   **Private keys** (server certificates and mTLS client certificates, TLS 1.2 + 1.3): RSA
-  (PKCS#8/PKCS#1), ECDSA P-256, ECDSA P-384 and Ed25519 (PKCS#8) keys can sign — PKCS#8, SEC1 and
+  (PKCS#8/PKCS#1), ECDSA P-256/P-384/P-521 and Ed25519 (PKCS#8) keys can sign — PKCS#8, SEC1 and
   PKCS#1 PEM blocks are parsed, the key's public half is derived and checked against the
   certificate. TLS 1.1 and older and other EC curves (e.g. P-521) stay unsupported and are rejected
   with a clear `E_TLS`.
@@ -517,7 +520,7 @@ entities decoded) both return a document node:
   (extensions + trailers), concurrent connections, idle timeout `timeout_ms`,
   body cap 16 MB. If `tls_cert` + `tls_key` (PEM) are
   given the listener speaks HTTPS via the built-in pure-Rust TLS 1.3 server
-  (RSA, ECDSA P-256/P-384 or Ed25519 private keys in PKCS#8/PKCS#1/SEC1); adding
+  (RSA, ECDSA P-256/P-384/P-521 or Ed25519 private keys in PKCS#8/PKCS#1/SEC1); adding
   `tls_client_ca` (PEM CA) enables mutual TLS requiring a client certificate
   (`E_TLS` on TLS setup failure, fatal `certificate_required` alert sent). Handler receives `req = {method, path, query, raw_path, version,
   tls, headers: {...lowercase}, body, body_bytes, remote, client_ip}` (`tls` is a bool;
@@ -724,6 +727,8 @@ entities decoded) both return a document node:
     `n` / exponent `e` (signature left-padded to the modulus length, as in SSH).
   - `ecdsa_p256_verify(x, y, msg, r, s) -> bool` — ECDSA P-256 over SHA-256 with 32-byte affine
     coordinates and big-endian `r`/`s` (1..32 bytes).
+  - `ecdsa_p521_verify(x, y, msg, r, s) -> bool` — ECDSA P-521 (secp521r1) over SHA-512 with 66-byte
+    affine coordinates and big-endian `r`/`s` (1..66 bytes); wrong sizes `E_ARGS`.
 - `crc32(data) -> int` — CRC-32 (IEEE 802.3, reflected, same as zlib/gzip); accepts string or bytes.
 - `url_encode(s)`, `url_decode(s)` (form `+` -> space),
   `url_build_query(map) -> string` (sorted keys, percent-encoded, nil -> empty),

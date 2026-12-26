@@ -162,7 +162,7 @@ Speaks LSP over stdin/stdout (Content-Length framing, no external crates):
   plus `static_check` → `E_STATIC` errors with node/msg/line.
 - `textDocument/completion`: after `alias::` completes exported node names of the imported
   `std/<name>` module (`use "std/json" as json` → `json::json_d` suggests `json_decode`, …);
-  otherwise completes all 357 builtins (`detail` carries arity) and keywords.
+  otherwise completes all 358 builtins (`detail` carries arity) and keywords.
 - `textDocument/hover`: builtin → `builtin \`name\` — N arg(s)`; plan node → `node \`x\`: contract (line N)`.
 - `textDocument/documentSymbol`: top-level nodes of the current buffer (kind Function, contract as `detail`).
 - `shutdown` → `null`, `exit` → closes; unknown request methods return JSON-RPC `-32601`.

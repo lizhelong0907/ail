@@ -7819,3 +7819,124 @@ print("crypto-ok", p_ok, s_ok, round, sha512(big), hex_encode(poly1305(key, big)
     let asw = Command::new(&aot_bin).env("AIL2_NO_CHACHA_AVX2", "1").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&asw.stdout).trim(), iout, "crypto AOT avx2/scalar parity");
 }
+
+#[test]
+fn p521_certificates_curves_and_builtin_verify() {
+    let dir = tmp_dir("p521");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let have_openssl = Command::new("openssl").arg("version").output().map(|o| o.status.success()).unwrap_or(false);
+    let pp = alloc_ports(7);
+    let (p1, p2, p3, p4, p5, p6, p7) = (pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6]);
+    let mut children = ChildGuard::new();
+    // P-521 ECDSA certificate servers: TLS 1.3 and TLS 1.2, plain and mTLS.
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p1.to_string(), fx("p521_srv.pem"), fx("p521_srv.key")]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p2.to_string(), fx("p521_srv.pem"), fx("p521_srv.key"), "tls12".into()]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p3.to_string(), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("p521_ca.pem")]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p4.to_string(), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("p521_ca.pem"), "tls12".into()]);
+    // OpenSSL server forcing P-521 key exchange (TLS 1.3) for the client curve option.
+    if have_openssl {
+        let mut c = Command::new("openssl");
+        c.args([
+            "s_server".into(), "-accept".into(), format!("127.0.0.1:{p5}"),
+            "-cert".into(), fx("p521_srv.pem"), "-key".into(), fx("p521_srv.key"),
+            "-tls1_3".into(), "-groups".into(), "P-521".into(), "-www".into(), "-quiet".into(),
+        ]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        children.0.push(c.spawn().unwrap());
+    }
+    let mut wait_list = vec![p1, p2, p3, p4];
+    if have_openssl { wait_list.push(p5); }
+    wait_ports(&wait_list, "p521");
+
+    // AIL TLS server using the P-521 certificate/private key; OpenSSL clients force ECDHE P-521.
+    let n_conn = if have_openssl { 4 } else { 2 };
+    let srv_src = r#"l = net_tcp_listen("127.0.0.1", __PORT__)
+ready = net_local(l)
+listening = print("ready-p521:", ready["port"])
+handled = when ready { rp => loop_while(0, fn(i) => i < __N__, fn(i) => when net_accept(l, {timeout_ms: 15000}) {
+  nil => stop(i),
+  c => when attempt(fn() => net_tls_accept(c, "__CERT__", "__KEY__"), err => {err: true}) {
+    {err: _} => i + 1,
+    t => when seq([
+      fn() => net_read(t, 4096, {timeout_ms: 4000}),
+      fn() => net_write(t, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok:" + str(i), {timeout_ms: 4000}),
+      fn() => net_close(t)
+    ]) { _ => i + 1 }
+  }
+}) }
+verify(handled == __N__, "p521 server handled all connections")
+print("p521srv-ok", handled)
+"#.replace("__PORT__", &p6.to_string()).replace("__N__", &n_conn.to_string())
+   .replace("__CERT__", &fx("p521_srv.pem")).replace("__KEY__", &fx("p521_srv.key"));
+    let srv_plan = dir.join("p521_srv.ail2");
+    fs::write(&srv_plan, &srv_src).unwrap();
+    let mut srv_child = Command::new(bin()).args(["run", srv_plan.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    wait_ready_line(&mut srv_child, "ready-p521:");
+
+    // Python clients (TLS 1.3 and TLS 1.2) against our P-521 server.
+    for (port, version, cert, key) in [(p6, "", "", ""), (p6, "tls12", "", "")] {
+        let mut args = vec![fx("pure_tls_peer.py"), "client".into(), "localhost".into(), port.to_string(), fx("p521_ca.pem")];
+        if !version.is_empty() { args.push(version.into()); }
+        let _ = (cert, key);
+        let o = Command::new("python3").args(&args).output().unwrap();
+        assert!(o.status.success(), "python p521 client {version}: {}", String::from_utf8_lossy(&o.stderr));
+        let body = String::from_utf8_lossy(&o.stdout);
+        assert!(body.contains("ok:"), "python p521 client body: {body}");
+    }
+    if have_openssl {
+        for ver in ["-tls1_3", "-tls1_2"] {
+            let out = Command::new("openssl").args(["s_client", "-connect", &format!("127.0.0.1:{p6}"), "-CAfile", &fx("p521_ca.pem"), "-verify_return_error", "-servername", "localhost", "-groups", "P-521", ver])
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+                .spawn().and_then(|mut c| { use std::io::Write; let _ = c.stdin.as_mut().unwrap().write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); c.wait_with_output() }).unwrap();
+            let out_s = String::from_utf8_lossy(&out.stdout);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && out_s.contains("Verify return code: 0 (ok)"), "openssl p521 {ver} client failed: {err}\n{out_s}");
+        }
+    }
+    let sout = srv_child.wait_with_output().unwrap();
+    assert!(sout.status.success(), "p521 server failed: {}", String::from_utf8_lossy(&sout.stderr));
+
+    let src = r#"read_all_soft = t => loop_while(bytes_from_ints([]), fn(acc) => true, fn(acc) => when attempt(fn() => net_read(t, 4096, {timeout_ms: 2000}), e => nil) {
+  nil => stop(acc),
+  b => when len(b) { 0 => stop(acc), _ => bytes_concat(acc, b) }
+})
+fetch = (port, host, opts) => let h = net_tcp_connect("127.0.0.1", port, {timeout_ms: 8000}) in let t = net_tls_connect(h, host, opts) in seq([
+  fn() => net_write(t, "GET /hello HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"),
+  fn() => read_all_soft(t),
+  fn() => net_close(t)
+])
+x = hex_decode_bytes("011cac82c4d2c40ffd6559a6c737eeba4cad8db46492d570a6d127dae561808c41ee20cb9df1b0db83418f33fabd3cec956a0e1fdc55abf7cfe475d34b95d39d047b")
+y = hex_decode_bytes("01e6dd61361534b68951c28ac7bba3e25da1790b79b1ac5800e0e7739e7491349f9d0e41a2f7592fc0a03cc48a593c80741bda31c4d7204fd1c67cd7d35a0aa38c08")
+r = hex_decode_bytes("013f77ac924879b59c023b1689a7b26e4ff747527ca5439aaceb13d1fb86dc1bf2efdb00bda2983d2280ff2f307ce46c1478deb3ec467c70958d64712da5d6335b62")
+s = hex_decode_bytes("4c120e2f12d9332fdd659272891be4c3bff65b27acdcd4f46c9dc806cd510d14f0e56437e062f960b31b921c4d2aaafedc01117730f34d7b010f4a404878817771")
+v_ok = verify(ecdsa_p521_verify(x, y, "hello p521", r, s), "P-521 ECDSA builtin verifies OpenSSL signature")
+v_no = verify(not ecdsa_p521_verify(x, y, "hello p521!", r, s), "P-521 ECDSA builtin rejects altered message")
+v_arg = verify(attempt(fn() => ecdsa_p521_verify(hex_decode_bytes("00"), y, "hello p521", r, s), e => e["code"]) == "E_ARGS", "P-521 ECDSA builtin checks coordinate sizes")
+r1 = fetch(__P1__, "localhost", {ca_file: "__CA__"})
+r2 = fetch(__P2__, "localhost", {ca_file: "__CA__"})
+r3 = fetch(__P3__, "localhost", {ca_file: "__PURECA__", cert_file: "__CLI__", key_file: "__CLIKEY__"})
+r4 = fetch(__P4__, "localhost", {ca_file: "__PURECA__", cert_file: "__CLI__", key_file: "__CLIKEY__"})
+bad = attempt(fn() => fetch(__P1__, "localhost", {ca_file: "__PURECA__"}), e => e["code"])
+v1 = verify(contains(bytes_to_text(r1[1]), "hello ") && contains(bytes_to_text(r2[1]), "hello "), "TLS 1.3 and 1.2 with P-521 server certificates")
+v2 = verify(contains(bytes_to_text(r3[1]), "peer=ail2 p521 client") && contains(bytes_to_text(r4[1]), "peer=ail2 p521 client"), "TLS 1.3 and 1.2 P-521 client certificates (mTLS)")
+v3 = verify(bad == "E_TLS", "P-521 certificate rejects a mismatched CA")
+extra = "__EXTRA__"
+v4 = when extra { "" => true, _ => when fetch(__P5__, "localhost", {ca_file: "__CA__", curve: "p521"}) { rr => verify(contains(bytes_to_text(rr[1]), "200 ok") or contains(bytes_to_text(rr[1]), "AIL"), "TLS 1.3 client curve p521 key share") } }
+print("p521-ok", v_ok, v_no, v_arg, v1, v2, v3, v4)
+"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string())
+   .replace("__P3__", &p3.to_string()).replace("__P4__", &p4.to_string())
+   .replace("__CA__", &fx("p521_ca.pem")).replace("__PURECA__", &fx("pure_tls_ca.pem"))
+   .replace("__CLI__", &fx("p521_cli.pem")).replace("__CLIKEY__", &fx("p521_cli.key"))
+   .replace("__P5__", &p5.to_string()).replace("__EXTRA__", if have_openssl { "p521" } else { "" });
+    let plan = dir.join("p521.ail2");
+    fs::write(&plan, &src).unwrap();
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "p521 interp stderr: {err}");
+    assert!(out.contains("p521-oktruetruetruetruetruetruetrue"), "p521 stdout: {out}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "p521 AOT build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "p521 AOT stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout), out, "p521 interp/AOT parity");
+}

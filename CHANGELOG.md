@@ -2,6 +2,30 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### ECDSA P-521 (secp521r1): certificates, TLS 1.2/1.3 signing/verification, ECDHE, `ecdsa_p521_verify`
+- New curve arithmetic in `src/stdlib.rs`: P-521 Montgomery field (17×u32 limbs), Jacobian point
+  double/add, 521-bit scalar multiplication, on-curve check, ECDSA sign/verify, public key derivation,
+  and reduction modulo the 521-bit group order n (generic bitwise reduction for 66-byte scalars —
+  a single conditional subtract is insufficient above 521 bits). ECDSA P-521 uses SHA-512.
+- TLS: `TlsHash::Sha512`; `TlsSigAlg::EcdsaP521` (scheme 0x0603, OID 1.2.840.10045.4.3.4);
+  `TlsPubKey/TlsPrivKey::EcP521` parsing from X.509 SPKI (uncompressed 133-byte point) and
+  PKCS#8/SEC1 keys (66-byte scalar); server/client signing + verification (P-521 with SHA-256/384/512
+  schemes as TLS 1.2 peers may negotiate); supported_groups and signature_algorithms advertise P-521.
+- ECDHE secp521r1: TLS 1.2 client handles ServerKeyExchange curve 0x0019 (validates point, 66-byte
+  shared secret, 133-byte ClientKeyExchange); TLS 1.2 server selects 0x0019 when the client does not
+  offer x25519; TLS 1.3 server accepts P-521 key shares (133-byte client share, responds with its
+  own); TLS 1.3 client sends a P-521 key share when opts `curve: "p521"` / `group` / `groups`
+  (`TlsOptions.offer_p521`). Default TLS 1.3 client remains x25519.
+- New builtin `ecdsa_p521_verify(x, y, msg, r, s) -> bool` (66-byte coordinates, SHA-512,
+  1..66-byte r/s; `E_ARGS` on bad sizes) — builtin count 357 → 358.
+- Fixtures `tests/fixtures/p521_ca.pem`, `p521_srv.pem/.key`, `p521_cli.pem/.key`; unit test updated
+  (replaces the old "P-521 rejected" assertion with load/sign/verify/cert-match checks).
+- Integration test `p521_certificates_curves_and_builtin_verify`: OpenSSL P-521 signature vector via
+  builtin, Python TLS 1.3/1.2 servers with P-521 cert (plain + mTLS with P-521 client cert, CA
+  mismatch → E_TLS), AIL P-521 server against Python clients TLS 1.3/1.2 and OpenSSL clients with
+  `-groups P-521` (TLS 1.3 and 1.2), AIL TLS 1.3 client with `curve: "p521"` against OpenSSL
+  `-groups P-521` server; interp + AOT parity → integration 140.
+
 ### Crypto performance: AVX2 Poly1305 + optimized SHA-512
 - Poly1305 (`src/chacha.rs`): added runtime-detected AVX2 8-block implementation using 26-bit limbs
   (`_mm256_mul_epu32` on 4×u64 lanes), precomputed powers r^1..r^8, two 4-lane groups per
