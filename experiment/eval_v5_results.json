@@ -1,0 +1,96 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "p1_project_stats",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 14112,
+    "prompt_tokens": 4779,
+    "files": {
+      "mathutil.ail2": "is_prime = n => when n < 2 {\n  true => false,\n  _ => when n == 2 {\n    true => true,\n    _ => fold(range(2, n), true, (acc, d) => acc && (n % d != 0))\n  }\n}\n\nsum_primes_below = limit => fold(filter(range(2, limit), n => is_prime(n)), 0, (acc, n) => acc + n)\n",
+      "stats.ail2": "mean = xs => sum(xs) / (len(xs) * 1.0)\n\nmedian = xs => let s = sort(xs) in let n = len(s) in let m = int(n / 2) in when n % 2 == 1 {\n  true => s[m],\n  _ => (s[m - 1] + s[m]) / 2.0\n}\n",
+      "main.ail2": "use \"mathutil.ail2\"\nuse \"stats.ail2\"\n\ntext = read_file(\"numbers.txt\")\nnums = map(filter(lines(text), l => trim(l) != \"\"), l => int(trim(l)))\n\nprime_sum = sum_primes_below(100)\nmean_val = mean(nums)\nmedian_val = median(nums)\ncount = len(nums)\n\nreport = {prime_sum: prime_sum, mean: mean_val, median: median_val, count: count}\nreport_text = json(report)\nw = write_file(\"report.json\", report_text)\n\nwhen w {\n  _ => print(\"DONE\\n\" + report_text)\n}\n"
+    },
+    "errors": [
+      "missing/unparseable files JSON (need ['mathutil.ail2', 'stats.ail2', 'main.ail2']; got None)",
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"is_prime\",\"line\":1,\"deps\":[],\"msg\":\"node `is_prime`: builtin `filter` argument 1 expects list, got fn\",\"stack\":[],\"data\":null}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "p2_project_http",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 2275,
+    "prompt_tokens": 1441,
+    "files": {
+      "handlers.ail2": "route = req => when req[\"path\"] {\n  p if p == \"/health\" => {status: 200, headers: {\"Content-Type\": \"application/json\"}, body: json({ok: true})},\n  p if p == \"/calc\" => {status: 200, headers: {\"Content-Type\": \"application/json\"}, body: json({result: 42})},\n  _ => {status: 404, headers: {\"Content-Type\": \"application/json\"}, body: json({error: \"not found\"})}\n}\n",
+      "main.ail2": "use \"handlers.ail2\" as h\n\nsrv = task(fn() => http_serve(18556, req => h::route(req), {host: \"127.0.0.1\", max_requests: 2, timeout_ms: 8000}))\n\nfetch = url => loop_while(0, fn(r) => r == 0, fn(r) => when attempt(fn() => http_get(url), e => nil) {\n  nil => when sleep_ms(50) { _ => 0 },\n  v => stop(v)\n})\n\nr1 = fetch(\"http://127.0.0.1:18556/health\")\nverify(r1[\"status\"] == 200, \"health status 200\")\nb1 = parse_json(r1[\"body\"])\nverify(b1[\"ok\"] == true, \"health ok true\")\n\nr2 = fetch(\"http://127.0.0.1:18556/calc\")\nverify(r2[\"status\"] == 200, \"calc status 200\")\nb2 = parse_json(r2[\"body\"])\nverify(b2[\"result\"] == 42, \"calc result 42\")\n\ndone = await(srv)\nprint(\"OK\")\nprint(b2[\"result\"])\n"
+    },
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "p1_project_stats",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 5155,
+    "prompt_tokens": 5067,
+    "files": {
+      "mathutil.ail2": "is_prime = n => when n { 0 => false, 1 => false, _ => all(range(2, n), d => n % d != 0) }\nsum_primes_below = limit => sum(filter(range(2, limit), is_prime))\n",
+      "stats.ail2": "mean = xs => sum(xs) * 1.0 / len(xs)\nmedian = xs => let s = sort(xs) in let n = len(s) in let m = int(n / 2) in when n % 2 { 0 => (s[m - 1] + s[m]) / 2.0, _ => s[m] }\n",
+      "main.ail2": "use \"mathutil.ail2\"\nuse \"stats.ail2\"\n\ntext = read_file(\"numbers.txt\")\nnums = map(filter(lines(text), line => len(trim(line)) > 0), line => int(trim(line)))\n\nprime_sum = sum_primes_below(100)\nmean_val = mean(nums)\nmedian_val = median(nums)\ncount = len(nums)\n\nreport = {prime_sum: prime_sum, mean: mean_val, median: median_val, count: count}\njson_text = json(report)\nwrite_file(\"report.json\", json_text)\nprint(join(\" \", [\"DONE\", json_text]))\n"
+    },
+    "errors": [
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"is_prime\",\"line\":1,\"deps\":[],\"msg\":\"node `is_prime`: builtin `all` expects 2 args, got 1\",\"stack\":[],\"data\":null}",
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"_2\",\"line\":15,\"deps\":[],\"msg\":\"node `_2`: builtin `join` argument 1 expects string, got list\",\"stack\":[],\"data\":null}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "p2_project_http",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1308,
+    "prompt_tokens": 1324,
+    "files": {
+      "handlers.ail2": "route = req => when req[\"path\"] {\n  \"/health\" => {status: 200, headers: {\"Content-Type\": \"application/json\"}, body: json({ok: true})},\n  \"/calc\" => {status: 200, headers: {\"Content-Type\": \"application/json\"}, body: json({result: 42})},\n  _ => {status: 404, headers: {\"Content-Type\": \"application/json\"}, body: json({error: \"not found\"})}\n}\n",
+      "main.ail2": "use \"handlers.ail2\" as h\n\nsrv = task(fn() => http_serve(18556, req => h::route(req), {host: \"127.0.0.1\", max_requests: 2, timeout_ms: 8000}))\n\nget_with_retry = url => loop_while(0, fn(r) => r == 0, fn(r) => when attempt(fn() => http_get(url), e => nil) {\n  nil => when sleep_ms(50) { _ => 0 },\n  v => stop(v)\n})\n\nhealth_url = \"http://127.0.0.1:18556/health\"\ncalc_url = \"http://127.0.0.1:18556/calc\"\n\nhealth_resp = get_with_retry(health_url)\nverify_eq(health_resp[\"status\"], 200)\nhealth_json = parse_json(health_resp[\"body\"])\nverify_eq(health_json[\"ok\"], true)\n\ncalc_resp = get_with_retry(calc_url)\nverify_eq(calc_resp[\"status\"], 200)\ncalc_json = parse_json(calc_resp[\"body\"])\nverify_eq(calc_json[\"result\"], 42)\n\nawait(srv)\nprint(\"OK\")\nprint(42)\n"
+    },
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "p1_project_stats",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 24576,
+    "prompt_tokens": 4587,
+    "failure": "missing/unparseable files JSON (need ['mathutil.ail2', 'stats.ail2', 'main.ail2']; got None)",
+    "errors": [
+      "missing/unparseable files JSON (need ['mathutil.ail2', 'stats.ail2', 'main.ail2']; got None)",
+      "missing/unparseable files JSON (need ['mathutil.ail2', 'stats.ail2', 'main.ail2']; got None)",
+      "missing/unparseable files JSON (need ['mathutil.ail2', 'stats.ail2', 'main.ail2']; got None)"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "p2_project_http",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 18463,
+    "prompt_tokens": 5776,
+    "failure": "missing/unparseable files JSON (need ['handlers.ail2', 'main.ail2']; got None)",
+    "errors": [
+      "exit code 124: timeout",
+      "missing/unparseable files JSON (need ['handlers.ail2', 'main.ail2']; got None)",
+      "missing/unparseable files JSON (need ['handlers.ail2', 'main.ail2']; got None)"
+    ]
+  }
+]

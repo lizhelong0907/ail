@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI availability evaluation v5 (multi-file projects) + retry-helper fix
+- Added `experiment/eval_v5_projects.py`: model returns a JSON object mapping relative filenames
+  to AIL-2 source; validator writes all files and runs `ail2 run main.ail2` (up to 3 attempts).
+  Tasks: `p1_project_stats` (mathutil + stats + main modules, read numbers.txt, exact report.json)
+  and `p2_project_http` (handlers module imported `as h`, `h::route(req)`, task + http_serve,
+  client retry loop, JSON endpoints).
+- Results (`experiment/eval_v5_results.json`, `experiment/RESULTS_V5.md`): 4/6 passed.
+  deepseek-flash 2/2 (p1 attempt 3, p2 attempt 1), kimi-k2.7-code 2/2 (p1 attempt 3, p2 attempt 1),
+  MiniMax-M3.1-Flash 0/2 (never produced parseable filename→source JSON). Local module imports
+  (`use "x.ail2"` / `as h`, `h::route`) work in multi-file projects; p1 failures were ordinary
+  code repairs with clear runtime errors.
+- Fixed the HTTP retry helper in `eval_v4.py`/`eval_v5_projects.py`: `loop_while` body returning
+  `nil` stops the loop (returns current state), so retries now use a `0` sentinel and
+  `docs/AI_PROMPT.md` calls out this convention.
+
 ### Structured user errors, error data and lambda call stacks
 - `fail` extended to `fail(msg, kind | opts, data?)`: category strings keep their existing mappings,
   explicit `E_*` strings define custom codes, and `{code: "E_...", data: <json>}` (or a third
