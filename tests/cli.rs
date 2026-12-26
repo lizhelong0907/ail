@@ -2414,3 +2414,83 @@ v5 = verify(parse_json(client[4]["body"])["v"] == "HTTP/1.1", "http2 false force
     let o = Command::new(&bin_path).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "h2 aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn builtin_sqlite_engine_sql_subset_autoindex_and_file_interop_work_in_interp_and_aot() {
+    let dir = tmp_dir("sqlite_engine");
+    let db = dir.join("engine.db");
+    let pydb = dir.join("from_python.db");
+    let src = r#"
+db = "__DB__"
+r = seq([
+  fn() => sqlite_batch(db, [
+    "CREATE TABLE people (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, age INT DEFAULT 18, bio TEXT)",
+    "INSERT INTO people (name, age, bio) VALUES ('alice', 30, 'hello'), ('bob', NULL, NULL)"
+  ]),
+  fn() => sqlite_exec(db, "UPDATE people SET age = age + 1, bio = coalesce(bio, 'none') WHERE name = ?", ["bob"]),
+  fn() => sqlite_query(db, "SELECT name, age, bio, upper(name) AS up FROM people WHERE age IS NULL OR age BETWEEN 30 AND 40 ORDER BY name DESC LIMIT 2"),
+  fn() => sqlite_batch(db, [
+    "CREATE TABLE comp (a TEXT, b INTEGER, c TEXT, PRIMARY KEY (a, b), UNIQUE (c))",
+    "INSERT INTO comp VALUES ('x', 1, 'z'), ('x', 2, 'y')",
+    "DELETE FROM comp WHERE b = 2",
+    "DROP TABLE IF EXISTS missing"
+  ]),
+  fn() => attempt(fn() => sqlite_exec(db, "INSERT INTO comp VALUES ('x', 1, 'q')"), e => e["code"]),
+  fn() => attempt(fn() => sqlite_exec(db, "INSERT INTO people (name) VALUES ('alice')"), e => e["code"]),
+  fn() => attempt(fn() => sqlite_exec(db, "INSERT INTO people (name) VALUES (NULL)"), e => e["code"]),
+  fn() => sqlite_query(db, "SELECT COUNT(*) AS n, SUM(age) AS s, TOTAL(age) AS t FROM people WHERE name = 'none'"),
+  fn() => sqlite_query(db, "SELECT c.a, c.b, p.name FROM comp c LEFT JOIN people p ON c.a = p.name ORDER BY c.b"),
+  fn() => sqlite_batch(":memory:", ["CREATE TABLE t (k TEXT UNIQUE, v INTEGER)", {sql: "INSERT INTO t (v) VALUES (?)", params: [5]}, "SELECT k, v FROM t"]),
+  fn() => sqlite_query(db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"),
+  fn() => attempt(fn() => sqlite_batch(db, ["INSERT INTO people (name) VALUES ('rollback')", "INSERT INTO missing VALUES (1)"]), e => e["code"]),
+  fn() => sqlite_query(db, "SELECT name FROM people WHERE name = 'rollback'"),
+  fn() => sqlite_query(db, "SELECT name FROM sqlite_sequence"),
+  fn() => sqlite_query("__PYDB__", "SELECT COUNT(*) AS n, SUM(v) AS s FROM u WHERE v >= 50"),
+  fn() => sqlite_query("__PYDB__", "SELECT k, length(b) AS blen FROM big WHERE b IS NOT NULL ORDER BY k")
+])
+verify(r[0][1]["last_id"] == 2 && r[1]["changes"] == 1 && r[2][0]["age"] == nil && r[2][0]["up"] == "BOB" && len(r[2]) == 2, "sqlite basic")
+verify(r[3][0]["changes"] == 0 && r[3][1]["changes"] == 2 && r[3][2]["changes"] == 1 && r[4] == "E_DB" && r[5] == "E_DB" && r[6] == "E_DB", "sqlite constraints")
+verify(r[7] == [{n: 0, s: nil, t: 0}] && r[8] == [{a: "x", b: 1, name: nil}] && r[9][2]["rows"] == [{k: nil, v: 5}], "sqlite aggregate/join/memory")
+verify(len(r[10]) == 3 && r[11] == "E_DB" && r[12] == [] && r[13] == [{name: "people"}], "sqlite schema/rollback/sequence")
+verify(r[14] == [{n: 250, s: 43625}] && r[15] == [{k: "z", blen: 42000}], "sqlite reads python file")
+"#.replace("__DB__", db.to_str().unwrap()).replace("__PYDB__", pydb.to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    // Python creates a database with a multi-page table, overflow blob, and unique index.
+    let prep_py = format!(r#"
+import sqlite3, os
+p = {:?}
+if os.path.exists(p): os.remove(p)
+c = sqlite3.connect(p)
+c.execute("CREATE TABLE u (k TEXT UNIQUE, v INTEGER)")
+c.execute("CREATE TABLE big (k TEXT, b BLOB)")
+c.executemany("INSERT INTO u VALUES (?,?)", [(f"k{{i:04d}}", i) for i in range(300)])
+c.execute("INSERT INTO big VALUES ('z', ?)", (b"0123456789" * 4200,))
+c.commit(); c.close()
+"#, pydb.to_str().unwrap());
+    assert!(Command::new("python3").args(["-c", &prep_py]).status().unwrap().success(), "python prepares sqlite fixture");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "sqlite engine interp stderr: {err}");
+    let _ = fs::remove_file(&db);
+    let bin_path = dir.join("sqlite_engine_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "sqlite engine build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "sqlite engine aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let check_py = format!(r#"
+import sqlite3
+p = {:?}
+c = sqlite3.connect(p)
+assert c.execute("pragma integrity_check").fetchall() == [("ok",)]
+names = [r[0] for r in c.execute("select name from sqlite_master where type='table' order by name")]
+assert names == ["comp", "people", "sqlite_sequence"], names
+assert c.execute("select id,name,age,bio from people order by id").fetchall() == [(1, "alice", 30, "hello"), (2, "bob", None, "none")]
+assert c.execute("select * from comp").fetchall() == [("x", 1, "z")]
+assert c.execute("select * from sqlite_sequence").fetchall() == [("people", 2)]
+c.execute("insert into comp values ('y', 1, 'w')")
+c.execute("update people set age = 50 where name = 'alice'")
+c.commit()
+assert c.execute("pragma integrity_check").fetchall() == [("ok",)]
+c.close()
+"#, db.to_str().unwrap());
+    assert!(Command::new("python3").args(["-c", &check_py]).status().unwrap().success(), "python validates built-in SQLite file");
+}

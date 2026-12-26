@@ -190,16 +190,20 @@ All timestamps are integer milliseconds since Unix epoch (Int).
 
 ## SQLite
 
-SQLite is linked statically into the `ail2` binary and into AOT binaries:
-the vendored amalgamation `vendor/sqlite3.c` (SQLite 3.50.3, public domain) is
-compiled once by `build.rs` (no Cargo dependencies; requires a C compiler such
-as `cc` or the mingw cross compiler), embedded in `ail2`, and written/linked
-into each AOT compile. No system `libsqlite3`/`sqlite3.dll` is needed at
-runtime. Errors are `E_DB`.
+SQLite support is a **built-in pure-Rust engine** (no C compiler, no `build.rs`,
+no vendored C amalgamation, no `libsqlite3`/`sqlite3.dll` at runtime, no Cargo
+dependencies). It reads and writes the real SQLite 3 file format for ordinary
+rowid tables: page 1 `sqlite_master`, multi-page table B-trees with interior
+pages and splits, overflow-page record chains, `INTEGER PRIMARY KEY` rowid
+aliasing, autoindex B-trees for single/composite `PRIMARY KEY` and `UNIQUE`
+constraints, and `AUTOINCREMENT` via `sqlite_sequence`. Files produced by
+`ail2` pass `PRAGMA integrity_check` and are readable/writable by standard
+`sqlite3` tools (and vice versa); complex SQL is executed in Rust, file
+compatibility is the subset described below. All errors are `E_DB`.
 
 - `sqlite_query(path, sql, params?) -> list<map>` (must return columns).
-  Column types: INTEGER->Int, FLOAT->Num, TEXT->string, BLOB->base64 string,
-  NULL->nil. Duplicate column names keep the last.
+  Column types: INTEGER->Int, FLOAT->Num, TEXT->string, BLOB->bytes, NULL->nil.
+  Duplicate column names keep the last. Empty result -> `[]`.
 - `sqlite_exec(path, sql, params?) -> {changes, last_id}` for DDL/DML; errors
   if the statement returns columns.
 - `sqlite_batch(path, ops, opts?) -> [results...]`: one connection for all ops.
@@ -207,11 +211,40 @@ runtime. Errors are `E_DB`.
   other ops return `{changes, last_id}`. Default `transaction: true` wraps in
   BEGIN/COMMIT and rolls back on any error (errors include the op index);
   `{transaction: false}` disables it. `:memory:` works inside a batch.
-- `params`: list binds `?` positionally; map binds `:name`/`@name`/`$name`;
+- `params`: list binds `?`/`?N` positionally; map binds `:name`/`@name`/`$name`;
   values: Int, Num, Bool (0/1), string -> TEXT, nil -> NULL, bytes -> BLOB
   (`{blob_base64: "..."}` is also accepted), maps/lists -> JSON TEXT.
 - Use `seq([fn() => sqlite_exec(...), fn() => sqlite_query(...)])` or a data
   dependency when operations across nodes touch the same DB path.
+
+Supported SQL: `CREATE [TEMP] TABLE [IF NOT EXISTS]` (column types/affinities,
+`PRIMARY KEY`, `INTEGER PRIMARY KEY [AUTOINCREMENT]`, `NOT NULL`, `UNIQUE`,
+`DEFAULT`, `CHECK`/`REFERENCES` accepted but not enforced, table-level
+`PRIMARY KEY (...)`/`UNIQUE (...)`), `DROP TABLE [IF EXISTS]`, `INSERT [OR ...]
+INTO ... VALUES (...), (...)` / `DEFAULT VALUES`, `SELECT [DISTINCT]` with
+`FROM`, `INNER`/`LEFT`/`CROSS`/comma joins and `ON`, `WHERE`, `GROUP BY`,
+`HAVING`, `ORDER BY` (ASC/DESC, aliases, ordinal positions), `LIMIT`/`OFFSET`,
+`UPDATE ... SET ... WHERE`, `DELETE ... WHERE`, `BEGIN`/`COMMIT`/`ROLLBACK`.
+Expressions: arithmetic, `||`, comparisons, `AND`/`OR`/`NOT`/`IS [NOT] NULL`/
+`IS`, `IN`, `LIKE`, `BETWEEN`, string/number/hex literals, parameters, `*`,
+`table.*`; aggregates `COUNT` (incl. `COUNT(*)`), `SUM`, `AVG`, `MIN`, `MAX`,
+`TOTAL`, `GROUP_CONCAT`; scalar functions `LOWER`, `UPPER`, `LENGTH`, `ABS`,
+`ROUND`, `COALESCE`, `IFNULL`, `NULLIF`, `SUBSTR`, `TRIM`/`LTRIM`/`RTRIM`,
+`TYPEOF`, `HEX`, `INSTR`, `REPLACE`, `LIKE`, `UNICODE`, `CHAR`, `RANDOM`,
+`MIN`/`MAX` (multi-arg). `sqlite_master`/`sqlite_schema` and
+`sqlite_sequence` are queryable. SQLite type affinity is applied on writes;
+`INTEGER PRIMARY KEY` columns are stored as NULL in records and reconstructed
+from the rowid (matching SQLite's file format).
+
+Deliberately not implemented (the engine is self-contained, not a port of
+SQLite): subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `CASE`, `CAST`, window
+functions, `GLOB`, `COLLATE`/custom collations, triggers/views, `ALTER TABLE`,
+foreign-key/CHECK enforcement, `WITHOUT ROWID` tables, `CREATE INDEX` (explicit
+indexes are not persisted/used; autoindexes for PK/UNIQUE are), `PRAGMA`
+statements, and multiple statements in one string (the first statement is
+executed, matching `sqlite_prepare`). Explicit indexes from externally-created
+files are ignored (table scans still work); rewriting such a file preserves
+tables/autoindexes/`sqlite_sequence`, not other index metadata.
 
 ## HTML / XML DOM (`html_parse`, `xml_parse`, `html_select`, `xml_find`, `node_text`, `node_attr`)
 

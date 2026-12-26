@@ -56,8 +56,8 @@ python3 examples/migrations/compare.py
     cert/hostname/IP verification; Windows auto-discovers OpenSSL DLLs; curl
     fallback only when OpenSSL is absent), plus WebSocket (permessage-deflate,
     subprotocols), multipart, ZIP64 + ZipCrypto-encrypted ZIP, TAR, YAML
-    anchors/tags/multi-doc, STATIC SQLite (vendored amalgamation linked into
-    interp + AOT; no runtime library), embedded IANA tzdata (works on Windows
+    anchors/tags/multi-doc, pure-Rust SQLite engine (real SQLite 3 file format;
+    no C compiler, no build.rs, no runtime library), embedded IANA tzdata (works on Windows
     without TZDIR), rich DOM selectors and gzip/deflate HTTP response decoding.
     On Unix OpenSSL is loaded from the system at runtime (Windows bundles
     OpenSSL 3 DLLs inside `ail2.exe` / beside AOT outputs); the only optional

@@ -10282,16 +10282,6 @@ fn dyn_open_names(names: &[&[u8]]) -> Option<usize> {
     }
 }
 
-fn dyn_open() -> Option<usize> {
-    if cfg!(target_os = "macos") {
-        dyn_open_names(&[b"libsqlite3.dylib\0", b"libsqlite3.0.dylib\0"])
-    } else if cfg!(windows) {
-        dyn_open_names(&[b"sqlite3.dll\0"])
-    } else {
-        dyn_open_names(&[b"libsqlite3.so.0\0", b"libsqlite3.so\0"])
-    }
-}
-
 fn dyn_sym(handle: usize, name: &str) -> Option<usize> {
     use std::ffi::CString;
     unsafe {
@@ -10310,281 +10300,2933 @@ fn dyn_sym(handle: usize, name: &str) -> Option<usize> {
         { let _ = (handle, c); None }
     }
 }
+// ---------------- Pure-Rust embedded SQLite-compatible database engine ----------------
+// No C compiler, no external sqlite library: reads/writes the SQLite 3 file
+// format for ordinary rowid tables and executes a practical SQL subset.
 
-type FnOpen = unsafe extern "C" fn(*const std::ffi::c_char, *mut *mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_char) -> std::ffi::c_int;
-type FnClose = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-type FnErrmsg = unsafe extern "C" fn(*mut std::ffi::c_void) -> *const std::ffi::c_char;
-type FnPrepare = unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, std::ffi::c_int, *mut *mut std::ffi::c_void, *mut *const std::ffi::c_char) -> std::ffi::c_int;
-type FnParamCount = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-type FnParamIndex = unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> std::ffi::c_int;
-type FnBindInt64 = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, i64) -> std::ffi::c_int;
-type FnBindDouble = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, f64) -> std::ffi::c_int;
-type FnBindText = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_char, std::ffi::c_int, *mut std::ffi::c_void) -> std::ffi::c_int;
-type FnBindNull = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int;
-type FnBindBlob = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int, *const std::ffi::c_void, std::ffi::c_int, *mut std::ffi::c_void) -> std::ffi::c_int;
-type FnStep = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-type FnColCount = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-type FnColName = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> *const std::ffi::c_char;
-type FnColType = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int;
-type FnColInt64 = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> i64;
-type FnColDouble = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> f64;
-type FnColText = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> *const u8;
-type FnColBytes = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int;
-type FnFinalize = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-type FnChanges = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-type FnLastId = unsafe extern "C" fn(*mut std::ffi::c_void) -> i64;
+#[derive(Clone, Debug)]
+enum SqVal { Null, Int(i64), Real(f64), Text(String), Blob(Vec<u8>) }
 
-struct SqliteApi {
-    open: FnOpen, close: FnClose, errmsg: FnErrmsg, prepare: FnPrepare,
-    bind_param_count: FnParamCount, bind_param_index: FnParamIndex,
-    bind_int64: FnBindInt64, bind_double: FnBindDouble, bind_text: FnBindText, bind_null: FnBindNull, bind_blob: FnBindBlob,
-    step: FnStep, col_count: FnColCount, col_name: FnColName, col_type: FnColType,
-    col_int64: FnColInt64, col_double: FnColDouble, col_text: FnColText, col_bytes: FnColBytes,
-    finalize: FnFinalize, changes: FnChanges, last_id: FnLastId,
-}
-
-static SQLITE_API: OnceLock<Option<SqliteApi>> = OnceLock::new();
-
-#[link(name = "sqlite3")]
-extern "C" {
-    fn sqlite3_open_v2(filename: *const std::ffi::c_char, ppDb: *mut *mut std::ffi::c_void, flags: std::ffi::c_int, zVfs: *const std::ffi::c_char) -> std::ffi::c_int;
-    fn sqlite3_close(db: *mut std::ffi::c_void) -> std::ffi::c_int;
-    fn sqlite3_errmsg(db: *mut std::ffi::c_void) -> *const std::ffi::c_char;
-    fn sqlite3_prepare_v2(db: *mut std::ffi::c_void, zSql: *const std::ffi::c_char, nByte: std::ffi::c_int, ppStmt: *mut *mut std::ffi::c_void, pzTail: *mut *const std::ffi::c_char) -> std::ffi::c_int;
-    fn sqlite3_bind_parameter_count(stmt: *mut std::ffi::c_void) -> std::ffi::c_int;
-    fn sqlite3_bind_parameter_index(stmt: *mut std::ffi::c_void, zName: *const std::ffi::c_char) -> std::ffi::c_int;
-    fn sqlite3_bind_int64(stmt: *mut std::ffi::c_void, idx: std::ffi::c_int, v: i64) -> std::ffi::c_int;
-    fn sqlite3_bind_double(stmt: *mut std::ffi::c_void, idx: std::ffi::c_int, v: f64) -> std::ffi::c_int;
-    fn sqlite3_bind_text(stmt: *mut std::ffi::c_void, idx: std::ffi::c_int, v: *const std::ffi::c_char, n: std::ffi::c_int, destructor: *mut std::ffi::c_void) -> std::ffi::c_int;
-    fn sqlite3_bind_null(stmt: *mut std::ffi::c_void, idx: std::ffi::c_int) -> std::ffi::c_int;
-    fn sqlite3_bind_blob(stmt: *mut std::ffi::c_void, idx: std::ffi::c_int, v: *const std::ffi::c_void, n: std::ffi::c_int, destructor: *mut std::ffi::c_void) -> std::ffi::c_int;
-    fn sqlite3_step(stmt: *mut std::ffi::c_void) -> std::ffi::c_int;
-    fn sqlite3_column_count(stmt: *mut std::ffi::c_void) -> std::ffi::c_int;
-    fn sqlite3_column_name(stmt: *mut std::ffi::c_void, i: std::ffi::c_int) -> *const std::ffi::c_char;
-    fn sqlite3_column_type(stmt: *mut std::ffi::c_void, i: std::ffi::c_int) -> std::ffi::c_int;
-    fn sqlite3_column_int64(stmt: *mut std::ffi::c_void, i: std::ffi::c_int) -> i64;
-    fn sqlite3_column_double(stmt: *mut std::ffi::c_void, i: std::ffi::c_int) -> f64;
-    fn sqlite3_column_text(stmt: *mut std::ffi::c_void, i: std::ffi::c_int) -> *const u8;
-    fn sqlite3_column_bytes(stmt: *mut std::ffi::c_void, i: std::ffi::c_int) -> std::ffi::c_int;
-    fn sqlite3_finalize(stmt: *mut std::ffi::c_void) -> std::ffi::c_int;
-    fn sqlite3_changes(db: *mut std::ffi::c_void) -> std::ffi::c_int;
-    fn sqlite3_last_insert_rowid(db: *mut std::ffi::c_void) -> i64;
-}
-
-fn load_sqlite_api() -> Option<SqliteApi> {
-    Some(SqliteApi {
-        open: sqlite3_open_v2,
-        close: sqlite3_close,
-        errmsg: sqlite3_errmsg,
-        prepare: sqlite3_prepare_v2,
-        bind_param_count: sqlite3_bind_parameter_count,
-        bind_param_index: sqlite3_bind_parameter_index,
-        bind_int64: sqlite3_bind_int64,
-        bind_double: sqlite3_bind_double,
-        bind_text: sqlite3_bind_text,
-        bind_null: sqlite3_bind_null,
-        bind_blob: sqlite3_bind_blob,
-        step: sqlite3_step,
-        col_count: sqlite3_column_count,
-        col_name: sqlite3_column_name,
-        col_type: sqlite3_column_type,
-        col_int64: sqlite3_column_int64,
-        col_double: sqlite3_column_double,
-        col_text: sqlite3_column_text,
-        col_bytes: sqlite3_column_bytes,
-        finalize: sqlite3_finalize,
-        changes: sqlite3_changes,
-        last_id: sqlite3_last_insert_rowid,
-    })
-}
-
-fn sqlite_api(node: &str) -> Result<&'static SqliteApi, AilError> {
-    let opt = SQLITE_API.get_or_init(load_sqlite_api);
-    match opt {
-        Some(a) => Ok(a),
-        None => Err(err("E_DB", "sqlite3 backend unavailable", node)),
-    }
-}
-
-struct SqliteDb { api: &'static SqliteApi, ptr: *mut std::ffi::c_void }
-impl Drop for SqliteDb {
-    fn drop(&mut self) { unsafe { (self.api.close)(self.ptr); } }
-}
-impl SqliteDb {
-    fn errmsg(&self) -> String {
-        unsafe {
-            let p = (self.api.errmsg)(self.ptr);
-            if p.is_null() { "unknown sqlite error".into() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+impl SqVal {
+    fn is_null(&self) -> bool { matches!(self, SqVal::Null) }
+    fn to_value(&self) -> Value {
+        match self {
+            SqVal::Null => Value::Nil,
+            SqVal::Int(i) => Value::Int(*i),
+            SqVal::Real(n) => Value::Num(*n),
+            SqVal::Text(s) => Value::str(s.as_str()),
+            SqVal::Blob(b) => Value::bytes(b.clone()),
         }
     }
-}
-
-struct SqliteStmt { api: &'static SqliteApi, ptr: *mut std::ffi::c_void }
-impl Drop for SqliteStmt {
-    fn drop(&mut self) { unsafe { (self.api.finalize)(self.ptr); } }
-}
-
-fn sqlite_open(api: &'static SqliteApi, path: &str, node: &str) -> Result<SqliteDb, AilError> {
-    let c = std::ffi::CString::new(path).map_err(|_| err("E_DB", "sqlite: path contains NUL", node))?;
-    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-    let rc = unsafe { (api.open)(c.as_ptr(), &mut ptr, 2 | 4, std::ptr::null()) };
-    if rc != 0 {
-        let msg = if ptr.is_null() { format!("open failed (rc {rc})") } else {
-            let db = SqliteDb { api, ptr };
-            db.errmsg()
-        };
-        return Err(err("E_DB", format!("sqlite open {path}: {msg}"), node));
-    }
-    if ptr.is_null() { return Err(err("E_DB", "sqlite open returned null connection", node)); }
-    Ok(SqliteDb { api, ptr })
-}
-
-fn sqlite_prepare(db: &SqliteDb, sql: &str, node: &str) -> Result<SqliteStmt, AilError> {
-    let c = std::ffi::CString::new(sql).map_err(|_| err("E_DB", "sqlite: SQL contains NUL", node))?;
-    let mut stmt: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut tail: *const std::ffi::c_char = std::ptr::null();
-    let rc = unsafe { (db.api.prepare)(db.ptr, c.as_ptr(), -1, &mut stmt, &mut tail) };
-    if rc != 0 || stmt.is_null() {
-        return Err(err("E_DB", format!("sqlite: {}", db.errmsg()), node));
-    }
-    Ok(SqliteStmt { api: db.api, ptr: stmt })
-}
-
-fn sqlite_bind_value(api: &'static SqliteApi, stmt: *mut std::ffi::c_void, idx: std::ffi::c_int, v: &Value, node: &str) -> Result<(), AilError> {
-    if let Some(bytes) = v.as_bytes_ref() {
-        let rc = unsafe { (api.bind_blob)(stmt, idx, bytes.as_ptr() as *const std::ffi::c_void, bytes.len() as std::ffi::c_int, (-1isize) as *mut std::ffi::c_void) };
-        if rc != 0 { return Err(err("E_DB", format!("sqlite bind blob failed (rc {rc})"), node)); }
-        return Ok(());
-    }
-    if let Some(m) = v.as_map_ref() {
-        if let Some(s) = m.get("blob_base64").and_then(|x| x.as_str_ref()) {
-            let bytes = b64_decode_bytes(s).map_err(|e| err("E_DB", format!("sqlite: invalid blob_base64: {e}"), node))?;
-            let rc = unsafe { (api.bind_blob)(stmt, idx, bytes.as_ptr() as *const std::ffi::c_void, bytes.len() as std::ffi::c_int, (-1isize) as *mut std::ffi::c_void) };
-            if rc != 0 { return Err(err("E_DB", format!("sqlite bind blob failed (rc {rc})"), node)); }
-            return Ok(());
-        }
-    }
-    let rc = unsafe {
-        if let Some(i) = v.as_int() { (api.bind_int64)(stmt, idx, i) }
-        else if let Some(n) = v.as_num() { (api.bind_double)(stmt, idx, n) }
-        else if let Some(b) = v.as_bool() { (api.bind_int64)(stmt, idx, if b { 1 } else { 0 }) }
-        else if v.is_nil() { (api.bind_null)(stmt, idx) }
-        else if let Some(s) = v.as_str_ref() {
-            (api.bind_text)(stmt, idx, s.as_ptr() as *const std::ffi::c_char, s.len() as std::ffi::c_int, (-1isize) as *mut std::ffi::c_void)
-        } else {
-            let js = v.to_json().unwrap_or_else(|_| v.display());
-            (api.bind_text)(stmt, idx, js.as_ptr() as *const std::ffi::c_char, js.len() as std::ffi::c_int, (-1isize) as *mut std::ffi::c_void)
-        }
-    };
-    if rc != 0 { return Err(err("E_DB", format!("sqlite bind failed (rc {rc})"), node)); }
-    Ok(())
-}
-
-fn sqlite_bind_params(api: &'static SqliteApi, db: &SqliteDb, stmt: &SqliteStmt, params: Option<&Value>, node: &str) -> Result<(), AilError> {
-    let p = match params { Some(v) if !v.is_nil() => v, _ => return Ok(()) };
-    if let Some(xs) = list_of(p) {
-        let count = unsafe { (api.bind_param_count)(stmt.ptr) };
-        if xs.len() > count as usize {
-            return Err(err("E_DB", format!("sqlite: {} parameters supplied but statement has {count} placeholders", xs.len()), node));
-        }
-        for (i, v) in xs.iter().enumerate() {
-            sqlite_bind_value(api, stmt.ptr, (i + 1) as std::ffi::c_int, v, node)?;
-        }
-        return Ok(());
-    }
-    if let Some(m) = p.as_map_ref() {
-        for (k, v) in m.iter() {
-            let key = if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') { k.to_string() } else { format!(":{k}") };
-            let ck = std::ffi::CString::new(key.as_str()).map_err(|_| err("E_DB", "sqlite: parameter name contains NUL", node))?;
-            let idx = unsafe { (api.bind_param_index)(stmt.ptr, ck.as_ptr()) };
-            if idx == 0 {
-                return Err(err("E_DB", format!("sqlite: unknown named parameter {key}"), node));
+    fn from_value(v: &Value, node: &str) -> Result<SqVal, AilError> {
+        if let Some(b) = v.as_bytes_ref() { return Ok(SqVal::Blob(b.to_vec())); }
+        if let Some(m) = v.as_map_ref() {
+            if let Some(s) = m.get("blob_base64").and_then(|x| x.as_str_ref()) {
+                let bytes = b64_decode_bytes(s).map_err(|e| err("E_DB", format!("sqlite: invalid blob_base64: {e}"), node))?;
+                return Ok(SqVal::Blob(bytes));
             }
-            sqlite_bind_value(api, stmt.ptr, idx, v, node)?;
         }
-        return Ok(());
+        if let Some(i) = v.as_int() { return Ok(SqVal::Int(i)); }
+        if let Some(n) = v.as_num() { return Ok(SqVal::Real(n)); }
+        if let Some(b) = v.as_bool() { return Ok(SqVal::Int(if b { 1 } else { 0 })); }
+        if v.is_nil() { return Ok(SqVal::Null); }
+        if let Some(s) = v.as_str_ref() { return Ok(SqVal::Text(s.to_string())); }
+        let js = v.to_json().unwrap_or_else(|_| v.display());
+        Ok(SqVal::Text(js))
     }
-    Err(err("E_TYPE", "sqlite: params must be a list, a map, or nil", node))
-}
-
-fn sqlite_column_value(api: &'static SqliteApi, stmt: &SqliteStmt, i: std::ffi::c_int) -> Value {
-    let ty = unsafe { (api.col_type)(stmt.ptr, i) };
-    match ty {
-        1 => Value::Int(unsafe { (api.col_int64)(stmt.ptr, i) }),
-        2 => Value::Num(unsafe { (api.col_double)(stmt.ptr, i) }),
-        3 | 4 => unsafe {
-            let p = (api.col_text)(stmt.ptr, i);
-            let n = (api.col_bytes)(stmt.ptr, i);
-            if p.is_null() || n <= 0 { return if ty == 4 { Value::str("") } else { Value::str("") }; }
-            let bytes = std::slice::from_raw_parts(p, n as usize);
-            if ty == 4 {
-                Value::bytes(bytes.to_vec())
-            } else {
-                Value::str(String::from_utf8_lossy(bytes).into_owned())
+    fn as_num_f64(&self) -> Option<f64> {
+        match self {
+            SqVal::Int(i) => Some(*i as f64),
+            SqVal::Real(n) => Some(*n),
+            SqVal::Text(s) => {
+                let t = s.trim();
+                if let Ok(i) = t.parse::<i64>() { return Some(i as f64); }
+                t.parse::<f64>().ok()
             }
-        },
-        _ => Value::Nil,
+            SqVal::Blob(b) => {
+                let s = String::from_utf8_lossy(b);
+                s.trim().parse::<f64>().ok()
+            }
+            SqVal::Null => None,
+        }
+    }
+    fn as_int_lossy(&self) -> i64 {
+        match self {
+            SqVal::Int(i) => *i,
+            SqVal::Real(n) => *n as i64,
+            SqVal::Text(s) => s.trim().parse::<i64>().unwrap_or_else(|_| s.trim().parse::<f64>().unwrap_or(0.0) as i64),
+            _ => 0,
+        }
+    }
+    fn as_text_lossy(&self) -> String {
+        match self {
+            SqVal::Null => String::new(),
+            SqVal::Int(i) => i.to_string(),
+            SqVal::Real(n) => format_sql_real(*n),
+            SqVal::Text(s) => s.clone(),
+            SqVal::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+        }
     }
 }
 
-fn sqlite_collect_rows(api: &'static SqliteApi, db: &SqliteDb, stmt: &SqliteStmt, node: &str) -> Result<Vec<Value>, AilError> {
-    let ncols = unsafe { (api.col_count)(stmt.ptr) };
-    let names: Vec<String> = (0..ncols).map(|i| unsafe {
-        let p = (api.col_name)(stmt.ptr, i);
-        if p.is_null() { format!("column_{i}") } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
-    }).collect();
-    let mut rows = Vec::new();
-    loop {
-        let rc = unsafe { (api.step)(stmt.ptr) };
-        match rc {
-            100 => {
-                let mut m = BTreeMap::new();
-                for i in 0..ncols {
-                    let v = sqlite_column_value(api, stmt, i);
-                    m.insert(names[i as usize].clone(), v);
+fn format_sql_real(n: f64) -> String {
+    if n.is_nan() { return String::new(); }
+    if n.is_infinite() { return if n > 0.0 { "Inf".into() } else { "-Inf".into() }; }
+    let s = format!("{n}");
+    if s.contains('.') || s.contains('e') || s.contains('E') { s } else { format!("{s}.0") }
+}
+
+fn sq_type_rank(v: &SqVal) -> u8 {
+    match v { SqVal::Null => 0, SqVal::Int(_) | SqVal::Real(_) => 1, SqVal::Text(_) => 2, SqVal::Blob(_) => 3 }
+}
+
+fn sql_cmp(a: &SqVal, b: &SqVal) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ra = sq_type_rank(a);
+    let rb = sq_type_rank(b);
+    if ra != rb { return ra.cmp(&rb); }
+    match (a, b) {
+        (SqVal::Null, SqVal::Null) => Ordering::Equal,
+        (SqVal::Int(x), SqVal::Int(y)) => x.cmp(y),
+        (SqVal::Real(x), SqVal::Real(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (SqVal::Int(x), SqVal::Real(y)) => (*x as f64).partial_cmp(y).unwrap_or(Ordering::Equal),
+        (SqVal::Real(x), SqVal::Int(y)) => x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Equal),
+        (SqVal::Text(x), SqVal::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (SqVal::Blob(x), SqVal::Blob(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+impl PartialEq for SqVal { fn eq(&self, other: &Self) -> bool { sql_cmp(self, other) == std::cmp::Ordering::Equal } }
+impl Eq for SqVal {}
+impl PartialOrd for SqVal { fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(sql_cmp(self, other)) } }
+impl Ord for SqVal { fn cmp(&self, other: &Self) -> std::cmp::Ordering { sql_cmp(self, other) } }
+
+fn sql_truthy(v: &SqVal) -> bool {
+    match v {
+        SqVal::Null => false,
+        SqVal::Int(i) => *i != 0,
+        SqVal::Real(n) => *n != 0.0 && !n.is_nan(),
+        SqVal::Text(s) => s.trim().parse::<f64>().map(|x| x != 0.0).unwrap_or(false),
+        SqVal::Blob(_) => false,
+    }
+}
+
+fn sql_num_bin(a: &SqVal, b: &SqVal, op: &str) -> SqVal {
+    if a.is_null() || b.is_null() { return SqVal::Null; }
+    let both_int = matches!(a, SqVal::Int(_)) && matches!(b, SqVal::Int(_));
+    if both_int {
+        if let (SqVal::Int(x), SqVal::Int(y)) = (a, b) {
+            match op {
+                "+" => if let Some(r) = x.checked_add(*y) { return SqVal::Int(r); } else { return SqVal::Real(*x as f64 + *y as f64); },
+                "-" => if let Some(r) = x.checked_sub(*y) { return SqVal::Int(r); } else { return SqVal::Real(*x as f64 - *y as f64); },
+                "*" => if let Some(r) = x.checked_mul(*y) { return SqVal::Int(r); } else { return SqVal::Real(*x as f64 * *y as f64); },
+                "/" => {
+                    if *y == 0 { return SqVal::Null; }
+                    if *x % *y == 0 || (*x < 0) != (*y < 0) { return SqVal::Int(*x / *y); }
+                    return SqVal::Real(*x as f64 / *y as f64);
                 }
-                rows.push(Value::map(m));
+                "%" => { if *y == 0 { return SqVal::Null; } return SqVal::Int(x % y); }
+                _ => {}
             }
-            101 => break,
-            _ => return Err(err("E_DB", format!("sqlite: {}", db.errmsg()), node)),
         }
     }
-    Ok(rows)
+    let x = a.as_num_f64().unwrap_or(0.0);
+    let y = b.as_num_f64().unwrap_or(0.0);
+    let r = match op {
+        "+" => x + y, "-" => x - y, "*" => x * y,
+        "/" => { if y == 0.0 { return SqVal::Null; } x / y }
+        "%" => { if y == 0.0 { return SqVal::Null; } x % y }
+        _ => 0.0,
+    };
+    SqVal::Real(r)
 }
 
-fn sqlite_exec_stmt(api: &'static SqliteApi, db: &SqliteDb, stmt: &SqliteStmt, node: &str) -> Result<Value, AilError> {
+fn sql_like_impl(text: &str, pat: &str) -> bool {
+    let t: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let p: Vec<char> = pat.chars().flat_map(|c| c.to_lowercase()).collect();
+    fn go(t: &[char], p: &[char]) -> bool {
+        if p.is_empty() { return t.is_empty(); }
+        match p[0] {
+            '%' => {
+                if go(t, &p[1..]) { return true; }
+                if t.is_empty() { return false; }
+                go(&t[1..], p)
+            }
+            '_' => !t.is_empty() && go(&t[1..], &p[1..]),
+            c => !t.is_empty() && t[0] == c && go(&t[1..], &p[1..]),
+        }
+    }
+    go(&t, &p)
+}
+
+// --- SQLite file format (record encoding, B-tree read/write) ---
+
+fn sq_put_varint(out: &mut Vec<u8>, v: u64) {
+    if v <= 0x7f { out.push(v as u8); return; }
+    let mut buf = [0u8; 9];
+    if v > 0x00ff_ffff_ffff_ffff {
+        buf[8] = (v & 0xff) as u8;
+        let mut x = v >> 8;
+        for i in (0..8).rev() {
+            buf[i] = ((x & 0x7f) as u8) | 0x80;
+            x >>= 7;
+        }
+        out.extend_from_slice(&buf);
+        return;
+    }
+    let mut n = 0usize;
+    let mut x = v;
+    while x > 0 { buf[n] = (x & 0x7f) as u8; n += 1; x >>= 7; }
+    for i in (0..n).rev() {
+        let mut b = buf[i];
+        if i > 0 { b |= 0x80; }
+        out.push(b);
+    }
+}
+
+fn sq_varint_len(v: u64) -> usize {
+    let mut out = Vec::new();
+    sq_put_varint(&mut out, v);
+    out.len()
+}
+
+fn sq_get_varint(data: &[u8], pos: &mut usize) -> Result<i64, String> {
+    let mut v: u64 = 0;
+    for i in 0..9 {
+        if *pos >= data.len() { return Err("truncated varint in database".into()); }
+        let b = data[*pos];
+        *pos += 1;
+        if i == 8 {
+            v = (v << 8) | (b as u64);
+            return Ok(v as i64);
+        }
+        v = (v << 7) | ((b & 0x7f) as u64);
+        if b & 0x80 == 0 { return Ok(v as i64); }
+    }
+    Ok(v as i64)
+}
+
+fn sq_serial_type(v: &SqVal) -> u64 {
+    match v {
+        SqVal::Null => 0,
+        SqVal::Int(i) => {
+            let x = *i;
+            if x == 0 { 8 } else if x == 1 { 9 }
+            else if (-128..=127).contains(&x) { 1 }
+            else if (-32768..=32767).contains(&x) { 2 }
+            else if (-8388608..=8388607).contains(&x) { 3 }
+            else if (-2147483648..=2147483647).contains(&x) { 4 }
+            else if (-140737488355328..=140737488355327).contains(&x) { 5 }
+            else { 6 }
+        }
+        SqVal::Real(_) => 7,
+        SqVal::Text(s) => 13 + 2 * s.as_bytes().len() as u64,
+        SqVal::Blob(b) => 12 + 2 * b.len() as u64,
+    }
+}
+
+fn sq_encode_record(vals: &[SqVal]) -> Vec<u8> {
+    let mut serials = Vec::new();
+    for v in vals { sq_put_varint(&mut serials, sq_serial_type(v)); }
+    let mut hdr_len = serials.len() + 1;
     loop {
-        let rc = unsafe { (api.step)(stmt.ptr) };
-        match rc {
-            100 => continue,
-            101 => break,
-            _ => return Err(err("E_DB", format!("sqlite: {}", db.errmsg()), node)),
+        let vl = sq_varint_len(hdr_len as u64);
+        let new_len = vl + serials.len();
+        if new_len == hdr_len { break; }
+        hdr_len = new_len;
+    }
+    let mut out = Vec::new();
+    sq_put_varint(&mut out, hdr_len as u64);
+    out.extend_from_slice(&serials);
+    for v in vals {
+        match v {
+            SqVal::Null => {}
+            SqVal::Int(i) => {
+                let st = sq_serial_type(v);
+                let x = *i;
+                match st {
+                    8 | 9 => {}
+                    1 => out.push(x as i8 as u8),
+                    2 => out.extend_from_slice(&(x as i16).to_be_bytes()),
+                    3 => out.extend_from_slice(&(x as i32).to_be_bytes()[1..4]),
+                    4 => out.extend_from_slice(&(x as i32).to_be_bytes()),
+                    5 => out.extend_from_slice(&x.to_be_bytes()[2..8]),
+                    _ => out.extend_from_slice(&x.to_be_bytes()),
+                }
+            }
+            SqVal::Real(n) => out.extend_from_slice(&n.to_be_bytes()),
+            SqVal::Text(s) => out.extend_from_slice(s.as_bytes()),
+            SqVal::Blob(b) => out.extend_from_slice(b),
         }
     }
-    let changes = unsafe { (api.changes)(db.ptr) } as i64;
-    let last_id = unsafe { (api.last_id)(db.ptr) };
-    Ok(map_of(vec![("changes", Value::Int(changes)), ("last_id", Value::Int(last_id))]))
+    out
 }
 
-fn sqlite_simple_exec(db: &SqliteDb, sql: &str, node: &str) -> Result<(), AilError> {
-    let stmt = sqlite_prepare(db, sql, node)?;
-    let _ = sqlite_exec_stmt(db.api, db, &stmt, node)?;
+fn sq_decode_record(payload: &[u8]) -> Result<Vec<SqVal>, String> {
+    let mut pos = 0usize;
+    let hdr_size = sq_get_varint(payload, &mut pos)? as usize;
+    if hdr_size < pos || hdr_size > payload.len() { return Err("invalid record header size".into()); }
+    let mut serials = Vec::new();
+    while pos < hdr_size {
+        serials.push(sq_get_varint(payload, &mut pos)?);
+    }
+    let mut dpos = hdr_size;
+    let mut out = Vec::with_capacity(serials.len());
+    for st in serials {
+        let v = match st {
+            0 => SqVal::Null,
+            1 => { if dpos + 1 > payload.len() { return Err("truncated int8".into()); } let x = payload[dpos] as i8 as i64; dpos += 1; SqVal::Int(x) }
+            2 => { if dpos + 2 > payload.len() { return Err("truncated int16".into()); } let x = i16::from_be_bytes([payload[dpos], payload[dpos + 1]]) as i64; dpos += 2; SqVal::Int(x) }
+            3 => { if dpos + 3 > payload.len() { return Err("truncated int24".into()); } let x = ((payload[dpos] as i8 as i32) << 16 | (payload[dpos + 1] as i32) << 8 | payload[dpos + 2] as i32) as i64; dpos += 3; SqVal::Int(x) }
+            4 => { if dpos + 4 > payload.len() { return Err("truncated int32".into()); } let x = i32::from_be_bytes([payload[dpos], payload[dpos + 1], payload[dpos + 2], payload[dpos + 3]]) as i64; dpos += 4; SqVal::Int(x) }
+            5 => { if dpos + 6 > payload.len() { return Err("truncated int48".into()); } let mut b = [0u8; 8]; b[2..8].copy_from_slice(&payload[dpos..dpos + 6]); let mut x = i64::from_be_bytes(b); if x & (1i64 << 47) != 0 { x |= !0i64 << 48; } dpos += 6; SqVal::Int(x) }
+            6 => { if dpos + 8 > payload.len() { return Err("truncated int64".into()); } let mut b = [0u8; 8]; b.copy_from_slice(&payload[dpos..dpos + 8]); dpos += 8; SqVal::Int(i64::from_be_bytes(b)) }
+            7 => { if dpos + 8 > payload.len() { return Err("truncated float".into()); } let mut b = [0u8; 8]; b.copy_from_slice(&payload[dpos..dpos + 8]); dpos += 8; SqVal::Real(f64::from_be_bytes(b)) }
+            8 => SqVal::Int(0),
+            9 => SqVal::Int(1),
+            10 | 11 => return Err("reserved serial type".into()),
+            n if n >= 12 => {
+                let len = (if n % 2 == 0 { (n - 12) / 2 } else { (n - 13) / 2 }) as usize;
+                if dpos + len > payload.len() { return Err("truncated blob/text".into()); }
+                let bytes = &payload[dpos..dpos + len];
+                dpos += len;
+                if n % 2 == 0 { SqVal::Blob(bytes.to_vec()) } else { SqVal::Text(String::from_utf8_lossy(bytes).into_owned()) }
+            }
+            _ => return Err("invalid serial type".into()),
+        };
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn sq_page_size(data: &[u8]) -> Result<usize, String> {
+    if data.len() < 100 || &data[0..16] != b"SQLite format 3\0" { return Err("file is not a SQLite database".into()); }
+    let raw = u16::from_be_bytes([data[16], data[17]]);
+    let ps = if raw == 1 { 65536usize } else { raw as usize };
+    if ps < 512 || ps > 65536 || !ps.is_power_of_two() { return Err(format!("invalid SQLite page size {ps}")); }
+    Ok(ps)
+}
+
+fn sq_read_page<'a>(data: &'a [u8], page_size: usize, pg: u32) -> Result<&'a [u8], String> {
+    if pg == 0 { return Err("invalid page number 0".into()); }
+    let off = (pg as usize - 1).checked_mul(page_size).ok_or_else(|| "page offset overflow".to_string())?;
+    data.get(off..off + page_size).ok_or_else(|| format!("page {pg} out of bounds"))
+}
+
+fn sq_local_payload_len(payload_len: usize, usable: usize) -> usize {
+    let max_local = usable - 35;
+    if payload_len <= max_local { return payload_len; }
+    let min_local = ((usable - 12) * 32 / 255) - 23;
+    let mut local = min_local + ((payload_len - min_local) % (usable - 4));
+    if local > max_local { local = min_local; }
+    local
+}
+
+fn sq_read_btree_rows(data: &[u8], page_size: usize, usable: usize, root: u32) -> Result<Vec<(i64, Vec<SqVal>)>, String> {
+    fn walk(data: &[u8], page_size: usize, usable: usize, pg: u32, depth: usize, out: &mut Vec<(i64, Vec<SqVal>)>) -> Result<(), String> {
+        if depth > 64 { return Err("B-tree too deep".into()); }
+        let page = sq_read_page(data, page_size, pg)?;
+        let base = if pg == 1 { 100usize } else { 0usize };
+        if base + 8 > page.len() { return Err("truncated B-tree page header".into()); }
+        let typ = page[base];
+        let ncell = u16::from_be_bytes([page[base + 3], page[base + 4]]) as usize;
+        match typ {
+            0x0d => {
+                for i in 0..ncell {
+                    let ptr_off = base + 8 + i * 2;
+                    if ptr_off + 2 > page.len() { return Err("truncated cell pointer array".into()); }
+                    let cell_off = u16::from_be_bytes([page[ptr_off], page[ptr_off + 1]]) as usize;
+                    if cell_off >= page.len() { return Err("cell pointer out of bounds".into()); }
+                    let cell = &page[cell_off..];
+                    let mut p = 0usize;
+                    let payload_len = sq_get_varint(cell, &mut p)? as usize;
+                    let rowid = sq_get_varint(cell, &mut p)?;
+                    let local = sq_local_payload_len(payload_len, usable);
+                    if p + local > cell.len() { return Err("truncated local payload".into()); }
+                    let mut payload = cell[p..p + local].to_vec();
+                    if local < payload_len {
+                        if p + local + 4 > cell.len() { return Err("missing overflow pointer".into()); }
+                        let mut ov = u32::from_be_bytes([cell[p + local], cell[p + local + 1], cell[p + local + 2], cell[p + local + 3]]);
+                        let mut guard = 0usize;
+                        while payload.len() < payload_len {
+                            guard += 1;
+                            if guard > 1_000_000 || ov == 0 { return Err("broken overflow chain".into()); }
+                            let op = sq_read_page(data, page_size, ov)?;
+                            let next = u32::from_be_bytes([op[0], op[1], op[2], op[3]]);
+                            let take = (usable - 4).min(payload_len - payload.len());
+                            payload.extend_from_slice(&op[4..4 + take]);
+                            ov = next;
+                        }
+                    }
+                    let vals = sq_decode_record(&payload)?;
+                    out.push((rowid, vals));
+                }
+            }
+            0x05 => {
+                let mut children: Vec<u32> = Vec::new();
+                for i in 0..ncell {
+                    let ptr_off = base + 12 + i * 2;
+                    if ptr_off + 2 > page.len() { return Err("truncated interior cell pointer".into()); }
+                    let cell_off = u16::from_be_bytes([page[ptr_off], page[ptr_off + 1]]) as usize;
+                    if cell_off + 4 > page.len() { return Err("interior cell out of bounds".into()); }
+                    let child = u32::from_be_bytes([page[cell_off], page[cell_off + 1], page[cell_off + 2], page[cell_off + 3]]);
+                    children.push(child);
+                }
+                if base + 12 > page.len() { return Err("truncated interior header".into()); }
+                let right = u32::from_be_bytes([page[base + 8], page[base + 9], page[base + 10], page[base + 11]]);
+                children.push(right);
+                for ch in children { walk(data, page_size, usable, ch, depth + 1, out)?; }
+            }
+            _ => return Err(format!("unsupported B-tree page type 0x{typ:02x}")),
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(data, page_size, usable, root, 0, &mut out)?;
+    out.sort_by_key(|(rowid, _)| *rowid);
+    Ok(out)
+}
+
+struct SqPageWriter { page_size: usize, pages: Vec<Vec<u8>> }
+impl SqPageWriter {
+    fn new(page_size: usize) -> Self { SqPageWriter { page_size, pages: vec![vec![0u8; page_size]] } }
+    fn alloc(&mut self) -> u32 {
+        self.pages.push(vec![0u8; self.page_size]);
+        self.pages.len() as u32
+    }
+    fn make_leaf_cell(&mut self, rowid: i64, record: &[u8]) -> Vec<u8> {
+        let usable = self.page_size;
+        let local = sq_local_payload_len(record.len(), usable);
+        let mut cell = Vec::new();
+        sq_put_varint(&mut cell, record.len() as u64);
+        sq_put_varint(&mut cell, rowid as u64);
+        cell.extend_from_slice(&record[..local]);
+        if local < record.len() {
+            let mut prev: Option<u32> = None;
+            let mut first = 0u32;
+            for ch in record[local..].chunks(usable - 4) {
+                let pg = self.alloc();
+                if first == 0 { first = pg; }
+                if let Some(pp) = prev {
+                    let poff = (pp as usize - 1) * usable;
+                    self.pages[pp as usize - 1][poff - poff..poff - poff + 4].copy_from_slice(&pg.to_be_bytes());
+                }
+                let off = (pg as usize - 1) * usable;
+                self.pages[pg as usize - 1][off - off + 4..off - off + 4 + ch.len()].copy_from_slice(ch);
+                prev = Some(pg);
+            }
+            cell.extend_from_slice(&first.to_be_bytes());
+        }
+        cell
+    }
+}
+
+fn sq_build_table_btree(pw: &mut SqPageWriter, rows: &[(i64, Vec<SqVal>)]) -> Result<u32, String> {
+    let ps = pw.page_size;
+    let mut cells: Vec<(i64, Vec<u8>)> = Vec::with_capacity(rows.len());
+    for (rowid, vals) in rows {
+        let rec = sq_encode_record(vals);
+        let cell = pw.make_leaf_cell(*rowid, &rec);
+        if cell.len() + 10 > ps { return Err("row too large for page".into()); }
+        cells.push((*rowid, cell));
+    }
+    // pack leaf pages
+    let mut children: Vec<(u32, i64)> = Vec::new();
+    let mut idx = 0usize;
+    if cells.is_empty() {
+        let pg = pw.alloc();
+        let mut page = vec![0u8; ps];
+        page[0] = 0x0d;
+        let cs = if ps == 65536 { 0u16 } else { ps as u16 };
+        page[5..7].copy_from_slice(&cs.to_be_bytes());
+        pw.pages[pg as usize - 1] = page;
+        return Ok(pg);
+    }
+    while idx < cells.len() {
+        let mut group: Vec<&(i64, Vec<u8>)> = Vec::new();
+        let mut total = 0usize;
+        while idx < cells.len() {
+            let cell_len = cells[idx].1.len();
+            let new_n = group.len() + 1;
+            if 8 + 2 * new_n + total + cell_len <= ps {
+                total += cell_len;
+                group.push(&cells[idx]);
+                idx += 1;
+            } else { break; }
+        }
+        let pg = pw.alloc();
+        let mut page = vec![0u8; ps];
+        let content_start = ps - total;
+        let mut cursor = content_start;
+        for (ci, (rowid, cell)) in group.iter().enumerate() {
+            page[cursor..cursor + cell.len()].copy_from_slice(cell);
+            let poff = 8 + ci * 2;
+            page[poff..poff + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
+            cursor += cell.len();
+            let _ = rowid;
+        }
+        page[0] = 0x0d;
+        page[3..5].copy_from_slice(&(group.len() as u16).to_be_bytes());
+        let cs = if ps == 65536 { 0u16 } else { content_start as u16 };
+        page[5..7].copy_from_slice(&cs.to_be_bytes());
+        pw.pages[pg as usize - 1] = page;
+        let max_rowid = group.last().unwrap().0;
+        children.push((pg, max_rowid));
+    }
+    while children.len() > 1 {
+        let mut next: Vec<(u32, i64)> = Vec::new();
+        let mut i = 0usize;
+        while i < children.len() {
+            let mut group: Vec<(u32, i64)> = Vec::new();
+            let mut used = 12usize;
+            while i < children.len() {
+                if group.is_empty() { group.push(children[i]); i += 1; continue; }
+                let prev_key = group.last().unwrap().1 as u64;
+                let cell_len = 4 + sq_varint_len(prev_key);
+                if used + cell_len + 2 <= ps {
+                    group.push(children[i]); i += 1; used += cell_len + 2;
+                } else { break; }
+            }
+            if group.len() == 1 {
+                next.push(group[0]);
+                continue;
+            }
+            let pg = pw.alloc();
+            let mut page = vec![0u8; ps];
+            let ncell = group.len() - 1;
+            let mut cells_bytes: Vec<Vec<u8>> = Vec::new();
+            for j in 0..ncell {
+                let mut c = Vec::new();
+                c.extend_from_slice(&group[j].0.to_be_bytes());
+                sq_put_varint(&mut c, group[j].1 as u64);
+                cells_bytes.push(c);
+            }
+            let total: usize = cells_bytes.iter().map(|c| c.len()).sum();
+            let content_start = ps - total;
+            let mut cursor = content_start;
+            for (ci, c) in cells_bytes.iter().enumerate() {
+                page[cursor..cursor + c.len()].copy_from_slice(c);
+                let poff = 12 + ci * 2;
+                page[poff..poff + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
+                cursor += c.len();
+            }
+            page[0] = 0x05;
+            page[3..5].copy_from_slice(&(ncell as u16).to_be_bytes());
+            let cs = if ps == 65536 { 0u16 } else { content_start as u16 };
+            page[5..7].copy_from_slice(&cs.to_be_bytes());
+            let right = group.last().unwrap().0;
+            page[8..12].copy_from_slice(&right.to_be_bytes());
+            pw.pages[pg as usize - 1] = page;
+            let max_key = group.last().unwrap().1;
+            next.push((pg, max_key));
+        }
+        children = next;
+    }
+    Ok(children[0].0)
+}
+
+fn sq_build_master_page1(pw: &mut SqPageWriter, rows: &[(i64, Vec<SqVal>)]) -> Result<(), String> {
+    let ps = pw.page_size;
+    let mut cells: Vec<(i64, Vec<u8>)> = Vec::new();
+    for (rowid, vals) in rows {
+        let rec = sq_encode_record(vals);
+        let cell = pw.make_leaf_cell(*rowid, &rec);
+        cells.push((*rowid, cell));
+    }
+    let total_cells: usize = cells.iter().map(|(_, c)| c.len()).sum();
+    let header_size = 100 + 8;
+    if rows.is_empty() {
+        // empty master leaf on page 1
+    } else if header_size + 2 * cells.len() + total_cells > ps {
+        return Err("too many tables for the built-in SQLite schema page (split not supported)".into());
+    }
+    let mut page = vec![0u8; ps];
+    let content_start = if rows.is_empty() { ps } else { ps - total_cells };
+    let mut cursor = content_start;
+    for (ci, (_, cell)) in cells.iter().enumerate() {
+        page[cursor..cursor + cell.len()].copy_from_slice(cell);
+        let poff = 100 + 8 + ci * 2;
+        page[poff..poff + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
+        cursor += cell.len();
+    }
+    page[100] = 0x0d;
+    page[103..105].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+    let cs = if ps == 65536 { 0u16 } else { content_start as u16 };
+    page[105..107].copy_from_slice(&cs.to_be_bytes());
+    pw.pages[0] = page;
     Ok(())
+}
+
+
+fn sq_make_index_cell(pw: &mut SqPageWriter, payload: &[u8]) -> Vec<u8> {
+    let usable = pw.page_size;
+    let max_local = ((usable - 12) * 64 / 255) - 23;
+    let min_local = ((usable - 12) * 32 / 255) - 23;
+    let local = if payload.len() <= max_local { payload.len() } else {
+        let mut l = min_local + ((payload.len() - min_local) % (usable - 4));
+        if l > max_local { l = min_local; }
+        l
+    };
+    let mut cell = Vec::new();
+    sq_put_varint(&mut cell, payload.len() as u64);
+    cell.extend_from_slice(&payload[..local]);
+    if local < payload.len() {
+        let mut prev: Option<u32> = None;
+        let mut first = 0u32;
+        for ch in payload[local..].chunks(usable - 4) {
+            let pg = pw.alloc();
+            if first == 0 { first = pg; }
+            if let Some(pp) = prev {
+                let pbuf = &mut pw.pages[pp as usize - 1];
+                pbuf[0..4].copy_from_slice(&pg.to_be_bytes());
+            }
+            let buf = &mut pw.pages[pg as usize - 1];
+            buf[4..4 + ch.len()].copy_from_slice(ch);
+            prev = Some(pg);
+        }
+        cell.extend_from_slice(&first.to_be_bytes());
+    }
+    cell
+}
+
+fn sq_ix_local_len(payload_len: usize, ps: usize) -> usize {
+    let max_local = ((ps - 12) * 64 / 255) - 23;
+    if payload_len <= max_local { return payload_len; }
+    let min_local = ((ps - 12) * 32 / 255) - 23;
+    let mut l = min_local + ((payload_len - min_local) % (ps - 4));
+    if l > max_local { l = min_local; }
+    l
+}
+
+fn sq_ix_cell_len(payload_len: usize, ps: usize) -> usize {
+    let local = sq_ix_local_len(payload_len, ps);
+    let mut n = sq_varint_len(payload_len as u64) + local;
+    if local < payload_len { n += 4; }
+    n
+}
+
+fn sq_ix_leaf_weight(keys: &[Vec<u8>], ps: usize) -> usize {
+    let mut w = 8 + 2 * keys.len();
+    for k in keys { w += sq_ix_cell_len(k.len(), ps); }
+    w
+}
+
+fn sq_ix_interior_weight(keys: &[Vec<u8>], ps: usize) -> usize {
+    let mut w = 12 + 2 * keys.len();
+    for k in keys { w += 4 + sq_ix_cell_len(k.len(), ps); }
+    w
+}
+
+struct SqIxNode {
+    leaf: bool,
+    keys: Vec<Vec<u8>>,
+    children: Vec<usize>,
+}
+
+fn sq_ix_split_point_leaf(keys: &[Vec<u8>], ps: usize) -> usize {
+    let n = keys.len();
+    let mut best = n / 2;
+    let mut best_score = usize::MAX;
+    for mid in 0..n {
+        let lw = sq_ix_leaf_weight(&keys[..mid], ps);
+        let rw = sq_ix_leaf_weight(&keys[mid + 1..], ps);
+        if lw <= ps && rw <= ps {
+            let score = lw.max(rw);
+            if score < best_score { best_score = score; best = mid; }
+        }
+    }
+    best
+}
+
+fn sq_ix_split_point_interior(keys: &[Vec<u8>], ps: usize) -> usize {
+    let n = keys.len();
+    let mut best = n / 2;
+    let mut best_score = usize::MAX;
+    for mid in 0..n {
+        let lw = sq_ix_interior_weight(&keys[..mid], ps);
+        let rw = sq_ix_interior_weight(&keys[mid + 1..], ps);
+        if lw <= ps && rw <= ps {
+            let score = lw.max(rw);
+            if score < best_score { best_score = score; best = mid; }
+        }
+    }
+    best
+}
+
+fn sq_ix_insert(nodes: &mut Vec<SqIxNode>, idx: usize, key: Vec<u8>, ps: usize) -> Option<(Vec<u8>, usize)> {
+    if nodes[idx].leaf {
+        nodes[idx].keys.push(key);
+        if sq_ix_leaf_weight(&nodes[idx].keys, ps) <= ps { return None; }
+        let keys = std::mem::take(&mut nodes[idx].keys);
+        let mid = sq_ix_split_point_leaf(&keys, ps);
+        let sep = keys[mid].clone();
+        let left: Vec<Vec<u8>> = keys[..mid].to_vec();
+        let right: Vec<Vec<u8>> = keys[mid + 1..].to_vec();
+        nodes[idx].keys = left;
+        let ni = nodes.len();
+        nodes.push(SqIxNode { leaf: true, keys: right, children: Vec::new() });
+        Some((sep, ni))
+    } else {
+        let last_child = *nodes[idx].children.last().unwrap();
+        let promoted = sq_ix_insert(nodes, last_child, key, ps);
+        if let Some((sep, new_child)) = promoted {
+            nodes[idx].keys.push(sep);
+            nodes[idx].children.push(new_child);
+            if sq_ix_interior_weight(&nodes[idx].keys, ps) <= ps { return None; }
+            let keys = std::mem::take(&mut nodes[idx].keys);
+            let children = std::mem::take(&mut nodes[idx].children);
+            let mid = sq_ix_split_point_interior(&keys, ps);
+            let sep2 = keys[mid].clone();
+            let left_keys: Vec<Vec<u8>> = keys[..mid].to_vec();
+            let left_children: Vec<usize> = children[..=mid].to_vec();
+            let right_keys: Vec<Vec<u8>> = keys[mid + 1..].to_vec();
+            let right_children: Vec<usize> = children[mid + 1..].to_vec();
+            nodes[idx].keys = left_keys;
+            nodes[idx].children = left_children;
+            let ni = nodes.len();
+            nodes.push(SqIxNode { leaf: false, keys: right_keys, children: right_children });
+            Some((sep2, ni))
+        } else { None }
+    }
+}
+
+fn sq_build_index_btree(pw: &mut SqPageWriter, entries: &[(Vec<SqVal>, i64)]) -> Result<u32, String> {
+    let ps = pw.page_size;
+    if entries.is_empty() {
+        let pg = pw.alloc();
+        let mut page = vec![0u8; ps];
+        page[0] = 0x0a;
+        let cs = if ps == 65536 { 0u16 } else { ps as u16 };
+        page[5..7].copy_from_slice(&cs.to_be_bytes());
+        pw.pages[pg as usize - 1] = page;
+        return Ok(pg);
+    }
+    let mut keyed: Vec<(Vec<SqVal>, i64)> = entries.to_vec();
+    keyed.sort_by(|a, b| {
+        for (x, y) in a.0.iter().zip(b.0.iter()) {
+            let c = sql_cmp(x, y);
+            if c != std::cmp::Ordering::Equal { return c; }
+        }
+        a.1.cmp(&b.1)
+    });
+    let mut nodes: Vec<SqIxNode> = vec![SqIxNode { leaf: true, keys: Vec::new(), children: Vec::new() }];
+    let mut root = 0usize;
+    for (vals, _rid) in keyed {
+        let rec = sq_encode_record(&vals);
+        let leaf_cell = sq_ix_cell_len(rec.len(), ps);
+        if leaf_cell + 10 > ps { return Err("index entry too large for page".into()); }
+        if let Some((sep, new_child)) = sq_ix_insert(&mut nodes, root, rec, ps) {
+            let old_root = root;
+            let ni = nodes.len();
+            nodes.push(SqIxNode { leaf: false, keys: vec![sep], children: vec![old_root, new_child] });
+            root = ni;
+        }
+    }
+    let node_pages: Vec<u32> = (0..nodes.len()).map(|_| pw.alloc()).collect();
+    for (ni, node) in nodes.iter().enumerate() {
+        let pg = node_pages[ni];
+        let mut page = vec![0u8; ps];
+        if node.leaf {
+            let mut cell_bytes: Vec<Vec<u8>> = Vec::new();
+            for key in &node.keys {
+                cell_bytes.push(sq_make_index_cell(pw, key));
+            }
+            let total: usize = cell_bytes.iter().map(|c| c.len()).sum();
+            let content_start = ps - total;
+            let mut cursor = content_start;
+            for (ci, c) in cell_bytes.iter().enumerate() {
+                page[cursor..cursor + c.len()].copy_from_slice(c);
+                let poff = 8 + ci * 2;
+                page[poff..poff + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
+                cursor += c.len();
+            }
+            page[0] = 0x0a;
+            page[3..5].copy_from_slice(&(cell_bytes.len() as u16).to_be_bytes());
+            let cs = if ps == 65536 { 0u16 } else { content_start as u16 };
+            page[5..7].copy_from_slice(&cs.to_be_bytes());
+        } else {
+            let mut cell_bytes: Vec<Vec<u8>> = Vec::new();
+            for (ki, key) in node.keys.iter().enumerate() {
+                let body = sq_make_index_cell(pw, key);
+                let mut c = Vec::new();
+                let child = node_pages[node.children[ki]];
+                c.extend_from_slice(&child.to_be_bytes());
+                c.extend_from_slice(&body);
+                cell_bytes.push(c);
+            }
+            let total: usize = cell_bytes.iter().map(|c| c.len()).sum();
+            let content_start = ps - total;
+            let mut cursor = content_start;
+            for (ci, c) in cell_bytes.iter().enumerate() {
+                page[cursor..cursor + c.len()].copy_from_slice(c);
+                let poff = 12 + ci * 2;
+                page[poff..poff + 2].copy_from_slice(&(cursor as u16).to_be_bytes());
+                cursor += c.len();
+            }
+            page[0] = 0x02;
+            page[3..5].copy_from_slice(&(cell_bytes.len() as u16).to_be_bytes());
+            let cs = if ps == 65536 { 0u16 } else { content_start as u16 };
+            page[5..7].copy_from_slice(&cs.to_be_bytes());
+            let right = node_pages[*node.children.last().unwrap()];
+            page[8..12].copy_from_slice(&right.to_be_bytes());
+        }
+        pw.pages[pg as usize - 1] = page;
+    }
+    Ok(node_pages[root])
+}
+
+fn sq_parse_unique_sets(sql: &str, cols: &[SqCol]) -> Vec<Vec<usize>> {
+    let toks = match sq_tokenize(sql) { Ok(t) => t, Err(_) => return Vec::new() };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        if matches!(&toks[i], SqTok::Ident(s) if s.eq_ignore_ascii_case("UNIQUE")) {
+            let mut j = i + 1;
+            while matches!(&toks[j], SqTok::Ident(s) if s.eq_ignore_ascii_case("ON") || s.eq_ignore_ascii_case("CONFLICT") || s.eq_ignore_ascii_case("ROLLBACK") || s.eq_ignore_ascii_case("ABORT") || s.eq_ignore_ascii_case("FAIL") || s.eq_ignore_ascii_case("IGNORE") || s.eq_ignore_ascii_case("REPLACE")) {
+                j += 1;
+            }
+            if matches!(toks.get(j), Some(SqTok::Punct(p)) if p == "(") {
+                j += 1;
+                let mut set = Vec::new();
+                while j < toks.len() {
+                    match &toks[j] {
+                        SqTok::Ident(name) => {
+                            if let Some(ix) = cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)) { set.push(ix); }
+                            j += 1;
+                            // skip optional COLLATE name / ASC / DESC
+                            while j < toks.len() {
+                                match &toks[j] {
+                                    SqTok::Punct(p) if p == "," || p == ")" => break,
+                                    SqTok::Ident(s) if s.eq_ignore_ascii_case("COLLATE") => { j += 2; }
+                                    SqTok::Ident(s) if s.eq_ignore_ascii_case("ASC") || s.eq_ignore_ascii_case("DESC") => { j += 1; }
+                                    _ => { j += 1; }
+                                }
+                            }
+                        }
+                        SqTok::Punct(p) if p == ")" => break,
+                        SqTok::Punct(p) if p == "," => { j += 1; }
+                        _ => { j += 1; }
+                    }
+                    if matches!(toks.get(j), Some(SqTok::Punct(p)) if p == ")") { break; }
+                }
+                if !set.is_empty() { out.push(set); }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn sq_table_index_columns(tbl: &SqTable) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let pk_cols: Vec<usize> = tbl.cols.iter().enumerate()
+        .filter(|(i, c)| c.pk && tbl.ipk != Some(*i))
+        .map(|(i, _)| i).collect();
+    if !pk_cols.is_empty() { out.push(pk_cols); }
+    for set in sq_parse_unique_sets(&tbl.sql, &tbl.cols) {
+        if !set.is_empty() && !out.iter().any(|x| x == &set) { out.push(set); }
+    }
+    for (i, c) in tbl.cols.iter().enumerate() {
+        if c.unique && !c.pk {
+            let set = vec![i];
+            if !out.iter().any(|x| x == &set) { out.push(set); }
+        }
+    }
+    out
+}
+
+fn sq_table_needs_sequence(tbl: &SqTable) -> bool {
+    let sql_u = tbl.sql.to_ascii_uppercase();
+    sql_u.contains("AUTOINCREMENT") && tbl.ipk.is_some()
+}
+
+fn sq_db_write_file(db: &SqDb) -> Result<Vec<u8>, String> {
+    let page_size = 4096usize;
+    let mut pw = SqPageWriter::new(page_size);
+    let mut roots: Vec<u32> = Vec::new();
+    let mut index_roots: Vec<Vec<(String, u32)>> = Vec::new();
+    for tbl in &db.tables {
+        let rows: Vec<(i64, Vec<SqVal>)> = tbl.rows.iter().map(|(rid, vals)| {
+            let mut v = vals.clone();
+            if let Some(ix) = tbl.ipk {
+                if ix < v.len() { v[ix] = SqVal::Null; }
+            }
+            (*rid, v)
+        }).collect();
+        let root = sq_build_table_btree(&mut pw, &rows)?;
+        roots.push(root);
+        let idx_sets = sq_table_index_columns(tbl);
+        let mut idx_roots = Vec::new();
+        for (n, set) in idx_sets.iter().enumerate() {
+            let mut entries: Vec<(Vec<SqVal>, i64)> = Vec::new();
+            for (rid, vals) in &tbl.rows {
+                let mut key: Vec<SqVal> = set.iter().map(|i| vals.get(*i).cloned().unwrap_or(SqVal::Null)).collect();
+                key.push(SqVal::Int(*rid));
+                entries.push((key, *rid));
+            }
+            let iroot = sq_build_index_btree(&mut pw, &entries)?;
+            idx_roots.push((format!("sqlite_autoindex_{}_{}", tbl.name, n + 1), iroot));
+        }
+        index_roots.push(idx_roots);
+    }
+    let mut seq_rows: Vec<(i64, Vec<SqVal>)> = Vec::new();
+    let mut seq_rowid = 1i64;
+    for tbl in &db.tables {
+        if sq_table_needs_sequence(tbl) && tbl.auto_next > 1 {
+            let seq = tbl.auto_next.saturating_sub(1).max(tbl.rows.keys().next_back().copied().unwrap_or(0));
+            seq_rows.push((seq_rowid, vec![SqVal::Text(tbl.name.clone()), SqVal::Int(seq)]));
+            seq_rowid += 1;
+        }
+    }
+    let seq_root = if db.tables.iter().any(sq_table_needs_sequence) {
+        Some(sq_build_table_btree(&mut pw, &seq_rows)?)
+    } else { None };
+    let mut master: Vec<(i64, Vec<SqVal>)> = Vec::new();
+    let mut mrow = 1i64;
+    for (i, tbl) in db.tables.iter().enumerate() {
+        master.push((mrow, vec![
+            SqVal::Text("table".into()),
+            SqVal::Text(tbl.name.clone()),
+            SqVal::Text(tbl.name.clone()),
+            SqVal::Int(roots[i] as i64),
+            SqVal::Text(tbl.sql.clone()),
+        ]));
+        mrow += 1;
+        for (iname, iroot) in &index_roots[i] {
+            master.push((mrow, vec![
+                SqVal::Text("index".into()),
+                SqVal::Text(iname.clone()),
+                SqVal::Text(tbl.name.clone()),
+                SqVal::Int(*iroot as i64),
+                SqVal::Null,
+            ]));
+            mrow += 1;
+        }
+    }
+    if let Some(sroot) = seq_root {
+        master.push((mrow, vec![
+            SqVal::Text("table".into()),
+            SqVal::Text("sqlite_sequence".into()),
+            SqVal::Text("sqlite_sequence".into()),
+            SqVal::Int(sroot as i64),
+            SqVal::Text("CREATE TABLE sqlite_sequence(name,seq)".into()),
+        ]));
+    }
+    sq_build_master_page1(&mut pw, &master)?;
+    let npages = pw.pages.len();
+    let mut file: Vec<u8> = Vec::with_capacity(npages * page_size);
+    for p in &pw.pages { file.extend_from_slice(p); }
+    {
+        let h = &mut file[0..100];
+        h[0..16].copy_from_slice(b"SQLite format 3\0");
+        h[16..18].copy_from_slice(&(page_size as u16).to_be_bytes());
+        h[18] = 1; h[19] = 1;
+        h[20] = 0;
+        h[21] = 64; h[22] = 32; h[23] = 32;
+        h[24..28].copy_from_slice(&1u32.to_be_bytes());
+        h[28..32].copy_from_slice(&(npages as u32).to_be_bytes());
+        h[32..36].copy_from_slice(&0u32.to_be_bytes());
+        h[36..40].copy_from_slice(&0u32.to_be_bytes());
+        h[40..44].copy_from_slice(&1u32.to_be_bytes());
+        h[44..48].copy_from_slice(&4u32.to_be_bytes());
+        h[48..52].copy_from_slice(&0u32.to_be_bytes());
+        h[52..56].copy_from_slice(&0u32.to_be_bytes());
+        h[56..60].copy_from_slice(&1u32.to_be_bytes());
+        h[60..64].copy_from_slice(&0u32.to_be_bytes());
+        h[64..68].copy_from_slice(&0u32.to_be_bytes());
+        h[68..72].copy_from_slice(&0u32.to_be_bytes());
+        for b in h[72..92].iter_mut() { *b = 0; }
+        h[92..96].copy_from_slice(&1u32.to_be_bytes());
+        h[96..100].copy_from_slice(&3046000u32.to_be_bytes());
+    }
+    Ok(file)
+}
+
+#[derive(Clone, Debug)]
+struct SqCol {
+    name: String,
+    decl: String,
+    pk: bool,
+    not_null: bool,
+    unique: bool,
+    default: Option<SqVal>,
+}
+
+#[derive(Clone, Debug)]
+struct SqTable {
+    name: String,
+    cols: Vec<SqCol>,
+    rows: std::collections::BTreeMap<i64, Vec<SqVal>>,
+    sql: String,
+    ipk: Option<usize>,
+    auto_next: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SqDb {
+    tables: Vec<SqTable>,
+    last_id: i64,
+}
+
+impl SqDb {
+    fn table_index(&self, name: &str) -> Option<usize> {
+        self.tables.iter().position(|t| t.name.eq_ignore_ascii_case(name))
+    }
+    fn is_memory_path(path: &str) -> bool {
+        path == ":memory:" || path.starts_with("file::memory:") || path.starts_with("file:memory:")
+    }
+    fn load(path: &str) -> Result<SqDb, String> {
+        if Self::is_memory_path(path) { return Ok(SqDb::default()); }
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SqDb::default()),
+            Err(e) => return Err(format!("unable to open database file: {e}")),
+        };
+        if data.is_empty() { return Ok(SqDb::default()); }
+        let ps = sq_page_size(&data)?;
+        if data.len() < ps { return Err("truncated database file".into()); }
+        let reserved = data[20] as usize;
+        let usable = ps.saturating_sub(reserved);
+        if usable < 480 { return Err("invalid reserved space in database".into()); }
+        let master_rows = sq_read_btree_rows(&data, ps, usable, 1)?;
+        let mut db = SqDb::default();
+        let mut seq_root: Option<u32> = None;
+        for (_, vals) in master_rows {
+            if vals.len() < 5 { continue; }
+            let typ = vals[0].as_text_lossy();
+            if !typ.eq_ignore_ascii_case("table") { continue; }
+            let name = vals[1].as_text_lossy();
+            if name.eq_ignore_ascii_case("sqlite_sequence") {
+                if let SqVal::Int(i) = vals[3] { if i > 0 { seq_root = Some(i as u32); } }
+                continue;
+            }
+            if name.to_ascii_lowercase().starts_with("sqlite_") { continue; }
+            let root = match vals[3] { SqVal::Int(i) => i as u32, SqVal::Real(n) => n as u32, _ => 0 };
+            if root == 0 { continue; }
+            let sql = vals[4].as_text_lossy();
+            let cols = sq_parse_create_schema(&sql)?;
+            let ipk = if cols.iter().filter(|c| c.pk).count() == 1 {
+                cols.iter().position(|c| c.pk && c.decl.trim().eq_ignore_ascii_case("INTEGER"))
+            } else { None };
+            let raw_rows = sq_read_btree_rows(&data, ps, usable, root)?;
+            let mut rows = std::collections::BTreeMap::new();
+            for (rowid, rvals) in raw_rows {
+                let mut vals = vec![SqVal::Null; cols.len()];
+                for (i, v) in rvals.into_iter().enumerate() {
+                    if i < vals.len() { vals[i] = v; }
+                }
+                if let Some(ix) = ipk {
+                    if ix < vals.len() { vals[ix] = SqVal::Int(rowid); }
+                }
+                rows.insert(rowid, vals);
+            }
+            let auto_next = rows.keys().next_back().map(|r| r + 1).unwrap_or(1)
+                .max(ipk.and_then(|ix| rows.values().filter_map(|v| match v.get(ix) { Some(SqVal::Int(i)) => Some(*i + 1), _ => None }).max()).unwrap_or(1));
+            db.tables.push(SqTable { name, cols, rows, sql, ipk, auto_next });
+        }
+        if let Some(root) = seq_root {
+            if let Ok(seq_rows) = sq_read_btree_rows(&data, ps, usable, root) {
+                for (_, vals) in seq_rows {
+                    if vals.len() < 2 { continue; }
+                    let tname = vals[0].as_text_lossy();
+                    let seq = match &vals[1] { SqVal::Int(i) => *i, SqVal::Real(n) => *n as i64, _ => continue };
+                    for tbl in db.tables.iter_mut() {
+                        if tbl.name.eq_ignore_ascii_case(&tname) && sq_table_needs_sequence(tbl) {
+                            let min_next = seq.saturating_add(1).max(1);
+                            if tbl.auto_next < min_next { tbl.auto_next = min_next; }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(db)
+    }
+    fn store(&self, path: &str) -> Result<(), String> {
+        if Self::is_memory_path(path) { return Ok(()); }
+        let file = sq_db_write_file(self)?;
+        std::fs::write(path, file).map_err(|e| format!("unable to write database file: {e}"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SqTok { Ident(String), Str(String), Num(String), Param(String), Punct(String), Eof }
+
+fn sq_tokenize(sql: &str) -> Result<Vec<SqTok>, String> {
+    let cs: Vec<char> = sql.chars().collect();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < cs.len() {
+        let c = cs[i];
+        if c.is_whitespace() { i += 1; continue; }
+        if c == '-' && i + 1 < cs.len() && cs[i + 1] == '-' {
+            while i < cs.len() && cs[i] != '\n' { i += 1; }
+            continue;
+        }
+        if c == '/' && i + 1 < cs.len() && cs[i + 1] == '*' {
+            i += 2;
+            while i + 1 < cs.len() && !(cs[i] == '*' && cs[i + 1] == '/') { i += 1; }
+            if i + 1 < cs.len() { i += 2; }
+            continue;
+        }
+        if c == '\'' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < cs.len() {
+                if cs[i] == '\'' {
+                    if i + 1 < cs.len() && cs[i + 1] == '\'' { s.push('\''); i += 2; continue; }
+                    i += 1; closed = true; break;
+                }
+                s.push(cs[i]); i += 1;
+            }
+            if !closed { return Err("unterminated string literal".into()); }
+            out.push(SqTok::Str(s));
+            continue;
+        }
+        if c == '"' || c == '`' {
+            let q = c; i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < cs.len() {
+                if cs[i] == q {
+                    if i + 1 < cs.len() && cs[i + 1] == q { s.push(q); i += 2; continue; }
+                    i += 1; closed = true; break;
+                }
+                s.push(cs[i]); i += 1;
+            }
+            if !closed { return Err("unterminated quoted identifier".into()); }
+            out.push(SqTok::Ident(s));
+            continue;
+        }
+        if c == '[' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < cs.len() {
+                if cs[i] == ']' { i += 1; closed = true; break; }
+                s.push(cs[i]); i += 1;
+            }
+            if !closed { return Err("unterminated bracketed identifier".into()); }
+            out.push(SqTok::Ident(s));
+            continue;
+        }
+        if c.is_ascii_digit() || (c == '.' && i + 1 < cs.len() && cs[i + 1].is_ascii_digit()) {
+            let start = i;
+            if c == '0' && i + 1 < cs.len() && (cs[i + 1] == 'x' || cs[i + 1] == 'X') {
+                i += 2;
+                while i < cs.len() && cs[i].is_ascii_hexdigit() { i += 1; }
+            } else {
+                while i < cs.len() && (cs[i].is_ascii_digit() || cs[i] == '.') { i += 1; }
+                if i < cs.len() && (cs[i] == 'e' || cs[i] == 'E') {
+                    let save = i;
+                    i += 1;
+                    if i < cs.len() && (cs[i] == '+' || cs[i] == '-') { i += 1; }
+                    let ds = i;
+                    while i < cs.len() && cs[i].is_ascii_digit() { i += 1; }
+                    if i == ds { i = save; }
+                }
+            }
+            out.push(SqTok::Num(cs[start..i].iter().collect()));
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_' || cs[i] == '$') { i += 1; }
+            out.push(SqTok::Ident(cs[start..i].iter().collect()));
+            continue;
+        }
+        if c == '?' || c == ':' || c == '@' || c == '$' {
+            let start = i;
+            i += 1;
+            if c == '?' {
+                while i < cs.len() && cs[i].is_ascii_digit() { i += 1; }
+            } else {
+                while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') { i += 1; }
+                if i == start + 1 { return Err(format!("invalid parameter near '{c}'")); }
+            }
+            out.push(SqTok::Param(cs[start..i].iter().collect()));
+            continue;
+        }
+        let two: String = if i + 1 < cs.len() { cs[i..i + 2].iter().collect() } else { String::new() };
+        if matches!(two.as_str(), "||" | "<=" | ">=" | "<>" | "!=" | "==") {
+            out.push(SqTok::Punct(two));
+            i += 2;
+            continue;
+        }
+        if "(),.*+-/%=<>;~".contains(c) {
+            out.push(SqTok::Punct(c.to_string()));
+            i += 1;
+            continue;
+        }
+        return Err(format!("unexpected character '{c}' in SQL"));
+    }
+    out.push(SqTok::Eof);
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+enum SqExpr {
+    Lit(SqVal),
+    Param(String),
+    Column(Option<String>, String),
+    Unary(String, Box<SqExpr>),
+    Binary(String, Box<SqExpr>, Box<SqExpr>),
+    Func(String, Vec<SqExpr>, bool, bool), // name, args, distinct, star
+    IsNull(Box<SqExpr>, bool),
+    InList(Box<SqExpr>, Vec<SqExpr>, bool),
+    Between(Box<SqExpr>, Box<SqExpr>, Box<SqExpr>, bool),
+    Like(Box<SqExpr>, Box<SqExpr>, bool),
+}
+
+#[derive(Clone, Debug)]
+enum SqSelectItem { Star, TableStar(String), Expr(SqExpr, Option<String>) }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SqJoinKind { First, Inner, Left, Cross }
+
+#[derive(Clone, Debug)]
+struct SqFromTable { name: String, alias: Option<String>, join: SqJoinKind, on: Option<SqExpr> }
+
+#[derive(Clone, Debug)]
+struct SqOrderItem { expr: SqExpr, desc: bool }
+
+#[derive(Clone, Debug)]
+enum SqStmt {
+    CreateTable { name: String, if_not_exists: bool, cols: Vec<SqCol>, sql: String },
+    DropTable { name: String, if_exists: bool },
+    Insert { table: String, columns: Option<Vec<String>>, rows: Vec<Vec<SqExpr>> },
+    Select { distinct: bool, items: Vec<SqSelectItem>, from: Vec<SqFromTable>, where_expr: Option<SqExpr>, group_by: Vec<SqExpr>, having: Option<SqExpr>, order_by: Vec<SqOrderItem>, limit: Option<SqExpr>, offset: Option<SqExpr> },
+    Update { table: String, sets: Vec<(String, SqExpr)>, where_expr: Option<SqExpr> },
+    Delete { table: String, where_expr: Option<SqExpr> },
+    Begin, Commit, Rollback,
+}
+
+struct SqParser {
+    toks: Vec<SqTok>,
+    pos: usize,
+    raw: String,
+    param_count: usize,
+    param_names: std::collections::BTreeMap<String, usize>,
+}
+
+const SQ_CLAUSE_KWS: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "NATURAL", "ON", "SET", "VALUES", "INTO", "UNION", "EXCEPT", "INTERSECT", "AS", "AND", "OR"];
+
+impl SqParser {
+    fn new(sql: &str) -> Result<Self, String> {
+        let toks = sq_tokenize(sql)?;
+        Ok(SqParser { toks, pos: 0, raw: sql.trim().trim_end_matches(';').trim().to_string(), param_count: 0, param_names: std::collections::BTreeMap::new() })
+    }
+    fn peek(&self) -> &SqTok { self.toks.get(self.pos).unwrap_or(&SqTok::Eof) }
+    fn peek_at(&self, n: usize) -> &SqTok { self.toks.get(self.pos + n).unwrap_or(&SqTok::Eof) }
+    fn next_tok(&mut self) -> SqTok { let t = self.peek().clone(); if self.pos < self.toks.len() { self.pos += 1; } t }
+    fn is_kw(t: &SqTok, kw: &str) -> bool { matches!(t, SqTok::Ident(s) if s.eq_ignore_ascii_case(kw)) }
+    fn peek_kw(&self, kw: &str) -> bool { Self::is_kw(self.peek(), kw) }
+    fn peek_kw_at(&self, n: usize, kw: &str) -> bool { Self::is_kw(self.peek_at(n), kw) }
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.peek_kw(kw) { self.pos += 1; true } else { false }
+    }
+    fn expect_kw(&mut self, kw: &str) -> Result<(), String> {
+        if self.eat_kw(kw) { Ok(()) } else { Err(format!("expected {kw}, found {}", self.tok_desc())) }
+    }
+    fn tok_desc(&self) -> String {
+        match self.peek() {
+            SqTok::Ident(s) => s.clone(), SqTok::Str(s) => format!("'{s}'"), SqTok::Num(s) => s.clone(),
+            SqTok::Param(s) => s.clone(), SqTok::Punct(s) => s.clone(), SqTok::Eof => "end of SQL".into(),
+        }
+    }
+    fn eat_punct(&mut self, p: &str) -> bool {
+        if matches!(self.peek(), SqTok::Punct(x) if x == p) { self.pos += 1; true } else { false }
+    }
+    fn expect_punct(&mut self, p: &str) -> Result<(), String> {
+        if self.eat_punct(p) { Ok(()) } else { Err(format!("expected '{p}', found {}", self.tok_desc())) }
+    }
+    fn parse_ident(&mut self) -> Result<String, String> {
+        match self.next_tok() {
+            SqTok::Ident(s) => Ok(s),
+            SqTok::Str(s) => Ok(s),
+            t => Err(format!("expected identifier, found {}", match t { SqTok::Eof => "end of SQL".into(), x => format!("{x:?}") })),
+        }
+    }
+    fn parse_name_or_alias(&mut self) -> Result<Option<String>, String> {
+        if self.eat_kw("AS") { return Ok(Some(self.parse_ident()?)); }
+        if let SqTok::Ident(s) = self.peek() {
+            if !SQ_CLAUSE_KWS.iter().any(|k| s.eq_ignore_ascii_case(k)) {
+                let al = s.clone(); self.pos += 1; return Ok(Some(al));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl SqParser {
+    fn skip_balanced_parens(&mut self) -> Result<(), String> {
+        self.expect_punct("(")?;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.next_tok() {
+                SqTok::Punct(p) if p == "(" => depth += 1,
+                SqTok::Punct(p) if p == ")" => depth -= 1,
+                SqTok::Eof => return Err("unbalanced parentheses in SQL".into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn parse_default_literal(&mut self) -> Option<SqVal> {
+        let mut neg = false;
+        if self.eat_punct("-") { neg = true; } else { self.eat_punct("+"); }
+        let v = match self.next_tok() {
+            SqTok::Num(s) => {
+                let val = if s.starts_with("0x") || s.starts_with("0X") {
+                    i64::from_str_radix(&s[2..], 16).ok().map(|x| if neg { SqVal::Int(-x) } else { SqVal::Int(x) })
+                } else if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s.parse::<f64>().ok().map(|x| SqVal::Real(if neg { -x } else { x }))
+                } else {
+                    s.parse::<i64>().ok().map(|x| SqVal::Int(if neg { -x } else { x }))
+                        .or_else(|| s.parse::<f64>().ok().map(|x| SqVal::Real(if neg { -x } else { x })))
+                };
+                val
+            }
+            SqTok::Str(s) => Some(SqVal::Text(s)),
+            SqTok::Ident(s) => {
+                if s.eq_ignore_ascii_case("NULL") { Some(SqVal::Null) }
+                else if s.eq_ignore_ascii_case("TRUE") { Some(SqVal::Int(1)) }
+                else if s.eq_ignore_ascii_case("FALSE") { Some(SqVal::Int(0)) }
+                else { None }
+            }
+            SqTok::Punct(p) if p == "(" => {
+                let inner = self.parse_default_literal();
+                let _ = self.skip_balanced_parens_after_open();
+                inner
+            }
+            _ => None,
+        };
+        v
+    }
+    fn skip_balanced_parens_after_open(&mut self) -> Result<(), String> {
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.next_tok() {
+                SqTok::Punct(p) if p == "(" => depth += 1,
+                SqTok::Punct(p) if p == ")" => depth -= 1,
+                SqTok::Eof => return Err("unbalanced parentheses in SQL".into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn parse_column_def(&mut self) -> Result<SqCol, String> {
+        let name = self.parse_ident()?;
+        let mut decl = String::new();
+        while !matches!(self.peek(), SqTok::Punct(p) if p == "," || p == ")") && !matches!(self.peek(), SqTok::Eof) {
+            if self.peek_kw("PRIMARY") || self.peek_kw("NOT") || self.peek_kw("UNIQUE") || self.peek_kw("DEFAULT")
+                || self.peek_kw("CHECK") || self.peek_kw("COLLATE") || self.peek_kw("REFERENCES")
+                || self.peek_kw("CONSTRAINT") || self.peek_kw("GENERATED") || self.peek_kw("NULL") || self.peek_kw("AUTOINCREMENT") {
+                break;
+            }
+            if self.eat_punct("(") {
+                let mut d = 0usize;
+                while d > 0 || !self.eat_punct(")") {
+                    match self.next_tok() {
+                        SqTok::Punct(p) if p == "(" => d += 1,
+                        SqTok::Punct(p) if p == ")" => { if d == 0 { break; } d -= 1; }
+                        SqTok::Eof => return Err("unterminated column type".into()),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            match self.next_tok() {
+                SqTok::Ident(s) => { if !decl.is_empty() { decl.push(' '); } decl.push_str(&s); }
+                SqTok::Num(s) => { if !decl.is_empty() { decl.push(' '); } decl.push_str(&s); }
+                _ => break,
+            }
+        }
+        let mut col = SqCol { name, decl, pk: false, not_null: false, unique: false, default: None };
+        loop {
+            if matches!(self.peek(), SqTok::Punct(p) if p == "," || p == ")") || matches!(self.peek(), SqTok::Eof) { break; }
+            if self.eat_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                col.pk = true;
+                let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
+                let _ = self.eat_kw("AUTOINCREMENT");
+            } else if self.eat_kw("NOT") {
+                self.expect_kw("NULL")?;
+                col.not_null = true;
+            } else if self.eat_kw("NULL") {
+            } else if self.eat_kw("UNIQUE") {
+                col.unique = true;
+            } else if self.eat_kw("DEFAULT") {
+                col.default = self.parse_default_literal();
+            } else if self.eat_kw("CHECK") {
+                self.skip_balanced_parens()?;
+            } else if self.eat_kw("COLLATE") {
+                let _ = self.parse_ident();
+            } else if self.eat_kw("REFERENCES") {
+                let _ = self.parse_ident();
+                if matches!(self.peek(), SqTok::Punct(p) if p == "(") { self.skip_balanced_parens()?; }
+                while self.peek_kw("ON") {
+                    self.pos += 1;
+                    let _ = self.next_tok();
+                    if self.peek_kw("SET") || self.peek_kw("CASCADE") || self.peek_kw("RESTRICT") || self.peek_kw("NO") {
+                        let _ = self.next_tok();
+                        if self.peek_kw("NULL") || self.peek_kw("DEFAULT") || self.peek_kw("ACTION") { let _ = self.next_tok(); }
+                    }
+                }
+            } else if self.eat_kw("CONSTRAINT") {
+                let _ = self.parse_ident();
+            } else if self.eat_kw("GENERATED") {
+                let _ = self.eat_kw("ALWAYS");
+                if self.eat_kw("AS") { if matches!(self.peek(), SqTok::Punct(p) if p == "(") { self.skip_balanced_parens()?; } }
+                let _ = self.eat_kw("STORED") || self.eat_kw("VIRTUAL");
+            } else {
+                // consume unknown constraint token(s)
+                self.next_tok();
+            }
+        }
+        Ok(col)
+    }
+    fn parse_create_table(&mut self) -> Result<SqStmt, String> {
+        self.expect_kw("CREATE")?;
+        let _ = self.eat_kw("TEMP") || self.eat_kw("TEMPORARY");
+        self.expect_kw("TABLE")?;
+        let mut if_not_exists = false;
+        if self.eat_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            if_not_exists = true;
+        }
+        let name = self.parse_ident()?;
+        if self.eat_kw("AS") { return Err("CREATE TABLE AS SELECT is not supported".into()); }
+        self.expect_punct("(")?;
+        let mut cols: Vec<SqCol> = Vec::new();
+        let mut table_pk: Vec<String> = Vec::new();
+        loop {
+            if matches!(self.peek(), SqTok::Punct(p) if p == ")") { break; }
+            if self.eat_punct(",") { continue; }
+            let mut is_table_constraint = false;
+            if self.eat_kw("CONSTRAINT") {
+                let _ = self.parse_ident();
+                is_table_constraint = true;
+            }
+            if self.peek_kw("PRIMARY") || self.peek_kw("UNIQUE") || self.peek_kw("FOREIGN") || self.peek_kw("CHECK") {
+                is_table_constraint = true;
+            }
+            if is_table_constraint {
+                if self.eat_kw("PRIMARY") {
+                    self.expect_kw("KEY")?;
+                    if self.eat_punct("(") {
+                        loop {
+                            let cname = self.parse_ident()?;
+                            table_pk.push(cname);
+                            let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
+                            let _ = self.eat_kw("COLLATE");
+                            if matches!(self.peek(), SqTok::Ident(_)) && !matches!(self.peek(), SqTok::Punct(_)) {
+                                // optional collation name; heuristics only
+                            }
+                            if self.eat_punct(")") { break; }
+                            if !self.eat_punct(",") { return Err(format!("expected ',' or ')' in PRIMARY KEY, found {}", self.tok_desc())); }
+                        }
+                    }
+                    while !matches!(self.peek(), SqTok::Punct(p) if p == "," || p == ")") && !matches!(self.peek(), SqTok::Eof) { self.next_tok(); }
+                } else if self.eat_kw("UNIQUE") {
+                    if matches!(self.peek(), SqTok::Punct(p) if p == "(") { self.skip_balanced_parens()?; }
+                } else if self.eat_kw("FOREIGN") {
+                    self.expect_kw("KEY")?;
+                    if matches!(self.peek(), SqTok::Punct(p) if p == "(") { self.skip_balanced_parens()?; }
+                    if self.eat_kw("REFERENCES") { let _ = self.parse_ident(); if matches!(self.peek(), SqTok::Punct(p) if p == "(") { self.skip_balanced_parens()?; } }
+                } else if self.eat_kw("CHECK") {
+                    if matches!(self.peek(), SqTok::Punct(p) if p == "(") { self.skip_balanced_parens()?; }
+                }
+                while !matches!(self.peek(), SqTok::Punct(p) if p == "," || p == ")") && !matches!(self.peek(), SqTok::Eof) {
+                    if matches!(self.peek(), SqTok::Punct(p) if p == "(") { self.skip_balanced_parens()?; } else { self.next_tok(); }
+                }
+            } else {
+                let col = self.parse_column_def()?;
+                cols.push(col);
+            }
+            if self.eat_punct(",") { continue; }
+            if matches!(self.peek(), SqTok::Punct(p) if p == ")") { break; }
+            if matches!(self.peek(), SqTok::Eof) { return Err("unterminated CREATE TABLE".into()); }
+        }
+        self.expect_punct(")")?;
+        for pk_name in &table_pk {
+            if let Some(c) = cols.iter_mut().find(|c| c.name.eq_ignore_ascii_case(pk_name)) { c.pk = true; }
+        }
+        while !matches!(self.peek(), SqTok::Eof) && !matches!(self.peek(), SqTok::Punct(p) if p == ";") { self.next_tok(); }
+        Ok(SqStmt::CreateTable { name, if_not_exists, cols, sql: self.raw.clone() })
+    }
+    fn parse_insert(&mut self) -> Result<SqStmt, String> {
+        self.expect_kw("INSERT")?;
+        if self.eat_kw("OR") { let _ = self.next_tok(); }
+        self.expect_kw("INTO")?;
+        let table = self.parse_ident()?;
+        let mut columns = None;
+        if self.eat_punct("(") {
+            let mut cols = Vec::new();
+            loop {
+                cols.push(self.parse_ident()?);
+                if !self.eat_punct(",") { break; }
+            }
+            self.expect_punct(")")?;
+            columns = Some(cols);
+        }
+        if self.eat_kw("DEFAULT") {
+            self.expect_kw("VALUES")?;
+            return Ok(SqStmt::Insert { table, columns, rows: vec![Vec::new()] });
+        }
+        self.expect_kw("VALUES")?;
+        let mut rows = Vec::new();
+        loop {
+            self.expect_punct("(")?;
+            let mut row = Vec::new();
+            if !self.eat_punct(")") {
+                loop {
+                    if self.eat_kw("DEFAULT") { row.push(SqExpr::Lit(SqVal::Null)); }
+                    else { row.push(self.parse_expr()?); }
+                    if !self.eat_punct(",") { break; }
+                }
+                self.expect_punct(")")?;
+            }
+            rows.push(row);
+            if !self.eat_punct(",") { break; }
+        }
+        Ok(SqStmt::Insert { table, columns, rows })
+    }
+    fn parse_from_table_list(&mut self) -> Result<Vec<SqFromTable>, String> {
+        let mut from = Vec::new();
+        let mut first = true;
+        loop {
+            let join = if first {
+                first = false;
+                SqJoinKind::First
+            } else if self.eat_punct(",") {
+                SqJoinKind::Cross
+            } else if self.eat_kw("JOIN") {
+                SqJoinKind::Inner
+            } else if self.eat_kw("INNER") {
+                self.expect_kw("JOIN")?;
+                SqJoinKind::Inner
+            } else if self.eat_kw("LEFT") {
+                let _ = self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                SqJoinKind::Left
+            } else if self.eat_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                SqJoinKind::Cross
+            } else {
+                break;
+            };
+            let name = self.parse_ident()?;
+            let alias = if self.eat_kw("AS") {
+                Some(self.parse_ident()?)
+            } else if let SqTok::Ident(s) = self.peek() {
+                if !SQ_CLAUSE_KWS.iter().any(|k| s.eq_ignore_ascii_case(k)) && !s.eq_ignore_ascii_case("ON") {
+                    let a = s.clone(); self.pos += 1; Some(a)
+                } else { None }
+            } else { None };
+            let on = if self.eat_kw("ON") { Some(self.parse_expr()?) } else { None };
+            from.push(SqFromTable { name, alias, join, on });
+        }
+        Ok(from)
+    }
+    fn parse_select(&mut self) -> Result<SqStmt, String> {
+        self.expect_kw("SELECT")?;
+        let mut distinct = false;
+        if self.eat_kw("DISTINCT") { distinct = true; } else { let _ = self.eat_kw("ALL"); }
+        let mut items = Vec::new();
+        loop {
+            if self.eat_punct("*") {
+                items.push(SqSelectItem::Star);
+            } else if let SqTok::Ident(t) = self.peek().clone() {
+                if matches!(self.peek_at(1), SqTok::Punct(p) if p == ".") && matches!(self.peek_at(2), SqTok::Punct(p) if p == "*") {
+                    self.pos += 3;
+                    items.push(SqSelectItem::TableStar(t));
+                } else {
+                    let e = self.parse_expr()?;
+                    let alias = self.parse_select_alias()?;
+                    items.push(SqSelectItem::Expr(e, alias));
+                }
+            } else {
+                let e = self.parse_expr()?;
+                let alias = self.parse_select_alias()?;
+                items.push(SqSelectItem::Expr(e, alias));
+            }
+            if !self.eat_punct(",") { break; }
+        }
+        let mut from = Vec::new();
+        if self.eat_kw("FROM") { from = self.parse_from_table_list()?; }
+        let mut where_expr = None;
+        let mut group_by = Vec::new();
+        let mut having = None;
+        let mut order_by = Vec::new();
+        let mut limit = None;
+        let mut offset = None;
+        loop {
+            if self.eat_kw("WHERE") {
+                if where_expr.is_some() { return Err("duplicate WHERE clause".into()); }
+                where_expr = Some(self.parse_expr()?);
+            } else if self.eat_kw("GROUP") {
+                self.expect_kw("BY")?;
+                loop {
+                    group_by.push(self.parse_expr()?);
+                    if !self.eat_punct(",") { break; }
+                }
+            } else if self.eat_kw("HAVING") {
+                having = Some(self.parse_expr()?);
+            } else if self.eat_kw("ORDER") {
+                self.expect_kw("BY")?;
+                loop {
+                    let e = self.parse_expr()?;
+                    let desc = if self.eat_kw("DESC") { true } else { let _ = self.eat_kw("ASC"); false };
+                    order_by.push(SqOrderItem { expr: e, desc });
+                    if !self.eat_punct(",") { break; }
+                }
+            } else if self.eat_kw("LIMIT") {
+                let first = self.parse_expr()?;
+                if self.eat_kw("OFFSET") {
+                    offset = Some(self.parse_expr()?);
+                    limit = Some(first);
+                } else if self.eat_punct(",") {
+                    offset = Some(first);
+                    limit = Some(self.parse_expr()?);
+                } else {
+                    limit = Some(first);
+                }
+            } else if self.eat_kw("OFFSET") {
+                offset = Some(self.parse_expr()?);
+            } else { break; }
+        }
+        Ok(SqStmt::Select { distinct, items, from, where_expr, group_by, having, order_by, limit, offset })
+    }
+    fn parse_select_alias(&mut self) -> Result<Option<String>, String> {
+        if self.eat_kw("AS") { return Ok(Some(self.parse_ident()?)); }
+        if let SqTok::Ident(s) = self.peek() {
+            if !SQ_CLAUSE_KWS.iter().any(|k| s.eq_ignore_ascii_case(k))
+                && !s.eq_ignore_ascii_case("ASC") && !s.eq_ignore_ascii_case("DESC")
+                && !s.eq_ignore_ascii_case("IS") && !s.eq_ignore_ascii_case("IN")
+                && !s.eq_ignore_ascii_case("LIKE") && !s.eq_ignore_ascii_case("BETWEEN") {
+                let a = s.clone(); self.pos += 1; return Ok(Some(a));
+            }
+        }
+        Ok(None)
+    }
+    fn parse_update(&mut self) -> Result<SqStmt, String> {
+        self.expect_kw("UPDATE")?;
+        let table = self.parse_ident()?;
+        if self.eat_kw("AS") { let _ = self.parse_ident()?; }
+        self.expect_kw("SET")?;
+        let mut sets = Vec::new();
+        loop {
+            let col = self.parse_ident()?;
+            self.expect_punct("=")?;
+            let e = self.parse_expr()?;
+            sets.push((col, e));
+            if !self.eat_punct(",") { break; }
+        }
+        let where_expr = if self.eat_kw("WHERE") { Some(self.parse_expr()?) } else { None };
+        Ok(SqStmt::Update { table, sets, where_expr })
+    }
+    fn parse_delete(&mut self) -> Result<SqStmt, String> {
+        self.expect_kw("DELETE")?;
+        self.expect_kw("FROM")?;
+        let table = self.parse_ident()?;
+        let where_expr = if self.eat_kw("WHERE") { Some(self.parse_expr()?) } else { None };
+        Ok(SqStmt::Delete { table, where_expr })
+    }
+    fn parse_stmt(&mut self) -> Result<SqStmt, String> {
+        if self.peek_kw("CREATE") { return self.parse_create_table(); }
+        if self.peek_kw("DROP") {
+            self.pos += 1;
+            self.expect_kw("TABLE")?;
+            let if_exists = if self.eat_kw("IF") { self.expect_kw("EXISTS")?; true } else { false };
+            let name = self.parse_ident()?;
+            return Ok(SqStmt::DropTable { name, if_exists });
+        }
+        if self.peek_kw("INSERT") { return self.parse_insert(); }
+        if self.peek_kw("SELECT") { return self.parse_select(); }
+        if self.peek_kw("UPDATE") { return self.parse_update(); }
+        if self.peek_kw("DELETE") { return self.parse_delete(); }
+        if self.peek_kw("BEGIN") { self.pos += 1; if self.peek_kw("TRANSACTION") || self.peek_kw("DEFERRED") || self.peek_kw("IMMEDIATE") || self.peek_kw("EXCLUSIVE") { self.pos += 1; } return Ok(SqStmt::Begin); }
+        if self.peek_kw("COMMIT") || self.peek_kw("END") { self.pos += 1; if self.peek_kw("TRANSACTION") { self.pos += 1; } return Ok(SqStmt::Commit); }
+        if self.peek_kw("ROLLBACK") { self.pos += 1; if self.peek_kw("TRANSACTION") { self.pos += 1; } return Ok(SqStmt::Rollback); }
+        if self.peek_kw("PRAGMA") { return Err("PRAGMA is not supported by the built-in SQLite engine".into()); }
+        Err(format!("unsupported or invalid SQL near {}", self.tok_desc()))
+    }
+    fn parse_expr(&mut self) -> Result<SqExpr, String> { self.parse_or() }
+    fn parse_or(&mut self) -> Result<SqExpr, String> {
+        let mut left = self.parse_and()?;
+        while self.eat_kw("OR") {
+            let right = self.parse_and()?;
+            left = SqExpr::Binary("OR".into(), Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+    fn parse_and(&mut self) -> Result<SqExpr, String> {
+        let mut left = self.parse_not()?;
+        while self.eat_kw("AND") {
+            let right = self.parse_not()?;
+            left = SqExpr::Binary("AND".into(), Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+    fn parse_not(&mut self) -> Result<SqExpr, String> {
+        if self.eat_kw("NOT") { return Ok(SqExpr::Unary("NOT".into(), Box::new(self.parse_not()?))); }
+        self.parse_comparison()
+    }
+    fn parse_comparison(&mut self) -> Result<SqExpr, String> {
+        let mut left = self.parse_additive()?;
+        loop {
+            let mut neg = false;
+            if self.peek_kw("NOT") && (self.peek_kw_at(1, "IN") || self.peek_kw_at(1, "LIKE") || self.peek_kw_at(1, "BETWEEN")) {
+                self.pos += 1; neg = true;
+            }
+            if self.eat_kw("IS") {
+                let is_not = self.eat_kw("NOT");
+                if self.eat_kw("NULL") {
+                    left = SqExpr::IsNull(Box::new(left), is_not);
+                } else {
+                    let right = self.parse_additive()?;
+                    left = SqExpr::Binary(if is_not { "IS NOT".into() } else { "IS".into() }, Box::new(left), Box::new(right));
+                }
+                continue;
+            }
+            if self.eat_kw("IN") {
+                self.expect_punct("(")?;
+                let mut list = Vec::new();
+                if !self.eat_punct(")") {
+                    loop {
+                        list.push(self.parse_expr()?);
+                        if !self.eat_punct(",") { break; }
+                    }
+                    self.expect_punct(")")?;
+                }
+                left = SqExpr::InList(Box::new(left), list, neg);
+                continue;
+            }
+            if self.eat_kw("LIKE") {
+                let right = self.parse_additive()?;
+                left = SqExpr::Like(Box::new(left), Box::new(right), neg);
+                continue;
+            }
+            if self.eat_kw("BETWEEN") {
+                let low = self.parse_additive()?;
+                self.expect_kw("AND")?;
+                let high = self.parse_additive()?;
+                left = SqExpr::Between(Box::new(left), Box::new(low), Box::new(high), neg);
+                continue;
+            }
+            if neg { return Err("expected IN, LIKE, or BETWEEN after NOT".into()); }
+            let op = match self.peek() {
+                SqTok::Punct(p) if matches!(p.as_str(), "=" | "==" | "!=" | "<>" | "<" | "<=" | ">" | ">=") => {
+                    let mut op = p.clone(); self.pos += 1;
+                    if op == "==" { op = "=".into(); }
+                    if op == "!=" { op = "<>".into(); }
+                    op
+                }
+                _ => break,
+            };
+            let right = self.parse_additive()?;
+            left = SqExpr::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+    fn parse_additive(&mut self) -> Result<SqExpr, String> {
+        let mut left = self.parse_mul()?;
+        loop {
+            let op = match self.peek() { SqTok::Punct(p) if p == "+" || p == "-" => p.clone(), _ => break };
+            self.pos += 1;
+            let right = self.parse_mul()?;
+            left = SqExpr::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+    fn parse_mul(&mut self) -> Result<SqExpr, String> {
+        let mut left = self.parse_concat()?;
+        loop {
+            let op = match self.peek() { SqTok::Punct(p) if p == "*" || p == "/" || p == "%" => p.clone(), _ => break };
+            self.pos += 1;
+            let right = self.parse_concat()?;
+            left = SqExpr::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+    fn parse_concat(&mut self) -> Result<SqExpr, String> {
+        let mut left = self.parse_unary()?;
+        while self.eat_punct("||") {
+            let right = self.parse_unary()?;
+            left = SqExpr::Binary("||".into(), Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+    fn parse_unary(&mut self) -> Result<SqExpr, String> {
+        if self.eat_punct("-") { return Ok(SqExpr::Unary("-".into(), Box::new(self.parse_unary()?))); }
+        if self.eat_punct("+") { return Ok(SqExpr::Unary("+".into(), Box::new(self.parse_unary()?))); }
+        if self.eat_punct("~") { return Ok(SqExpr::Unary("~".into(), Box::new(self.parse_unary()?))); }
+        if self.eat_kw("NOT") { return Ok(SqExpr::Unary("NOT".into(), Box::new(self.parse_unary()?))); }
+        self.parse_primary()
+    }
+    fn parse_primary(&mut self) -> Result<SqExpr, String> {
+        if self.eat_punct("(") {
+            let e = self.parse_expr()?;
+            self.expect_punct(")")?;
+            return Ok(e);
+        }
+        match self.next_tok() {
+            SqTok::Num(s) => {
+                if s.starts_with("0x") || s.starts_with("0X") {
+                    let x = i64::from_str_radix(&s[2..], 16).map_err(|_| format!("invalid hex literal {s}"))?;
+                    return Ok(SqExpr::Lit(SqVal::Int(x)));
+                }
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    let n = s.parse::<f64>().map_err(|_| format!("invalid number {s}"))?;
+                    Ok(SqExpr::Lit(SqVal::Real(n)))
+                } else if let Ok(i) = s.parse::<i64>() {
+                    Ok(SqExpr::Lit(SqVal::Int(i)))
+                } else {
+                    let n = s.parse::<f64>().map_err(|_| format!("invalid number {s}"))?;
+                    Ok(SqExpr::Lit(SqVal::Real(n)))
+                }
+            }
+            SqTok::Str(s) => Ok(SqExpr::Lit(SqVal::Text(s))),
+            SqTok::Param(p) => {
+                if p == "?" {
+                    let idx = self.param_count;
+                    self.param_count += 1;
+                    Ok(SqExpr::Param(format!("#{idx}")))
+                } else if p.starts_with('?') {
+                    let n: usize = p[1..].parse().map_err(|_| format!("invalid parameter {p}"))?;
+                    if n == 0 { return Err("parameter index must be >= 1".into()); }
+                    if n > self.param_count { self.param_count = n; }
+                    if !self.param_names.contains_key(&p) { self.param_names.insert(p.clone(), n - 1); }
+                    Ok(SqExpr::Param(format!("#{}", n - 1)))
+                } else {
+                    let pname = p.clone();
+                    let idx = if let Some(ix) = self.param_names.get(&pname) { *ix } else {
+                        let ix = self.param_count;
+                        self.param_count += 1;
+                        self.param_names.insert(pname.clone(), ix);
+                        ix
+                    };
+                    Ok(SqExpr::Param(format!("#{idx}")))
+                }
+            }
+            SqTok::Ident(s) => {
+                if s.eq_ignore_ascii_case("NULL") { return Ok(SqExpr::Lit(SqVal::Null)); }
+                if s.eq_ignore_ascii_case("TRUE") { return Ok(SqExpr::Lit(SqVal::Int(1))); }
+                if s.eq_ignore_ascii_case("FALSE") { return Ok(SqExpr::Lit(SqVal::Int(0))); }
+                if self.eat_punct("(") {
+                    let name = s;
+                    let mut star = false;
+                    let mut distinct = false;
+                    let mut args = Vec::new();
+                    if self.eat_punct("*") {
+                        star = true;
+                        self.expect_punct(")")?;
+                    } else if self.eat_punct(")") {
+                    } else {
+                        if self.eat_kw("DISTINCT") { distinct = true; }
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if !self.eat_punct(",") { break; }
+                        }
+                        self.expect_punct(")")?;
+                    }
+                    return Ok(SqExpr::Func(name, args, distinct, star));
+                }
+                if self.eat_punct(".") {
+                    let col = self.parse_ident()?;
+                    return Ok(SqExpr::Column(Some(s), col));
+                }
+                Ok(SqExpr::Column(None, s))
+            }
+            t => Err(format!("unexpected token in expression: {t:?}")),
+        }
+    }
+}
+
+fn sq_parse_create_schema(sql: &str) -> Result<Vec<SqCol>, String> {
+    let mut p = SqParser::new(sql)?;
+    match p.parse_stmt()? {
+        SqStmt::CreateTable { cols, .. } => Ok(cols),
+        _ => Err("schema entry is not a CREATE TABLE statement".into()),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SqParams { vals: Vec<SqVal> }
+
+#[derive(Clone, Debug)]
+struct SqCell { table: String, name: String, val: SqVal }
+
+#[derive(Clone, Debug)]
+struct SqCtx { cols: Vec<SqCell>, rowids: Vec<(String, Option<i64>)> }
+
+#[derive(Clone, Debug)]
+struct SqUnit { ctx: Option<SqCtx>, group: Option<Vec<SqCtx>> }
+
+fn sq_table_rows(tbl: &SqTable, alias: &str) -> Vec<SqCtx> {
+    tbl.rows.iter().map(|(rid, vals)| {
+        let cols = tbl.cols.iter().enumerate().map(|(i, c)| SqCell {
+            table: alias.to_string(),
+            name: c.name.clone(),
+            val: vals.get(i).cloned().unwrap_or(SqVal::Null),
+        }).collect();
+        SqCtx { cols, rowids: vec![(alias.to_string(), Some(*rid))] }
+    }).collect()
+}
+
+fn sq_ctx_for_row(tbl: &SqTable, alias: &str, rid: i64, vals: &[SqVal]) -> SqCtx {
+    let cols = tbl.cols.iter().enumerate().map(|(i, c)| SqCell {
+        table: alias.to_string(),
+        name: c.name.clone(),
+        val: vals.get(i).cloned().unwrap_or(SqVal::Null),
+    }).collect();
+    SqCtx { cols, rowids: vec![(alias.to_string(), Some(rid))] }
+}
+
+fn sq_is_rowid_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("rowid") || name.eq_ignore_ascii_case("_rowid_") || name.eq_ignore_ascii_case("oid")
+}
+
+fn sq_lookup(ctx: &SqCtx, qual: Option<&str>, col: &str) -> Result<SqVal, String> {
+    let mut found: Option<&SqVal> = None;
+    let mut count = 0usize;
+    for cell in &ctx.cols {
+        let qok = match qual { Some(q) => cell.table.eq_ignore_ascii_case(q), None => true };
+        if qok && cell.name.eq_ignore_ascii_case(col) {
+            count += 1;
+            found = Some(&cell.val);
+        }
+    }
+    if count == 1 { return Ok(found.unwrap().clone()); }
+    if count > 1 { return Err(format!("ambiguous column name: {col}")); }
+    if sq_is_rowid_name(col) {
+        let mut rfound: Option<Option<i64>> = None;
+        let mut rcount = 0usize;
+        for (t, rid) in &ctx.rowids {
+            let qok = match qual { Some(q) => t.eq_ignore_ascii_case(q), None => true };
+            if qok { rcount += 1; rfound = Some(*rid); }
+        }
+        if rcount == 1 {
+            return Ok(match rfound.unwrap() { Some(r) => SqVal::Int(r), None => SqVal::Null });
+        }
+        if rcount > 1 { return Err(format!("ambiguous column name: {col}")); }
+    }
+    match qual {
+        Some(q) => Err(format!("no such column: {q}.{col}")),
+        None => Err(format!("no such column: {col}")),
+    }
+}
+
+fn sq_truth_opt(v: &SqVal) -> Option<bool> {
+    if v.is_null() { None } else { Some(sql_truthy(v)) }
+}
+
+fn sq_is_agg_call(name: &str, args: &[SqExpr], star: bool) -> bool {
+    let n = name.to_ascii_uppercase();
+    match n.as_str() {
+        "COUNT" | "SUM" | "AVG" | "TOTAL" | "GROUP_CONCAT" => true,
+        "MIN" | "MAX" => args.len() == 1 && !star,
+        _ => false,
+    }
+}
+
+fn sq_expr_has_agg(e: &SqExpr) -> bool {
+    match e {
+        SqExpr::Func(name, args, _, star) => sq_is_agg_call(name, args, *star) || args.iter().any(sq_expr_has_agg),
+        SqExpr::Unary(_, x) => sq_expr_has_agg(x),
+        SqExpr::Binary(_, a, b) => sq_expr_has_agg(a) || sq_expr_has_agg(b),
+        SqExpr::IsNull(x, _) => sq_expr_has_agg(x),
+        SqExpr::InList(x, list, _) => sq_expr_has_agg(x) || list.iter().any(sq_expr_has_agg),
+        SqExpr::Between(x, a, b, _) => sq_expr_has_agg(x) || sq_expr_has_agg(a) || sq_expr_has_agg(b),
+        SqExpr::Like(a, b, _) => sq_expr_has_agg(a) || sq_expr_has_agg(b),
+        _ => false,
+    }
+}
+
+fn sq_eval(e: &SqExpr, ctx: Option<&SqCtx>, group: Option<&[SqCtx]>, params: &mut SqParams) -> Result<SqVal, String> {
+    match e {
+        SqExpr::Lit(v) => Ok(v.clone()),
+        SqExpr::Param(tag) => {
+            let idx: usize = tag.trim_start_matches('#').parse().map_err(|_| "invalid parameter binding".to_string())?;
+            Ok(params.vals.get(idx).cloned().unwrap_or(SqVal::Null))
+        }
+        SqExpr::Column(qual, col) => {
+            match ctx {
+                Some(c) => sq_lookup(c, qual.as_deref(), col),
+                None => Ok(SqVal::Null),
+            }
+        }
+        SqExpr::Unary(op, x) => {
+            let v = sq_eval(x, ctx, group, params)?;
+            match op.as_str() {
+                "-" => match v {
+                    SqVal::Null => Ok(SqVal::Null),
+                    SqVal::Int(i) => match i.checked_neg() { Some(n) => Ok(SqVal::Int(n)), None => Ok(SqVal::Real(-(i as f64))) },
+                    SqVal::Real(n) => Ok(SqVal::Real(-n)),
+                    SqVal::Text(s) => {
+                        let t = s.trim();
+                        if let Ok(i) = t.parse::<i64>() { Ok(SqVal::Int(-i)) }
+                        else { Ok(SqVal::Real(-t.parse::<f64>().unwrap_or(0.0))) }
+                    }
+                    SqVal::Blob(_) => Ok(SqVal::Int(0)),
+                },
+                "+" => match v {
+                    SqVal::Null => Ok(SqVal::Null),
+                    SqVal::Int(_) | SqVal::Real(_) => Ok(v),
+                    SqVal::Text(s) => {
+                        let t = s.trim();
+                        if let Ok(i) = t.parse::<i64>() { Ok(SqVal::Int(i)) }
+                        else { Ok(SqVal::Real(t.parse::<f64>().unwrap_or(0.0))) }
+                    }
+                    SqVal::Blob(_) => Ok(SqVal::Int(0)),
+                },
+                "~" => match v {
+                    SqVal::Null => Ok(SqVal::Null),
+                    _ => Ok(SqVal::Int(!v.as_int_lossy())),
+                },
+                "NOT" => match sq_truth_opt(&v) {
+                    None => Ok(SqVal::Null),
+                    Some(b) => Ok(SqVal::Int(if b { 0 } else { 1 })),
+                },
+                _ => Err(format!("unsupported unary operator {op}")),
+            }
+        }
+        SqExpr::Binary(op, l, r) => {
+            match op.as_str() {
+                "AND" | "OR" => {
+                    let lv = sq_eval(l, ctx, group, params)?;
+                    let rv = sq_eval(r, ctx, group, params)?;
+                    let lt = sq_truth_opt(&lv);
+                    let rt = sq_truth_opt(&rv);
+                    if op == "AND" {
+                        if lt == Some(false) || rt == Some(false) { Ok(SqVal::Int(0)) }
+                        else if lt == Some(true) && rt == Some(true) { Ok(SqVal::Int(1)) }
+                        else { Ok(SqVal::Null) }
+                    } else {
+                        if lt == Some(true) || rt == Some(true) { Ok(SqVal::Int(1)) }
+                        else if lt == Some(false) && rt == Some(false) { Ok(SqVal::Int(0)) }
+                        else { Ok(SqVal::Null) }
+                    }
+                }
+                "||" => {
+                    let lv = sq_eval(l, ctx, group, params)?;
+                    let rv = sq_eval(r, ctx, group, params)?;
+                    if lv.is_null() || rv.is_null() { Ok(SqVal::Null) }
+                    else { Ok(SqVal::Text(format!("{}{}", lv.as_text_lossy(), rv.as_text_lossy()))) }
+                }
+                "+" | "-" | "*" | "/" | "%" => {
+                    let lv = sq_eval(l, ctx, group, params)?;
+                    let rv = sq_eval(r, ctx, group, params)?;
+                    Ok(sql_num_bin(&lv, &rv, op))
+                }
+                "=" | "<>" | "<" | "<=" | ">" | ">=" => {
+                    let lv = sq_eval(l, ctx, group, params)?;
+                    let rv = sq_eval(r, ctx, group, params)?;
+                    if lv.is_null() || rv.is_null() { return Ok(SqVal::Null); }
+                    let c = sql_cmp(&lv, &rv);
+                    let b = match op.as_str() {
+                        "=" => c == std::cmp::Ordering::Equal,
+                        "<>" => c != std::cmp::Ordering::Equal,
+                        "<" => c == std::cmp::Ordering::Less,
+                        "<=" => c != std::cmp::Ordering::Greater,
+                        ">" => c == std::cmp::Ordering::Greater,
+                        ">=" => c != std::cmp::Ordering::Less,
+                        _ => false,
+                    };
+                    Ok(SqVal::Int(if b { 1 } else { 0 }))
+                }
+                "IS" | "IS NOT" => {
+                    let lv = sq_eval(l, ctx, group, params)?;
+                    let rv = sq_eval(r, ctx, group, params)?;
+                    let eq = if lv.is_null() && rv.is_null() { true }
+                        else if lv.is_null() || rv.is_null() { false }
+                        else { sql_cmp(&lv, &rv) == std::cmp::Ordering::Equal };
+                    let b = if op == "IS" { eq } else { !eq };
+                    Ok(SqVal::Int(if b { 1 } else { 0 }))
+                }
+                _ => Err(format!("unsupported binary operator {op}")),
+            }
+        }
+        SqExpr::IsNull(x, not) => {
+            let v = sq_eval(x, ctx, group, params)?;
+            let b = if *not { !v.is_null() } else { v.is_null() };
+            Ok(SqVal::Int(if b { 1 } else { 0 }))
+        }
+        SqExpr::InList(x, list, not) => {
+            let lv = sq_eval(x, ctx, group, params)?;
+            if lv.is_null() { return Ok(SqVal::Null); }
+            let mut saw_null = false;
+            let mut matched = false;
+            for it in list {
+                let rv = sq_eval(it, ctx, group, params)?;
+                if rv.is_null() { saw_null = true; continue; }
+                if sql_cmp(&lv, &rv) == std::cmp::Ordering::Equal { matched = true; break; }
+            }
+            let result = if matched { Some(true) } else if saw_null { None } else { Some(false) };
+            match result {
+                None => Ok(SqVal::Null),
+                Some(b) => Ok(SqVal::Int(if if *not { !b } else { b } { 1 } else { 0 })),
+            }
+        }
+        SqExpr::Between(x, lo, hi, not) => {
+            let xv = sq_eval(x, ctx, group, params)?;
+            let lv = sq_eval(lo, ctx, group, params)?;
+            let hv = sq_eval(hi, ctx, group, params)?;
+            if xv.is_null() || lv.is_null() || hv.is_null() { return Ok(SqVal::Null); }
+            let mut b = sql_cmp(&xv, &lv) != std::cmp::Ordering::Less && sql_cmp(&xv, &hv) != std::cmp::Ordering::Greater;
+            if *not { b = !b; }
+            Ok(SqVal::Int(if b { 1 } else { 0 }))
+        }
+        SqExpr::Like(a, b, not) => {
+            let av = sq_eval(a, ctx, group, params)?;
+            let bv = sq_eval(b, ctx, group, params)?;
+            if av.is_null() || bv.is_null() { return Ok(SqVal::Null); }
+            let mut b = sql_like_impl(&av.as_text_lossy(), &bv.as_text_lossy());
+            if *not { b = !b; }
+            Ok(SqVal::Int(if b { 1 } else { 0 }))
+        }
+        SqExpr::Func(name, args, distinct, star) => {
+            let uname = name.to_ascii_uppercase();
+            if sq_is_agg_call(name, args, *star) {
+                let rows = match group { Some(g) => g, None => return Err(format!("misuse of aggregate function {}()", name.to_ascii_lowercase())) };
+                return sq_eval_agg(&uname, args, *distinct, *star, rows, params);
+            }
+            let mut av = Vec::with_capacity(args.len());
+            for a in args { av.push(sq_eval(a, ctx, group, params)?); }
+            sq_scalar_func(&uname, &av)
+        }
+    }
+}
+
+fn sq_eval_agg(name: &str, args: &[SqExpr], distinct: bool, star: bool, rows: &[SqCtx], params: &mut SqParams) -> Result<SqVal, String> {
+    if name == "COUNT" && star {
+        return Ok(SqVal::Int(rows.len() as i64));
+    }
+    if args.is_empty() { return Err(format!("wrong number of arguments to function {name}()")); }
+    let mut vals: Vec<SqVal> = Vec::new();
+    for row in rows {
+        let v = sq_eval(&args[0], Some(row), None, params)?;
+        vals.push(v);
+    }
+    if distinct {
+        let mut seen = std::collections::BTreeSet::new();
+        vals.retain(|v| seen.insert(v.clone()));
+    }
+    match name {
+        "COUNT" => Ok(SqVal::Int(vals.iter().filter(|v| !v.is_null()).count() as i64)),
+        "SUM" | "AVG" | "TOTAL" => {
+            let nonnull: Vec<&SqVal> = vals.iter().filter(|v| !v.is_null()).collect();
+            if nonnull.is_empty() {
+                return Ok(if name == "TOTAL" { SqVal::Real(0.0) } else { SqVal::Null });
+            }
+            let all_int = nonnull.iter().all(|v| matches!(v, SqVal::Int(_)));
+            if all_int && name != "AVG" {
+                let mut sum: i128 = 0;
+                for v in &nonnull { if let SqVal::Int(i) = v { sum += *i as i128; } }
+                if name == "TOTAL" { return Ok(SqVal::Real(sum as f64)); }
+                if sum >= i64::MIN as i128 && sum <= i64::MAX as i128 { return Ok(SqVal::Int(sum as i64)); }
+                return Ok(SqVal::Real(sum as f64));
+            }
+            let mut sum = 0.0f64;
+            for v in &nonnull { sum += v.as_num_f64().unwrap_or(0.0); }
+            if name == "AVG" { Ok(SqVal::Real(sum / nonnull.len() as f64)) } else if name == "TOTAL" { Ok(SqVal::Real(sum)) } else { Ok(SqVal::Real(sum)) }
+        }
+        "MIN" | "MAX" => {
+            let mut best: Option<SqVal> = None;
+            for v in vals.into_iter().filter(|v| !v.is_null()) {
+                let replace = match &best {
+                    None => true,
+                    Some(b) => if name == "MIN" { sql_cmp(&v, b) == std::cmp::Ordering::Less } else { sql_cmp(&v, b) == std::cmp::Ordering::Greater },
+                };
+                if replace { best = Some(v); }
+            }
+            Ok(best.unwrap_or(SqVal::Null))
+        }
+        "GROUP_CONCAT" => {
+            let sep = if args.len() >= 2 {
+                if let Some(first) = rows.first() {
+                    sq_eval(&args[1], Some(first), None, params)?.as_text_lossy()
+                } else { ",".to_string() }
+            } else { ",".to_string() };
+            let parts: Vec<String> = vals.iter().filter(|v| !v.is_null()).map(|v| v.as_text_lossy()).collect();
+            if parts.is_empty() { Ok(SqVal::Null) } else { Ok(SqVal::Text(parts.join(&sep))) }
+        }
+        _ => Err(format!("unknown aggregate function {name}")),
+    }
+}
+
+fn sq_need_args(name: &str, av: &[SqVal], min: usize, max: usize) -> Result<(), String> {
+    if av.len() < min || av.len() > max {
+        return Err(format!("wrong number of arguments to function {}()", name.to_ascii_lowercase()));
+    }
+    Ok(())
+}
+
+fn sq_scalar_func(name: &str, av: &[SqVal]) -> Result<SqVal, String> {
+    let uname = name.to_ascii_uppercase();
+    match uname.as_str() {
+        "LOWER" | "UPPER" => {
+            sq_need_args(&uname, av, 1, 1)?;
+            if av[0].is_null() { return Ok(SqVal::Null); }
+            let s = av[0].as_text_lossy();
+            Ok(SqVal::Text(if uname == "LOWER" { s.to_lowercase() } else { s.to_uppercase() }))
+        }
+        "LENGTH" => {
+            sq_need_args(&uname, av, 1, 1)?;
+            match &av[0] {
+                SqVal::Null => Ok(SqVal::Null),
+                SqVal::Blob(b) => Ok(SqVal::Int(b.len() as i64)),
+                SqVal::Text(s) => Ok(SqVal::Int(s.chars().count() as i64)),
+                v => Ok(SqVal::Int(v.as_text_lossy().chars().count() as i64)),
+            }
+        }
+        "ABS" => {
+            sq_need_args(&uname, av, 1, 1)?;
+            match &av[0] {
+                SqVal::Null => Ok(SqVal::Null),
+                SqVal::Int(i) => match i.checked_abs() { Some(n) => Ok(SqVal::Int(n)), None => Ok(SqVal::Real((*i as f64).abs())) },
+                SqVal::Real(n) => Ok(SqVal::Real(n.abs())),
+                v => Ok(SqVal::Real(v.as_num_f64().unwrap_or(0.0).abs())),
+            }
+        }
+        "ROUND" => {
+            sq_need_args(&uname, av, 1, 2)?;
+            if av[0].is_null() { return Ok(SqVal::Null); }
+            let x = av[0].as_num_f64().unwrap_or(0.0);
+            let digits = if av.len() == 2 { av[1].as_int_lossy() } else { 0 };
+            let factor = 10f64.powi(digits.clamp(-308, 308) as i32);
+            let r = if digits >= 0 { (x * factor).round() / factor } else { x.round() };
+            Ok(SqVal::Real(r))
+        }
+        "COALESCE" => {
+            if av.is_empty() { return Err("wrong number of arguments to function coalesce()".into()); }
+            for v in av { if !v.is_null() { return Ok(v.clone()); } }
+            Ok(SqVal::Null)
+        }
+        "IFNULL" => {
+            sq_need_args(&uname, av, 2, 2)?;
+            if !av[0].is_null() { Ok(av[0].clone()) } else { Ok(av[1].clone()) }
+        }
+        "NULLIF" => {
+            sq_need_args(&uname, av, 2, 2)?;
+            if av[0].is_null() { return Ok(SqVal::Null); }
+            if !av[1].is_null() && sql_cmp(&av[0], &av[1]) == std::cmp::Ordering::Equal { Ok(SqVal::Null) } else { Ok(av[0].clone()) }
+        }
+        "SUBSTR" | "SUBSTRING" => {
+            sq_need_args(&uname, av, 2, 3)?;
+            if av[0].is_null() || av[1].is_null() { return Ok(SqVal::Null); }
+            let chars: Vec<char> = av[0].as_text_lossy().chars().collect();
+            let n = chars.len() as i64;
+            let mut start = av[1].as_int_lossy();
+            if start < 0 { start = n + start + 1; }
+            if start == 0 { start = 1; }
+            let mut begin = (start - 1).max(0) as usize;
+            let mut end = chars.len();
+            if av.len() == 3 {
+                if av[2].is_null() { return Ok(SqVal::Null); }
+                let len = av[2].as_int_lossy();
+                if len < 0 { begin = begin.saturating_sub((-len) as usize); }
+                else { end = (begin + len as usize).min(chars.len()); }
+            }
+            if begin >= chars.len() { return Ok(SqVal::Text(String::new())); }
+            Ok(SqVal::Text(chars[begin..end].iter().collect()))
+        }
+        "TRIM" | "LTRIM" | "RTRIM" => {
+            sq_need_args(&uname, av, 1, 2)?;
+            if av[0].is_null() { return Ok(SqVal::Null); }
+            let s = av[0].as_text_lossy();
+            let cut: Vec<char> = if av.len() == 2 { if av[1].is_null() { return Ok(SqVal::Null); } av[1].as_text_lossy().chars().collect() } else { vec![' '] };
+            let mut out = s.as_str();
+            if uname != "RTRIM" { out = out.trim_start_matches(|c| cut.contains(&c)); }
+            if uname != "LTRIM" { out = out.trim_end_matches(|c| cut.contains(&c)); }
+            Ok(SqVal::Text(out.to_string()))
+        }
+        "TYPEOF" => {
+            sq_need_args(&uname, av, 1, 1)?;
+            Ok(SqVal::Text(match &av[0] {
+                SqVal::Null => "null".into(), SqVal::Int(_) => "integer".into(), SqVal::Real(_) => "real".into(),
+                SqVal::Text(_) => "text".into(), SqVal::Blob(_) => "blob".into(),
+            }))
+        }
+        "HEX" => {
+            sq_need_args(&uname, av, 1, 1)?;
+            let bytes: Vec<u8> = match &av[0] {
+                SqVal::Blob(b) => b.clone(),
+                SqVal::Null => return Ok(SqVal::Text(String::new())),
+                v => v.as_text_lossy().into_bytes(),
+            };
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for b in bytes { use std::fmt::Write; let _ = write!(s, "{b:02X}"); }
+            Ok(SqVal::Text(s))
+        }
+        "INSTR" => {
+            sq_need_args(&uname, av, 2, 2)?;
+            if av[0].is_null() || av[1].is_null() { return Ok(SqVal::Null); }
+            let s = av[0].as_text_lossy(); let p = av[1].as_text_lossy();
+            Ok(SqVal::Int(match s.find(&p) { Some(ix) => s[..ix].chars().count() as i64 + 1, None => 0 }))
+        }
+        "REPLACE" => {
+            sq_need_args(&uname, av, 3, 3)?;
+            if av[0].is_null() || av[1].is_null() || av[2].is_null() { return Ok(SqVal::Null); }
+            Ok(SqVal::Text(av[0].as_text_lossy().replace(&av[1].as_text_lossy(), &av[2].as_text_lossy())))
+        }
+        "MIN" | "MAX" => {
+            sq_need_args(&uname, av, 2, 1000)?;
+            if av.iter().any(|v| v.is_null()) { return Ok(SqVal::Null); }
+            let mut best = av[0].clone();
+            for v in &av[1..] {
+                let replace = if uname == "MIN" { sql_cmp(v, &best) == std::cmp::Ordering::Less } else { sql_cmp(v, &best) == std::cmp::Ordering::Greater };
+                if replace { best = v.clone(); }
+            }
+            Ok(best)
+        }
+        "LIKE" => {
+            sq_need_args(&uname, av, 2, 2)?;
+            if av[0].is_null() || av[1].is_null() { return Ok(SqVal::Null); }
+            Ok(SqVal::Int(if sql_like_impl(&av[0].as_text_lossy(), &av[1].as_text_lossy()) { 1 } else { 0 }))
+        }
+        "UNICODE" => {
+            sq_need_args(&uname, av, 1, 1)?;
+            if av[0].is_null() { return Ok(SqVal::Null); }
+            Ok(SqVal::Int(av[0].as_text_lossy().chars().next().map(|c| c as i64).unwrap_or(0)))
+        }
+        "CHAR" => {
+            let mut s = String::new();
+            for v in av { if !v.is_null() { if let Some(c) = char::from_u32(v.as_int_lossy() as u32) { s.push(c); } } }
+            Ok(SqVal::Text(s))
+        }
+        "RANDOM" => {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9e3779b97f4a7c15);
+            let mut x = nanos ^ (nanos << 13) ^ 0x2545F4914F6CDD1D;
+            x ^= x >> 7; x = x.wrapping_mul(0x9E3779B97F4A7C15); x ^= x >> 17;
+            Ok(SqVal::Int(x as i64))
+        }
+        _ => Err(format!("no such function: {}", name.to_ascii_lowercase())),
+    }
+}
+
+fn sq_expr_name(e: &SqExpr) -> String {
+    match e {
+        SqExpr::Column(_, c) => c.clone(),
+        SqExpr::Func(name, args, _, star) => {
+            if *star { format!("{name}(*)") }
+            else { format!("{name}({})", args.iter().map(sq_expr_name).collect::<Vec<_>>().join(", ")) }
+        }
+        SqExpr::Lit(v) => match v { SqVal::Null => "NULL".into(), SqVal::Int(i) => i.to_string(), SqVal::Real(n) => format_sql_real(*n), SqVal::Text(s) => format!("'{s}'"), SqVal::Blob(_) => "BLOB".into() },
+        _ => "expr".into(),
+    }
+}
+
+fn sq_apply_affinity(col: &SqCol, v: SqVal) -> SqVal {
+    if matches!(v, SqVal::Null | SqVal::Blob(_)) { return v; }
+    let d = col.decl.to_ascii_uppercase();
+    let has = |s: &str| d.contains(s);
+    if has("INT") {
+        match v {
+            SqVal::Real(n) => { if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 { SqVal::Int(n as i64) } else { SqVal::Real(n) } }
+            SqVal::Text(s) => {
+                let t = s.trim();
+                if let Ok(i) = t.parse::<i64>() { SqVal::Int(i) }
+                else if let Ok(n) = t.parse::<f64>() { if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 { SqVal::Int(n as i64) } else { SqVal::Real(n) } }
+                else { SqVal::Text(s) }
+            }
+            other => other,
+        }
+    } else if has("REAL") || has("FLOA") || has("DOUB") {
+        match v {
+            SqVal::Int(i) => SqVal::Real(i as f64),
+            SqVal::Text(s) => { if let Ok(n) = s.trim().parse::<f64>() { SqVal::Real(n) } else { SqVal::Text(s) } }
+            other => other,
+        }
+    } else if has("TEXT") || has("CHAR") || has("CLOB") {
+        match v {
+            SqVal::Int(i) => SqVal::Text(i.to_string()),
+            SqVal::Real(n) => SqVal::Text(format_sql_real(n)),
+            other => other,
+        }
+    } else if has("BLOB") || d.trim().is_empty() {
+        v
+    } else {
+        // NUMERIC affinity
+        match v {
+            SqVal::Text(s) => {
+                let t = s.trim();
+                if let Ok(i) = t.parse::<i64>() { SqVal::Int(i) }
+                else if let Ok(n) = t.parse::<f64>() { if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 { SqVal::Int(n as i64) } else { SqVal::Real(n) } }
+                else { SqVal::Text(s) }
+            }
+            SqVal::Real(n) => { if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 { SqVal::Int(n as i64) } else { SqVal::Real(n) } }
+            other => other,
+        }
+    }
+}
+
+fn sq_master_table_is_virtual(name: &str) -> bool {
+    name.eq_ignore_ascii_case("sqlite_master") || name.eq_ignore_ascii_case("sqlite_schema")
+}
+
+fn sq_master_rows(db: &SqDb, alias: &str) -> Vec<SqCtx> {
+    let mut out = Vec::new();
+    let mut rid = 0i64;
+    for tbl in &db.tables {
+        rid += 1;
+        let vals = vec![
+            SqVal::Text("table".into()),
+            SqVal::Text(tbl.name.clone()),
+            SqVal::Text(tbl.name.clone()),
+            SqVal::Int(0),
+            SqVal::Text(tbl.sql.clone()),
+        ];
+        let names = ["type", "name", "tbl_name", "rootpage", "sql"];
+        out.push(SqCtx {
+            cols: names.iter().zip(vals.iter()).map(|(n, v)| SqCell { table: alias.to_string(), name: n.to_string(), val: v.clone() }).collect(),
+            rowids: vec![(alias.to_string(), Some(rid))],
+        });
+        for (n, _) in sq_table_index_columns(tbl).iter().enumerate() {
+            rid += 1;
+            let iname = format!("sqlite_autoindex_{}_{}", tbl.name, n + 1);
+            let vals = vec![
+                SqVal::Text("index".into()),
+                SqVal::Text(iname),
+                SqVal::Text(tbl.name.clone()),
+                SqVal::Int(0),
+                SqVal::Null,
+            ];
+            out.push(SqCtx {
+                cols: names.iter().zip(vals.iter()).map(|(n, v)| SqCell { table: alias.to_string(), name: n.to_string(), val: v.clone() }).collect(),
+                rowids: vec![(alias.to_string(), Some(rid))],
+            });
+        }
+    }
+    if db.tables.iter().any(sq_table_needs_sequence) {
+        rid += 1;
+        let vals = vec![
+            SqVal::Text("table".into()),
+            SqVal::Text("sqlite_sequence".into()),
+            SqVal::Text("sqlite_sequence".into()),
+            SqVal::Int(0),
+            SqVal::Text("CREATE TABLE sqlite_sequence(name,seq)".into()),
+        ];
+        let names = ["type", "name", "tbl_name", "rootpage", "sql"];
+        out.push(SqCtx {
+            cols: names.iter().zip(vals.iter()).map(|(n, v)| SqCell { table: alias.to_string(), name: n.to_string(), val: v.clone() }).collect(),
+            rowids: vec![(alias.to_string(), Some(rid))],
+        });
+    }
+    out
+}
+
+fn sq_sequence_rows(db: &SqDb, alias: &str) -> Vec<SqCtx> {
+    let mut out = Vec::new();
+    let mut rid = 0i64;
+    for tbl in &db.tables {
+        if sq_table_needs_sequence(tbl) && tbl.auto_next > 1 {
+            rid += 1;
+            let seq = tbl.auto_next.saturating_sub(1).max(tbl.rows.keys().next_back().copied().unwrap_or(0));
+            let vals = vec![SqVal::Text(tbl.name.clone()), SqVal::Int(seq)];
+            let names = ["name", "seq"];
+            out.push(SqCtx {
+                cols: names.iter().zip(vals.iter()).map(|(n, v)| SqCell { table: alias.to_string(), name: n.to_string(), val: v.clone() }).collect(),
+                rowids: vec![(alias.to_string(), Some(rid))],
+            });
+        }
+    }
+    out
+}
+
+fn sq_build_from(db: &SqDb, from: &[SqFromTable], params: &mut SqParams) -> Result<Vec<SqCtx>, String> {
+    let mut ctxs: Vec<SqCtx> = vec![SqCtx { cols: Vec::new(), rowids: Vec::new() }];
+    for (fi, ft) in from.iter().enumerate() {
+        let alias = ft.alias.clone().unwrap_or_else(|| ft.name.clone());
+        let (right, null_cols): (Vec<SqCtx>, Vec<String>) = if sq_master_table_is_virtual(&ft.name) {
+            (sq_master_rows(db, &alias), vec!["type".into(), "name".into(), "tbl_name".into(), "rootpage".into(), "sql".into()])
+        } else if ft.name.eq_ignore_ascii_case("sqlite_sequence") {
+            (sq_sequence_rows(db, &alias), vec!["name".into(), "seq".into()])
+        } else {
+            let ti = db.table_index(&ft.name).ok_or_else(|| format!("no such table: {}", ft.name))?;
+            let tbl = &db.tables[ti];
+            let al = ft.alias.clone().unwrap_or_else(|| tbl.name.clone());
+            (sq_table_rows(tbl, &al), tbl.cols.iter().map(|c| c.name.clone()).collect())
+        };
+        let alias = ft.alias.clone().unwrap_or_else(|| ft.name.clone());
+        if fi == 0 {
+            ctxs = right;
+            continue;
+        }
+        let mut next: Vec<SqCtx> = Vec::new();
+        for left in &ctxs {
+            let mut matched = false;
+            for r in &right {
+                let mut combined = left.clone();
+                combined.cols.extend(r.cols.iter().cloned());
+                combined.rowids.extend(r.rowids.iter().cloned());
+                let ok = match &ft.on {
+                    Some(e) => sql_truthy(&sq_eval(e, Some(&combined), None, params)?),
+                    None => true,
+                };
+                if ok { matched = true; next.push(combined); }
+            }
+            if ft.join == SqJoinKind::Left && !matched {
+                let mut combined = left.clone();
+                for cname in &null_cols {
+                    combined.cols.push(SqCell { table: alias.clone(), name: cname.clone(), val: SqVal::Null });
+                }
+                combined.rowids.push((alias.clone(), None));
+                next.push(combined);
+            }
+        }
+        ctxs = next;
+    }
+    Ok(ctxs)
+}
+
+struct SqProjRow {
+    map: std::collections::BTreeMap<String, Value>,
+    vals: Vec<SqVal>,
+    names: Vec<String>,
+    ctx: Option<SqCtx>,
+    group: Option<Vec<SqCtx>>,
+}
+
+fn sq_exec_select(db: &SqDb, stmt: &SqStmt, params: &mut SqParams) -> Result<Vec<Value>, String> {
+    let (distinct, items, from, where_expr, group_by, having, order_by, limit, offset) = match stmt {
+        SqStmt::Select { distinct, items, from, where_expr, group_by, having, order_by, limit, offset } =>
+            (*distinct, items, from, where_expr, group_by, having, order_by, limit, offset),
+        _ => unreachable!(),
+    };
+    let mut rows = if from.is_empty() {
+        vec![SqCtx { cols: Vec::new(), rowids: Vec::new() }]
+    } else {
+        sq_build_from(db, from, params)?
+    };
+    if let Some(w) = where_expr {
+        let mut filtered = Vec::new();
+        for r in rows {
+            let v = sq_eval(w, Some(&r), None, params)?;
+            if sql_truthy(&v) { filtered.push(r); }
+        }
+        rows = filtered;
+    }
+    let mut has_agg = !group_by.is_empty();
+    if !has_agg {
+        for it in items {
+            if let SqSelectItem::Expr(e, _) = it { if sq_expr_has_agg(e) { has_agg = true; break; } }
+        }
+    }
+    if !has_agg {
+        if let Some(h) = having { if sq_expr_has_agg(h) { has_agg = true; } }
+    }
+    if !has_agg {
+        for o in order_by { if sq_expr_has_agg(&o.expr) { has_agg = true; break; } }
+    }
+    let mut units: Vec<SqUnit> = Vec::new();
+    if !group_by.is_empty() {
+        let mut groups: std::collections::BTreeMap<Vec<SqVal>, Vec<SqCtx>> = std::collections::BTreeMap::new();
+        for r in rows {
+            let mut key = Vec::with_capacity(group_by.len());
+            for g in group_by { key.push(sq_eval(g, Some(&r), None, params)?); }
+            groups.entry(key).or_default().push(r);
+        }
+        for (_, g) in groups {
+            let first = g.first().cloned();
+            units.push(SqUnit { ctx: first, group: Some(g) });
+        }
+    } else if has_agg {
+        let first = rows.first().cloned();
+        units.push(SqUnit { ctx: first, group: Some(rows) });
+    } else {
+        for r in rows { units.push(SqUnit { ctx: Some(r), group: None }); }
+    }
+    let mut proj: Vec<SqProjRow> = Vec::new();
+    for u in units {
+        if let Some(h) = having {
+            let hv = sq_eval(h, u.ctx.as_ref(), u.group.as_deref(), params)?;
+            if !sql_truthy(&hv) { continue; }
+        }
+        let mut map = std::collections::BTreeMap::new();
+        let mut vals = Vec::new();
+        let mut names = Vec::new();
+        for it in items {
+            match it {
+                SqSelectItem::Star => {
+                    if let Some(cx) = &u.ctx {
+                        for cell in &cx.cols {
+                            map.insert(cell.name.clone(), cell.val.to_value());
+                            vals.push(cell.val.clone());
+                            names.push(cell.name.clone());
+                        }
+                    }
+                }
+                SqSelectItem::TableStar(q) => {
+                    if let Some(cx) = &u.ctx {
+                        for cell in &cx.cols {
+                            if cell.table.eq_ignore_ascii_case(q) {
+                                map.insert(cell.name.clone(), cell.val.to_value());
+                                vals.push(cell.val.clone());
+                                names.push(cell.name.clone());
+                            }
+                        }
+                    }
+                }
+                SqSelectItem::Expr(e, alias) => {
+                    let v = sq_eval(e, u.ctx.as_ref(), u.group.as_deref(), params)?;
+                    let name = alias.clone().unwrap_or_else(|| sq_expr_name(e));
+                    map.insert(name.clone(), v.to_value());
+                    vals.push(v);
+                    names.push(name);
+                }
+            }
+        }
+        proj.push(SqProjRow { map, vals, names, ctx: u.ctx, group: u.group });
+    }
+    if distinct {
+        let mut seen = std::collections::BTreeSet::new();
+        proj.retain(|p| seen.insert(p.vals.clone()));
+    }
+    if !order_by.is_empty() {
+        let mut keyed: Vec<(Vec<SqVal>, SqProjRow)> = Vec::with_capacity(proj.len());
+        for p in proj {
+            let mut keys = Vec::with_capacity(order_by.len());
+            for o in order_by {
+                let k = match &o.expr {
+                    SqExpr::Lit(SqVal::Int(n)) => {
+                        if *n < 1 || *n as usize > p.vals.len() {
+                            return Err(format!("ORDER BY term out of range - should be between 1 and {}", p.vals.len()));
+                        }
+                        p.vals[*n as usize - 1].clone()
+                    }
+                    SqExpr::Column(None, cname) => {
+                        if let Some(pos) = p.names.iter().position(|x| x.eq_ignore_ascii_case(cname)) {
+                            p.vals[pos].clone()
+                        } else {
+                            sq_eval(&o.expr, p.ctx.as_ref(), p.group.as_deref(), params)?
+                        }
+                    }
+                    _ => sq_eval(&o.expr, p.ctx.as_ref(), p.group.as_deref(), params)?,
+                };
+                keys.push(k);
+            }
+            keyed.push((keys, p));
+        }
+        keyed.sort_by(|a, b| {
+            for (i, o) in order_by.iter().enumerate() {
+                let mut c = sql_cmp(&a.0[i], &b.0[i]);
+                if o.desc { c = c.reverse(); }
+                if c != std::cmp::Ordering::Equal { return c; }
+            }
+            std::cmp::Ordering::Equal
+        });
+        proj = keyed.into_iter().map(|(_, p)| p).collect();
+    }
+    let mut skip: usize = 0;
+    let mut take: Option<usize> = None;
+    if let Some(off_e) = offset {
+        let v = sq_eval(off_e, None, None, params)?;
+        let n = v.as_int_lossy();
+        if n < 0 {
+            return Err(format!("OFFSET must be non-negative"));
+        }
+        skip = n as usize;
+    }
+    if let Some(lim_e) = limit {
+        let v = sq_eval(lim_e, None, None, params)?;
+        let n = v.as_int_lossy();
+        if n >= 0 { take = Some(n as usize); }
+    }
+    let mut out = Vec::new();
+    for (i, p) in proj.into_iter().enumerate() {
+        if i < skip { continue; }
+        if let Some(t) = take { if out.len() >= t { break; } }
+        out.push(Value::map(p.map));
+    }
+    Ok(out)
+}
+
+fn sq_parse_with_params(sql: &str, params: Option<&Value>, node: &str) -> Result<(SqStmt, SqParams), AilError> {
+    let mut parser = SqParser::new(sql).map_err(|e| err("E_DB", format!("sqlite: {e}"), node))?;
+    let stmt = parser.parse_stmt().map_err(|e| err("E_DB", format!("sqlite: {e}"), node))?;
+    let mut vals = vec![SqVal::Null; parser.param_count];
+    match params {
+        None => {}
+        Some(v) if v.is_nil() => {}
+        Some(v) => {
+            if let Some(xs) = list_of(v) {
+                if xs.len() > parser.param_count {
+                    return Err(err("E_DB", format!("sqlite: {} parameters supplied but statement has {} placeholders", xs.len(), parser.param_count), node));
+                }
+                for (i, x) in xs.iter().enumerate() {
+                    vals[i] = SqVal::from_value(x, node)?;
+                }
+            } else if let Some(m) = v.as_map_ref() {
+                for (k, x) in m.iter() {
+                    let key: String = if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') { k.as_str().to_string() } else { format!(":{}", k.as_str()) };
+                    match parser.param_names.get(&key) {
+                        Some(ix) => { vals[*ix] = SqVal::from_value(x, node)?; }
+                        None => return Err(err("E_DB", format!("sqlite: unknown named parameter {key}"), node)),
+                    }
+                }
+            } else {
+                return Err(err("E_TYPE", "sqlite: params must be a list, a map, or nil", node));
+            }
+        }
+    }
+    Ok((stmt, SqParams { vals }))
+}
+
+fn sq_check_unique(tbl: &SqTable, candidate: &[SqVal], skip: Option<i64>, extra: &[(i64, Vec<SqVal>)]) -> Result<(), String> {
+    let pk_cols: Vec<usize> = tbl.cols.iter().enumerate()
+        .filter(|(i, c)| c.pk && tbl.ipk != Some(*i))
+        .map(|(i, _)| i).collect();
+    let all_rows = || tbl.rows.iter().map(|(r, v)| (*r, v)).chain(extra.iter().map(|(r, v)| (*r, v)));
+    for (i, c) in tbl.cols.iter().enumerate() {
+        if tbl.ipk == Some(i) { continue; }
+        if (c.unique || (c.pk && pk_cols.len() == 1 && tbl.ipk != Some(i))) && !(c.pk && pk_cols.len() > 1) {
+            let cv = match candidate.get(i) { Some(v) => v, None => continue };
+            if cv.is_null() { continue; }
+            for (rid, vals) in all_rows() {
+                if Some(rid) == skip { continue; }
+                if let Some(v) = vals.get(i) {
+                    if !v.is_null() && sql_cmp(v, cv) == std::cmp::Ordering::Equal {
+                        return Err(format!("UNIQUE constraint failed: {}.{}", tbl.name, c.name));
+                    }
+                }
+            }
+        }
+    }
+    let mut sets: Vec<Vec<usize>> = Vec::new();
+    if pk_cols.len() > 1 { sets.push(pk_cols.clone()); }
+    for set in sq_parse_unique_sets(&tbl.sql, &tbl.cols) {
+        if !set.is_empty() && !sets.iter().any(|x| x == &set) { sets.push(set); }
+    }
+    for set in sets {
+        if !set.iter().all(|i| candidate.get(*i).map(|v| !v.is_null()).unwrap_or(false)) { continue; }
+        for (rid, vals) in all_rows() {
+            if Some(rid) == skip { continue; }
+            let mut same = true;
+            for i in &set {
+                match (vals.get(*i), candidate.get(*i)) {
+                    (Some(a), Some(b)) if sql_cmp(a, b) == std::cmp::Ordering::Equal => {}
+                    _ => { same = false; break; }
+                }
+            }
+            if same {
+                let names: Vec<&str> = set.iter().map(|i| tbl.cols[*i].name.as_str()).collect();
+                return Err(format!("UNIQUE constraint failed: {}.{}", tbl.name, names.join(", ")));
+            }
+        }
+    }
+    Ok(())
+}
+
+enum SqExecResult { Rows(Vec<Value>), Done { changes: i64, last_id: i64 } }
+
+fn sq_exec_stmt(db: &mut SqDb, stmt: SqStmt, params: &mut SqParams) -> Result<SqExecResult, String> {
+    match stmt {
+        SqStmt::Select { .. } => {
+            let rows = sq_exec_select(db, &stmt, params)?;
+            Ok(SqExecResult::Rows(rows))
+        }
+        SqStmt::Begin | SqStmt::Commit | SqStmt::Rollback => {
+            Ok(SqExecResult::Done { changes: 0, last_id: db.last_id })
+        }
+        SqStmt::CreateTable { name, if_not_exists, cols, sql } => {
+            if db.table_index(&name).is_some() {
+                if if_not_exists { return Ok(SqExecResult::Done { changes: 0, last_id: db.last_id }); }
+                return Err(format!("table {name} already exists"));
+            }
+            let ipk = if cols.iter().filter(|c| c.pk).count() == 1 {
+                cols.iter().position(|c| c.pk && c.decl.trim().eq_ignore_ascii_case("INTEGER"))
+            } else { None };
+            db.tables.push(SqTable { name, cols, rows: std::collections::BTreeMap::new(), sql, ipk, auto_next: 1 });
+            Ok(SqExecResult::Done { changes: 0, last_id: db.last_id })
+        }
+        SqStmt::DropTable { name, if_exists } => {
+            match db.table_index(&name) {
+                Some(ix) => { db.tables.remove(ix); }
+                None => { if !if_exists { return Err(format!("no such table: {name}")); } }
+            }
+            Ok(SqExecResult::Done { changes: 0, last_id: db.last_id })
+        }
+        SqStmt::Insert { table, columns, rows } => {
+            let ti = db.table_index(&table).ok_or_else(|| format!("no such table: {table}"))?;
+            let cols_def = db.tables[ti].cols.clone();
+            let ipk = db.tables[ti].ipk;
+            let col_map: Option<Vec<usize>> = match &columns {
+                None => None,
+                Some(names) => {
+                    let mut m = Vec::new();
+                    for n in names {
+                        match cols_def.iter().position(|c| c.name.eq_ignore_ascii_case(n)) {
+                            Some(ix) => m.push(ix),
+                            None => return Err(format!("table {table} has no column named {n}")),
+                        }
+                    }
+                    Some(m)
+                }
+            };
+            let mut inserted = 0i64;
+            let mut last_id = db.last_id;
+            let mut pending: Vec<(i64, Vec<SqVal>)> = Vec::new();
+            for row_exprs in &rows {
+                let mut vals: Vec<SqVal> = cols_def.iter().map(|c| c.default.clone().unwrap_or(SqVal::Null)).collect();
+                if let Some(cm) = &col_map {
+                    if row_exprs.len() != cm.len() {
+                        return Err(format!("{} values for {} columns", row_exprs.len(), cm.len()));
+                    }
+                    for (j, ix) in cm.iter().enumerate() {
+                        let v = sq_eval(&row_exprs[j], None, None, params)?;
+                        vals[*ix] = v;
+                    }
+                } else if !row_exprs.is_empty() {
+                    if row_exprs.len() != cols_def.len() {
+                        return Err(format!("table {table} has {} columns but {} values were supplied", cols_def.len(), row_exprs.len()));
+                    }
+                    for i in 0..cols_def.len() {
+                        vals[i] = sq_eval(&row_exprs[i], None, None, params)?;
+                    }
+                }
+                for i in 0..cols_def.len() {
+                    if Some(i) == ipk { continue; }
+                    vals[i] = sq_apply_affinity(&cols_def[i], vals[i].clone());
+                }
+                let tbl = &db.tables[ti];
+                let pending_max = pending.iter().map(|(r, _)| *r).max().unwrap_or(0);
+                let max_rid = tbl.rows.keys().next_back().copied().unwrap_or(0).max(pending_max);
+                let rid = if let Some(ix) = ipk {
+                    match vals[ix].clone() {
+                        SqVal::Null => {
+                            let mut r = tbl.auto_next.max(max_rid + 1);
+                            if r < 1 { r = 1; }
+                            r
+                        }
+                        SqVal::Int(i) => {
+                            if tbl.rows.contains_key(&i) {
+                                return Err(format!("UNIQUE constraint failed: {}.{}", tbl.name, cols_def[ix].name));
+                            }
+                            i
+                        }
+                        _ => return Err("datatype mismatch: INTEGER PRIMARY KEY must be an integer".into()),
+                    }
+                } else {
+                    let mut r = tbl.auto_next.max(max_rid + 1);
+                    if r < 1 { r = 1; }
+                    r
+                };
+                if let Some(ix) = ipk { vals[ix] = SqVal::Int(rid); }
+                for (i, c) in cols_def.iter().enumerate() {
+                    if c.not_null && vals[i].is_null() {
+                        return Err(format!("NOT NULL constraint failed: {}.{}", table, c.name));
+                    }
+                }
+                sq_check_unique(tbl, &vals, None, &pending)?;
+                if pending.iter().any(|(r, _)| *r == rid) {
+                    return Err(format!("UNIQUE constraint failed: {}.{}", table, cols_def[ipk.unwrap_or(0)].name));
+                }
+                pending.push((rid, vals));
+                inserted += 1;
+                last_id = rid;
+            }
+            let tbl = &mut db.tables[ti];
+            for (rid, vals) in pending { tbl.rows.insert(rid, vals); }
+            tbl.auto_next = tbl.rows.keys().next_back().copied().unwrap_or(0).max(tbl.auto_next).saturating_add(1);
+            db.last_id = last_id;
+            Ok(SqExecResult::Done { changes: inserted, last_id })
+        }
+        SqStmt::Update { table, sets, where_expr } => {
+            let ti = db.table_index(&table).ok_or_else(|| format!("no such table: {table}"))?;
+            let cols_def = db.tables[ti].cols.clone();
+            let ipk = db.tables[ti].ipk;
+            let rowids: Vec<i64> = db.tables[ti].rows.keys().copied().collect();
+            let mut changes = 0i64;
+            for rid in rowids {
+                let old_vals = match db.tables[ti].rows.get(&rid) { Some(v) => v.clone(), None => continue };
+                let ctx = sq_ctx_for_row(&db.tables[ti], &table, rid, &old_vals);
+                if let Some(w) = &where_expr {
+                    if !sql_truthy(&sq_eval(w, Some(&ctx), None, params)?) { continue; }
+                }
+                let mut new_vals = old_vals.clone();
+                let mut set_indices: Vec<usize> = Vec::new();
+                for (colname, expr) in &sets {
+                    let ix = match cols_def.iter().position(|c| c.name.eq_ignore_ascii_case(colname)) {
+                        Some(i) => i,
+                        None => return Err(format!("no such column: {colname}")),
+                    };
+                    let v = sq_eval(expr, Some(&ctx), None, params)?;
+                    new_vals[ix] = sq_apply_affinity(&cols_def[ix], v);
+                    set_indices.push(ix);
+                }
+                for i in &set_indices {
+                    if cols_def[*i].not_null && new_vals[*i].is_null() && Some(*i) != ipk {
+                        return Err(format!("NOT NULL constraint failed: {}.{}", table, cols_def[*i].name));
+                    }
+                }
+                let mut new_rid = rid;
+                if let Some(ix) = ipk {
+                    match new_vals[ix].clone() {
+                        SqVal::Int(i) => {
+                            if i != rid {
+                                if db.tables[ti].rows.contains_key(&i) {
+                                    return Err(format!("UNIQUE constraint failed: {}.{}", table, cols_def[ix].name));
+                                }
+                                new_rid = i;
+                            }
+                            new_vals[ix] = SqVal::Int(i);
+                        }
+                        SqVal::Null => return Err(format!("NOT NULL constraint failed: {}.{}", table, cols_def[ix].name)),
+                        _ => return Err("datatype mismatch: INTEGER PRIMARY KEY must be an integer".into()),
+                    }
+                }
+                sq_check_unique(&db.tables[ti], &new_vals, Some(rid), &[])?;
+                if new_rid != rid {
+                    db.tables[ti].rows.remove(&rid);
+                    db.tables[ti].rows.insert(new_rid, new_vals);
+                    if new_rid >= db.tables[ti].auto_next { db.tables[ti].auto_next = new_rid + 1; }
+                } else {
+                    db.tables[ti].rows.insert(rid, new_vals);
+                }
+                changes += 1;
+            }
+            Ok(SqExecResult::Done { changes, last_id: db.last_id })
+        }
+        SqStmt::Delete { table, where_expr } => {
+            let ti = db.table_index(&table).ok_or_else(|| format!("no such table: {table}"))?;
+            let rowids: Vec<i64> = db.tables[ti].rows.keys().copied().collect();
+            let mut remove: Vec<i64> = Vec::new();
+            for rid in rowids {
+                let vals = match db.tables[ti].rows.get(&rid) { Some(v) => v.clone(), None => continue };
+                let ctx = sq_ctx_for_row(&db.tables[ti], &table, rid, &vals);
+                let ok = match &where_expr {
+                    Some(w) => sql_truthy(&sq_eval(w, Some(&ctx), None, params)?),
+                    None => true,
+                };
+                if ok { remove.push(rid); }
+            }
+            for rid in &remove { db.tables[ti].rows.remove(rid); }
+            Ok(SqExecResult::Done { changes: remove.len() as i64, last_id: db.last_id })
+        }
+    }
+}
+
+fn sq_load_db(path: &str, node: &str) -> Result<SqDb, AilError> {
+    SqDb::load(path).map_err(|e| err("E_DB", format!("sqlite: {e}"), node))
+}
+
+fn sq_store_db(db: &SqDb, path: &str, node: &str) -> Result<(), AilError> {
+    db.store(path).map_err(|e| err("E_DB", format!("sqlite: {e}"), node))
 }
 
 fn b_sqlite_query(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("sqlite_query", args, 2, 3, node)?;
     let path = sarg("sqlite_query", args, 0, node)?;
     let sql = sarg("sqlite_query", args, 1, node)?;
-    let api = sqlite_api(node)?;
-    let db = sqlite_open(api, path, node)?;
-    let stmt = sqlite_prepare(&db, sql, node)?;
-    let ncols = unsafe { (api.col_count)(stmt.ptr) };
-    if ncols <= 0 {
+    let db = sq_load_db(path, node)?;
+    let (stmt, mut params) = sq_parse_with_params(sql, args.get(2), node)?;
+    if !matches!(stmt, SqStmt::Select { .. }) {
         return Err(err("E_DB", "sqlite_query: statement returns no columns (use sqlite_exec for DDL/DML)", node));
     }
-    sqlite_bind_params(api, &db, &stmt, args.get(2), node)?;
-    let rows = sqlite_collect_rows(api, &db, &stmt, node)?;
+    let rows = sq_exec_select(&db, &stmt, &mut params).map_err(|e| err("E_DB", format!("sqlite: {e}"), node))?;
     Ok(Value::list(rows))
 }
 
@@ -10592,15 +13234,17 @@ fn b_sqlite_exec(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("sqlite_exec", args, 2, 3, node)?;
     let path = sarg("sqlite_exec", args, 0, node)?;
     let sql = sarg("sqlite_exec", args, 1, node)?;
-    let api = sqlite_api(node)?;
-    let db = sqlite_open(api, path, node)?;
-    let stmt = sqlite_prepare(&db, sql, node)?;
-    let ncols = unsafe { (api.col_count)(stmt.ptr) };
-    if ncols > 0 {
+    let mut db = sq_load_db(path, node)?;
+    let (stmt, mut params) = sq_parse_with_params(sql, args.get(2), node)?;
+    if matches!(stmt, SqStmt::Select { .. }) {
         return Err(err("E_DB", "sqlite_exec: statement returns rows (use sqlite_query instead)", node));
     }
-    sqlite_bind_params(api, &db, &stmt, args.get(2), node)?;
-    sqlite_exec_stmt(api, &db, &stmt, node)
+    let res = sq_exec_stmt(&mut db, stmt, &mut params).map_err(|e| err("E_DB", format!("sqlite: {e}"), node))?;
+    sq_store_db(&db, path, node)?;
+    match res {
+        SqExecResult::Done { changes, last_id } => Ok(map_of(vec![("changes", Value::Int(changes)), ("last_id", Value::Int(last_id))])),
+        SqExecResult::Rows(rows) => Ok(Value::list(rows)),
+    }
 }
 
 fn b_sqlite_batch(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -10608,9 +13252,8 @@ fn b_sqlite_batch(args: &[Value], node: &str) -> Result<Value, AilError> {
     let path = sarg("sqlite_batch", args, 0, node)?;
     let ops = list_of(&args[1]).ok_or_else(|| err("E_TYPE", "sqlite_batch: ops must be a list of SQL strings or {sql, params}", node))?;
     let tx = opt_bool(args, 2, "transaction", true);
-    let api = sqlite_api(node)?;
-    let db = sqlite_open(api, path, node)?;
-    if tx { sqlite_simple_exec(&db, "BEGIN", node)?; }
+    let mut db = sq_load_db(path, node)?;
+    let snapshot = db.clone();
     let mut results = Vec::with_capacity(ops.len());
     for (i, op) in ops.iter().enumerate() {
         let (sql, params): (String, Option<Value>) = if let Some(s) = op.as_str_ref() {
@@ -10619,44 +13262,47 @@ fn b_sqlite_batch(args: &[Value], node: &str) -> Result<Value, AilError> {
             let sql = match m.get("sql").and_then(|v| v.as_str_ref()) {
                 Some(s) => s.to_string(),
                 None => {
-                    if tx { let _ = sqlite_simple_exec(&db, "ROLLBACK", node); }
+                    if tx { let _ = sq_store_db(&snapshot, path, node); }
                     return Err(err("E_DB", format!("sqlite_batch: op {i} is missing string field `sql`"), node));
                 }
             };
             let params = m.get("params").cloned();
             (sql, params)
         } else {
-            if tx { let _ = sqlite_simple_exec(&db, "ROLLBACK", node); }
+            if tx { let _ = sq_store_db(&snapshot, path, node); }
             return Err(err("E_TYPE", format!("sqlite_batch: op {i} must be a string or a map {{sql, params}}"), node));
         };
         let res = (|| -> Result<Value, AilError> {
-            let stmt = sqlite_prepare(&db, &sql, node)?;
-            let ncols = unsafe { (api.col_count)(stmt.ptr) };
-            sqlite_bind_params(api, &db, &stmt, params.as_ref(), node)?;
-            if ncols > 0 {
-                let rows = sqlite_collect_rows(api, &db, &stmt, node)?;
-                Ok(map_of(vec![("rows", Value::list(rows))]))
+            let (stmt, mut p) = sq_parse_with_params(&sql, params.as_ref(), node)?;
+            let is_select = matches!(stmt, SqStmt::Select { .. });
+            let is_rollback = matches!(stmt, SqStmt::Rollback);
+            let out = sq_exec_stmt(&mut db, stmt, &mut p).map_err(|e| err("E_DB", format!("sqlite: {e}"), node))?;
+            if is_select {
+                match out { SqExecResult::Rows(rows) => Ok(map_of(vec![("rows", Value::list(rows))])), _ => unreachable!() }
             } else {
-                sqlite_exec_stmt(api, &db, &stmt, node)
+                if is_rollback { db = snapshot.clone(); }
+                match out {
+                    SqExecResult::Done { changes, last_id } => Ok(map_of(vec![("changes", Value::Int(changes)), ("last_id", Value::Int(last_id))])),
+                    SqExecResult::Rows(rows) => Ok(map_of(vec![("rows", Value::list(rows))])),
+                }
             }
         })();
         match res {
             Ok(v) => results.push(v),
             Err(e) => {
-                if tx { let _ = sqlite_simple_exec(&db, "ROLLBACK", node); }
+                if tx { let _ = sq_store_db(&snapshot, path, node); }
                 return Err(err("E_DB", format!("sqlite_batch: op {i}: {}", e.msg), node));
             }
         }
+        if !tx {
+            sq_store_db(&db, path, node)?;
+        }
     }
     if tx {
-        if let Err(e) = sqlite_simple_exec(&db, "COMMIT", node) {
-            let _ = sqlite_simple_exec(&db, "ROLLBACK", node);
-            return Err(e);
-        }
+        sq_store_db(&db, path, node)?;
     }
     Ok(Value::list(results))
 }
-
 
 // ---------------- explicit sequential evaluation ----------------
 

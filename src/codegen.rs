@@ -12,7 +12,6 @@ const RUNTIME_AST: &str = include_str!("ast.rs");
 const RUNTIME_VALUE: &str = include_str!("value.rs");
 const RUNTIME_EVAL: &str = include_str!("eval.rs");
 const RUNTIME_STDLIB: &str = include_str!("stdlib.rs");
-pub const SQLITE_STATIC_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libsqlite3.a"));
 
 #[cfg(windows)]
 pub const OPENSSL_DLLS: [(&str, &[u8]); 2] = [

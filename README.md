@@ -14,6 +14,8 @@ cargo install --path .          # installs `ail2` into ~/.cargo/bin
 cargo build --release
 ```
 
+No C compiler or `build.rs` is needed: the project has zero Cargo dependencies, no C sources, and every runtime component (including SQLite) is Rust. Only the Rust toolchain (and its standard platform linker) is required.
+
 ## Build & run
 
 ```bash
@@ -83,7 +85,7 @@ Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list)
 
 ## Builtins
 
-Capabilities: built-in `bytes`, DOM/selectors + serialization, regex, CSV/TOML/YAML/INI, statically linked SQLite, math, HTTPS/mTLS + HTTP/2 client/server, WebSocket client+server (permessage-deflate/subprotocols), gzip/zlib (pure-Rust fallback), ZIP64 + encrypted ZIP + TAR archives, embedded IANA tzdata (works on Windows), multipart, PBKDF2/UUID.
+Capabilities: built-in `bytes`, DOM/selectors + serialization, regex, CSV/TOML/YAML/INI, built-in pure-Rust SQLite engine (real SQLite 3 file format), math, HTTPS/mTLS + HTTP/2 client/server, WebSocket client+server (permessage-deflate/subprotocols), gzip/zlib (pure-Rust fallback), ZIP64 + encrypted ZIP + TAR archives, embedded IANA tzdata (works on Windows), multipart, PBKDF2/UUID.
 
 Core: `len str int type json parse_json read_file write_file read_json write_json append_file list_dir remove_file rename copy_file temp_dir file_size file_exists mkdir parent glob lines split join replace map filter fold fold_while all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has put merge entries values get_or update stop continue verify verify_eq validate gather transaction attempt print join_path env cwd sh exec sleep_ms trim contains startswith endswith upper lower now`
 
@@ -93,7 +95,7 @@ Local bindings: `let x = expr in body` works anywhere an expression is allowed (
 
 Map/list helpers: `put(m, k, v)` and `merge(m1, m2, ...)` return new maps (right side wins); `get_or(m, k, default)` reads with a default; `update(m, k, default, fn)` sets `k` to `fn(old_or_default)` and returns the new map; `entries(m)` returns `[[key, value], ...]` sorted by key; `values(m)` returns values in key order (and `values(list)` returns the list). `fold_while(xs, init, (acc, x) => next)` continues with `continue(new_acc)` and stops with `stop(value)` (returning `value`); returning `nil` still stops and keeps the previous accumulator; `fold_while(xs, init, (acc, x) => pred, (acc, x) => next)` checks `pred` before each step.
 
-Side effects run in parallel unless connected by dataflow; use `seq([fn() => a, fn() => b])` for explicit order (returns results in order), or `transaction([...], {rollback: fn})` for rollback-on-error semantics. `cli(spec?)` parses arguments into `{positional, flags}`; `http_serve(port, handler, {max_requests})` serves requests until stopped; SQLite (`sqlite_query`/`sqlite_exec`/`sqlite_batch`) is linked statically from a vendored amalgamation (no runtime library) and supports transactions/parameters/BLOB.
+Side effects run in parallel unless connected by dataflow; use `seq([fn() => a, fn() => b])` for explicit order (returns results in order), or `transaction([...], {rollback: fn})` for rollback-on-error semantics. `cli(spec?)` parses arguments into `{positional, flags}`; `http_serve(port, handler, {max_requests})` serves requests until stopped; SQLite (`sqlite_query`/`sqlite_exec`/`sqlite_batch`) is a built-in pure-Rust engine that reads and writes real SQLite 3 database files (rowid tables, autoindexes for UNIQUE/PK, overflow pages, AUTOINCREMENT/`sqlite_sequence`, multi-page B-trees) with transactions/parameters/BLOB — no C compiler, no amalgamation, no runtime library.
 
 `verify_eq(actual, expected, opts?)` fails with `expected <json>, got <json>` (optional string or `{hint}`); `validate(value, schema)` checks type strings / `{type:"list", items:...}` / `{type:"map", values:...}` / record schemas and returns `{ok, errors}` with paths like `$[1].file`; `gather([fn() => ...], {on_error:"fail"|"collect"})` runs thunks in parallel (order preserved, collect returns `{ok, value}`/`{ok, error}`); `transaction([fn() => ...], {rollback: fn})` runs actions sequentially and calls rollback with the error map on failure.
 
@@ -102,7 +104,7 @@ Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold
 ## Tests
 
 ```bash
-cargo test --release   # 51 integration tests
+cargo test --release   # 2 unit + 62 integration tests
 ```
 
 ## Measured (see `BENCH.md`)
@@ -115,4 +117,4 @@ cargo test --release   # 51 integration tests
 
 ## Status
 
-Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, and a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV/TOML/YAML/INI, static SQLite, HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib, hashing, DOM/selectors, CLI/stdin/logging, local module search/dedup). Not done yet: package registry (intentionally: plans are single-file + local `use`), uncertainty values/LLM hole resolver. See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.
+Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, and a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV/TOML/YAML/INI, pure-Rust SQLite, HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib, hashing, DOM/selectors, CLI/stdin/logging, local module search/dedup). Not done yet: package registry (intentionally: plans are single-file + local `use`), uncertainty values/LLM hole resolver. See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.

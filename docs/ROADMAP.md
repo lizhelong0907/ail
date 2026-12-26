@@ -47,8 +47,11 @@ Post-roadmap additions (also completed, with interp + AOT tests):
 - **Bundled tzdata**: compressed ~499-zone IANA TZif bundle embedded in the
   runtime so IANA zones work on Windows and hosts without system tzdata
   (`AIL2_TZ_BUILTIN=1` forces it).
-- **Static SQLite**: vendored `sqlite3.c` (3.50.3) compiled by `build.rs` and
-  linked into `ail2` and every AOT binary; no runtime `libsqlite3`/`sqlite3.dll`.
+- **Pure-Rust SQLite engine**: built-in SQLite 3 file-format-compatible
+  database (multi-page B-trees, overflow pages, autoindexes for PK/UNIQUE,
+  `AUTOINCREMENT`/`sqlite_sequence`, type affinity) implemented in Rust with
+  no C compiler, no `build.rs`, no amalgamation, and no runtime library; SQL
+  subset covers DDL/DML/SELECT/joins/groups/aggregates/expressions/parameters.
 - **Windows TLS self-contained**: OpenSSL 3 DLLs are vendored in
   `vendor/windows/`, embedded in `ail2.exe` (extracted on startup), copied next
   to AOT outputs by `ail2 build`, and also auto-discovered from exe dir, PATH,

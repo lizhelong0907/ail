@@ -250,24 +250,15 @@ fn main() {
             let mut tmp = std::env::temp_dir();
             tmp.push(format!("ail2_aot_{}_{}.rs", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
             if let Err(e) = std::fs::write(&tmp, &src) { fail(&AilError::new("E_AOT", format!("cannot write temp source: {e}"))); }
-            let mut tmp_libdir = std::env::temp_dir();
-            tmp_libdir.push(format!("ail2_aot_lib_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
-            if let Err(e) = std::fs::create_dir_all(&tmp_libdir) { fail(&AilError::new("E_AOT", format!("cannot create temp lib dir: {e}"))); }
-            let lib_path = tmp_libdir.join("libsqlite3.a");
-            if let Err(e) = std::fs::write(&lib_path, codegen::SQLITE_STATIC_LIB) { fail(&AilError::new("E_AOT", format!("cannot write sqlite static lib: {e}"))); }
             let rustc = std::env::var("AIL2_RUSTC").unwrap_or_else(|_| "rustc".to_string());
             let output = match Command::new(&rustc)
                 .arg("-O").arg("--edition").arg("2021").arg(&tmp).arg("-o").arg(&out_path)
-                .arg("-L").arg(format!("native={}", tmp_libdir.display()))
-                .arg("-l").arg("static=sqlite3")
-                .arg("-C").arg("link-arg=-lm")
                 .output()
             {
                 Ok(o) => o,
                 Err(e) => fail(&AilError::new("E_AOT", format!("cannot run {rustc}: {e}"))),
             };
             let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_dir_all(&tmp_libdir);
             if !output.status.success() {
                 fail(&AilError::new("E_AOT", format!("rustc failed: {}", String::from_utf8_lossy(&output.stderr).chars().take(2000).collect::<String>())));
             }
