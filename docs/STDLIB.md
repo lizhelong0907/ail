@@ -319,12 +319,16 @@ entities decoded) both return a document node:
   **TLS 1.2 server side**: a TLS 1.3-capable client negotiates TLS 1.3; clients that only offer
   TLS 1.2 (legacy curl/OpenSSL/Python) are served over TLS 1.2 ECDHE (x25519) with
   `ECDHE_RSA_AES_128/256_GCM` / `ECDHE_ECDSA_AES_128/256_GCM`, ServerHello with ALPN and
-  extended_master_secret (when offered), TLS 1.2 Certificate + ServerKeyExchange (RSA-PSS or
-  ECDSA P-256 signature), optional `CertificateRequest` / client-certificate chain +
-  CertificateVerify verification (`client_ca`), RFC 5288 AES-GCM records and both Finished
-  checks. Applies to `net_tls_accept`, HTTPS/WSS servers and every other TLS server builtin.
-  TLS 1.1 and older, and non-RSA/P-256 **private keys** (server or mTLS client keys) are still
-  unsupported — a P-384/Ed25519 private key file is rejected with a clear `E_TLS`.
+  extended_master_secret (when offered), TLS 1.2 Certificate + ServerKeyExchange (RSA-PSS,
+  ECDSA P-256/P-384 or Ed25519 signature chosen from the client's signature_algorithms),
+  optional `CertificateRequest` / client-certificate chain + CertificateVerify verification
+  (`client_ca`), RFC 5288 AES-GCM records and both Finished checks. Applies to `net_tls_accept`,
+  HTTPS/WSS servers and every other TLS server builtin.
+  **Private keys** (server certificates and mTLS client certificates, TLS 1.2 + 1.3): RSA
+  (PKCS#8/PKCS#1), ECDSA P-256, ECDSA P-384 and Ed25519 (PKCS#8) keys can sign — PKCS#8, SEC1 and
+  PKCS#1 PEM blocks are parsed, the key's public half is derived and checked against the
+  certificate. TLS 1.1 and older and other EC curves (e.g. P-521) stay unsupported and are rejected
+  with a clear `E_TLS`.
   A clean TCP close at a record boundary (servers that skip `close_notify`) is treated as end-of-stream;
   a timeout returns the usual `E_NET` timeout error.
   Options: `verify_tls: false` disables verification (explicit opt-in for
@@ -380,7 +384,7 @@ entities decoded) both return a document node:
   (extensions + trailers), concurrent connections, idle timeout `timeout_ms`,
   body cap 16 MB. If `tls_cert` + `tls_key` (PEM) are
   given the listener speaks HTTPS via the built-in pure-Rust TLS 1.3 server
-  (ECDSA P-256 or RSA private keys, PKCS#8/PKCS#1/SEC1; P-384/Ed25519 keys are verification-only); adding
+  (RSA, ECDSA P-256/P-384 or Ed25519 private keys in PKCS#8/PKCS#1/SEC1); adding
   `tls_client_ca` (PEM CA) enables mutual TLS requiring a client certificate
   (`E_TLS` on TLS setup failure, fatal `certificate_required` alert sent). Handler receives `req = {method, path, query, raw_path, version,
   tls, headers: {...lowercase}, body, body_bytes}` (`tls` is a bool) and

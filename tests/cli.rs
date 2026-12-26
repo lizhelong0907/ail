@@ -4170,14 +4170,20 @@ fn ed25519_and_p384_certificates_work_in_tls() {
     let dir = tmp_dir("ed384");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
-    let pp = alloc_ports(4);
+    let pp = alloc_ports(10);
     let (p1, p2, p3, p4) = (pp[0], pp[1], pp[2], pp[3]);
+    let (p5, p6, p7, p8, p9, p10) = (pp[4], pp[5], pp[6], pp[7], pp[8], pp[9]);
     let mut children = ChildGuard::new();
     children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p1.to_string(), fx("ed25519_srv.pem"), fx("ed25519_srv.key")]);
     children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p2.to_string(), fx("p384_srv.pem"), fx("p384_srv.key")]);
     children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p3.to_string(), fx("ed25519_srv.pem"), fx("ed25519_srv.key"), "tls12".into()]);
     children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p4.to_string(), fx("p384_srv.pem"), fx("p384_srv.key"), "tls12".into()]);
-    wait_ports(&[p1, p2, p3, p4], "ed25519/p384");
+    // mTLS servers: trust the Ed25519 / P-384 CAs so our client can present those client certificates
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p5.to_string(), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("ed25519_ca.pem")]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p6.to_string(), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("ed25519_ca.pem"), "tls12".into()]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p7.to_string(), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("p384_ca.pem")]);
+    children.spawn_py(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p8.to_string(), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("p384_ca.pem"), "tls12".into()]);
+    wait_ports(&[p1, p2, p3, p4, p5, p6, p7, p8], "ed25519/p384");
     let src = r#"read_all_soft = t => loop_while(bytes_from_ints([]), fn(acc) => true, fn(acc) => when attempt(fn() => net_read(t, 4096, {timeout_ms: 2000}), e => nil) {
   nil => stop(acc),
   b => when len(b) { 0 => stop(acc), _ => bytes_concat(acc, b) }
@@ -4195,24 +4201,94 @@ bad1 = attempt(fn() => fetch(__P1__, "localhost", {ca_file: "__P384CA__"}), e =>
 bad2 = attempt(fn() => fetch(__P2__, "localhost", {ca_file: "__EDCA__"}), e => e["code"])
 v1 = verify(contains(bytes_to_text(r1[1]), "hello ") && contains(bytes_to_text(r2[1]), "hello "), "TLS 1.3 with Ed25519 and ECDSA P-384 server certificates")
 v2 = verify(contains(bytes_to_text(r3[1]), "hello ") && contains(bytes_to_text(r4[1]), "hello "), "TLS 1.2 with Ed25519 and ECDSA P-384 server certificates")
+r5 = fetch(__P5__, "localhost", {ca_file: "__PURE_CA__", cert_file: "__EDCLI__", key_file: "__EDCLIKEY__"})
+r6 = fetch(__P6__, "localhost", {ca_file: "__PURE_CA__", cert_file: "__EDCLI__", key_file: "__EDCLIKEY__"})
+r7 = fetch(__P7__, "localhost", {ca_file: "__PURE_CA__", cert_file: "__P384CLI__", key_file: "__P384CLIKEY__"})
+r8 = fetch(__P8__, "localhost", {ca_file: "__PURE_CA__", cert_file: "__P384CLI__", key_file: "__P384CLIKEY__"})
 v3 = verify(bad1 == "E_TLS" && bad2 == "E_TLS", "Ed25519 and P-384 certificates reject a mismatched CA")
-print("ed384-ok", v1, v2, v3)
+v4 = verify(contains(bytes_to_text(r5[1]), "peer=ail2 ed25519 client") && contains(bytes_to_text(r6[1]), "peer=ail2 ed25519 client") && contains(bytes_to_text(r7[1]), "peer=ail2 p384 client") && contains(bytes_to_text(r8[1]), "peer=ail2 p384 client"), "Ed25519 and P-384 client certificates sign CertificateVerify on TLS 1.3 and 1.2 (mTLS)")
+print("ed384-ok", v1, v2, v3, v4)
 "#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string())
    .replace("__P3__", &p3.to_string()).replace("__P4__", &p4.to_string())
-   .replace("__EDCA__", &fx("ed25519_ca.pem")).replace("__P384CA__", &fx("p384_ca.pem"));
+   .replace("__P5__", &p5.to_string()).replace("__P6__", &p6.to_string())
+   .replace("__P7__", &p7.to_string()).replace("__P8__", &p8.to_string())
+   .replace("__EDCA__", &fx("ed25519_ca.pem")).replace("__P384CA__", &fx("p384_ca.pem"))
+   .replace("__PURE_CA__", &fx("pure_tls_ca.pem"))
+   .replace("__EDCLIKEY__", &fx("ed25519_cli.key")).replace("__EDCLI__", &fx("ed25519_cli.pem"))
+   .replace("__P384CLIKEY__", &fx("p384_cli.key")).replace("__P384CLI__", &fx("p384_cli.pem"));
     let plan = dir.join("ed384.ail2");
     fs::write(&plan, &src).unwrap();
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "ed384 interp stderr: {err}");
-    assert!(out.contains("ed384-oktrue") && out.matches("true").count() >= 3, "interp stdout: {out}");
-    let (bcode, bin, berr) = build_aot(&dir, &src, &[]);
+    assert!(out.contains("ed384-oktrue") && out.matches("true").count() >= 4, "interp stdout: {out}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
     assert_eq!(bcode, 0, "build failed: {berr}");
-    let aout = Command::new(&bin).output().expect("run aot binary");
+    let aout = Command::new(&aot_bin).output().expect("run aot binary");
     let astdout = String::from_utf8_lossy(&aout.stdout).to_string();
     let astderr = String::from_utf8_lossy(&aout.stderr).to_string();
-    drop(children);
     assert_eq!(aout.status.code(), Some(0), "aot stderr: {astderr}");
     assert_eq!(astdout, out, "interp/AOT output parity");
+    // AIL TLS servers signing with Ed25519 / P-384 private keys (TLS 1.3 + TLS 1.2)
+    let srv_tpl = r#"l = net_tcp_listen("127.0.0.1", __PORT__)
+ready = net_local(l)
+listening = print("ready-tls12:", ready["port"])
+handled = when ready { rp => loop_while(0, fn(i) => i < 2, fn(i) => when net_accept(l, {timeout_ms: 10000}) {
+  nil => stop(i),
+  c => when attempt(fn() => net_tls_accept(c, "__CERT__", "__KEY__"), err => {err: true}) {
+    {err: _} => i + 1,
+    t => when seq([
+      fn() => net_read(t, 4096, {timeout_ms: 3000}),
+      fn() => net_write(t, "ok:" + str(i), {timeout_ms: 3000}),
+      fn() => net_close(t)
+    ]) { _ => i + 1 }
+  }
+}) }
+verify(handled == 2, "ed25519/p384 server handled all connections")
+print("ed384srv-ok", handled)
+"#;
+    for (name, port, cert, key) in [("ed", p9, fx("ed25519_srv.pem"), fx("ed25519_srv.key")), ("p384", p10, fx("p384_srv.pem"), fx("p384_srv.key"))] {
+        let srcs = srv_tpl.replace("__PORT__", &port.to_string()).replace("__CERT__", &cert).replace("__KEY__", &key);
+        fs::write(dir.join(format!("srv_{name}.ail2")), srcs).unwrap();
+    }
+    let mut srvs = ChildGuard::new();
+    for name in ["ed", "p384"] {
+        srvs.0.push(Command::new(bin()).args(["run", dir.join(format!("srv_{name}.ail2")).to_str().unwrap()])
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap());
+    }
+    for c in srvs.0.iter_mut() { wait_ready_line(c, "ready-tls12:"); }
+    let pyserv = r#"import ssl, socket, sys
+fx = sys.argv[1]; p_ed = int(sys.argv[2]); p_p384 = int(sys.argv[3])
+def do(port, ca, version):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(ca)
+    if version == "1.2":
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5), server_hostname="localhost")
+    s.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    data = s.recv(100)
+    assert data.startswith(b"ok:"), (port, version, data)
+    s.close()
+do(p_ed, fx + "/ed25519_ca.pem", "1.3")
+do(p_ed, fx + "/ed25519_ca.pem", "1.2")
+do(p_p384, fx + "/p384_ca.pem", "1.3")
+do(p_p384, fx + "/p384_ca.pem", "1.2")
+print("ed384-srv-client-ok")
+"#;
+    let pyservf = dir.join("srv_client.py");
+    fs::write(&pyservf, pyserv).unwrap();
+    let pyout = Command::new("python3").args([pyservf.to_str().unwrap(), manifest.join("tests/fixtures").to_str().unwrap(), &p9.to_string(), &p10.to_string()]).output().unwrap();
+    let mut srv_err = String::new();
+    let mut codes = Vec::new();
+    for c in srvs.0.drain(..) {
+        let o = c.wait_with_output().unwrap();
+        codes.push(o.status.code().unwrap_or(-1));
+        if o.status.code() != Some(0) { srv_err.push_str(&String::from_utf8_lossy(&o.stderr)); }
+    }
+    drop(children);
+    assert_eq!(pyout.status.code(), Some(0), "python client stderr: {}\nstdout: {}", String::from_utf8_lossy(&pyout.stderr), String::from_utf8_lossy(&pyout.stdout));
+    assert!(String::from_utf8_lossy(&pyout.stdout).contains("ed384-srv-client-ok"));
+    assert_eq!(codes, vec![0, 0], "TLS server exits: {codes:?} {srv_err}");
 }
 
 #[test]

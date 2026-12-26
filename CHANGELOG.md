@@ -2,6 +2,23 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### TLS: Ed25519 and ECDSA P-384 private keys (signing)
+- New pure-Rust signers: `ed25519_sign` / `ed25519_public_from_seed` (RFC 8032 deterministic signing on
+  the extended twisted-Edwards arithmetic, scalars reduced mod L with the generic `Mont`, deterministic
+  RFC 8032 vector 1 checked byte-for-byte) and `ecdsa_p384_sign` / `ecdsa_p384_public_from_priv`
+  (48-byte nonce, Jacobian scalar mult, DER output via shared `ecdsa_der_sig`).
+- `TlsPrivKey` gained `EcP384` and `Ed25519`; PKCS#8/SEC1 parsing now accepts secp384r1 and Ed25519
+  keys (P-384 SEC1 inside PKCS#8 uses the wrapper's curve OID), derives the public key and validates it
+  against the certificate (`tls_server_ctx_create`); mismatched pairs are rejected. `tls_privkey_alg`
+  picks `EcdsaP384(SHA-384)` / `Ed25519` (TLS 1.3 CertificateVerify, TLS 1.2 client CertificateVerify)
+  and the TLS 1.2 server selects ECDSA suites + `0x0503` / `0x0807` signature schemes for those keys.
+  Unsupported curves (e.g. P-521) still error with a clear message; fixture `p521.key` covers it.
+- Fixtures `ed25519_cli.pem/.key` and `p384_cli.pem/.key`; unit test
+  `private_key_signing_ed25519_p384_and_unsupported_curve`; integration test extended
+  (`ed25519_and_p384_certificates_work_in_tls`): mTLS with Ed25519/P-384 client certificates against
+  OpenSSL servers (TLS 1.3 + 1.2) and AIL TLS servers signing with Ed25519/P-384 private keys driven by
+  Python/OpenSSL clients on both protocol versions.
+
 ### MongoDB client (`std/mongo.ail2`) + BSON float builtins
 - Self-hosted MongoDB driver in AIL over `net_*` + `net_tls_connect`: OP_MSG (2013) framing, full BSON
   encode/decode (double, string, doc, array, binary, ObjectId, bool, UTC datetime, null, regex,

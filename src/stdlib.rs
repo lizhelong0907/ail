@@ -3720,6 +3720,12 @@ fn tls_server_ctx_create_mode(cert_file: &str, key_file: &str, client_ca: Option
         (TlsPubKey::EcP256 { x, y }, TlsPrivKey::EcP256 { x: kx, y: ky, .. }) => {
             if x != kx || y != ky { return Err("tls: private key does not match the certificate".into()); }
         }
+        (TlsPubKey::EcP384 { x, y }, TlsPrivKey::EcP384 { x: kx, y: ky, .. }) => {
+            if trim(x) != trim(kx) || trim(y) != trim(ky) { return Err("tls: private key does not match the certificate".into()); }
+        }
+        (TlsPubKey::Ed25519(pk), TlsPrivKey::Ed25519 { public, .. }) => {
+            if pk.as_slice() != public.as_slice() { return Err("tls: private key does not match the certificate".into()); }
+        }
         (TlsPubKey::Rsa { n: cn, .. }, TlsPrivKey::Rsa { n: kn, .. }) => {
             if trim(cn) != trim(kn) { return Err("tls: private key does not match the certificate".into()); }
         }
@@ -16009,6 +16015,34 @@ fn x25519_base(k: &[u8; 32]) -> [u8; 32] {
 
 // ---- generic Montgomery bignum (u32 limbs, little-endian) ----
 
+fn ecdsa_p384_public_from_priv(d: &[u32]) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let dd = p384_red_n(d);
+    if big_is_zero(&dd) { return Err("ecdsa: zero private key".into()); }
+    p384_to_affine(&p384_scalar_mul(&dd, &p384_gen())).ok_or_else(|| "ecdsa: bad private key".to_string())
+}
+
+fn ecdsa_p384_sign(d: &[u32], digest: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let dd = p384_red_n(d);
+    if big_is_zero(&dd) { return Err("ecdsa: zero private key".into()); }
+    let take = digest.len().min(48);
+    let z = p384_red_n(&big_from_be_fixed(&digest[..take], 12));
+    for _ in 0..64 {
+        let kb = random_bytes_raw(48)?;
+        let k = p384_red_n(&big_from_be_fixed(&kb, 12));
+        if big_is_zero(&k) { continue; }
+        let Some((rx, _)) = p384_to_affine(&p384_scalar_mul(&k, &p384_gen())) else { continue };
+        let rr = p384_red_n(&rx);
+        if big_is_zero(&rr) { continue; }
+        let kinv = p384_cfg().1.inv_mod(&k);
+        let rd = p384_mul_n(&rr, &dd);
+        let zd = p384_cfg().1.add_mod(&rd, &z);
+        let ss = p384_mul_n(&kinv, &zd);
+        if big_is_zero(&ss) { continue; }
+        return Ok((big_to_be(&rr, 48), big_to_be(&ss, 48)));
+    }
+    Err("ecdsa: could not generate a valid nonce".into())
+}
+
 // ---- Ed25519 (RFC 8032) signature verification ----
 
 fn x_pow25519(a: &XGf, exp_le: &[u8; 32]) -> XGf {
@@ -16569,6 +16603,70 @@ fn ecdsa_p256_public_from_priv(d: &[u32]) -> Result<(Vec<u32>, Vec<u32>), String
 }
 
 // ---- RSA (PKCS#1 v1.5 verify, PSS verify + sign) ----
+
+fn ed_l() -> &'static Mont {
+    static L: OnceLock<Mont> = OnceLock::new();
+    L.get_or_init(|| Mont::new(&le_u32_limbs(&tls_hex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))))
+}
+
+/// Reduce a little-endian byte string (as used for Ed25519 scalars and digests) modulo the group order L.
+fn ed_red_l_le(bytes: &[u8]) -> Vec<u32> {
+    let m = ed_l();
+    let mut k = vec![0u32; 8];
+    for byte in bytes.iter().rev() {
+        k = m.mul_mod(&k, &[256]);
+        k = m.add_mod(&k, &[*byte as u32]);
+    }
+    k
+}
+
+fn ed25519_base() -> EdPoint {
+    let mut b_enc = [0x66u8; 32];
+    b_enc[0] = 0x58;
+    ed_decompress(&b_enc).expect("ed25519 base point")
+}
+
+fn ed25519_clamped_scalar(seed_hash: &[u8]) -> [u8; 32] {
+    let mut ah = [0u8; 32];
+    ah.copy_from_slice(&seed_hash[..32]);
+    ah[0] &= 248;
+    ah[31] &= 127;
+    ah[31] |= 64;
+    ah
+}
+
+fn ed25519_public_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+    let h = sha512_bytes(seed);
+    let ah = ed25519_clamped_scalar(&h);
+    ed_encode(&ed_scalar_mul(&ed25519_base(), &le_u32_limbs(&ah)))
+}
+
+fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
+    let h = sha512_bytes(seed);
+    let ah = ed25519_clamped_scalar(&h);
+    let a_le = le_u32_limbs(&ah);
+    let a_mod = ed_red_l_le(&ah);
+    let prefix = &h[32..64];
+    let bp = ed25519_base();
+    let pub_key = ed_encode(&ed_scalar_mul(&bp, &a_le));
+    let mut rm = Vec::with_capacity(32 + msg.len());
+    rm.extend_from_slice(prefix);
+    rm.extend_from_slice(msg);
+    let r = ed_red_l_le(&sha512_bytes(&rm));
+    let r_enc = ed_encode(&ed_scalar_mul(&bp, &r));
+    let mut km = Vec::with_capacity(64 + msg.len());
+    km.extend_from_slice(&r_enc);
+    km.extend_from_slice(&pub_key);
+    km.extend_from_slice(msg);
+    let k = ed_red_l_le(&sha512_bytes(&km));
+    let m = ed_l();
+    let ka = m.mul_mod(&k, &a_mod);
+    let s = m.add_mod(&r, &ka);
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&r_enc);
+    for i in 0..8 { sig[32 + i * 4..36 + i * 4].copy_from_slice(&s[i].to_le_bytes()); }
+    sig
+}
 
 // ---- P-384 (secp384r1) ECDSA ----
 
@@ -17144,6 +17242,8 @@ fn tls_load_cert_chain(path: &str) -> Result<Vec<Vec<u8>>, String> {
 #[derive(Clone)]
 enum TlsPrivKey {
     EcP256 { d: Vec<u32>, x: Vec<u32>, y: Vec<u32> },
+    EcP384 { d: Vec<u32>, x: Vec<u32>, y: Vec<u32> },
+    Ed25519 { seed: Vec<u8>, public: Vec<u8> },
     Rsa { n: Vec<u32>, e: Vec<u32>, d: Vec<u32> },
 }
 
@@ -17158,24 +17258,40 @@ fn tls_parse_rsa_pkcs1(der: &[u8]) -> Result<TlsPrivKey, String> {
     Ok(TlsPrivKey::Rsa { n, e, d })
 }
 
-fn tls_parse_sec1_ec(der: &[u8]) -> Result<TlsPrivKey, String> {
+/// Parse a SEC1 ECPrivateKey. `outer_curve` is the named curve OID carried by a PKCS#8 wrapper
+/// (SEC1 inside PKCS#8 often omits the [0] parameters field).
+fn tls_parse_sec1_ec_curve(der: &[u8], outer_curve: Option<&str>) -> Result<TlsPrivKey, String> {
     let t = der_tlv(der, 0)?;
     if t.tag != 0x30 { return Err("pem: bad EC private key".into()); }
     let k = der_kids(der, t.vs, t.ve)?;
     if k.len() < 2 || k[1].tag != 0x04 { return Err("pem: bad EC private key".into()); }
-    // Optional [0] parameters carry the named curve OID; reject non-P-256 curves explicitly.
+    let mut curve = outer_curve.unwrap_or("1.2.840.10045.3.1.7").to_string();
     for kk in &k {
         if kk.tag == 0xa0 {
             let inner = der_tlv(der, kk.vs)?;
-            let curve = der_oid_str(&der[inner.vs..inner.ve]);
-            if curve == "1.3.132.0.34" { return Err("tls: P-384 private keys are not supported (only RSA and P-256 EC keys can sign)".into()); }
-            if curve != "1.2.840.10045.3.1.7" { return Err(format!("tls: unsupported EC private key curve {curve} (only P-256)")); }
+            curve = der_oid_str(&der[inner.vs..inner.ve]);
         }
     }
-    if k[1].ve - k[1].vs != 32 { return Err("tls: EC private keys must be P-256 (32-byte scalar)".into()); }
-    let d = big_from_be_fixed(&der[k[1].vs..k[1].ve], 8);
-    let (x, y) = ecdsa_p256_public_from_priv(&d)?;
-    Ok(TlsPrivKey::EcP256 { d, x, y })
+    let scalar = &der[k[1].vs..k[1].ve];
+    match curve.as_str() {
+        "1.2.840.10045.3.1.7" => {
+            if scalar.len() != 32 { return Err("tls: P-256 EC private keys must have a 32-byte scalar".into()); }
+            let d = big_from_be_fixed(scalar, 8);
+            let (x, y) = ecdsa_p256_public_from_priv(&d)?;
+            Ok(TlsPrivKey::EcP256 { d, x, y })
+        }
+        "1.3.132.0.34" => {
+            if scalar.len() != 48 { return Err("tls: P-384 EC private keys must have a 48-byte scalar".into()); }
+            let d = big_from_be_fixed(scalar, 12);
+            let (x, y) = ecdsa_p384_public_from_priv(&d)?;
+            Ok(TlsPrivKey::EcP384 { d, x, y })
+        }
+        other => Err(format!("tls: unsupported EC private key curve {other} (supported: P-256, P-384)")),
+    }
+}
+
+fn tls_parse_sec1_ec(der: &[u8]) -> Result<TlsPrivKey, String> {
+    tls_parse_sec1_ec_curve(der, None)
 }
 
 fn tls_load_private_key(path: &str) -> Result<TlsPrivKey, String> {
@@ -17193,14 +17309,19 @@ fn tls_load_private_key(path: &str) -> Result<TlsPrivKey, String> {
         return match oid.as_str() {
             "1.2.840.113549.1.1.1" => tls_parse_rsa_pkcs1(inner),
             "1.2.840.10045.2.1" => {
-                if alg.len() > 1 {
-                    let curve = der_oid_str(&b[alg[1].vs..alg[1].ve]);
-                    if curve == "1.3.132.0.34" { return Err("tls: P-384 private keys are not supported (only RSA and P-256 EC keys can sign)".into()); }
-                    if curve != "1.2.840.10045.3.1.7" { return Err(format!("tls: unsupported EC private key curve {curve} (only P-256)")); }
-                }
-                tls_parse_sec1_ec(inner)
+                let curve = if alg.len() > 1 { Some(der_oid_str(&b[alg[1].vs..alg[1].ve])) } else { None };
+                tls_parse_sec1_ec_curve(inner, curve.as_deref())
             }
-            "1.3.101.112" => Err("tls: Ed25519 private keys are not supported (only RSA and P-256 EC keys can sign)".into()),
+            "1.3.101.112" => {
+                // PKCS#8 Ed25519: privateKey OCTET STRING wraps a 32-byte seed OCTET STRING
+                let t = der_tlv(inner, 0)?;
+                if t.tag != 0x04 || t.ve - t.vs != 32 { return Err("tls: bad Ed25519 private key (expected 32-byte seed)".into()); }
+                let seed = inner[t.vs..t.ve].to_vec();
+                let mut sk = [0u8; 32];
+                sk.copy_from_slice(&seed);
+                let public = ed25519_public_from_seed(&sk).to_vec();
+                Ok(TlsPrivKey::Ed25519 { seed, public })
+            }
             other => Err(format!("tls: unsupported private key algorithm {other}")),
         };
     }
@@ -17283,8 +17404,27 @@ fn tls_verify_cv12(pk: &TlsPubKey, alg: &TlsSigAlg, transcript: &[u8], sig: &[u8
 fn tls_privkey_alg(key: &TlsPrivKey) -> TlsSigAlg {
     match key {
         TlsPrivKey::EcP256 { .. } => TlsSigAlg::EcdsaP256(TlsHash::Sha256),
+        TlsPrivKey::EcP384 { .. } => TlsSigAlg::EcdsaP384(TlsHash::Sha384),
+        TlsPrivKey::Ed25519 { .. } => TlsSigAlg::Ed25519,
         TlsPrivKey::Rsa { .. } => TlsSigAlg::RsaPss(TlsHash::Sha256),
     }
+}
+
+fn ecdsa_der_sig(r: &[u8], s: &[u8]) -> Vec<u8> {
+    let int_der = |v: &[u8]| -> Vec<u8> {
+        let mut body = v.to_vec();
+        while body.len() > 1 && body[0] == 0 { body.remove(0); }
+        if body[0] & 0x80 != 0 { body.insert(0, 0); }
+        let mut out = vec![0x02, body.len() as u8];
+        out.extend_from_slice(&body);
+        out
+    };
+    let mut body = int_der(r);
+    body.extend_from_slice(&int_der(s));
+    let mut out = vec![0x30];
+    if body.len() < 128 { out.push(body.len() as u8); } else { out.push(0x81); out.push(body.len() as u8); }
+    out.extend_from_slice(&body);
+    out
 }
 
 fn tls_privkey_sign(key: &TlsPrivKey, alg: &TlsSigAlg, msg: &[u8]) -> Result<Vec<u8>, String> {
@@ -17292,19 +17432,17 @@ fn tls_privkey_sign(key: &TlsPrivKey, alg: &TlsSigAlg, msg: &[u8]) -> Result<Vec
         (TlsPrivKey::EcP256 { d, .. }, TlsSigAlg::EcdsaP256(h)) => {
             let dig = h.digest(msg);
             let (r, s) = ecdsa_p256_sign(d, &dig)?;
-            let int_der = |v: &[u8]| -> Vec<u8> {
-                let mut body = v.to_vec();
-                while body.len() > 1 && body[0] == 0 { body.remove(0); }
-                if body[0] & 0x80 != 0 { body.insert(0, 0); }
-                let mut out = vec![0x02, body.len() as u8];
-                out.extend_from_slice(&body);
-                out
-            };
-            let mut body = int_der(&r);
-            body.extend_from_slice(&int_der(&s));
-            let mut out = vec![0x30, body.len() as u8];
-            out.extend_from_slice(&body);
-            Ok(out)
+            Ok(ecdsa_der_sig(&r, &s))
+        }
+        (TlsPrivKey::EcP384 { d, .. }, TlsSigAlg::EcdsaP384(h)) => {
+            let dig = h.digest(msg);
+            let (r, s) = ecdsa_p384_sign(d, &dig)?;
+            Ok(ecdsa_der_sig(&r, &s))
+        }
+        (TlsPrivKey::Ed25519 { seed, .. }, TlsSigAlg::Ed25519) => {
+            let mut sk = [0u8; 32];
+            sk.copy_from_slice(seed);
+            Ok(ed25519_sign(&sk, msg).to_vec())
         }
         (TlsPrivKey::Rsa { n, d, .. }, TlsSigAlg::RsaPss(h)) => rsa_sign_pss(n, d, *h, msg),
         _ => Err("tls: private key cannot sign with the requested algorithm".into()),
@@ -17465,16 +17603,43 @@ mod tls_crypto_tests {
     }
 
     #[test]
-    fn unsupported_private_key_curves_error_clearly() {
+    fn private_key_signing_ed25519_p384_and_unsupported_curve() {
         let dir = format!("{}/tests/fixtures/", env!("CARGO_MANIFEST_DIR"));
-        let err = |name: &str| match tls_load_private_key(&format!("{dir}{name}")) {
-            Ok(_) => panic!("{name} should be rejected"),
+        // Ed25519 RFC 8032 test vector 1: deterministic public key + signature over the empty message
+        let seed: [u8; 32] = h("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").try_into().unwrap();
+        assert_eq!(ed25519_public_from_seed(&seed).to_vec(), h("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"));
+        let sig = ed25519_sign(&seed, b"");
+        assert_eq!(sig.to_vec(), h("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"));
+        ed25519_verify(&ed25519_public_from_seed(&seed), b"", &sig).unwrap();
+        // P-384 ECDSA sign -> verify roundtrip
+        let d = big_from_be_fixed(&h("3f2b8d1c9e4a7f60b5d2c8e1a49703f6d0c5b28e7a1f4d6390cbe2a8157f4d9ce6b3a0f5d8c1e4a729b6f0d3c8e5a1f7"), 12);
+        let (x, y) = ecdsa_p384_public_from_priv(&d).unwrap();
+        let dig = tls_sha384_bytes(b"p384 sign test");
+        let (sr, ss) = ecdsa_p384_sign(&d, &dig).unwrap();
+        assert_eq!(sr.len(), 48);
+        ecdsa_p384_verify(&x, &y, &dig, &big_from_be_fixed(&sr, 12), &big_from_be_fixed(&ss, 12)).unwrap();
+        assert!(ecdsa_p384_verify(&x, &y, &tls_sha384_bytes(b"other"), &big_from_be_fixed(&sr, 12), &big_from_be_fixed(&ss, 12)).is_err());
+        // PEM fixtures load and sign
+        let pk384 = tls_load_private_key(&format!("{dir}p384_srv.key")).unwrap();
+        let s384 = tls_privkey_sign(&pk384, &tls_privkey_alg(&pk384), b"hello").unwrap();
+        let cert384 = x509_parse_cert(&tls_load_cert_chain(&format!("{dir}p384_srv.pem")).unwrap()[0]).unwrap();
+        tls_verify_sig(&cert384.spki, &tls_privkey_alg(&pk384), b"hello", &s384).unwrap();
+        let pked = tls_load_private_key(&format!("{dir}ed25519_srv.key")).unwrap();
+        let sed = tls_privkey_sign(&pked, &tls_privkey_alg(&pked), b"hello").unwrap();
+        let certed = x509_parse_cert(&tls_load_cert_chain(&format!("{dir}ed25519_srv.pem")).unwrap()[0]).unwrap();
+        tls_verify_sig(&certed.spki, &tls_privkey_alg(&pked), b"hello", &sed).unwrap();
+        // mismatched key/certificate pair is rejected
+        let e = match tls_server_ctx_create(&format!("{dir}ed25519_srv.pem"), &format!("{dir}p384_srv.key"), None) {
+            Ok(_) => panic!("mismatched key should be rejected"),
             Err(e) => e,
         };
-        assert!(err("p384_srv.key").contains("P-384 private keys are not supported"));
-        assert!(err("ed25519_srv.key").contains("Ed25519 private keys are not supported"));
-        assert!(tls_load_private_key(&format!("{dir}pure_tls_srv.key")).is_ok());
-        assert!(tls_load_private_key(&format!("{dir}tls_key.pem")).is_ok());
+        assert!(e.contains("private key does not match the certificate"), "{e}");
+        // an unsupported curve (P-521) is rejected with a clear error
+        let e = match tls_load_private_key(&format!("{dir}p521.key")) {
+            Ok(_) => panic!("p521.key should be rejected"),
+            Err(e) => e,
+        };
+        assert!(e.contains("unsupported EC private key curve") && e.contains("1.3.132.0.35"), "{e}");
     }
 
     #[test]
@@ -18514,7 +18679,8 @@ fn tls_send_alert_enc(keys: &mut TlsTrafficKeys, tcp: &std::net::TcpStream, time
 fn tls12_server_pick_suite(key: &TlsPrivKey, offered: &[u16]) -> Option<(u16, TlsSuite)> {
     let prefs: &[(u16, TlsSuite)] = match key {
         TlsPrivKey::Rsa { .. } => &[(0xC02F, TlsSuite::Aes128GcmSha256), (0xC030, TlsSuite::Aes256GcmSha384)],
-        TlsPrivKey::EcP256 { .. } => &[(0xC02B, TlsSuite::Aes128GcmSha256), (0xC02C, TlsSuite::Aes256GcmSha384)],
+        TlsPrivKey::EcP256 { .. } | TlsPrivKey::EcP384 { .. } | TlsPrivKey::Ed25519 { .. } =>
+            &[(0xC02B, TlsSuite::Aes128GcmSha256), (0xC02C, TlsSuite::Aes256GcmSha384)],
     };
     for (id, su) in prefs { if offered.contains(id) { return Some((*id, *su)); } }
     None
@@ -18524,6 +18690,8 @@ fn tls12_server_pick_sigalg(key: &TlsPrivKey, offered: &[u16]) -> Option<(u16, T
     let cands: Vec<(u16, TlsSigAlg)> = match key {
         TlsPrivKey::Rsa { .. } => vec![(0x0804, TlsSigAlg::RsaPss(TlsHash::Sha256)), (0x0805, TlsSigAlg::RsaPss(TlsHash::Sha384))],
         TlsPrivKey::EcP256 { .. } => vec![(0x0403, TlsSigAlg::EcdsaP256(TlsHash::Sha256))],
+        TlsPrivKey::EcP384 { .. } => vec![(0x0503, TlsSigAlg::EcdsaP384(TlsHash::Sha384))],
+        TlsPrivKey::Ed25519 { .. } => vec![(0x0807, TlsSigAlg::Ed25519)],
     };
     if offered.is_empty() { return cands.into_iter().next(); }
     for (c, a) in cands { if offered.contains(&c) { return Some((c, a)); } }
