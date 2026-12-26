@@ -2616,3 +2616,72 @@ verify(deep == "E_DEPTH", "deep recursion -> E_DEPTH")
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "loop aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn channels_tasks_and_cells_work_in_interp_and_aot() {
+    let dir = tmp_dir("conc");
+    let src = r#"
+ch = channel()
+t = task(fn() => when loop_while(0, fn(i) => i < 5, fn(i) => when i { k => when send(ch, k * k) { _ => k + 1 } }) { n => when close(ch) { _ => n } })
+total = loop_while(0, fn(s) => true, fn(s) => when recv(ch) { {value: v} => s + v, nil => stop(s) })
+r = await(t)
+verify(total == 30 && r == 5, "channel producer task: squares sum to 30")
+
+cnt = cell(0)
+w1 = task(fn() => loop_while(0, fn(i) => i < 500, fn(i) => when cell_update(cnt, c => c + 1) { _ => i + 1 }))
+w2 = task(fn() => loop_while(0, fn(i) => i < 500, fn(i) => when cell_update(cnt, c => c + 1) { _ => i + 1 }))
+a1 = await(w1)
+a2 = await(w2)
+verify(cell_get(cnt) == 1000 && a1 == 500 && a2 == 500, "cell counter across two tasks")
+
+c2 = channel()
+close(c2)
+empty = recv(c2)
+bad_send = attempt(fn() => when empty { _ => send(c2, 1) }, e => e["code"])
+bad_await = attempt(fn() => when r { _ => await(t) }, e => e["code"])
+verify(empty == nil && bad_send == "E_CHANNEL" && bad_await == "E_CHANNEL", "closed channel + consumed task handle")
+
+b = channel(2)
+s1 = send(b, 1)
+s2 = send(b, when s1 { _ => 2 })
+x1 = try_recv(when s2 { _ => b })
+x2 = try_recv(when x1 { _ => b })
+x3 = try_recv(when x2 { _ => b })
+verify(x1 == {value: 1} && x2 == {value: 2} && x3 == nil, "bounded channel + try_recv")
+
+bad = task(fn() => fail("boom"))
+caught = attempt(fn() => await(bad), e => e["code"])
+verify(caught == "E_USER", "task error propagates at await")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "conc interp stderr: {err}");
+    let out = dir.join("conc_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "conc build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "conc aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn aot_fused_fold_range_fallbacks_compile_and_run() {
+    // Regression: the AOT fused fold(range(...)) templates shadowed `__re`/`__ra`/`__rb` with i64
+    // and passed them to the runtime `range` fallback without Value::Int — generated Rust didn't compile.
+    let dir = tmp_dir("foldrange_aot");
+    let src = r#"
+s1 = fold(range(10), 0, (acc, x) => acc + x * x)
+s2 = fold(range(1, 5), 1, (acc, x) => acc * x)
+s3 = sum(range(100))
+soft = fold(range(0.5, 3), 0, (acc, x) => acc + x)
+v1 = verify(s1 == 285 && s2 == 24 && s3 == 4950, "fold range fused paths")
+v2 = verify(soft > 4.4 && soft < 4.6, "range float fallback path")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp stderr: {err}");
+    let out = dir.join("foldrange_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

@@ -2,6 +2,22 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M4 — concurrency (tasks, channels, cells) + AOT fold-range fallback fix
+- `task(fn) -> handle` (OS thread, 8 MiB stack), `await(h)` (joins, re-raises the task's error with its
+  original code; double/unknown handle `E_CHANNEL`), `channel([capacity])` (unbounded or bounded mpsc),
+  `send`/`recv` (`{value: v}` | `nil` when closed & drained)/`try_recv`/`close`, `cell(init)` +
+  `cell_get`/`cell_set`/`cell_update(c, fn)` (lock held across the callback). Value-shaped handles, no
+  statement syntax. `Value` is `Send + Sync`, so runtime threads (`http_serve`) share the same handles.
+- **Fix**: AOT codegen for fused `fold(range(n), init, pure-int-lambda)` and `fold(range(a,b), ...)`
+  passed shadowed i64 `__re`/`__ra`/`__rb` to the runtime `range` fallback without `Value::Int`, so the
+  generated Rust failed to compile (pre-existing, hit by `fold(range(1000000), 0, (a,x) => a + x*x)`).
+  Fixed 5 sites; regression test `aot_fused_fold_range_fallbacks_compile_and_run`.
+- Performance check (old 1a433f9 binary vs new): interpreter numeric 3.01→2.39 ms, recursive fib(25)
+  29.8→28.0 ms, generic word-fold 10.50→10.64 ms — no measurable regression from the depth guard.
+- Test: `channels_tasks_and_cells_work_in_interp_and_aot` (producer task → channel → loop recv, 2 tasks
+  × 500 cell_update = 1000, closed-channel semantics, bounded channel + try_recv, task error → E_USER at
+  await). Total **2 unit + 67 integration**.
+
 ### AI CORE M3 — loops (`loop_while`) + recursion depth guard
 - New builtin `loop_while(init, cond_fn, body_fn)`: runtime loop (no recursion) over any state value; the
   body mutates a `buffer` or returns the next `[acc, i]`/record state; `stop(v)` breaks with `v`

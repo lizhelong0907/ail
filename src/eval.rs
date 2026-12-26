@@ -89,6 +89,7 @@ pub const BUILTINS: &[&str] = &[
     "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit",
     "ffi_open", "ffi_call", "ffi_close",
     "buf_new", "buf_from_bytes", "buf_to_bytes", "buf_len", "buf_get", "buf_set", "buf_push", "buf_fill", "buf_slice", "buf_copy",
+    "task", "await", "channel", "send", "recv", "try_recv", "close", "cell", "cell_get", "cell_set", "cell_update",
     "append_file", "list_dir", "remove_file", "remove_dir_all", "rename", "copy_file", "copy_tree", "temp_dir", "file_size",
     "bytes_from_text", "bytes_to_text", "bytes_to_text_lossy", "bytes_from_ints", "bytes_to_ints",
     "bytes_slice", "bytes_concat", "read_bytes", "write_bytes", "append_bytes", "read_stdin_bytes",

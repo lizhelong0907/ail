@@ -572,6 +572,26 @@ found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => s
 Nested calls are capped at 1000 (`E_DEPTH`, catchable with `attempt`) — deep recursion is an error, not a
 crash; use `loop_while` for long iterations.
 
+## Concurrency (`task`, `channel`, `cell`)
+
+- `task(fn) -> handle`: run a zero-arg thunk (`fn() => expr`) on an OS thread (8 MiB stack). `await(h)`
+  joins it and returns its value; an error raised inside the task is re-raised at `await` with its original
+  code; awaiting the same or an unknown handle is `E_CHANNEL`. Never-awaited tasks detach.
+- `channel([capacity]) -> handle`: unbounded by default; `capacity > 0` gives a bounded queue (`send`
+  blocks when full). `send(ch, v)` (nil; `E_CHANNEL` once closed), `recv(ch) -> {value: v} | nil` (blocks;
+  `nil` means closed and drained), `try_recv(ch) -> {value: v} | nil` (never blocks), `close(ch)`.
+- `cell(init) -> handle`: shared mutable slot for any value. `cell_get(c)`, `cell_set(c, v)` (returns `v`),
+  `cell_update(c, fn)` (applies `fn(old)` under the lock, returns the new value).
+- Handles are integers; wrong/closed/unknown handles are `E_CHANNEL` / `E_TYPE`. Ordering is still
+  dataflow: chain nodes that touch the same handle, or use `seq([...])`.
+
+```
+ch = channel()
+t = task(fn() => loop_while(0, fn(i) => i < 5, fn(i) => when i { k => when send(ch, k * k) { _ => k + 1 } }))
+total = loop_while(0, fn(s) => true, fn(s) => when recv(ch) { {value: v} => s + v, nil => stop(s) })
+r = await(t)
+```
+
 ## Testing
 
 AIL-2 plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`

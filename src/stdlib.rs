@@ -251,6 +251,17 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "http_serve" => Some(b_http_serve(args, node, holes)),
         "ws_exchange" => Some(b_ws_exchange(args, node)),
         "ws_serve" => Some(b_ws_serve(args, node, holes)),
+        "task" => Some(b_task(args, node, holes)),
+        "await" => Some(b_await(args, node)),
+        "channel" => Some(b_channel(args, node)),
+        "send" => Some(b_send(args, node)),
+        "recv" => Some(b_recv(args, node)),
+        "try_recv" => Some(b_try_recv(args, node)),
+        "close" => Some(b_close(args, node)),
+        "cell" => Some(b_cell(args, node)),
+        "cell_get" => Some(b_cell_get(args, node)),
+        "cell_set" => Some(b_cell_set(args, node)),
+        "cell_update" => Some(b_cell_update(args, node, holes)),
         "buf_new" => Some(b_buf_new(args, node)),
         "buf_from_bytes" => Some(b_buf_from_bytes(args, node)),
         "buf_to_bytes" => Some(b_buf_to_bytes(args, node)),
@@ -14898,4 +14909,179 @@ fn b_buf_copy(args: &[Value], node: &str) -> Result<Value, AilError> {
         g[dst_off as usize..end].copy_from_slice(&src_copy);
     }
     Ok(args[0].clone())
+}
+
+// ---------------- Concurrency: tasks, channels, cells (AI CORE M4) ----------------
+// AI-native shape: plain values + function builtins, no pthread-style handles leaking raw mutexes.
+// - task(fn) -> handle : run a zero-arg thunk on an OS thread; await(h) joins and returns its value
+//   (an error inside the task is re-raised at await; a never-awaited task is detached at drop).
+// - channel([capacity]) -> handle : unbounded by default, bounded when capacity > 0 (send blocks when
+//   full). send(ch, v), recv(ch) -> {value: v} | nil (closed & drained), try_recv(ch), close(ch).
+// - cell(init) -> handle : shared mutable slot for any value; cell_get, cell_set, cell_update(lock-held).
+
+type TaskResult = Result<Value, AilError>;
+type TaskHandle = std::thread::JoinHandle<TaskResult>;
+
+enum ChanTx { Unbounded(std::sync::mpsc::Sender<Value>), Bounded(std::sync::mpsc::SyncSender<Value>) }
+
+struct ChanEntry {
+    tx: std::sync::Mutex<Option<ChanTx>>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<Value>>,
+}
+
+static TASK_TABLE: OnceLock<std::sync::Mutex<Vec<Option<TaskHandle>>>> = OnceLock::new();
+static CHAN_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<ChanEntry>>>>> = OnceLock::new();
+static CELL_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<Value>>>>>> = OnceLock::new();
+
+fn task_table() -> &'static std::sync::Mutex<Vec<Option<TaskHandle>>> { TASK_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+fn chan_table() -> &'static std::sync::Mutex<Vec<Option<Arc<ChanEntry>>>> { CHAN_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+fn cell_table() -> &'static std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<Value>>>>> { CELL_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+
+fn handle_id(name: &str, args: &[Value], node: &str) -> Result<usize, AilError> {
+    let id = match args.get(0).and_then(|v| v.as_int()) { Some(i) => i, None => return Err(err("E_TYPE", format!("{name}: handle must be an integer from {}", if name == "await" { "task()" } else if name.starts_with("cell") { "cell()" } else { "channel()" }), node)) };
+    if id < 0 { return Err(err("E_CHANNEL", format!("{name}: negative handle {id}"), node)); }
+    Ok(id as usize)
+}
+
+fn b_task(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("task", args, 1, 1, node)?;
+    let f = args[0].clone();
+    let node_s = node.to_string();
+    let holes_a = Arc::new(holes.clone());
+    let h = std::thread::Builder::new()
+        .name("ail2-task".into())
+        .stack_size(8 << 20)
+        .spawn(move || -> TaskResult {
+            let holes_ref: &HashMap<String, Value> = holes_a.as_ref();
+            match &f {
+                v if v.as_lambda().is_some() || v.as_native().is_some() || v.as_builtin().is_some() => {
+                    crate::eval::rt::apply_holes(&f, &[], &node_s, holes_ref)
+                }
+                other => Err(err("E_TYPE", format!("task: expects a zero-arg function like fn() => expr, got {}", other.type_name()), &node_s)),
+            }
+        })
+        .map_err(|e| err("E_CHANNEL", format!("task: cannot spawn thread: {e}"), node))?;
+    let mut t = task_table().lock().unwrap();
+    t.push(Some(h));
+    Ok(Value::Int((t.len() - 1) as i64))
+}
+
+fn b_await(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("await", args, 1, 1, node)?;
+    let id = handle_id("await", args, node)?;
+    let handle = {
+        let mut t = task_table().lock().unwrap();
+        match t.get_mut(id).and_then(|s| s.take()) {
+            Some(h) => h,
+            None => return Err(err("E_CHANNEL", format!("await: unknown or already awaited task handle {id}"), node)),
+        }
+    };
+    match handle.join() {
+        Ok(res) => res,
+        Err(_) => Err(err("E_CHANNEL", format!("await: task {id} panicked"), node)),
+    }
+}
+
+fn b_channel(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("channel", args, 0, 1, node)?;
+    let cap = match args.get(0) { None => 0, Some(v) if v.is_nil() => 0, Some(_) => iarg("channel", args, 0, node)? };
+    let entry = if cap <= 0 {
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        ChanEntry { tx: std::sync::Mutex::new(Some(ChanTx::Unbounded(tx))), rx: std::sync::Mutex::new(rx) }
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Value>(cap as usize);
+        ChanEntry { tx: std::sync::Mutex::new(Some(ChanTx::Bounded(tx))), rx: std::sync::Mutex::new(rx) }
+    };
+    let mut t = chan_table().lock().unwrap();
+    t.push(Some(Arc::new(entry)));
+    Ok(Value::Int((t.len() - 1) as i64))
+}
+
+fn chan_entry(name: &str, args: &[Value], node: &str) -> Result<Arc<ChanEntry>, AilError> {
+    let id = handle_id(name, args, node)?;
+    let t = chan_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.clone()) {
+        Some(e) => Ok(e),
+        None => Err(err("E_CHANNEL", format!("{name}: unknown channel handle {id}"), node)),
+    }
+}
+
+fn b_send(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("send", args, 2, 2, node)?;
+    let e = chan_entry("send", args, node)?;
+    let tx = e.tx.lock().unwrap();
+    let res = match tx.as_ref() {
+        None => return Err(err("E_CHANNEL", "send: channel is closed", node)),
+        Some(ChanTx::Unbounded(s)) => s.send(args[1].clone()).map_err(|_| err("E_CHANNEL", "send: channel is closed", node)),
+        Some(ChanTx::Bounded(s)) => s.send(args[1].clone()).map_err(|_| err("E_CHANNEL", "send: channel is closed", node)),
+    };
+    res.map(|_| Value::Nil)
+}
+
+fn b_recv(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("recv", args, 1, 1, node)?;
+    let e = chan_entry("recv", args, node)?;
+    let rx = e.rx.lock().unwrap();
+    match rx.recv() {
+        Ok(v) => Ok(map_of(vec![("value", v)])),
+        Err(_) => Ok(Value::Nil),
+    }
+}
+
+fn b_try_recv(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("try_recv", args, 1, 1, node)?;
+    let e = chan_entry("try_recv", args, node)?;
+    let rx = e.rx.lock().unwrap();
+    match rx.try_recv() {
+        Ok(v) => Ok(map_of(vec![("value", v)])),
+        Err(_) => Ok(Value::Nil),
+    }
+}
+
+fn b_close(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("close", args, 1, 1, node)?;
+    let e = chan_entry("close", args, node)?;
+    let mut tx = e.tx.lock().unwrap();
+    *tx = None; // dropping the sender makes blocked/future recv return nil once drained
+    Ok(Value::Nil)
+}
+
+fn b_cell(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("cell", args, 1, 1, node)?;
+    let mut t = cell_table().lock().unwrap();
+    t.push(Some(Arc::new(std::sync::Mutex::new(args[0].clone()))));
+    Ok(Value::Int((t.len() - 1) as i64))
+}
+
+fn cell_entry(name: &str, args: &[Value], node: &str) -> Result<Arc<std::sync::Mutex<Value>>, AilError> {
+    let id = handle_id(name, args, node)?;
+    let t = cell_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.clone()) {
+        Some(e) => Ok(e),
+        None => Err(err("E_CHANNEL", format!("{name}: unknown cell handle {id}"), node)),
+    }
+}
+
+fn b_cell_get(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("cell_get", args, 1, 1, node)?;
+    let c = cell_entry("cell_get", args, node)?;
+    let g = c.lock().map_err(|_| err("E_RUNTIME", "cell_get: cell lock poisoned", node))?;
+    Ok(g.clone())
+}
+
+fn b_cell_set(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("cell_set", args, 2, 2, node)?;
+    let c = cell_entry("cell_set", args, node)?;
+    let mut g = c.lock().map_err(|_| err("E_RUNTIME", "cell_set: cell lock poisoned", node))?;
+    *g = args[1].clone();
+    Ok(args[1].clone())
+}
+
+fn b_cell_update(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    need("cell_update", args, 2, 2, node)?;
+    let c = cell_entry("cell_update", args, node)?;
+    let mut g = c.lock().map_err(|_| err("E_RUNTIME", "cell_update: cell lock poisoned", node))?;
+    let next = crate::eval::rt::apply_holes(&args[1], &[g.clone()], node, holes)?;
+    *g = next.clone();
+    Ok(next)
 }

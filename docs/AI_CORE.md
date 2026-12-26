@@ -48,7 +48,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M1 | **FFI (C ABI)** | call any shared library: libc, syscalls, system & third-party APIs | **Done (v1)** — `ffi_open`/`ffi_call`/`ffi_close`, interp + AOT |
 | M2 | **Mutable buffer** | in-place work: parsers, state machines, hash maps, encoders | **Done (v1)** — `buffer` type + `buf_*` builtins, FFI `buffer` arg |
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH` | **Done (v1)** — TCO not done (`loop_while` is the loop) |
-| M4 | **Concurrency primitives** | threads, mutex/atomic, channels; stateful servers | todo |
+| M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
 | M5 | **User-defined types** | struct with layout, interfaces, generics | todo |
 | M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | todo |
 
@@ -118,6 +118,34 @@ found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => s
   `loop_while`, recursion is for trees/parsers.
 - Raw `while`/`break` syntax was deliberately not added: dataflow + `loop_while` keeps the language
   expression-only and parallel-layer friendly.
+
+## M4: Concurrency primitives — implemented (v1)
+
+All values + function builtins (no thread/mutex objects exposed, no statement syntax):
+
+```
+ch = channel()                      # unbounded; channel(n) makes a bounded queue (send blocks when full)
+t = task(fn() => loop_while(0, fn(i) => i < 5, fn(i) => when i { k => when send(ch, k * k) { _ => k + 1 } }))
+total = loop_while(0, fn(s) => true, fn(s) => when recv(ch) { {value: v} => s + v, nil => stop(s) })
+r = await(t)                        # joins the task; errors raised inside a task are re-raised here
+```
+
+- `task(fn) -> handle` runs a zero-arg thunk on an OS thread (8 MiB stack); `await(h)` joins and returns its
+  value (a task error propagates with its original code; awaiting twice/unknown handle is `E_CHANNEL`).
+  A task never awaited is simply detached. `fn` must be zero-arg (`fn() => ...`); closures capture values
+  at creation, so pass handles (channel/cell/buffer ids) rather than expecting mutation of outer nodes.
+- `channel([capacity])`: `send(ch, v)` (blocks when a bounded channel is full; `E_CHANNEL` after close),
+  `recv(ch) -> {value: v} | nil` (`nil` = closed and drained), `try_recv(ch) -> {value: v} | nil` (never blocks),
+  `close(ch)`. Receiving `{value: v}` instead of a bare value keeps `nil` usable as a real sent value.
+- `cell(init) -> handle`: shared mutable slot for any value — `cell_get(c)`, `cell_set(c, v)` (returns `v`),
+  `cell_update(c, fn)` (runs `fn(old)` under the lock and returns the new value). For byte buffers the
+  `buffer` type (M2) is the cheaper shared store; for `cell_update` the lock is held across the callback.
+- Ordering remains dataflow: spawn/channel/cell nodes are ordinary nodes; chain them or use `seq` when two
+  nodes touch the same handle without a value link. A thread inside the runtime (e.g. `http_serve` handler
+  threads) can use the same handles — `Value` is `Send + Sync`.
+- Performance: task spawn is an OS thread (reuse threads via your own worker loop over a channel); channel
+  is `std::sync::mpsc` (no extra copying; `Value` is 8 bytes). Numeric hot paths are unchanged — the depth
+  guard adds one thread-local increment per lambda call only on non-inlined paths.
 
 ## Acceptance for the program
 
