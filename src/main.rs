@@ -109,6 +109,7 @@ const STD_IMAP: &str = include_str!("../std/imap.ail2");
 const STD_PROTOBUF: &str = include_str!("../std/protobuf.ail2");
 const STD_GRPC: &str = include_str!("../std/grpc.ail2");
 const STD_SSH: &str = include_str!("../std/ssh.ail2");
+const STD_TCP_SERVER: &str = include_str!("../std/tcp_server.ail2");
 const STD_AMQP: &str = include_str!("../std/amqp.ail2");
 const STD_KAFKA: &str = include_str!("../std/kafka.ail2");
 
@@ -132,6 +133,7 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "protobuf" => Some(STD_PROTOBUF),
         "grpc" => Some(STD_GRPC),
         "ssh" => Some(STD_SSH),
+        "tcp_server" => Some(STD_TCP_SERVER),
         "amqp" => Some(STD_AMQP),
         "kafka" => Some(STD_KAFKA),
         _ => None,

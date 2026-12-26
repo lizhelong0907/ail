@@ -260,6 +260,17 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "re_replace" => Some(b_re_replace(args, node)),
         "re_split" => Some(b_re_split(args, node)),
         "sqlite_query" => Some(b_sqlite_query(args, node)),
+        "checksum16" => Some(b_checksum16(args, node)),
+        "ipv4_packet_build" => Some(b_ipv4_packet_build(args, node)),
+        "ipv4_packet_parse" => Some(b_ipv4_packet_parse(args, node)),
+        "udp_packet_build" => Some(b_udp_packet_build(args, node)),
+        "udp_packet_parse" => Some(b_udp_packet_parse(args, node)),
+        "icmp_echo_build" => Some(b_icmp_echo_build(args, node)),
+        "icmp_packet_parse" => Some(b_icmp_packet_parse(args, node)),
+        "raw_socket_open" => Some(b_raw_socket_open(args, node)),
+        "raw_send_to" => Some(b_raw_send_to(args, node)),
+        "raw_recv_from" => Some(b_raw_recv_from(args, node)),
+        "raw_close" => Some(b_raw_close(args, node)),
         "shared_state_get" => Some(b_shared_state_get(args, node)),
         "shared_state_set" => Some(b_shared_state_set(args, node)),
         "shared_state_delete" => Some(b_shared_state_delete(args, node)),
@@ -5986,10 +5997,130 @@ fn http2_serve_stream<S: std::io::Read + std::io::Write + ?Sized>(
     Ok(())
 }
 
-fn http_native_once(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, http2_opt: Option<bool>) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+#[derive(Clone, Debug)]
+struct HttpProxy { host: String, port: u16, auth: Option<String> }
+
+fn parse_http_proxy(s: &str) -> Result<HttpProxy, String> {
+    let s = s.trim();
+    if s.is_empty() { return Err("empty proxy URL".into()); }
+    let rest = if let Some(r) = s.strip_prefix("http://") { r }
+        else if s.starts_with("https://") { return Err("https proxy not supported (use http://host:port)".into()); }
+        else if let Some(r) = s.strip_prefix("socks5://").or_else(|| s.strip_prefix("socks5h://")) {
+            let _ = r;
+            return Err("socks proxy not supported (use http://host:port)".into());
+        }
+        else { s };
+    let rest = rest.split('/').next().unwrap_or(rest);
+    let (auth, hostport) = match rest.rfind('@') {
+        Some(i) => (Some(rest[..i].to_string()), &rest[i + 1..]),
+        None => (None, rest),
+    };
+    let auth = auth.map(|a| format!("Basic {}", b64_encode_bytes(a.as_bytes())));
+    let (host, port) = if hostport.starts_with('[') {
+        let end = hostport.find(']').ok_or_else(|| "bad IPv6 proxy host".to_string())?;
+        let h = hostport[1..end].to_string();
+        let p = hostport[end + 1..].strip_prefix(':').map(|p| p.parse::<u16>().map_err(|_| "bad proxy port".to_string())).transpose()?.unwrap_or(8080);
+        (h, p)
+    } else if let Some(i) = hostport.rfind(':') {
+        let p = hostport[i + 1..].parse::<u16>().map_err(|_| "bad proxy port".to_string())?;
+        (hostport[..i].to_string(), p)
+    } else { (hostport.to_string(), 8080) };
+    if host.is_empty() { return Err("empty proxy host".into()); }
+    Ok(HttpProxy { host, port, auth })
+}
+
+fn http_no_proxy(no: &str, host: &str, port: u16) -> bool {
+    let h = host.to_ascii_lowercase();
+    for raw in no.split(',') {
+        let ent = raw.trim().to_ascii_lowercase();
+        if ent.is_empty() { continue; }
+        if ent == "*" { return true; }
+        let (eh, ep) = match ent.rsplit_once(':') {
+            Some((a, b)) if !b.is_empty() && b.chars().all(|c| c.is_ascii_digit()) => (a.to_string(), b.parse::<u16>().ok()),
+            _ => (ent.clone(), None),
+        };
+        if let Some(p) = ep { if p != port { continue; } }
+        let eh = eh.trim_start_matches('.').trim_start_matches('[').trim_end_matches(']');
+        if eh.is_empty() { continue; }
+        if h == eh || h.ends_with(&format!(".{eh}")) { return true; }
+    }
+    false
+}
+
+fn http_proxy_for(explicit_present: bool, explicit: Option<&Value>, scheme: &str, host: &str, port: u16, node: &str) -> Result<Option<HttpProxy>, AilError> {
+    let mut pstr: Option<String> = None;
+    if explicit_present {
+        match explicit {
+            None => return Ok(None),
+            Some(v) if v.is_nil() => return Ok(None),
+            Some(v) if v.as_bool() == Some(false) => return Ok(None),
+            Some(v) if v.as_str_ref() == Some("") => return Ok(None),
+            Some(v) => {
+                if let Some(s) = v.as_str_ref() { pstr = Some(s.to_string()); }
+                else { return Err(err("E_HTTP", "proxy: must be a URL string or false", node)); }
+            }
+        }
+    } else {
+        let no = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
+        if http_no_proxy(&no, host, port) { return Ok(None); }
+        if scheme.eq_ignore_ascii_case("https") {
+            pstr = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")).ok().filter(|s| !s.trim().is_empty());
+        } else {
+            pstr = std::env::var("HTTP_PROXY").or_else(|_| std::env::var("http_proxy")).ok().filter(|s| !s.trim().is_empty());
+        }
+        if pstr.is_none() {
+            pstr = std::env::var("ALL_PROXY").or_else(|_| std::env::var("all_proxy")).ok().filter(|s| !s.trim().is_empty());
+        }
+    }
+    match pstr {
+        None => Ok(None),
+        Some(s) => parse_http_proxy(&s).map(Some).map_err(|e| err("E_HTTP", format!("proxy `{s}`: {e}"), node)),
+    }
+}
+
+fn http_proxy_connect_tunnel(mut tcp: std::net::TcpStream, px: &HttpProxy, host: &str, port: u16) -> Result<std::net::TcpStream, String> {
+    use std::io::{Read, Write};
+    let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let mut creq = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: ail2\r\n");
+    if let Some(a) = &px.auth { creq.push_str(&format!("Proxy-Authorization: {a}\r\n")); }
+    creq.push_str("\r\n");
+    tcp.write_all(creq.as_bytes()).map_err(|e| format!("proxy CONNECT write: {e}"))?;
+    tcp.flush().map_err(|e| format!("proxy CONNECT flush: {e}"))?;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if let Some(pos) = http_find_bytes(&buf, b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+            let (status, _) = http_parse_response_headers(&head)?;
+            if status != 200 { return Err(format!("proxy CONNECT {target} returned status {status}")); }
+            if buf.len() > pos + 4 { return Err("proxy sent unexpected bytes after CONNECT response".into()); }
+            break;
+        }
+        if buf.len() > 65536 { return Err("proxy CONNECT response too large".into()); }
+        let mut tmp = [0u8; 1024];
+        let n = tcp.read(&mut tmp).map_err(|e| format!("proxy CONNECT read: {e}"))?;
+        if n == 0 { return Err("proxy closed connection during CONNECT".into()); }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    Ok(tcp)
+}
+
+fn http_request_target(path: &str, scheme: &str, host: &str, port: u16, proxy: Option<&HttpProxy>) -> String {
+    match proxy {
+        Some(_) if scheme.eq_ignore_ascii_case("http") => format!("http://{}{}", http_host_header(host, port, scheme), path),
+        _ => path.to_string(),
+    }
+}
+
+fn http_native_once(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, http2_opt: Option<bool>, proxy: Option<&HttpProxy>) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
     use std::io::Write;
-    let tcp = http_connect_tcp(host, port, timeout_s)?;
-    let mut stream = if scheme.eq_ignore_ascii_case("https") {
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let tcp = if let Some(px) = proxy {
+        let t = http_connect_tcp(&px.host, px.port, timeout_s)?;
+        if is_https { http_proxy_connect_tunnel(t, px, host, port)? } else { t }
+    } else {
+        http_connect_tcp(host, port, timeout_s)?
+    };
+    let mut stream = if is_https {
         let alpn: &[u8] = match http2_opt {
             Some(false) => b"\x08http/1.1",
             Some(true) => b"\x02h2",
@@ -6003,6 +6134,9 @@ fn http_native_once(host: &str, port: u16, path: &str, scheme: &str, method: &st
     } else {
         HttpStream::Plain(tcp)
     };
+    if proxy.is_some() && !is_https && http2_opt == Some(true) {
+        return Err("HTTP/2 h2c through a plain HTTP proxy is not supported".into());
+    }
     let use_h2 = match &stream {
         HttpStream::Tls(t) => t.alpn.as_deref() == Some("h2"),
         HttpStream::Plain(_) => http2_opt == Some(true),
@@ -6010,10 +6144,14 @@ fn http_native_once(host: &str, port: u16, path: &str, scheme: &str, method: &st
     if use_h2 {
         return http2_client_request(&mut stream, host, port, path, scheme, method, headers, body, timeout_s);
     }
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail2\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
+    let req_target = http_request_target(path, scheme, host, port, proxy);
+    let mut req = format!("{method} {req_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail2\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
+    if proxy.is_some() && !is_https {
+        if let Some(a) = proxy.and_then(|p| p.auth.as_ref()) { req.push_str(&format!("Proxy-Authorization: {a}\r\n")); }
+    }
     for (k, v) in headers {
         let lk = k.to_ascii_lowercase();
-        if lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" { continue; }
+        if lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" || lk == "proxy-authorization" { continue; }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     let has_body = body.is_some() || matches!(method, "POST" | "PUT" | "PATCH");
@@ -6145,6 +6283,8 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
     let tls = tls_opts_from(opts);
     let decompress = opts.and_then(|m| m.get("decompress")).and_then(|v| v.as_bool()).unwrap_or(false);
     let http2_opt: Option<bool> = opts.and_then(|m| m.get("http2")).and_then(|v| v.as_bool());
+    let proxy_present = opts.map(|m| m.entries().iter().any(|(k, _)| k.as_str() == "proxy")).unwrap_or(false);
+    let proxy_opt: Option<Value> = opts.and_then(|m| m.get("proxy")).cloned();
     let mut body: Option<Vec<u8>> = None;
     if let Some(bv) = opts.and_then(|m| m.get("body")) {
         if bv.is_nil() { body = None; }
@@ -6183,7 +6323,8 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
             return http_curl_request(&cur_url, &cur_method, &headers, cur_body.as_deref(), timeout, &tls, decompress, node);
         }
         let (scheme, host, port, path) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_request: {e}"), node))?;
-        let (status, resp_headers, resp_body) = http_native_once(&host, port, &path, &scheme, &cur_method, &headers, cur_body.as_deref(), timeout, &tls, http2_opt)
+        let proxy = http_proxy_for(proxy_present, proxy_opt.as_ref(), &scheme, &host, port, node)?;
+        let (status, resp_headers, resp_body) = http_native_once(&host, port, &path, &scheme, &cur_method, &headers, cur_body.as_deref(), timeout, &tls, http2_opt, proxy.as_ref())
             .map_err(|e| if e.starts_with("tls:") || e.contains("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
         let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
         if follow && is_redirect {
@@ -6300,18 +6441,28 @@ fn http_decode_chunked_sink<R: std::io::Read + ?Sized>(stream: &mut R, work: &mu
     Ok(())
 }
 
-fn http_connect_and_head(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions) -> Result<(HttpStream, u16, BTreeMap<String, String>, Vec<u8>), String> {
+fn http_connect_and_head(host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, proxy: Option<&HttpProxy>) -> Result<(HttpStream, u16, BTreeMap<String, String>, Vec<u8>), String> {
     use std::io::Write;
-    let tcp = http_connect_tcp(host, port, timeout_s)?;
-    let mut stream = if scheme.eq_ignore_ascii_case("https") {
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let tcp = if let Some(px) = proxy {
+        let t = http_connect_tcp(&px.host, px.port, timeout_s)?;
+        if is_https { http_proxy_connect_tunnel(t, px, host, port)? } else { t }
+    } else {
+        http_connect_tcp(host, port, timeout_s)?
+    };
+    let mut stream = if is_https {
         HttpStream::Tls(tls_connect(tcp, host, tls, timeout_s)?)
     } else {
         HttpStream::Plain(tcp)
     };
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail2\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
+    let req_target = http_request_target(path, scheme, host, port, proxy);
+    let mut req = format!("{method} {req_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail2\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
+    if proxy.is_some() && !is_https {
+        if let Some(a) = proxy.and_then(|p| p.auth.as_ref()) { req.push_str(&format!("Proxy-Authorization: {a}\r\n")); }
+    }
     for (k, v) in headers {
         let lk = k.to_ascii_lowercase();
-        if lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" { continue; }
+        if lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" || lk == "proxy-authorization" { continue; }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if body.is_some() || matches!(method, "POST" | "PUT" | "PATCH") {
@@ -6338,7 +6489,7 @@ fn http_connect_and_head(host: &str, port: u16, path: &str, scheme: &str, method
     Ok((stream, status, resp_headers, buf[header_end + 4..].to_vec()))
 }
 
-fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<Vec<u8>>, timeout_s: i64, follow: bool, max_redirects: usize, tls: &TlsOptions, node: &str) -> Result<Value, AilError> {
+fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<Vec<u8>>, timeout_s: i64, follow: bool, max_redirects: usize, tls: &TlsOptions, proxy_present: bool, proxy_opt: Option<&Value>, node: &str) -> Result<Value, AilError> {
     use std::io::Write;
     let mut cur_url = url.to_string();
     let mut cur_method = method.to_string();
@@ -6354,7 +6505,8 @@ fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String,
             return http_curl_download(&cur_url, path, &cur_method, headers, cur_body.as_deref(), timeout_s, tls, node);
         }
         let (scheme, host, port, upath) = parse_http_url(&cur_url).map_err(|e| err("E_HTTP", format!("http_download: {e}"), node))?;
-        let (mut stream, status, resp_headers, work) = http_connect_and_head(&host, port, &upath, &scheme, &cur_method, headers, cur_body.as_deref(), timeout_s, tls)
+        let proxy = http_proxy_for(proxy_present, proxy_opt, &scheme, &host, port, node)?;
+        let (mut stream, status, resp_headers, work) = http_connect_and_head(&host, port, &upath, &scheme, &cur_method, headers, cur_body.as_deref(), timeout_s, tls, proxy.as_ref())
             .map_err(|e| if e.starts_with("tls:") || e.contains("tls:") || e.contains("TLS ") { err("E_TLS", format!("{cur_method} {cur_url}: {e}"), node) } else { err("E_HTTP", format!("{cur_method} {cur_url}: {e}"), node) })?;
         if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp_headers.get("location") {
@@ -6489,6 +6641,8 @@ fn b_http_download(args: &[Value], node: &str) -> Result<Value, AilError> {
     let follow = opts.and_then(|m| m.get("follow_redirects")).and_then(|v| v.as_bool()).unwrap_or(true);
     let max_redirects = opts.and_then(|m| m.get("max_redirects")).and_then(|v| v.as_int()).unwrap_or(5).max(0) as usize;
     let tls = tls_opts_from(opts);
+    let proxy_present = opts.map(|m| m.entries().iter().any(|(k, _)| k.as_str() == "proxy")).unwrap_or(false);
+    let proxy_opt: Option<Value> = opts.and_then(|m| m.get("proxy")).cloned();
     let mut body: Option<Vec<u8>> = None;
     if let Some(bv) = opts.and_then(|m| m.get("body")) {
         if bv.is_nil() { body = None; }
@@ -6509,7 +6663,7 @@ fn b_http_download(args: &[Value], node: &str) -> Result<Value, AilError> {
     let lower = url.to_ascii_lowercase();
     let native_ok = lower.starts_with("http://") || lower.starts_with("https://");
     if native_ok {
-        http_native_download(&url, &path, &method, &headers, body, timeout, follow, max_redirects, &tls, node)
+        http_native_download(&url, &path, &method, &headers, body, timeout, follow, max_redirects, &tls, proxy_present, proxy_opt.as_ref(), node)
     } else {
         http_curl_download(&url, &path, &method, &headers, body.as_deref(), timeout, &tls, node)
     }
@@ -13420,6 +13574,422 @@ fn b_sqlite_batch(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::list(results))
 }
 
+
+
+// ---------------- packet crafting/parsing + raw sockets ----------------
+//
+// Pure-Rust encoders/decoders for IPv4, UDP and ICMP echo packets (`checksum16`, `ipv4_packet_*`,
+// `udp_packet_*`, `icmp_echo_build`, `icmp_packet_parse`) plus Linux raw sockets
+// (`raw_socket_open`/`raw_send_to`/`raw_recv_from`/`raw_close`; raw sockets need root or
+// CAP_NET_RAW — without it `raw_socket_open` fails with E_NET "permission denied").
+
+fn inet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0usize;
+    while i + 1 < data.len() {
+        sum += ((data[i] as u32) << 8) | data[i + 1] as u32;
+        i += 2;
+    }
+    if i < data.len() { sum += (data[i] as u32) << 8; }
+    while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16); }
+    !(sum as u16)
+}
+
+fn pkt_parse_ipv4(s: &str) -> Result<[u8; 4], String> {
+    let parts: Vec<&str> = s.trim().split('.').collect();
+    if parts.len() != 4 { return Err(format!("invalid IPv4 address `{s}`")); }
+    let mut out = [0u8; 4];
+    for (i, p) in parts.iter().enumerate() {
+        let n: u16 = p.parse().map_err(|_| format!("invalid IPv4 address `{s}`"))?;
+        if n > 255 { return Err(format!("invalid IPv4 address `{s}`")); }
+        out[i] = n as u8;
+    }
+    Ok(out)
+}
+
+fn pkt_fmt_ipv4(b: &[u8]) -> String { format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]) }
+
+fn pkt_data_bytes(v: Option<&Value>, what: &str, node: &str) -> Result<Vec<u8>, AilError> {
+    match v {
+        None => Ok(Vec::new()),
+        Some(x) if x.is_nil() => Ok(Vec::new()),
+        Some(x) => {
+            if let Some(b) = x.as_bytes_ref() { Ok(b.to_vec()) }
+            else if let Some(s) = x.as_str_ref() { Ok(s.as_bytes().to_vec()) }
+            else { Err(err("E_TYPE", format!("{what}: must be bytes or string"), node)) }
+        }
+    }
+}
+
+fn pkt_proto_num(v: Option<&Value>, default: u8, what: &str, node: &str) -> Result<u8, AilError> {
+    match v {
+        None => Ok(default),
+        Some(x) if x.is_nil() => Ok(default),
+        Some(x) => {
+            if let Some(i) = x.as_int() {
+                if (0..=255).contains(&i) { Ok(i as u8) }
+                else { Err(err("E_NET", format!("{what}: protocol {i} out of range 0..255"), node)) }
+            } else if let Some(s) = x.as_str_ref() {
+                match s.to_ascii_lowercase().as_str() {
+                    "icmp" => Ok(1), "igmp" => Ok(2), "tcp" => Ok(6), "udp" => Ok(17),
+                    "gre" => Ok(47), "esp" => Ok(50), "ah" => Ok(51), "sctp" => Ok(132),
+                    "raw" => Ok(255),
+                    other => Err(err("E_NET", format!("{what}: unknown protocol name `{other}`"), node)),
+                }
+            } else { Err(err("E_TYPE", format!("{what}: protocol must be a name or number"), node)) }
+        }
+    }
+}
+
+fn b_checksum16(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("checksum16", args, 1, 1, node)?;
+    let d = pkt_data_bytes(args.first(), "checksum16", node)?;
+    Ok(Value::Int(inet_checksum(&d) as i64))
+}
+
+fn b_ipv4_packet_build(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ipv4_packet_build", args, 1, 1, node)?;
+    let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "ipv4_packet_build: opts must be a map", node))?;
+    let dst_s = m.get("dst").and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_TYPE", "ipv4_packet_build: opts.dst (IPv4 string) is required", node))?;
+    let src_s = m.get("src").and_then(|v| v.as_str_ref()).unwrap_or("0.0.0.0");
+    let dst = pkt_parse_ipv4(dst_s).map_err(|e| err("E_NET", format!("ipv4_packet_build: {e}"), node))?;
+    let src = pkt_parse_ipv4(src_s).map_err(|e| err("E_NET", format!("ipv4_packet_build: {e}"), node))?;
+    let tos = m.get("tos").and_then(|v| v.as_int()).unwrap_or(0).clamp(0, 255) as u8;
+    let ident = m.get("id").and_then(|v| v.as_int()).unwrap_or(0).clamp(0, 65535) as u16;
+    let flags = m.get("flags").and_then(|v| v.as_int()).unwrap_or(0).clamp(0, 7) as u16;
+    let frag = m.get("frag").and_then(|v| v.as_int()).unwrap_or(0).clamp(0, 8191) as u16;
+    let ttl = m.get("ttl").and_then(|v| v.as_int()).unwrap_or(64).clamp(0, 255) as u8;
+    let proto = pkt_proto_num(m.get("protocol"), 0, "ipv4_packet_build", node)?;
+    let payload = pkt_data_bytes(m.get("payload"), "ipv4_packet_build", node)?;
+    let total = 20 + payload.len();
+    if total > 65535 { return Err(err("E_NET", format!("ipv4_packet_build: packet too large ({total} bytes, max 65535)"), node)); }
+    let mut h = Vec::with_capacity(total);
+    h.push(0x45);
+    h.push(tos);
+    h.extend_from_slice(&(total as u16).to_be_bytes());
+    h.extend_from_slice(&ident.to_be_bytes());
+    h.extend_from_slice(&((flags << 13) | frag).to_be_bytes());
+    h.push(ttl);
+    h.push(proto);
+    h.extend_from_slice(&[0, 0]);
+    h.extend_from_slice(&src);
+    h.extend_from_slice(&dst);
+    let ck = inet_checksum(&h);
+    h[10] = (ck >> 8) as u8;
+    h[11] = (ck & 0xff) as u8;
+    h.extend_from_slice(&payload);
+    Ok(Value::bytes(h))
+}
+
+fn b_ipv4_packet_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ipv4_packet_parse", args, 1, 1, node)?;
+    let d = pkt_data_bytes(args.first(), "ipv4_packet_parse", node)?;
+    if d.len() < 20 { return Err(err("E_NET", format!("ipv4_packet_parse: packet too short ({} bytes, need 20)", d.len()), node)); }
+    let version = d[0] >> 4;
+    let ihl = d[0] & 0x0f;
+    if version != 4 { return Err(err("E_NET", format!("ipv4_packet_parse: not IPv4 (version {version})"), node)); }
+    if ihl < 5 { return Err(err("E_NET", format!("ipv4_packet_parse: invalid IHL {ihl}"), node)); }
+    let hlen = (ihl as usize) * 4;
+    if d.len() < hlen { return Err(err("E_NET", "ipv4_packet_parse: truncated IPv4 header", node)); }
+    let total_len = u16::from_be_bytes([d[2], d[3]]) as usize;
+    if total_len < hlen { return Err(err("E_NET", format!("ipv4_packet_parse: total_len {total_len} < header_len {hlen}"), node)); }
+    if d.len() < total_len { return Err(err("E_NET", format!("ipv4_packet_parse: truncated packet ({} bytes, total_len {total_len})", d.len()), node)); }
+    let ck_ok = inet_checksum(&d[..hlen]) == 0;
+    let ident = u16::from_be_bytes([d[4], d[5]]);
+    let ff = u16::from_be_bytes([d[6], d[7]]);
+    let payload = Value::bytes(d[hlen..total_len].to_vec());
+    Ok(map_of(vec![
+        ("version", Value::Int(version as i64)),
+        ("ihl", Value::Int(ihl as i64)),
+        ("header_len", Value::Int(hlen as i64)),
+        ("tos", Value::Int(d[1] as i64)),
+        ("total_len", Value::Int(total_len as i64)),
+        ("id", Value::Int(ident as i64)),
+        ("flags", Value::Int((ff >> 13) as i64)),
+        ("frag", Value::Int((ff & 0x1fff) as i64)),
+        ("ttl", Value::Int(d[8] as i64)),
+        ("protocol", Value::Int(d[9] as i64)),
+        ("checksum", Value::Int(u16::from_be_bytes([d[10], d[11]]) as i64)),
+        ("checksum_ok", Value::Bool(ck_ok)),
+        ("src", Value::str(pkt_fmt_ipv4(&d[12..16]))),
+        ("dst", Value::str(pkt_fmt_ipv4(&d[16..20]))),
+        ("payload", payload),
+    ]))
+}
+
+fn b_udp_packet_build(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("udp_packet_build", args, 1, 1, node)?;
+    let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "udp_packet_build: opts must be a map", node))?;
+    let sport = m.get("src_port").and_then(|v| v.as_int()).unwrap_or(0);
+    let dport = m.get("dst_port").and_then(|v| v.as_int()).ok_or_else(|| err("E_TYPE", "udp_packet_build: opts.dst_port is required", node))?;
+    if !(0..=65535).contains(&sport) || !(0..=65535).contains(&dport) {
+        return Err(err("E_NET", "udp_packet_build: port out of range 0..65535", node));
+    }
+    let payload = pkt_data_bytes(m.get("payload"), "udp_packet_build", node)?;
+    let length = 8 + payload.len();
+    if length > 65535 { return Err(err("E_NET", "udp_packet_build: payload too large for UDP", node)); }
+    let mut b = Vec::with_capacity(length);
+    b.extend_from_slice(&(sport as u16).to_be_bytes());
+    b.extend_from_slice(&(dport as u16).to_be_bytes());
+    b.extend_from_slice(&(length as u16).to_be_bytes());
+    b.extend_from_slice(&[0, 0]);
+    b.extend_from_slice(&payload);
+    let (src_s, dst_s) = (m.get("src").and_then(|v| v.as_str_ref()), m.get("dst").and_then(|v| v.as_str_ref()));
+    if let (Some(s), Some(d)) = (src_s, dst_s) {
+        let sb = pkt_parse_ipv4(s).map_err(|e| err("E_NET", format!("udp_packet_build: {e}"), node))?;
+        let db = pkt_parse_ipv4(d).map_err(|e| err("E_NET", format!("udp_packet_build: {e}"), node))?;
+        let mut ph = Vec::with_capacity(12 + length);
+        ph.extend_from_slice(&sb);
+        ph.extend_from_slice(&db);
+        ph.push(0);
+        ph.push(17);
+        ph.extend_from_slice(&(length as u16).to_be_bytes());
+        ph.extend_from_slice(&b);
+        let ck = inet_checksum(&ph);
+        let ck = if ck == 0 { 0xffff } else { ck };
+        b[6] = (ck >> 8) as u8;
+        b[7] = (ck & 0xff) as u8;
+    }
+    Ok(Value::bytes(b))
+}
+
+fn b_udp_packet_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("udp_packet_parse", args, 1, 1, node)?;
+    let d = pkt_data_bytes(args.first(), "udp_packet_parse", node)?;
+    if d.len() < 8 { return Err(err("E_NET", format!("udp_packet_parse: datagram too short ({} bytes, need 8)", d.len()), node)); }
+    let src_port = u16::from_be_bytes([d[0], d[1]]);
+    let dst_port = u16::from_be_bytes([d[2], d[3]]);
+    let length = u16::from_be_bytes([d[4], d[5]]) as usize;
+    let cksum = u16::from_be_bytes([d[6], d[7]]);
+    if length < 8 { return Err(err("E_NET", format!("udp_packet_parse: invalid length {length}"), node)); }
+    if d.len() < length { return Err(err("E_NET", format!("udp_packet_parse: truncated datagram ({} bytes, length {length})", d.len()), node)); }
+    Ok(map_of(vec![
+        ("src_port", Value::Int(src_port as i64)),
+        ("dst_port", Value::Int(dst_port as i64)),
+        ("length", Value::Int(length as i64)),
+        ("checksum", Value::Int(cksum as i64)),
+        ("payload", Value::bytes(d[8..length].to_vec())),
+    ]))
+}
+
+fn b_icmp_echo_build(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("icmp_echo_build", args, 1, 1, node)?;
+    let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "icmp_echo_build: opts must be a map", node))?;
+    let ty: u8 = match m.get("type") {
+        None => 8,
+        Some(v) if v.is_nil() => 8,
+        Some(v) => {
+            if let Some(i) = v.as_int() { i.clamp(0, 255) as u8 }
+            else if let Some(s) = v.as_str_ref() {
+                match s.to_ascii_lowercase().as_str() {
+                    "echo_request" | "request" | "ping" => 8,
+                    "echo_reply" | "reply" | "pong" => 0,
+                    other => return Err(err("E_NET", format!("icmp_echo_build: unknown type `{other}` (echo_request|echo_reply)"), node)),
+                }
+            } else { return Err(err("E_TYPE", "icmp_echo_build: opts.type must be a string or number", node)) }
+        }
+    };
+    let id = m.get("id").and_then(|v| v.as_int()).unwrap_or(1).clamp(0, 65535) as u16;
+    let seq = m.get("seq").and_then(|v| v.as_int()).unwrap_or(1).clamp(0, 65535) as u16;
+    let payload = pkt_data_bytes(m.get("payload"), "icmp_echo_build", node)?;
+    let mut b = Vec::with_capacity(8 + payload.len());
+    b.push(ty);
+    b.push(0);
+    b.extend_from_slice(&[0, 0]);
+    b.extend_from_slice(&id.to_be_bytes());
+    b.extend_from_slice(&seq.to_be_bytes());
+    b.extend_from_slice(&payload);
+    let ck = inet_checksum(&b);
+    b[2] = (ck >> 8) as u8;
+    b[3] = (ck & 0xff) as u8;
+    Ok(Value::bytes(b))
+}
+
+fn b_icmp_packet_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("icmp_packet_parse", args, 1, 1, node)?;
+    let d = pkt_data_bytes(args.first(), "icmp_packet_parse", node)?;
+    if d.len() < 8 { return Err(err("E_NET", format!("icmp_packet_parse: packet too short ({} bytes, need 8)", d.len()), node)); }
+    let ty = d[0];
+    let code = d[1];
+    let cksum = u16::from_be_bytes([d[2], d[3]]);
+    let ck_ok = inet_checksum(&d) == 0;
+    let tname = match ty { 0 => "echo_reply", 3 => "destination_unreachable", 5 => "redirect", 8 => "echo_request", 11 => "time_exceeded", 12 => "parameter_problem", _ => "other" };
+    let (id, seq) = if ty == 0 || ty == 8 {
+        (Value::Int(u16::from_be_bytes([d[4], d[5]]) as i64), Value::Int(u16::from_be_bytes([d[6], d[7]]) as i64))
+    } else { (Value::Nil, Value::Nil) };
+    Ok(map_of(vec![
+        ("type", Value::Int(ty as i64)),
+        ("type_name", Value::str(tname)),
+        ("code", Value::Int(code as i64)),
+        ("checksum", Value::Int(cksum as i64)),
+        ("checksum_ok", Value::Bool(ck_ok)),
+        ("id", id),
+        ("seq", seq),
+        ("payload", Value::bytes(d[8..].to_vec())),
+    ]))
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct RawSockAddrIn { sin_family: u16, sin_port: u16, sin_addr: u32, sin_zero: [u8; 8] }
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    #[link_name = "socket"]
+    fn raw_c_socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    #[link_name = "sendto"]
+    fn raw_c_sendto(fd: i32, buf: *const u8, len: usize, flags: i32, addr: *const RawSockAddrIn, addrlen: u32) -> isize;
+    #[link_name = "recvfrom"]
+    fn raw_c_recvfrom(fd: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut RawSockAddrIn, addrlen: *mut u32) -> isize;
+    #[link_name = "close"]
+    fn raw_c_close(fd: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+struct RawEntry { fd: i32 }
+
+#[cfg(target_os = "linux")]
+fn raw_table() -> &'static std::sync::Mutex<Vec<Option<std::sync::Arc<RawEntry>>>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<Vec<Option<std::sync::Arc<RawEntry>>>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn raw_entry(name: &str, args: &[Value], node: &str) -> Result<std::sync::Arc<RawEntry>, AilError> {
+    let id = match args.first().and_then(|v| v.as_int()) { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", format!("{name}: handle must be an integer from raw_socket_open"), node)) };
+    let t = raw_table().lock().unwrap_or_else(|e| e.into_inner());
+    t.get(id).and_then(|o| o.clone()).ok_or_else(|| err("E_NET", format!("{name}: unknown raw socket handle {id} (closed?)"), node))
+}
+
+fn b_raw_socket_open(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("raw_socket_open", args, 0, 1, node)?;
+    #[cfg(target_os = "linux")]
+    {
+        let proto = match args.first() {
+            None => 1u8,
+            Some(v) if v.is_nil() => 1u8,
+            Some(v) if v.as_map_ref().is_some() => {
+                let m = v.as_map_ref().unwrap();
+                if let Some(fam) = m.get("family").and_then(|x| x.as_str_ref()) {
+                    if fam != "ipv4" { return Err(err("E_NOTIMPL", format!("raw_socket_open: family `{fam}` not supported (only ipv4)"), node)); }
+                }
+                pkt_proto_num(m.get("protocol"), 1, "raw_socket_open", node)?
+            }
+            Some(v) => pkt_proto_num(Some(v), 1, "raw_socket_open", node)?,
+        };
+        let fd = unsafe { raw_c_socket(2, 3, proto as i32) }; // AF_INET, SOCK_RAW
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            let raw_os = e.raw_os_error().unwrap_or(0);
+            if raw_os == 1 || raw_os == 13 { // EPERM / EACCES
+                return Err(err("E_NET", format!("raw_socket_open: permission denied (raw sockets need root or CAP_NET_RAW): {e}"), node));
+            }
+            return Err(err("E_NET", format!("raw_socket_open(proto={proto}): {e}"), node));
+        }
+        let mut t = raw_table().lock().unwrap_or_else(|e| e.into_inner());
+        t.push(Some(std::sync::Arc::new(RawEntry { fd })));
+        return Ok(Value::Int((t.len() - 1) as i64));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(err("E_NOTIMPL", "raw_socket_open is only supported on Linux", node))
+    }
+}
+
+fn b_raw_send_to(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("raw_send_to", args, 3, 4, node)?;
+    #[cfg(target_os = "linux")]
+    {
+        let e = raw_entry("raw_send_to", args, node)?;
+        let data = pkt_data_bytes(args.get(1), "raw_send_to", node)?;
+        let ip = sarg("raw_send_to", args, 2, node)?;
+        let port = match args.get(3) { None => 0i64, Some(v) if v.is_nil() => 0i64, Some(v) => v.as_int().ok_or_else(|| err("E_TYPE", "raw_send_to: port must be an integer", node))? };
+        if !(0..=65535).contains(&port) { return Err(err("E_NET", "raw_send_to: port out of range", node)); }
+        let octets = pkt_parse_ipv4(ip).map_err(|er| err("E_NET", format!("raw_send_to: {er}"), node))?;
+        let sa = RawSockAddrIn { sin_family: 2, sin_port: (port as u16).to_be(), sin_addr: u32::from_ne_bytes(octets), sin_zero: [0; 8] };
+        let n = unsafe { raw_c_sendto(e.fd, data.as_ptr(), data.len(), 0, &sa, std::mem::size_of::<RawSockAddrIn>() as u32) };
+        if n < 0 { return Err(err("E_NET", format!("raw_send_to {ip}:{port}: {}", std::io::Error::last_os_error()), node)); }
+        return Ok(Value::Int(n as i64));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(err("E_NOTIMPL", "raw_send_to is only supported on Linux", node))
+    }
+}
+
+fn b_raw_recv_from(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("raw_recv_from", args, 1, 3, node)?;
+    #[cfg(target_os = "linux")]
+    {
+        let e = raw_entry("raw_recv_from", args, node)?;
+        let max = args.get(1).and_then(|v| v.as_int()).unwrap_or(65535);
+        if max <= 0 || max > 16 * 1024 * 1024 { return Err(err("E_NET", "raw_recv_from: max bytes must be 1..16777216", node)); }
+        let timeout_ms = args.get(2).and_then(|v| v.as_map_ref()).and_then(|m| m.get("timeout_ms")).and_then(|v| v.as_int()).unwrap_or(30000).max(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        let mut buf = vec![0u8; max as usize];
+        loop {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if timeout_ms == 0 || remain.is_zero() {
+                let mut pfd = PollFd { fd: e.fd, events: 1, revents: 0 };
+                let pr = unsafe { poll(&mut pfd, 1, 0) };
+                if pr <= 0 { return Ok(Value::Nil); }
+            } else {
+                let slice = remain.as_millis().min(50).max(1) as i32;
+                let mut pfd = PollFd { fd: e.fd, events: 1, revents: 0 };
+                let pr = unsafe { poll(&mut pfd, 1, slice) };
+                if pr < 0 { return Err(err("E_NET", format!("raw_recv_from: poll: {}", std::io::Error::last_os_error()), node)); }
+                if pr == 0 {
+                    check_cancel(node)?;
+                    if std::time::Instant::now() >= deadline { return Ok(Value::Nil); }
+                    continue;
+                }
+            }
+            let mut sa = RawSockAddrIn { sin_family: 2, sin_port: 0, sin_addr: 0, sin_zero: [0; 8] };
+            let mut alen = std::mem::size_of::<RawSockAddrIn>() as u32;
+            let n = unsafe { raw_c_recvfrom(e.fd, buf.as_mut_ptr(), buf.len(), 0, &mut sa, &mut alen) };
+            if n < 0 {
+                let er = std::io::Error::last_os_error();
+                if er.kind() == std::io::ErrorKind::WouldBlock || er.kind() == std::io::ErrorKind::Interrupted {
+                    check_cancel(node)?;
+                    continue;
+                }
+                return Err(err("E_NET", format!("raw_recv_from: {er}"), node));
+            }
+            let ip = pkt_fmt_ipv4(&sa.sin_addr.to_ne_bytes());
+            let port = u16::from_be(sa.sin_port);
+            return Ok(map_of(vec![
+                ("data", Value::bytes(buf[..n as usize].to_vec())),
+                ("len", Value::Int(n as i64)),
+                ("ip", Value::str(ip)),
+                ("port", Value::Int(port as i64)),
+            ]));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(err("E_NOTIMPL", "raw_recv_from is only supported on Linux", node))
+    }
+}
+
+fn b_raw_close(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("raw_close", args, 1, 1, node)?;
+    #[cfg(target_os = "linux")]
+    {
+        let id = match args[0].as_int() { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "raw_close: handle must be an integer from raw_socket_open", node)) };
+        let entry = {
+            let mut t = raw_table().lock().unwrap_or_else(|e| e.into_inner());
+            t.get_mut(id).and_then(|o| o.take())
+        };
+        match entry {
+            Some(e) => { unsafe { raw_c_close(e.fd); } Ok(Value::Bool(true)) }
+            None => Ok(Value::Bool(false)),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(Value::Bool(false))
+    }
+}
 
 // ---------------- cross-process shared state (SQLite-backed, file-locked) ----------------
 //

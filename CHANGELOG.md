@@ -2,6 +2,28 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### HTTP proxy, `std/tcp_server` concurrent TCP server framework, packet codecs + raw sockets
+- HTTP client proxy support in `http_request`/`http_get`/`http_post`/`http_download`:
+  `proxy: "http://[user:pass@]host:port"` (plain HTTP uses absolute-form requests, HTTPS uses a
+  `CONNECT` tunnel + TLS, `user:pass` adds `Proxy-Authorization: Basic ...`), `proxy: false`
+  disables; when omitted, `HTTP_PROXY`/`https_proxy`/`ALL_PROXY`/`NO_PROXY` env vars are honored
+  (NO_PROXY supports `*`, host/domain suffixes, optional `:port`). SOCKS/https proxies fail with a
+  clear `E_HTTP`.
+- New self-hosted module `std/tcp_server` (`use "std/tcp_server"`):
+  `tcp_serve(port, handler, opts?) -> {host, port, connections, errors, last_error, stopped}` —
+  per-connection `task(handler(conn))`, handler errors caught/counted, connection closed after
+  handler, `max_connections`, `timeout_ms`, `max_workers` backpressure (oldest task awaited);
+  available in interpreter and AOT.
+- 11 new builtins (count 343 → 354): `checksum16`, `ipv4_packet_build`/`ipv4_packet_parse`,
+  `udp_packet_build`/`udp_packet_parse`, `icmp_echo_build`/`icmp_packet_parse` (pure-Rust packet
+  codecs with checksum validation) and Linux raw sockets `raw_socket_open`/`raw_send_to`/
+  `raw_recv_from`/`raw_close` (permission errors surface as `E_NET ... permission denied (raw
+  sockets need root or CAP_NET_RAW)`; non-Linux `E_NOTIMPL`).
+- Fixture `tests/fixtures/proxy_fake.py` (absolute-form responder + CONNECT tunneler + optional
+  Basic auth). New tests: `http_proxy_absolute_connect_auth_env_and_no_proxy`,
+  `tcp_serve_framework_errors_workers_and_aot_parity`, `packet_codecs_and_raw_socket_support`
+  (all interp + AOT parity) → integration 133.
+
 ### Cross-process shared state (`shared_state_*`, SQLite-backed, file-locked)
 - 8 new builtins (count 335 → 343): `shared_state_get(path, key)`,
   `shared_state_set(path, key, value) -> {key, prev, created}`,

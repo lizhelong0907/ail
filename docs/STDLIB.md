@@ -70,6 +70,7 @@ Embedded AIL-source modules (AI CORE M6) — loaded like any module, no files ne
 | `use "std/ssh"` | `ssh_connect(cfg)`, `ssh_exec(s, cmd)`, `ssh_channel_read/write/close(s)`, `ssh_close(s)`, `ssh_serve(port, opts)`, `sftp_connect(s)`, `sftp_read_file(sf, path)`, `sftp_write_file(sf, path, data)`, `sftp_readdir(sf, path)`, `sftp_stat(sf, path)`, `sftp_mkdir(sf, dir)`, `sftp_rmdir(sf, dir)`, `sftp_remove(sf, path)`, `sftp_rename(sf, old, new)`, `sftp_realpath(sf, path)`, `sftp_close(sf)` | AIL-written SSH-2 transport + userauth + channels + SFTP v3 client and server over `net_*`: kex `curve25519-sha256` (`@libssh.org`), ciphers `chacha20-poly1305@openssh.com` / `aes256-gcm@openssh.com` / `aes128-gcm@openssh.com`, host key `ssh-ed25519` (client also verifies `rsa-sha2-256` / `ecdsa-sha2-nistp256`), password + publickey (`ssh-ed25519`) auth. Client `cfg = {host, port?: 22, user, password? \| key_file?, host_key? \| known_hosts? \| insecure?: true, timeout_ms?: 15000}`; `ssh_exec` returns `{status, stdout, stderr}`. Server `opts = {host?, host_key_file? \| host_key_seed?: bytes32, password?: "pw" \| fn(user, pass) => bool, authorized_keys?: [lines] \| path, exec?: fn(cmd) => {status, stdout, stderr}, sftp?: true, sftp_root?, max_connections?: 0, timeout_ms?: 15000}` returns `{port, connections, errors, host, last_error}`; `sftp: true` serves the SFTP v3 subsystem under `sftp_root`. `sftp_readdir` returns `[{name, size, type, perm, mtime}]`, `sftp_stat` returns `{size, type, perm, mtime}`. Verified against real OpenSSH `ssh` / `sftp` clients. Limits: no compression/rekey, one channel per connection, server send ignores peer window, SFTP lacks symlink/statvfs. Errors: `E_SSH`, `E_SFTP`. |
 | `use "std/amqp"` | `amqp_connect(cfg)`, `amqp_queue_declare(h, q, opts)`, `amqp_queue_bind(h, q, ex, rk, opts)`, `amqp_exchange_declare(h, ex, type, opts)`, `amqp_basic_publish(h, ex, rk, body, opts)`, `amqp_basic_get(h, q, opts)`, `amqp_basic_consume(h, q, opts)`, `amqp_read_delivery(h, timeout_ms)`, `amqp_basic_ack(h, tag, multiple)`, `amqp_basic_nack(h, tag, opts)`, `amqp_basic_qos(h, n, opts)`, `amqp_queue_purge(h, q)`, `amqp_queue_delete(h, q, opts)`, `amqp_close(h)` | AIL-written AMQP 0-9-1 client (RabbitMQ wire protocol) over `net_*` (+ `net_tls_connect` when `tls: true`): `cfg = {host?: "127.0.0.1", port?: 5672, user?: "guest", password?: "guest", vhost?: "/", tls?, ca_file?, ca_path?, verify_tls?, timeout_ms?}`. Handshake (Start/Start-Ok PLAIN/Tune/Tune-Ok/Open), channel 1 opened by `amqp_connect`; field tables (nil/bool/int/double/string/bytes/list/map) and content properties (content_type, content_encoding, headers, delivery_mode, priority, correlation_id, reply_to, expiration, message_id, timestamp, type, user_id, app_id, cluster_id). `amqp_basic_publish` returns `true`; `amqp_basic_get` returns `nil` or `{delivery_tag, redelivered, exchange, routing_key, message_count, ...properties, body: bytes}`; `amqp_read_delivery` returns a Basic.Deliver message (includes `consumer_tag`) or `nil` on timeout; `amqp_queue_declare` -> `{queue, messages, consumers}`; `amqp_queue_purge`/`amqp_queue_delete` -> `{messages}`. Every function takes `opts` as a map (`{}` for defaults) and calls must be chained inside one node or with `seq([...])`. Broker Connection.Close / Channel.Close is acknowledged and raised; errors -> `E_AMQP`. Limits: channel 1 only, no publisher confirms/transactions/recover, heartbeats negotiated 0. |
 | `use "std/kafka"` | `kafka_connect(cfg)`, `kafka_metadata(h, topics, opts)`, `kafka_create_topic(h, topic, partitions, replication_factor, opts)`, `kafka_produce(h, topic, partition, messages, opts)`, `kafka_fetch(h, topic, partition, offset, opts)`, `kafka_list_offsets(h, topic, partition, timestamp, opts)`, `kafka_earliest_offset(h, topic, partition)`, `kafka_latest_offset(h, topic, partition)`, `kafka_error_name(code)`, `kafka_close(h)` | AIL-written Kafka wire-protocol client (classic protocol v0: Metadata, Produce, Fetch, ListOffsets, CreateTopics; legacy MessageSet magic 0, CRC-32 IEEE via `crc32`) over `net_*` (+ TLS when `tls: true`): `cfg = {host?: "127.0.0.1", port?: 9092, tls?, ca_file?, ca_path?, verify_tls?, timeout_ms?}`; one in-flight request per connection (correlation id 1) — chain calls inside one node or with `seq([...])`. `kafka_metadata(h, ["t"], {})` -> `{brokers: [{node_id, host, port}], topics: [{name, error_code, partitions: [{partition, leader, error_code, replicas, isr}]}]}` (`[]` = all topics). `kafka_create_topic` -> `{topic, error_code}` (0 or 36 = already exists; nil partitions/replication => 1). `kafka_produce(h, topic, partition, ["a", {key: "k", value: "b"}, bytes], {acks?: 1})` -> `{topic, partition, offset, count}` (`acks: 0` fire-and-forget returns `offset: nil`). `kafka_fetch(...)` -> `{topic, partition, high_watermark, messages: [{offset, magic, attributes, key: bytes\|nil, value: bytes}]}`. `kafka_list_offsets(..., timestamp)` with `-2` earliest / `-1` latest. Non-zero error codes raise `E_KAFKA` with `kafka_error_name`. Limits: no consumer groups/offset commit, no SASL, no compression, no record batches v2/headers/idempotence. |
+| `use "std/tcp_server"` | `tcp_serve(port, handler, opts?)` | AIL-written concurrent TCP server framework on `task` + `net_*`: binds `host:port` (`port: 0` -> ephemeral, reported in `port`), accepts connections and runs `handler(conn)` on a task per connection, closing `conn` afterwards; handler errors are caught and counted instead of stopping the server. `opts = {host?: "127.0.0.1", max_connections?: 0 (unlimited), timeout_ms?: 30000 (accept deadline, 0 = none), max_workers?: 16 (when pending reaches this the oldest task is awaited = backpressure; 0 = unlimited)}`. Returns `{host, port, connections, errors, last_error, stopped}` — `stopped: true` after the deadline/max_connections, `stopped: false` with `last_error` + `code` if the accept loop was cancelled/failed; the listener is always closed. |
 | `use "std/async"` | `after(ms, fn)`, `timeout(ms, fn)`, `select(channels, timeout_ms)` | AIL-written timer / timeout / channel-select helpers on `task` + `recv(ch, {timeout_ms})` + `sleep_ms`; see Concurrency below. |
 | `use "std/json"` | `json_encode(v)`, `json_decode(s)` | AIL-written JSON codec; `json_encode` matches builtin `json(x)`, `json_decode` matches `parse_json(s)` (numbers Int unless fraction/exponent). Bad input: catchable `E_USER` via `fail(..., "json")`. `use "std/json" as j` → `j::json_encode`. |
 | `use "std/<unknown>"` | — | `E_IMPORT` (`unknown stdlib module: std/<name>`) |
@@ -327,6 +328,32 @@ n = fold(range(0, 100), 0, fn(acc, i) => shared_state_incr(p, "jobs", 1))
 ```
 Errors use `E_DB`/`E_TYPE`; all operations work in the interpreter and AOT binaries.
 
+## Packet crafting/parsing and raw sockets (`*_packet_*`, `raw_*`)
+
+Pure-Rust codecs (work everywhere) plus Linux raw sockets for L2/L3 experiments:
+
+- `checksum16(bytes|string)` -> int: RFC 1071 one's-complement checksum (odd length padded).
+- `ipv4_packet_build({dst, src?, protocol?|"icmp"|"tcp"|"udp"|..., ttl?: 64, id?: 0, tos?: 0, flags?: 0, frag?: 0, payload?: bytes|string})`
+  -> bytes (20-byte IPv4 header + payload, header checksum filled in; total_len <= 65535).
+- `ipv4_packet_parse(bytes) -> {version, ihl, header_len, tos, total_len, id, flags, frag, ttl, protocol, checksum, checksum_ok, src, dst, payload}`
+  (validates version 4/IHL/truncation, checksum_ok recomputes the header checksum).
+- `udp_packet_build({dst_port, src_port?, payload?, src?, dst?}) -> bytes` — when both `src` and `dst`
+  IPv4 strings are given the UDP checksum includes the pseudo-header (0 maps to 0xffff); without
+  them the checksum is 0 (valid "no checksum" for IPv4).
+- `udp_packet_parse(bytes) -> {src_port, dst_port, length, checksum, payload}`.
+- `icmp_echo_build({id?: 1, seq?: 1, payload?, type?: "echo_request"|"echo_reply"|0|8}) -> bytes`
+  (checksum computed).
+- `icmp_packet_parse(bytes) -> {type, type_name, code, checksum, checksum_ok, id, seq, payload}`
+  (`id`/`seq` for echo request/reply, else `nil`).
+- Raw sockets (Linux only, need root or `CAP_NET_RAW`; other platforms return `E_NOTIMPL`):
+  - `raw_socket_open(opts?|protocol)` -> handle int. `opts = {protocol?: "icmp"|"tcp"|"udp"|"raw"|<0..255>, family?: "ipv4"}`.
+    Without privileges returns `E_NET` with `permission denied (raw sockets need root or CAP_NET_RAW)`.
+  - `raw_send_to(h, data, ip, port?) -> bytes sent` (sockaddr_in with `port` default 0).
+  - `raw_recv_from(h, max_bytes?: 65535, {timeout_ms?: 30000}) -> {data: bytes, len, ip, port} | nil`
+    (poll slices check cancellation; `timeout_ms: 0` does a single non-blocking check).
+  - `raw_close(h) -> bool`.
+- Bad/truncated packets raise `E_NET`; wrong option types raise `E_TYPE`.
+
 ## HTML / XML DOM (`html_parse`, `xml_parse`, `html_select`, `xml_find`, `node_text`, `node_attr`)
 
 Structured tree values instead of regex scraping. `html_parse(text)` (lenient:
@@ -355,6 +382,14 @@ entities decoded) both return a document node:
 - `http_get(url, opts?)` / `http_post(url, body [, opts?])` -> response map
   (same shape as `http_request`, follows redirects, 30s timeout). Both `http://`
   and `https://` use the native client.
+- **HTTP proxy** (`http_request`/`http_get`/`http_post`/`http_download`): `proxy: "http://[user:pass@]host:port"`
+  routes through an HTTP proxy — plain `http://` targets use absolute-form request lines
+  (`GET http://host/path HTTP/1.1`), `https://` targets use `CONNECT host:port` + TLS inside the
+  tunnel; `user:pass` becomes `Proxy-Authorization: Basic ...`. `proxy: false` (or `nil`/`""`)
+  disables proxying. Without the option the client honors `HTTP_PROXY`/`http_proxy` (http),
+  `HTTPS_PROXY`/`https_proxy` (https), `ALL_PROXY`/`all_proxy` (fallback) and
+  `NO_PROXY`/`no_proxy` (comma-separated hosts/domains/optional `:port`, `*` = all). Proxy errors
+  are `E_HTTP`; SOCKS and `https://` proxies are rejected with a clear message.
 - **Built-in TLS 1.3 (pure Rust)**: `https://`, `wss://` and TLS servers use our own TLS 1.3
   implementation — no OpenSSL, no `dlopen`, no C library, no external crate, no curl. Suites
   `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`

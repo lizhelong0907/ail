@@ -6539,6 +6539,282 @@ print(json([shared_state_get(p, "n"), shared_state_get(p, "tx")]))
 }
 
 #[test]
+fn http_proxy_absolute_connect_auth_env_and_no_proxy() {
+    let dir = tmp_dir("httpproxy");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let pp = alloc_ports(4);
+    let (p1, p2, p3, p4) = (pp[0], pp[1], pp[2], pp[3]);
+    let mut children = ChildGuard::new();
+    children.spawn_py(vec![fx("proxy_fake.py"), p1.to_string()]);
+    children.spawn_py(vec![fx("proxy_fake.py"), p2.to_string(), "Basic dXNlcjpwYXNz".into()]);
+    children.spawn_py(vec![fx("https_server.py"), p3.to_string(), fx("tls_cert.pem"), fx("tls_key.pem")]);
+    let webdir = dir.join("web");
+    fs::create_dir_all(&webdir).unwrap();
+    fs::write(webdir.join("hello.txt"), "direct").unwrap();
+    children.spawn_py(vec!["-m".into(), "http.server".into(), p4.to_string(), "--bind".into(), "127.0.0.1".into(), "--directory".into(), webdir.to_string_lossy().to_string()]);
+    wait_ports(&[p1, p2, p3, p4], "proxy fixtures");
+    let dl = dir.join("dl.txt");
+    let mk_plan = |dlp: &str| format!(r#"r1 = http_get("http://example.invalid/hello", {{proxy: "http://127.0.0.1:{p1}"}})
+r2 = http_get("http://example.invalid/hello", {{proxy: "http://user:pass@127.0.0.1:{p2}"}})
+r3 = http_get("http://example.invalid/hello", {{proxy: "http://user:bad@127.0.0.1:{p2}"}})
+r4 = http_get("https://127.0.0.1:{p3}/hello", {{verify_tls: false, proxy: "http://127.0.0.1:{p1}"}})
+d = http_download("https://127.0.0.1:{p3}/hello", "{dlp}", {{verify_tls: false, proxy: "http://127.0.0.1:{p1}"}})
+ok = verify(r1["status"] == 200 and contains(r1["body"], "proxied GET /hello") and r1["headers"]["x-proxy-host"] == "example.invalid" and r2["status"] == 200 and contains(r2["body"], "auth=Basic dXNlcjpwYXNz") and r3["status"] == 407 and r4["status"] == 200 and r4["body"] == "hello tls" and d["status"] == 200 and read_file(d["path"]) == "hello tls", "proxy paths")
+print("proxy-ok", ok)
+"#);
+    let src = mk_plan(dl.to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "proxy interp failed: {err}");
+    assert!(out.contains("proxy-oktrue"), "proxy stdout: {out}");
+    let dl2 = dir.join("dl_aot.txt");
+    fs::remove_file(&dl2).ok();
+    let aot_src = mk_plan(dl2.to_str().unwrap());
+    let (bcode, aot_bin, berr) = build_aot(&dir, &aot_src, &[]);
+    assert_eq!(bcode, 0, "proxy AOT build failed: {berr}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "proxy AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert!(String::from_utf8_lossy(&ao.stdout).contains("proxy-oktrue"), "proxy AOT stdout: {}", String::from_utf8_lossy(&ao.stdout));
+    // env HTTP_PROXY + NO_PROXY + proxy:false override
+    let env_plan = write_plan(&dir, &format!(r#"a = http_get("http://example.invalid/hello")
+b = http_get("http://127.0.0.1:{p4}/hello.txt")
+print("env", a["status"], contains(a["body"], "proxied GET /hello"), b["body"])
+"#));
+    let o = Command::new(bin()).env("HTTP_PROXY", format!("http://127.0.0.1:{p1}")).env("http_proxy", format!("http://127.0.0.1:{p1}")).env_remove("ALL_PROXY").env_remove("all_proxy").env("NO_PROXY", "127.0.0.1,localhost").env_remove("no_proxy").args(["run", env_plan.to_str().unwrap()]).output().unwrap();
+    assert!(o.status.success(), "env proxy stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let eo = String::from_utf8_lossy(&o.stdout);
+    assert!(eo.contains("env200truedirect"), "env proxy stdout: {eo}");
+    let off_plan = write_plan(&dir, r#"a = attempt(fn() => http_get("http://example.invalid/hello", {proxy: false}), e => e["code"])
+print("off", a)
+"#);
+    let o2 = Command::new(bin()).env("HTTP_PROXY", format!("http://127.0.0.1:{p1}")).env_remove("ALL_PROXY").env_remove("all_proxy").env("NO_PROXY", "").args(["run", off_plan.to_str().unwrap()]).output().unwrap();
+    assert!(o2.status.success(), "proxy:false stderr: {}", String::from_utf8_lossy(&o2.stderr));
+    let eo2 = String::from_utf8_lossy(&o2.stdout);
+    assert!(eo2.contains("offE_HTTP"), "proxy:false should bypass proxy and fail DNS: {eo2}");
+}
+
+#[test]
+fn tcp_serve_framework_errors_workers_and_aot_parity() {
+    use std::io::{Read as IoRead, Write as IoWrite};
+    let dir = tmp_dir("tcpserve");
+    let pp = alloc_ports(4);
+    let (p1, p2, p3, p4) = (pp[0], pp[1], pp[2], pp[3]);
+    let handler = r#"h = conn => (
+  let line = loop_while({data: "", done: false}, fn(s) => not s["done"], fn(s) => (
+    let r = net_read(conn, 256) in
+    when r {
+      b: bytes => (
+        let txt = s["data"] + bytes_to_text_lossy(b) in
+        when (contains(txt, "\n")) { true => {data: txt, done: true}, false => {data: txt, done: len(b) == 0} }
+      ),
+      _ => {data: s["data"], done: true}
+    }
+  )) in
+  net_write(conn, upper(trim(line["data"])) + "!")
+)"#;
+    let spawn_server = |port: u16, extra_opts: &str, handler_src: &str, dir: &PathBuf| -> ProcGuard {
+        let src = format!("use \"std/tcp_server\" as ts\n{handler_src}\nr = ts::tcp_serve({port}, h, {{{extra_opts}}})\nprint(json(r))\n");
+        let path = dir.join(format!("srv_{port}.ail2"));
+        fs::write(&path, src).unwrap();
+        ProcGuard::new(Command::new(bin()).args(["run", path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap())
+    };
+    let check_started = |srv: &mut ProcGuard, port: u16| {
+        wait_listen_proc(port);
+        if let Some((st, se)) = srv.exited_early() { panic!("server on {port} exited early {st:?}: {se}"); }
+    };
+    let roundtrip = |port: u16, req: &'static [u8]| -> Vec<u8> {
+        let mut st = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        st.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        st.write_all(req).unwrap();
+        let mut buf = Vec::new();
+        let _ = st.read_to_end(&mut buf);
+        buf
+    };
+    // 1. basic 3 concurrent clients, max_workers=2
+    let mut srv = spawn_server(p1, "max_connections: 3, timeout_ms: 5000, max_workers: 2", handler, &dir);
+    check_started(&mut srv, p1);
+    let reqs: &[&'static [u8]] = &[b"hello\n", b"world\n", b"ail\n"];
+    let t0 = std::time::Instant::now();
+    let mut handles = Vec::new();
+    for m in reqs.iter() {
+        let m = *m;
+        handles.push(std::thread::spawn(move || -> Result<Vec<u8>, String> {
+            let start = std::time::Instant::now();
+            loop {
+                match std::net::TcpStream::connect(("127.0.0.1", p1)) {
+                    Ok(mut st) => {
+                        st.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                        st.write_all(m).unwrap();
+                        let mut buf = Vec::new();
+                        let _ = st.read_to_end(&mut buf);
+                        return Ok(buf);
+                    }
+                    Err(e) => {
+                        if start.elapsed() > std::time::Duration::from_secs(2) { return Err(format!("{e} after {:?}", t0.elapsed())); }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            }
+        }));
+    }
+    let outs: Vec<Vec<u8>> = handles.into_iter().map(|h| match h.join().unwrap() { Ok(v) => v, Err(e) => panic!("client error: {e}") }).collect();
+    assert_eq!(outs[0], b"HELLO!", "reply 1: {:?}", String::from_utf8_lossy(&outs[0]));
+    assert_eq!(outs[1], b"WORLD!", "reply 2: {:?}", String::from_utf8_lossy(&outs[1]));
+    assert_eq!(outs[2], b"AIL!", "reply 3: {:?}", String::from_utf8_lossy(&outs[2]));
+    let so = srv.finish();
+    assert!(so.status.success(), "server 1 failed: {}", String::from_utf8_lossy(&so.stderr));
+    let so_t = String::from_utf8_lossy(&so.stdout).to_string();
+    assert!(so_t.contains("\"connections\":3") && so_t.contains("\"errors\":0") && so_t.contains("\"stopped\":true"), "server 1 stdout: {so_t}");
+    // 2. handler errors are caught and counted
+    let bad_handler = r#"h = conn => (
+  let r = net_read(conn, 256) in
+  when (contains(bytes_to_text_lossy(r), "bad")) { true => fail("boom", "net"), false => net_write(conn, "OK!") }
+)"#;
+    let mut srv2 = spawn_server(p2, "max_connections: 3, timeout_ms: 5000", bad_handler, &dir);
+    check_started(&mut srv2, p2);
+    let b1 = std::thread::spawn(move || roundtrip_server(p2, b"bad\n"));
+    let b2 = std::thread::spawn(move || roundtrip_server(p2, b"good\n"));
+    let b3 = std::thread::spawn(move || roundtrip_server(p2, b"ok\n"));
+    let r1 = b1.join().unwrap();
+    assert_eq!(b2.join().unwrap(), b"OK!");
+    assert_eq!(b3.join().unwrap(), b"OK!");
+    assert!(r1.is_empty(), "failing handler should close: {:?}", String::from_utf8_lossy(&r1));
+    let so2 = srv2.finish();
+    let so2_t = String::from_utf8_lossy(&so2.stdout).to_string();
+    assert!(so2_t.contains("\"connections\":3") && so2_t.contains("\"errors\":1") && so2_t.contains("boom"), "server 2 stdout: {so2_t}");
+    // 3. max_workers=1 forces backpressure (3 handlers sleeping 40ms => >= ~100ms)
+    let slow_handler = r#"h = conn => (
+  let r = net_read(conn, 256) in
+  let _ = sleep_ms(40) in
+  net_write(conn, "SLOW!")
+)"#;
+    let mut srv3 = spawn_server(p3, "max_connections: 3, timeout_ms: 5000, max_workers: 1", slow_handler, &dir);
+    check_started(&mut srv3, p3);
+    let t0 = std::time::Instant::now();
+    let hs: Vec<_> = (0..3).map(|_| std::thread::spawn(move || roundtrip_server(p3, b"x\n"))).collect();
+    for h in hs { assert_eq!(h.join().unwrap(), b"SLOW!"); }
+    let elapsed = t0.elapsed();
+    assert!(elapsed.as_millis() >= 90, "expected backpressure >= 90ms, got {elapsed:?}");
+    let so3 = srv3.finish();
+    let so3_t = String::from_utf8_lossy(&so3.stdout).to_string();
+    assert!(so3_t.contains("\"connections\":3") && so3_t.contains("\"errors\":0"), "server 3 stdout: {so3_t}");
+    // 4. ephemeral port + timeout stop + AOT parity (fixed port for exact stdout comparison)
+    let to_src = format!("use \"std/tcp_server\" as ts\n{handler}\nr = ts::tcp_serve(0, h, {{timeout_ms: 120}})\nprint(json(r))\n");
+    let to_plan = write_plan(&dir, &to_src);
+    let (tc, to_out, te) = run(&["run", to_plan.to_str().unwrap()]);
+    assert_eq!(tc, 0, "ephemeral server failed: {te}");
+    assert!(to_out.contains("\"connections\":0") && to_out.contains("\"errors\":0") && to_out.contains("\"stopped\":true"), "ephemeral stdout: {to_out}");
+    let pv: u16 = to_out.split("\"port\":").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|d| d.parse().ok()).unwrap_or(0);
+    assert!(pv > 1024, "ephemeral port not reported: {to_out}");
+    let fixed_src = format!("use \"std/tcp_server\" as ts\n{handler}\nr = ts::tcp_serve({p4}, h, {{timeout_ms: 120}})\nprint(json(r))\n");
+    let fixed_plan = write_plan(&dir, &fixed_src);
+    let (fc, fi_out, fe) = run(&["run", fixed_plan.to_str().unwrap()]);
+    assert_eq!(fc, 0, "fixed server interp failed: {fe}");
+    let (bc, aot_bin, be) = build_aot(&dir, &fixed_src, &[]);
+    assert_eq!(bc, 0, "tcp_serve AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "tcp_serve AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), fi_out, "tcp_serve interp/AOT stdout mismatch");
+}
+
+fn roundtrip_server(port: u16, req: &[u8]) -> Vec<u8> {
+    use std::io::{Read as IoRead, Write as IoWrite};
+    let mut st = connect_retry(port);
+    st.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    st.write_all(req).unwrap();
+    let mut buf = Vec::new();
+    let _ = st.read_to_end(&mut buf);
+    buf
+}
+
+struct ProcGuard(Option<std::process::Child>);
+impl ProcGuard {
+    fn new(c: std::process::Child) -> ProcGuard { ProcGuard(Some(c)) }
+    fn finish(mut self) -> std::process::Output {
+        let c = self.0.take().unwrap();
+        c.wait_with_output().unwrap()
+    }
+    fn exited_early(&mut self) -> Option<(std::process::ExitStatus, String)> {
+        let c = self.0.as_mut()?;
+        match c.try_wait().unwrap() {
+            Some(st) => {
+                let mut se = String::new();
+                use std::io::Read;
+                if let Some(mut e) = c.stderr.take() { let _ = e.read_to_string(&mut se); }
+                Some((st, se))
+            }
+            None => None,
+        }
+    }
+}
+impl Drop for ProcGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() { let _ = c.kill(); let _ = c.wait(); }
+    }
+}
+
+fn connect_retry(port: u16) -> std::net::TcpStream {
+    let start = std::time::Instant::now();
+    loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(s) => return s,
+            Err(e) => {
+                if start.elapsed() > std::time::Duration::from_secs(3) {
+                    let hexp = format!(":{:04X}", port);
+                    let tcp = fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+                    let hits: Vec<String> = tcp.lines().filter(|l| l.contains(&hexp)).map(|l| l.trim().to_string()).collect();
+                    panic!("connect {port}: {e}; /proc/net/tcp hits: {hits:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn wait_listen_proc(port: u16) {
+    let needle = format!(":{:04X} 00000000:0000 0A", port);
+    let start = std::time::Instant::now();
+    loop {
+        let tcp = fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+        if tcp.lines().any(|l| l.contains(&needle)) { return; }
+        if start.elapsed() > std::time::Duration::from_secs(5) { panic!("port {port} never started listening"); }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn packet_codecs_and_raw_socket_support() {
+    let dir = tmp_dir("packets");
+    let src = r#"c = checksum16(bytes_from_ints([69, 0, 0, 115, 0, 0, 64, 0, 64, 17, 0, 0, 192, 168, 0, 1, 192, 168, 0, 199]))
+u0 = udp_packet_build({src_port: 1234, dst_port: 5678, payload: "hi", src: "192.168.0.1", dst: "192.168.0.199"})
+p = ipv4_packet_build({src: "192.168.0.1", dst: "192.168.0.199", protocol: "udp", ttl: 64, id: 4660, payload: u0})
+ip = ipv4_packet_parse(p)
+u = udp_packet_parse(ip["payload"])
+ic = icmp_echo_build({id: 7, seq: 3, payload: "ping"})
+icp = icmp_packet_parse(ic)
+icr = icmp_packet_parse(icmp_echo_build({type: "echo_reply", id: 9, seq: 2, payload: "pong"}))
+bad = attempt(fn() => ipv4_packet_parse(bytes_from_ints([69, 0])), e => e["code"] == "E_NET")
+raw = attempt(fn() => raw_socket_open({protocol: "icmp"}), e => e["msg"])
+closed = when raw { n: number => raw_close(n), _ => false }
+rawkind = when raw { n: number => "handle", s: string => s, _ => "unknown" }
+ok = verify(c == 47201 and ip["version"] == 4 and ip["header_len"] == 20 and ip["ttl"] == 64 and ip["protocol"] == 17 and ip["id"] == 4660 and ip["checksum_ok"] and ip["src"] == "192.168.0.1" and ip["dst"] == "192.168.0.199" and ip["total_len"] == len(p) and u["src_port"] == 1234 and u["dst_port"] == 5678 and u["length"] == 10 and bytes_to_text_lossy(u["payload"]) == "hi" and icp["type"] == 8 and icp["type_name"] == "echo_request" and icp["id"] == 7 and icp["seq"] == 3 and icp["checksum_ok"] and bytes_to_text_lossy(icp["payload"]) == "ping" and icr["type"] == 0 and icr["type_name"] == "echo_reply" and icr["id"] == 9 and icr["seq"] == 2 and icr["checksum_ok"] and bad, "packets")
+print("pkt-ok", ok, rawkind)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "packet interp failed: {err}");
+    assert!(out.contains("pkt-oktrue"), "packet stdout: {out}");
+    let handled = out.contains("pkttrue") || out.contains("pkt-oktrue handle");
+    assert!(handled || out.contains("permission denied") || out.contains("CAP_NET_RAW") || out.contains("not supported"), "raw result unexpected: {out}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "packet AOT build failed: {berr}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "packet AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), out, "packet interp/AOT mismatch");
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
