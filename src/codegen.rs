@@ -1397,7 +1397,7 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                 let bodyc = expr_code(g, body, &inner, node)?;
                                 let nl = rust_str(node);
                                 return Ok(format!(
-                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __out = Vec::new(); for {param} in __items.iter().cloned() {{ match ({bodyc})? {{ __v => if let Some(__ys) = __v.as_list() {{ __out.extend(__ys.iter().cloned()); }} else {{ __out.push(__v); }} }} }} Ok(Value::list(__out)) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"flat_map: expects flat_map(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
+                                    "{{ let __xs = eval::rt::ensure_list(({xs})?); match __xs.as_list() {{ Some(__items) => {{ let mut __out = Vec::new(); for {param} in __items.iter().cloned() {{ match ({bodyc})? {{ __v => {{ let __flat = __v.materialize_ints(); if let Some(__ys) = __flat.as_list() {{ __out.extend(__ys.iter().cloned()); }} else {{ __out.push(__v); }} }} }} }} Ok(Value::list(__out)) }} _ => Err(eval::AilError::new(\"E_TYPE\", format!(\"flat_map: expects flat_map(xs, fn) \u{2014} list expected as first argument, got {{}}\", __xs.type_name())).with_node({nl})) }} }}"
                                 ));
                             }
                         }

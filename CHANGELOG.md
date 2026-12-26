@@ -2,6 +2,37 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### SSH-2 + SFTP v3 module (`std/ssh`), public-key builtins, `flat_map` typed-list fix
+- **New module `std/ssh.ail2`** (AIL-written, over `net_*` + builtin crypto; embedded via `include_str!`):
+  - SSH-2 transport: ident exchange, `curve25519-sha256` / `-@libssh.org` KEX, `ssh-ed25519` host key
+    (client also verifies `rsa-sha2-256` / `ecdsa-sha2-nistp256` + `known_hosts`/pin), ciphers
+    `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`
+    (RFC 4253 KDF, AEAD padding, sequence-number nonces, u32-pair GCM invocation counter),
+    userauth `password` (string or `fn(user, pass) => bool`) and `publickey` (ssh-ed25519 +
+    OpenSSH `openssh-key-v1` unencrypted private keys), channels (window adjust / EOF / close),
+    `exec`.
+  - Client: `ssh_connect(cfg)`, `ssh_exec(s, cmd) -> {status, stdout, stderr}`,
+    `ssh_channel_read/write/close`, `ssh_close`.
+  - Server: `ssh_serve(port, opts) -> {port, connections, errors, host, last_error}` with
+    `exec: fn(cmd) => {status, stdout, stderr}` and `sftp: true` (`sftp_root` sandbox).
+  - SFTP v3 client **and** server: INIT/VERSION, REALPATH, STAT/LSTAT/FSTAT, OPENDIR/READDIR,
+    OPEN/READ/WRITE/CLOSE, MKDIR/RMDIR/REMOVE/RENAME (server path normalisation, 32-entry READDIR
+    pages, 32 KiB chunks, `.`/`..` entries, attrs size/perm/mtime).
+  - Interop verified against real OpenSSH 9.6: `ssh` client (chacha20-poly1305, aes128/256-gcm,
+    password, publickey, exec exit status/stdout/stderr) and `sftp -b -` client (put/get/ls -l/
+    mkdir/rm/rmdir/rename/pwd) — both exit cleanly with 0 errors.
+- **New builtins (count 327 → 334)**: `x25519(priv[, peer])`, `ed25519_public(seed)`,
+  `ed25519_sign(seed, msg)`, `ed25519_verify(pub, msg, sig)`, `poly1305(key, msg)`,
+  `rsa_verify_sha256(n, e, msg, sig)`, `ecdsa_p256_verify(x, y, msg, r, s)` — RFC 7748/8032/8439
+  and RSA/ECDSA verification vectors in tests. `fail(msg, "ssh"|"sftp")` maps to `E_SSH` / `E_SFTP`.
+- **Fix**: `flat_map` now flattens typed-list results (`split`, `list_dir`, `keys`, … return
+  `str_list`/`int_list` values) instead of pushing them as one element — interpreter (`eval.rs`)
+  and AOT (`codegen.rs`) both; regression in the SSH integration test.
+- **Test**: `self_hosted_ssh_and_sftp_module_works` (interp + AOT parity): PK vectors, `flat_map`
+  typed lists, loopback SSH password+exec, ed25519 publickey + SFTP roundtrip (62 KB file),
+  realpath/mkdir/stat/readdir/rename/remove/rmdir, `E_SFTP` error paths, wrong-password `E_SSH`,
+  server connection/error counters.
+
 ### Small items batch: typed lambda params, wider `when` inference, cancellable sockets, `ws_serve` policy, `daemonize`, FFI header parsing, density tests
 - **Typed lambda parameters**: `(x: number, y: string) => ...`, `x: number => ...`, `fn(x: number) => ...`
   (`ast::Expr::Lambda` gains `ptypes: Vec<Option<TypeExpr>>`, carried through parser/formatter/rewriters/codegen).

@@ -60,6 +60,8 @@ Post-roadmap additions (also completed, with interp + AOT tests):
 Notes:
 - Step 1 keeps `Bytes` on the existing 0xFFF0 tag via a payload discriminator
   (`MatrixData.bytes`), so no tag-space or hot-path regression.
-- No pip-equivalent registry: steps 7–8 target self-contained local modules plus
-  external tools via `sh`/`exec`. Ecosystem libraries outside stdlib are
-  explicitly out of scope for this roadmap.
+- Scope (updated): everything stays on the backlog **except mobile**, which is
+  explicitly deferred for now. That includes GUI/desktop, multimedia/data
+  science/ML, a remote package registry (`ail2 add` currently vendors locally
+  only), AMQP/Kafka client modules, AOT-compiler fuzzing, and TLS <= 1.1 /
+  P-521 support. `sh`/`exec` remain escape hatches, not the target architecture.

@@ -99,6 +99,7 @@ pub const BUILTINS: &[&str] = &[
     "append_file", "list_dir", "remove_file", "remove_dir_all", "rename", "copy_file", "copy_tree", "temp_dir", "file_size",
     "bytes_from_text", "bytes_to_text", "bytes_to_text_lossy", "bytes_from_ints", "bytes_to_ints", "bytes_from_f64", "bytes_to_f64", "bytes_from_f32", "bytes_to_f32",
     "bytes_slice", "bytes_concat", "read_bytes", "write_bytes", "append_bytes", "read_stdin_bytes",
+    "x25519", "ed25519_public", "ed25519_sign", "ed25519_verify", "poly1305", "rsa_verify_sha256", "ecdsa_p256_verify",
     "b64_decode_bytes", "hex_decode_bytes", "zlib_compress_bytes", "zlib_decompress_bytes",
     "sha512", "random_bytes", "random_int", "uuid", "pbkdf2_hmac", "ct_equal", "aes_gcm_encrypt", "aes_gcm_decrypt", "aes_cbc_encrypt", "aes_cbc_decrypt",
     "chacha20_xor", "chacha20_poly1305_encrypt", "chacha20_poly1305_decrypt",
@@ -378,6 +379,13 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "bytes_concat" => (1, 64),
         "read_bytes" => (1, 1),
         "write_bytes" => (2, 2),
+        "x25519" => (1, 2),
+        "ed25519_public" => (1, 1),
+        "ed25519_sign" => (2, 2),
+        "ed25519_verify" => (3, 3),
+        "poly1305" => (2, 2),
+        "rsa_verify_sha256" => (4, 4),
+        "ecdsa_p256_verify" => (5, 5),
         "append_bytes" => (2, 2),
         "read_stdin_bytes" => (0, 1),
         "b64_decode_bytes" => (1, 1),
@@ -1296,7 +1304,8 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::Ident(name) => contracts.get(name).and_then(|c| c.as_ref()).and_then(simple_kind),
         Expr::Let(_, _, body) => infer_kind(body, contracts),
         Expr::Call(f, args) => match &**f {
-            Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "read_bytes_range" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "bytes_from_f64" | "bytes_from_f32" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "chacha20_xor" | "chacha20_poly1305_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes") => Some("bytes"),
+            Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "read_bytes_range" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "bytes_from_f64" | "bytes_from_f32" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "chacha20_xor" | "chacha20_poly1305_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes" | "x25519" | "ed25519_public" | "ed25519_sign" | "poly1305") => Some("bytes"),
+            Expr::Ident(n) if matches!(n.as_str(), "ed25519_verify" | "rsa_verify_sha256" | "ecdsa_p256_verify") => Some("bool"),
             Expr::Ident(n) if matches!(n.as_str(), "str" | "json" | "type" | "upper" | "lower" | "trim" | "replace" | "join" | "read_file" | "b64_encode" | "hex_encode" | "url_encode") => Some("string"),
             Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines") => Some("number"),
             Expr::Ident(n) if matches!(n.as_str(), "split" | "lines" | "keys" | "entries" | "values" | "range" | "sort" | "map" | "filter" | "glob" | "args" | "uniq" | "rev" | "flat_map" | "ffi_define_structs") => Some("list"),
@@ -5905,13 +5914,9 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
 };
             let mut out = Vec::new();
             for x in xs.iter() {
-                {
-    let __v = apply_fn(&args[1], x.clone(), node, holes)?;
-    '__m: {
-        if let Some(ys) = __v.as_list() { break '__m (out.extend(ys.iter().cloned())); }
-        { let other = __v; break '__m (out.push(other)); }
-    }
-}
+                let __v = apply_fn(&args[1], x.clone(), node, holes)?;
+                let flat = __v.materialize_ints();
+                if let Some(ys) = flat.as_list() { out.extend(ys.iter().cloned()); } else { out.push(__v); }
             }
             Ok(Value::list(out))
         }

@@ -5956,6 +5956,112 @@ print("density-ok", pok, dok, vok, vget, cok, cancel_ok, tlen, big_ok, hok, len(
 
 
 #[test]
+fn self_hosted_ssh_and_sftp_module_works() {
+    let dir = tmp_dir("ssh");
+    let root = dir.join("sftp_root");
+    fs::create_dir_all(&root).unwrap();
+    let key_path = dir.join("id_ed25519");
+    let key_text = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+QyNTUxOQAAACCtELfM5aoplrNbXuzzfOh5VUqzoID2iYX0RVdF9wGOlQAAAJC1RlrztUZa\n\
+8wAAAAtzc2gtZWQyNTUxOQAAACCtELfM5aoplrNbXuzzfOh5VUqzoID2iYX0RVdF9wGOlQ\n\
+AAAECCDTupX4BW9nEiFJ1x9vVGMDP+VCLSmbavahYjnSsEga0Qt8zlqimWs1te7PN86HlV\n\
+SrOggPaJhfRFV0X3AY6VAAAABmFpdGVzdAECAwQFBgc=\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+    fs::write(&key_path, key_text).unwrap();
+    let pub_line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0Qt8zlqimWs1te7PN86HlVSrOggPaJhfRFV0X3AY6V aitest";
+    let pp = alloc_ports(2);
+    let (p1, p2) = (pp[0], pp[1]);
+    let src = r#"use "std/ssh" as ssh
+# ---- public-key builtins (RFC 7748 / RFC 8032 / RFC 8439 + RSA/ECDSA vectors) ----
+alice_priv = hex_decode_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+bob_priv = hex_decode_bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+alice_pub = x25519(alice_priv)
+bob_pub = x25519(bob_priv)
+sa = x25519(alice_priv, bob_pub)
+sb = x25519(bob_priv, alice_pub)
+pk1 = verify(hex_encode(alice_pub) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a" and hex_encode(bob_pub) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f" and hex_encode(sa) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742" and sa == sb, "x25519 rfc7748")
+ed_seed = hex_decode_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+ed_pub = ed25519_public(ed_seed)
+ed_sig = ed25519_sign(ed_seed, bytes_from_text(""))
+pk2 = verify(hex_encode(ed_pub) == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" and hex_encode(ed_sig) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b" and ed25519_verify(ed_pub, bytes_from_text(""), ed_sig) and not ed25519_verify(ed_pub, bytes_from_text("x"), ed_sig), "ed25519 rfc8032")
+pk3 = verify(hex_encode(poly1305(hex_decode_bytes("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"), bytes_from_text("Cryptographic Forum Research Group"))) == "a8061dc1305136c6c22b8baf0c0127a9", "poly1305 rfc8439")
+vmsg = hex_decode_bytes("61696c322073736820696e7465726f70206d657373616765")
+rsa_n = hex_decode_bytes("a860544c762ce98350ce918b3a60eed171ae1aa372e7d1506c68cc8d6dd4ba8e75514b366f0056ee10d88a7d25586000198be1b58b9b0aa10e2c7cdff0bd632f3be516c18422bae86ab185bba916a3214cf6434989b0a80b892d77eff116ecdb0a4d42e258037d8dca16805b207477b1b877aa421d058949a681b845b8e21099")
+rsa_e = hex_decode_bytes("010001")
+rsa_s = hex_decode_bytes("9a24eadb51cdabb602d5ade960f08ac5adf7425213179047af806782a82ecff011d1ac95ddbfa682356fa85510603cf5f95f7cc817174196087be39d967c5bf8ab3526eb2ad97fa3b22787ff2486dca8b2a0e96331fe043f32355c07c4df2b05d692e5ae6a0fe88a7d5f604a1a8123c1a06849388e09d433e6fb4eafb5688918")
+pk4 = verify(rsa_verify_sha256(rsa_n, rsa_e, vmsg, rsa_s) and not rsa_verify_sha256(rsa_n, rsa_e, bytes_from_text("other"), rsa_s) and not rsa_verify_sha256(rsa_e, rsa_e, vmsg, rsa_e), "rsa verify")
+ec_x = hex_decode_bytes("d726e2f2acbc9382f50fc8736cf7e3acc1b13f238706afc45c26715c88b8037f")
+ec_y = hex_decode_bytes("554e9d3880fe6b6488ad79505bb08743b2a322ddc31cac6ef252caf039ff1dc4")
+ec_r = hex_decode_bytes("0f59b5f02778f2d21daea12d1e0abd5d4b871a74588a0885b679932690dfe730")
+ec_s = hex_decode_bytes("2e11b579c8061e295580aa24e43b07bd7646380627fdeee59d2137d960b0b07d")
+pk5 = verify(ecdsa_p256_verify(ec_x, ec_y, vmsg, ec_r, ec_s) and not ecdsa_p256_verify(ec_x, ec_y, bytes_from_text("no"), ec_r, ec_s), "ecdsa verify")
+pk_ok = pk1 and pk2 and pk3 and pk4 and pk5
+# ---- flat_map flattens typed list results (regression) ----
+fm = verify(flat_map([split("a,b", ","), ["c"], map([1, 2], fn(n) => str(n))], fn(x) => x) == ["a", "b", "c", "1", "2"], "flat_map typed lists")
+# ---- loopback SSH server: password exec + publickey SFTP ----
+host_seed = hex_decode_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+st = dict_new()
+srv = task(fn() => attempt(fn() => ssh::ssh_serve(__PORT__, {host_key_seed: host_seed, password: (fn(u, p) => u == "u" and p == "pw"), authorized_keys: ["__PUBLINE__"], exec: (fn(cmd) => {status: 3, stdout: "out:" + trim(cmd), stderr: "err:" + cmd}), sftp: true, sftp_root: "__ROOT__", max_connections: 2, timeout_ms: 5000}), e => e))
+exec_client = fn() => (
+  let c = ssh::ssh_connect({host: "127.0.0.1", port: __PORT__, user: "u", password: "pw", insecure: true, timeout_ms: 3000}) in
+  let r = ssh::ssh_exec(c, "hi there") in
+  let _ = ssh::ssh_close(c) in
+  r)
+sftp_client = fn() => (
+  let c = ssh::ssh_connect({host: "127.0.0.1", port: __PORT__, user: "u", key_file: "__KEYFILE__", insecure: true, timeout_ms: 3000}) in
+  let sf = ssh::sftp_connect(c) in
+  let rp = ssh::sftp_realpath(sf, "/a/b/..") in
+  let mk = ssh::sftp_mkdir(sf, "/d") in
+  let big = fold(range(3000), "", fn(acc, i) => acc + "line-" + str(i) + "-abcdefghij\n") in
+  let wr = ssh::sftp_write_file(sf, "/d/big.txt", bytes_from_text(big)) in
+  let rd = bytes_to_text(ssh::sftp_read_file(sf, "/d/big.txt")) in
+  let stt = ssh::sftp_stat(sf, "/d/big.txt") in
+  let ls1 = map(ssh::sftp_readdir(sf, "/"), fn(e) => e["name"]) in
+  let rn = ssh::sftp_rename(sf, "/d/big.txt", "/d/renamed.txt") in
+  let ls2 = map(ssh::sftp_readdir(sf, "/d"), fn(e) => e["name"]) in
+  let rm = ssh::sftp_remove(sf, "/d/renamed.txt") in
+  let er1 = attempt(fn() => ssh::sftp_stat(sf, "/nope"), e => e["code"]) in
+  let er2 = attempt(fn() => ssh::sftp_rmdir(sf, "/missing"), e => e["code"]) in
+  let rd2 = ssh::sftp_rmdir(sf, "/d") in
+  let _ = ssh::sftp_close(sf) in
+  let _ = ssh::ssh_close(c) in
+  {rp: rp, mk: mk, roundtrip: rd == big, size: stt["size"], klen: len(big), kind: stt["type"], ls1: ls1, ls2: ls2, rn: rn, rm: rm, rd2: rd2, er1: er1, er2: er2})
+all = when srv { _ => (let _ = seq([
+  fn() => sleep_ms(200),
+  fn() => dict_set(st, "r1", attempt(fn() => exec_client(), e => e)),
+  fn() => dict_set(st, "r2", attempt(fn() => sftp_client(), e => e)),
+  fn() => dict_set(st, "srvres", await(srv))
+]) in [dict_get(st, "r1"), dict_get(st, "r2"), dict_get(st, "srvres")]) }
+bad_srv = task(fn() => attempt(fn() => ssh::ssh_serve(__PORT2__, {host_key_seed: host_seed, password: "right", max_connections: 1, timeout_ms: 600}), e => e))
+bad_code = when bad_srv { _ => (let _ = sleep_ms(150) in attempt(fn() => ssh::ssh_connect({host: "127.0.0.1", port: __PORT2__, user: "u", password: "wrong", insecure: true, timeout_ms: 3000}), e => e["code"])) }
+bad_done = when bad_code { _ => await(bad_srv) }
+r1 = all[0]
+r2 = all[1]
+sr = all[2]
+ok = verify(
+  r1["status"] == 3 and r1["stdout"] == "out:hi there" and r1["stderr"] == "err:hi there" and
+  r2["rp"] == "/a" and r2["roundtrip"] == true and r2["size"] == r2["klen"] and r2["kind"] == "file" and
+  any(r2["ls1"], fn(x) => x == "d") and r2["ls2"] == ["renamed.txt"] and r2["er1"] == "E_SFTP" and r2["er2"] == "E_SFTP" and
+  sr["connections"] == 2 and sr["errors"] == 0 and bad_code == "E_SSH" and bad_done["connections"] == 1,
+  "ssh + sftp loopback")
+print("ssh-pk-ok", ok and pk_ok and fm)
+"#.replace("__PORT2__", &p2.to_string()).replace("__PORT__", &p1.to_string())
+   .replace("__ROOT__", root.to_str().unwrap())
+   .replace("__KEYFILE__", key_path.to_str().unwrap())
+   .replace("__PUBLINE__", pub_line);
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "ssh/sftp interp stderr: {ierr}");
+    assert!(iout.contains("ssh-pk-oktrue"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "ssh/sftp build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "ssh/sftp aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert!(String::from_utf8_lossy(&aout.stdout).contains("ssh-pk-oktrue"), "aot stdout: {}", String::from_utf8_lossy(&aout.stdout));
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

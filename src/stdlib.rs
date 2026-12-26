@@ -190,6 +190,13 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "chacha20_xor" => Some(b_chacha20_xor(args, node)),
         "chacha20_poly1305_encrypt" => Some(b_chacha20_poly1305_encrypt(args, node)),
         "chacha20_poly1305_decrypt" => Some(b_chacha20_poly1305_decrypt(args, node)),
+        "x25519" => Some(b_x25519(args, node)),
+        "ed25519_public" => Some(b_ed25519_public(args, node)),
+        "ed25519_sign" => Some(b_ed25519_sign(args, node)),
+        "ed25519_verify" => Some(b_ed25519_verify(args, node)),
+        "poly1305" => Some(b_poly1305(args, node)),
+        "rsa_verify_sha256" => Some(b_rsa_verify_sha256(args, node)),
+        "ecdsa_p256_verify" => Some(b_ecdsa_p256_verify(args, node)),
         "aes_cbc_encrypt" => Some(b_aes_cbc_encrypt(args, node)),
         "aes_cbc_decrypt" => Some(b_aes_cbc_decrypt(args, node)),
         "zlib_compress" => Some(b_zlib_compress(args, node)),
@@ -1036,6 +1043,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some("smtp") => "E_SMTP", Some("redis") => "E_REDIS", Some("mqtt") => "E_MQTT", Some("net") => "E_NET",
         Some("ftp") => "E_FTP", Some("pop3") => "E_POP3", Some("imap") => "E_IMAP",
         Some("protobuf") => "E_PROTOBUF", Some("grpc") => "E_GRPC",
+        Some("ssh") => "E_SSH", Some("sftp") => "E_SFTP",
         Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL", Some("mongo") => "E_MONGO",
         Some(_) => "E_USER",
     };
@@ -2122,6 +2130,97 @@ fn b_chacha20_poly1305_decrypt(args: &[Value], node: &str) -> Result<Value, AilE
     } else { Vec::new() };
     let pt = chacha20_poly1305_decrypt_raw(key, nonce, ct, tag, &aad).map_err(|e| err("E_CRYPTO", e, node))?;
     Ok(Value::bytes(pt))
+}
+
+// ---- public-key crypto builtins: X25519, Ed25519, Poly1305, RSA/ECDSA verify ----
+
+fn b_x25519(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("x25519", args, 1, 2, node)?;
+    let kb = bytes_only_arg("x25519", args, 0, node)?;
+    if kb.len() != 32 { return Err(err("E_ARGS", format!("x25519: private key must be 32 bytes, got {}", kb.len()), node)); }
+    let mut k = [0u8; 32]; k.copy_from_slice(kb);
+    let out = if args.len() >= 2 {
+        let ub = bytes_only_arg("x25519", args, 1, node)?;
+        if ub.len() != 32 { return Err(err("E_ARGS", format!("x25519: peer public key must be 32 bytes, got {}", ub.len()), node)); }
+        let mut u = [0u8; 32]; u.copy_from_slice(ub);
+        x25519_scalarmult(&k, &u)
+    } else {
+        x25519_base(&k)
+    };
+    Ok(Value::bytes(out.to_vec()))
+}
+
+fn b_ed25519_public(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ed25519_public", args, 1, 1, node)?;
+    let sb = bytes_only_arg("ed25519_public", args, 0, node)?;
+    if sb.len() != 32 { return Err(err("E_ARGS", format!("ed25519_public: seed must be 32 bytes, got {}", sb.len()), node)); }
+    let mut seed = [0u8; 32]; seed.copy_from_slice(sb);
+    Ok(Value::bytes(ed25519_public_from_seed(&seed).to_vec()))
+}
+
+fn b_ed25519_sign(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ed25519_sign", args, 2, 2, node)?;
+    let sb = bytes_only_arg("ed25519_sign", args, 0, node)?;
+    if sb.len() != 32 { return Err(err("E_ARGS", format!("ed25519_sign: seed must be 32 bytes, got {}", sb.len()), node)); }
+    let msg = bytes_arg("ed25519_sign", args, 1, node)?;
+    let mut seed = [0u8; 32]; seed.copy_from_slice(sb);
+    Ok(Value::bytes(ed25519_sign(&seed, msg).to_vec()))
+}
+
+fn b_ed25519_verify(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ed25519_verify", args, 3, 3, node)?;
+    let pk = bytes_only_arg("ed25519_verify", args, 0, node)?;
+    let msg = bytes_arg("ed25519_verify", args, 1, node)?;
+    let sig = bytes_only_arg("ed25519_verify", args, 2, node)?;
+    if pk.len() != 32 || sig.len() != 64 {
+        return Err(err("E_ARGS", format!("ed25519_verify: public key must be 32 bytes and signature 64 bytes (got {}, {})", pk.len(), sig.len()), node));
+    }
+    Ok(Value::Bool(ed25519_verify(pk, msg, sig).is_ok()))
+}
+
+fn b_poly1305(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("poly1305", args, 2, 2, node)?;
+    let kb = bytes_only_arg("poly1305", args, 0, node)?;
+    if kb.len() != 32 { return Err(err("E_ARGS", format!("poly1305: key must be 32 bytes, got {}", kb.len()), node)); }
+    let msg = bytes_arg("poly1305", args, 1, node)?;
+    let mut key = [0u8; 32]; key.copy_from_slice(kb);
+    Ok(Value::bytes(crate::chacha::poly1305(&key, msg).to_vec()))
+}
+
+fn b_rsa_verify_sha256(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("rsa_verify_sha256", args, 4, 4, node)?;
+    let nb = bytes_only_arg("rsa_verify_sha256", args, 0, node)?;
+    let eb = bytes_only_arg("rsa_verify_sha256", args, 1, node)?;
+    let msg = bytes_arg("rsa_verify_sha256", args, 2, node)?;
+    let sig = bytes_only_arg("rsa_verify_sha256", args, 3, node)?;
+    if nb.is_empty() || eb.is_empty() { return Err(err("E_ARGS", "rsa_verify_sha256: empty modulus or exponent", node)); }
+    let limbs = (nb.len() + 3) / 4;
+    let n = big_from_be_fixed(nb, limbs);
+    let e = big_from_be(eb);
+    let k = limbs * 4;
+    // Left-pad the signature to the modulus size (SSH sends mpint-without-length).
+    let mut padded = vec![0u8; k];
+    if sig.len() > k { return Ok(Value::Bool(false)); }
+    padded[k - sig.len()..].copy_from_slice(sig);
+    Ok(Value::Bool(rsa_verify_pkcs1_digest(&n, &e, TlsHash::Sha256, &sha256_bytes(msg), &padded).is_ok()))
+}
+
+fn b_ecdsa_p256_verify(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ecdsa_p256_verify", args, 5, 5, node)?;
+    let xb = bytes_only_arg("ecdsa_p256_verify", args, 0, node)?;
+    let yb = bytes_only_arg("ecdsa_p256_verify", args, 1, node)?;
+    let msg = bytes_arg("ecdsa_p256_verify", args, 2, node)?;
+    let rb = bytes_only_arg("ecdsa_p256_verify", args, 3, node)?;
+    let sb = bytes_only_arg("ecdsa_p256_verify", args, 4, node)?;
+    if xb.len() != 32 || yb.len() != 32 || rb.len() > 32 || sb.len() > 32 || rb.is_empty() || sb.is_empty() {
+        return Err(err("E_ARGS", "ecdsa_p256_verify: expected 32-byte x, y and up to 32-byte big-endian r, s", node));
+    }
+    let x = big_from_be_fixed(xb, 8);
+    let y = big_from_be_fixed(yb, 8);
+    let digest = sha256_bytes(msg);
+    let r = big_from_be_fixed(rb, 8);
+    let s = big_from_be_fixed(sb, 8);
+    Ok(Value::Bool(ecdsa_p256_verify(&x, &y, &digest, &r, &s).is_ok()))
 }
 
 fn b_aes_cbc_encrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
