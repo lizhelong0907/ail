@@ -281,8 +281,14 @@ ok5 = verify(fallthrough == "str:x", "typed binding fallthrough")
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 
+    let bad_static = dir.join("nomatch_static.ail2");
+    fs::write(&bad_static, "x = when 7 { 0 => 1 }\n").unwrap();
+    let (code, _, err) = run(&["run", bad_static.to_str().unwrap()]);
+    assert_eq!(code, 15, "literal when with no matching arm should be E_STATIC, stderr: {err}");
+    assert!(err.contains("E_STATIC"), "stderr: {err}");
+
     let bad = dir.join("nomatch.ail2");
-    fs::write(&bad, "x = when 7 { 0 => 1 }\n").unwrap();
+    fs::write(&bad, "n = int(\"7\")\nx = when n { 0 => 1 }\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("E_MATCH"), "stderr: {err}");
@@ -941,7 +947,8 @@ v2 = verify(fib(15) == 610, "fibonacci")
 v3 = verify(attempt(fn() => read_file("/nonexistent-ail2"), e => e["code"]) == "E_IO", "attempt E_IO")
 v4 = verify(attempt(fn() => 21 * 2, e => 0) == 42, "attempt success")
 v5 = verify(attempt(fn() => verify(false, "boom"), e => e["code"]) == "E_VERIFY", "attempt E_VERIFY")
-v6 = verify(attempt(fn() => when 1 { 0 => "a" }, e => e["code"]) == "E_MATCH", "attempt E_MATCH")
+one = int("1")
+v6 = verify(attempt(fn() => when one { 0 => "a" }, e => e["code"]) == "E_MATCH", "attempt E_MATCH")
 "#);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
@@ -2833,4 +2840,46 @@ verify(parity == [true, false, true, false, true, false], "group value usable as
     let (code, _, err) = run(&["run", cyc.to_str().unwrap()]);
     assert_eq!(code, 13, "non-lambda cycle should be exit 13, stderr: {err}");
     assert!(err.contains("E_CYCLE"), "stderr: {err}");
+}
+
+#[test]
+fn static_checks_catch_arity_and_when_exhaustiveness() {
+    let dir = tmp_dir("staticcheck");
+    // wrong argument count to a lambda node is rejected at check time
+    let p1 = dir.join("arity.ail2");
+    fs::write(&p1, "f = (a, b) => a + b\nbad = f(1)\n").unwrap();
+    let (code, out, err) = run(&["check", p1.to_str().unwrap()]);
+    assert_eq!(code, 15, "arity should fail check with exit 15, stdout: {out} stderr: {err}");
+    assert!(out.contains("E_STATIC") && out.contains("expects 2 args, got 1"), "stdout: {out} stderr: {err}");
+    // and the same program does not run
+    let (code, _, err) = run(&["run", p1.to_str().unwrap()]);
+    assert_eq!(code, 15, "stderr: {err}");
+    assert!(err.contains("E_STATIC"), "stderr: {err}");
+
+    // when over a literal with no matching arm is a static error
+    let p2 = dir.join("nomatch_lit.ail2");
+    fs::write(&p2, "x = when 7 { 0 => 1 }\n").unwrap();
+    let (code, out, err) = run(&["check", p2.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out} stderr: {err}");
+    assert!(out.contains("E_STATIC") && out.contains("no matching arm"), "stdout: {out} stderr: {err}");
+
+    // when over bool must cover both arms
+    let p3 = dir.join("bool_exh.ail2");
+    fs::write(&p3, "b: bool = 1 == 1\nx = when b { true => 1 }\n").unwrap();
+    let (code, out, err) = run(&["check", p3.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out} stderr: {err}");
+    assert!(out.contains("E_STATIC") && out.contains("not exhaustive") && out.contains("false"), "stdout: {out} stderr: {err}");
+
+    // when over nil needs a nil arm
+    let p4 = dir.join("nil_exh.ail2");
+    fs::write(&p4, "x = when nil { 1 => 2 }\n").unwrap();
+    let (code, out, err) = run(&["check", p4.to_str().unwrap()]);
+    assert_eq!(code, 15, "stdout: {out} stderr: {err}");
+    assert!(out.contains("E_STATIC"), "stdout: {out} stderr: {err}");
+
+    // shadowing a lambda node name with a local param must not trigger the arity check
+    let ok = dir.join("ok.ail2");
+    fs::write(&ok, "f = (a, b) => a + b\ng = f => f(1)\nok1 = g(x => x * 10)\nb: bool = 2 > 1\nok2 = when b { true => 1, false => 2 }\nok3 = map([1, 2], f2 => f2 + 1)\nverify(ok1 == 10 and ok2 == 1 and ok3 == [2, 3], \"valid plan passes static checks\")\nprint(\"static ok\")\n").unwrap();
+    let (code, _, err) = run(&["run", ok.to_str().unwrap()]);
+    assert_eq!(code, 0, "valid plan stderr: {err}");
 }

@@ -49,6 +49,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M2 | **Mutable buffer** | in-place work: parsers, state machines, hash maps, encoders | **Done (v1)** — `buffer` type + `buf_*` builtins, FFI `buffer` arg |
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH` | **Done (v1)** — TCO not done (`loop_while` is the loop) |
 | M3b | **Mutual recursion** | lambda nodes that reference each other form a group and are evaluated together | **Done (v1)** — interp + AOT |
+| M3c | **Thicker static checks** | lambda-call arity, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v1)** — types beyond primitive kinds still runtime |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
 | M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json` ported (v1), embedded module loader done |
@@ -174,6 +175,25 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 - A value that fails an aliased contract is still `E_CONTRACT` (exit 10). `ail2 fmt` round-trips type lines.
 - v1 limits (deliberately not OOP): aliases only — no generic type parameters (`Pair<A, B>`), no nominal
   distinct types (an alias is structural: a bare `{x: 1, y: 2}` map matches `Point`), no methods.
+
+## M3c: Static checks — what `ail2 check` catches before running
+
+`static_check` (eval.rs) now reports these as `E_STATIC` (exit 15) at check/run/build time:
+
+| check | example | message |
+|---|---|---|
+| duplicate node name | two `x = …` | `duplicate node: x` |
+| unbound name | `y = foo + 1` | `unbound name: foo (did you mean `fold`?)` |
+| contract vs inferred primitive kind | `x: string = 1 + 2` | `contract string wants string, expression is number` |
+| lambda-call arity | `f = (a, b) => a + b; bad = f(1)` | `call to lambda `f` expects 2 args, got 1` (shadowing by params/`let`/pattern binds is respected) |
+| `when` on a literal with no matching arm | `when 7 { 0 => 1 }` | `when on literal 7 has no matching arm (would be E_MATCH at runtime)` |
+| `when` over bool not exhaustive | `b: bool = …; when b { true => 1 }` | `when over bool is not exhaustive: missing false arm` |
+| `when` over nil without `nil =>`/catch-all | `when nil { 1 => 2 }` | `when over nil needs a nil => or catch-all arm` |
+| file effect conflict | write then read same literal path, unordered | `effect conflict: …` |
+
+Deliberately still runtime (not inferred statically): contracts on non-primitive shapes (records/unions beyond
+the kind), lambda parameter types (there is no fn type annotation), `when` over values of unknown kind
+(a dynamic subject still raises catchable `E_MATCH` via `attempt`), builtin argument counts.
 
 ## M3b: Mutual recursion — lambda groups
 

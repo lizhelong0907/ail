@@ -10,6 +10,7 @@ Syntax cheat sheet:
 - Type aliases: top-level `type Name = <type>` (e.g. `type Point = record{x: number, y: number}`), usable in contracts, `when` pattern bindings and holes; unknown/cyclic names are E_STATIC.
 - Lambdas: `x => expr` or `(a, b) => expr`.
 - Pattern dispatch (there is no if/else statement): `when x { 0 => "zero", n if n > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings, `x: number`, `[a, b]`, `{k: p}`.
+- `ail2 check` fails with `E_STATIC` (exit 15) on: duplicate nodes, unbound names, contract vs literal kind mismatch, wrong lambda-call arity, `when` on a literal with no matching arm, non-exhaustive `when` over bool/nil, and unordered file-effect conflicts. Run `ail2 check` before running to catch these early.
 - Effects follow dataflow, not line order: a read of the same path written earlier is a static error (`E_EFFECT`). Always connect them by value: `w = write_file(p, t)` then `read_file(w)` (same for `write_json`/`mkdir`/`sqlite_*`). For ordered side effects use `seq([fn() => ..., fn() => ...])`.
 - `use "lib"` imports local modules (relative or via `AIL2_PATH`, `.ail2` optional; diamonds loaded once).
 - Indexing: `xs[0]`, `m["key"]`. Lists `[1, 2]`, maps `{k: v}` (`=` also accepted). Double-quoted strings. Comments start with #.

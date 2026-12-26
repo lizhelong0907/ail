@@ -265,6 +265,128 @@ fn try_match(p: &Pattern, v: &Value) -> Option<BTreeMap<String, Value>> {
 #[allow(dead_code)]
 fn _type_check(v: &Value, t: &TypeExpr) -> bool { t.matches(v) }
 
+#[derive(Clone)]
+enum LitVal { Num(f64), Str(String), Bool(bool), Nil }
+
+fn pattern_matches_literal(p: &Pattern, lit: &LitVal) -> bool {
+    match p {
+        Pattern::Wild => true,
+        Pattern::Bind(_, None) => true,
+        Pattern::Bind(_, Some(t)) => type_can_hold_literal(t, lit),
+        Pattern::Num(n) => matches!(lit, LitVal::Num(x) if *x == *n),
+        Pattern::Str(s) => matches!(lit, LitVal::Str(x) if x == s),
+        Pattern::Bool(b) => matches!(lit, LitVal::Bool(x) if x == b),
+        Pattern::Nil => matches!(lit, LitVal::Nil),
+        _ => true,
+    }
+}
+
+fn type_can_hold_literal(t: &TypeExpr, lit: &LitVal) -> bool {
+    match t {
+        TypeExpr::Any => true,
+        TypeExpr::Number => matches!(lit, LitVal::Num(_)),
+        TypeExpr::String => matches!(lit, LitVal::Str(_)),
+        TypeExpr::Bool => matches!(lit, LitVal::Bool(_)),
+        TypeExpr::Nil => matches!(lit, LitVal::Nil),
+        TypeExpr::Union(ts) => ts.iter().any(|x| type_can_hold_literal(x, lit)),
+        _ => false,
+    }
+}
+
+fn literal_subject(e: &Expr) -> Option<(LitVal, String)> {
+    match e {
+        Expr::Int(i) => Some((LitVal::Num(*i as f64), format!("{i}"))),
+        Expr::Num(n) => Some((LitVal::Num(*n), format!("{n}"))),
+        Expr::Str(s) => Some((LitVal::Str(s.clone()), format!("{s:?}"))),
+        Expr::Bool(b) => Some((LitVal::Bool(*b), format!("{b}"))),
+        Expr::Nil => Some((LitVal::Nil, "nil".to_string())),
+        Expr::Unary(op, x) if op == "-" => match &**x {
+            Expr::Int(i) => Some((LitVal::Num(-(*i as f64)), format!("-{i}"))),
+            Expr::Num(n) => Some((LitVal::Num(-*n), format!("-{n}"))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn check_when_static(subject: &Expr, arms: &[crate::ast::Arm], node: &str, line: usize, contracts: &BTreeMap<String, Option<TypeExpr>>, errors: &mut Vec<AilError>) {
+    let catchall = arms.iter().any(|a| matches!(a.pattern, Pattern::Wild) || matches!(&a.pattern, Pattern::Bind(_, None)));
+    if catchall { return; }
+    if let Some((lit, desc)) = literal_subject(subject) {
+        let matched = arms.iter().any(|a| a.guard.is_none() && pattern_matches_literal(&a.pattern, &lit));
+        if !matched {
+            errors.push(AilError::new("E_STATIC", format!("node `{node}`: when on literal {desc} has no matching arm (would be E_MATCH at runtime)")).with_node(node).with_line(line));
+        }
+        return;
+    }
+    match infer_kind(subject, contracts) {
+        Some("bool") => {
+            let covers_true = arms.iter().any(|a| pattern_matches_literal(&a.pattern, &LitVal::Bool(true)));
+            let covers_false = arms.iter().any(|a| pattern_matches_literal(&a.pattern, &LitVal::Bool(false)));
+            let mut missing = Vec::new();
+            if !covers_true { missing.push("true"); }
+            if !covers_false { missing.push("false"); }
+            if !missing.is_empty() {
+                errors.push(AilError::new("E_STATIC", format!("node `{node}`: when over bool is not exhaustive: missing {} arm (would be E_MATCH at runtime)", missing.join(" and "))).with_node(node).with_line(line));
+            }
+        }
+        Some("nil") => {
+            if !arms.iter().any(|a| pattern_matches_literal(&a.pattern, &LitVal::Nil)) {
+                errors.push(AilError::new("E_STATIC", format!("node `{node}`: when over nil needs a `nil =>` or catch-all arm (would be E_MATCH at runtime)")).with_node(node).with_line(line));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<String, usize>, contracts: &BTreeMap<String, Option<TypeExpr>>, bound: &mut Vec<String>, errors: &mut Vec<AilError>) {
+    match e {
+        Expr::Call(callee, args) => {
+            if let Expr::Ident(n) = &**callee {
+                if !bound.iter().any(|b| b == n) {
+                    if let Some(ar) = fn_arity.get(n) {
+                        if args.len() != *ar {
+                            errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to lambda `{n}` expects {ar} args, got {}", args.len())).with_node(node).with_line(line));
+                        }
+                    }
+                }
+            }
+            check_expr_static(callee, node, line, fn_arity, contracts, bound, errors);
+            for a in args { check_expr_static(a, node, line, fn_arity, contracts, bound, errors); }
+        }
+        Expr::When { subject, arms } => {
+            check_when_static(subject, arms, node, line, contracts, errors);
+            check_expr_static(subject, node, line, fn_arity, contracts, bound, errors);
+            for arm in arms {
+                let mut b2 = bound.clone();
+                pattern_bind_names(&arm.pattern, &mut b2);
+                if let Some(g) = &arm.guard { check_expr_static(g, node, line, fn_arity, contracts, &mut b2, errors); }
+                check_expr_static(&arm.body, node, line, fn_arity, contracts, &mut b2, errors);
+            }
+        }
+        Expr::Lambda { params, body } => {
+            let mut b2 = bound.clone();
+            b2.extend(params.iter().cloned());
+            check_expr_static(body, node, line, fn_arity, contracts, &mut b2, errors);
+        }
+        Expr::Let(n, v, body) => {
+            check_expr_static(v, node, line, fn_arity, contracts, bound, errors);
+            let mut b2 = bound.clone();
+            b2.push(n.clone());
+            check_expr_static(body, node, line, fn_arity, contracts, &mut b2, errors);
+        }
+        Expr::List(xs) => for x in xs { check_expr_static(x, node, line, fn_arity, contracts, bound, errors); },
+        Expr::Map(ps) => for (_, v) in ps { check_expr_static(v, node, line, fn_arity, contracts, bound, errors); },
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
+            check_expr_static(a, node, line, fn_arity, contracts, bound, errors);
+            check_expr_static(b, node, line, fn_arity, contracts, bound, errors);
+        }
+        Expr::Unary(_, x) => check_expr_static(x, node, line, fn_arity, contracts, bound, errors),
+        Expr::Hole { must: Some(m), .. } => check_expr_static(m, node, line, fn_arity, contracts, bound, errors),
+        _ => {}
+    }
+}
+
 pub fn static_check(plan: &Plan) -> Vec<AilError> {
     let mut errors = Vec::new();
     let mut names = HashSet::new();
@@ -298,6 +420,15 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
                 }
             }
         }
+    }
+    // Lambda-call arity and `when` exhaustiveness / no-match checks.
+    let fn_arity: BTreeMap<String, usize> = plan.nodes.iter().filter_map(|n| match &n.expr {
+        Expr::Lambda { params, .. } => Some((n.name.clone(), params.len())),
+        _ => None,
+    }).collect();
+    for n in &plan.nodes {
+        let mut bound_names: Vec<String> = Vec::new();
+        check_expr_static(&n.expr, &n.name, n.line, &fn_arity, &contract_map, &mut bound_names, &mut errors);
     }
     // Effect-conflict check: two nodes writing the same literal path with no ordering path between them.
     let mut deps_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

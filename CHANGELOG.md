@@ -2,6 +2,16 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M3c — thicker static checks (`ail2 check` / `E_STATIC`)
+- `static_check` now also reports: **lambda-call arity** (call to a lambda node with the wrong number of
+  args; param/`let`/pattern shadowing respected), **`when` on a literal with no matching arm** (e.g.
+  `when 7 { 0 => 1 }`), **non-exhaustive `when` over bool** (`when b { true => 1 }` missing `false`) and
+  **over nil** (needs `nil =>` or catch-all). Dynamic subjects still raise catchable runtime `E_MATCH`.
+- Both interpreters (`run`) and `check`/`build` share the pass, so these fail before any node executes.
+- Two old tests that used literal `when` to trigger runtime E_MATCH were updated: the static case now
+  asserts `E_STATIC` (exit 15), and the runtime `E_MATCH` cases use a dynamic subject (`int("7")`).
+- Test: `static_checks_catch_arity_and_when_exhaustiveness`. Total **2 unit + 71 integration**.
+
 ### AI CORE M3b — mutual recursion between lambda nodes
 - Lambda nodes that reference each other now form a **mutually recursive group** (`eval::lambda_groups`,
   SCC of lambda-to-lambda references), scheduled and evaluated as one unit in both the interpreter
