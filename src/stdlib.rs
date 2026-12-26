@@ -3,7 +3,7 @@
 //! exposed in both interpreter and AOT (this file is embedded by codegen).
 #![allow(dead_code, unused_variables)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use crate::eval::AilError;
 use crate::value::Value;
@@ -139,6 +139,12 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "zlib_decompress" => Some(b_zlib_decompress(args, node)),
         "html_escape" => Some(b_html_escape(args, node)),
         "html_unescape" => Some(b_html_unescape(args, node)),
+        "html_parse" => Some(b_html_parse(args, node)),
+        "xml_parse" => Some(b_xml_parse(args, node)),
+        "html_select" => Some(b_html_select(args, node)),
+        "xml_find" => Some(b_html_select(args, node)),
+        "node_text" => Some(b_node_text(args, node)),
+        "node_attr" => Some(b_node_attr(args, node)),
         "html_text" => Some(b_html_text(args, node)),
         "html_links" => Some(b_html_links(args, node)),
         "http_request" => Some(b_http_request(args, node)),
@@ -2490,6 +2496,359 @@ fn b_seq(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<V
         }
     }
     Ok(Value::list(out))
+}
+
+// ---------------- HTML / XML DOM parser + selectors ----------------
+
+#[derive(Clone)]
+enum DomChild { Elem(DomNode), Text(String) }
+#[derive(Clone)]
+struct DomNode { tag: String, attrs: BTreeMap<String, String>, children: Vec<DomChild> }
+
+impl DomNode {
+    fn to_value(&self) -> Value {
+        let mut attrs = BTreeMap::new();
+        for (k, v) in &self.attrs { attrs.insert(k.clone(), Value::str(v.as_str())); }
+        let children: Vec<Value> = self.children.iter().map(|c| match c {
+            DomChild::Elem(e) => e.to_value(),
+            DomChild::Text(t) => Value::str(t.as_str()),
+        }).collect();
+        let mut m = BTreeMap::new();
+        m.insert("tag".to_string(), Value::str(self.tag.as_str()));
+        m.insert("attrs".to_string(), Value::map(attrs));
+        m.insert("children".to_string(), Value::list(children));
+        Value::map(m)
+    }
+}
+
+fn find_char_seq(cs: &[char], from: usize, pat: &str, ci: bool) -> Option<usize> {
+    let p: Vec<char> = if ci { pat.chars().map(|c| c.to_ascii_lowercase()).collect() } else { pat.chars().collect() };
+    if p.is_empty() || from >= cs.len() || cs.len() - from < p.len() { return None; }
+    for i in from..=cs.len() - p.len() {
+        let mut ok = true;
+        for j in 0..p.len() {
+            let c = if ci { cs[i + j].to_ascii_lowercase() } else { cs[i + j] };
+            if c != p[j] { ok = false; break; }
+        }
+        if ok { return Some(i); }
+    }
+    None
+}
+
+fn is_void_tag(tag: &str) -> bool {
+    matches!(tag, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
+}
+
+fn parse_markup(text: &str, xml: bool, node: &str) -> Result<Value, AilError> {
+    let code: &'static str = if xml { "E_XML" } else { "E_HTML" };
+    let cs: Vec<char> = text.chars().collect();
+    let mut stack: Vec<DomNode> = vec![DomNode { tag: "#document".into(), attrs: BTreeMap::new(), children: Vec::new() }];
+    let mut i = 0usize;
+    let n = cs.len();
+    while i < n {
+        if cs[i] != '<' {
+            let start = i;
+            while i < n && cs[i] != '<' { i += 1; }
+            let raw: String = cs[start..i].iter().collect();
+            let dec = html_entities(&raw);
+            if !dec.is_empty() {
+                if let Some(top) = stack.last_mut() { top.children.push(DomChild::Text(dec)); }
+            }
+            continue;
+        }
+        // markup
+        if find_char_seq(&cs, i, "<!--", false) == Some(i) {
+            if let Some(end) = find_char_seq(&cs, i + 4, "-->", false) { i = end + 3; }
+            else { if xml { return Err(err(code, "unterminated comment", node)); } break; }
+            continue;
+        }
+        if find_char_seq(&cs, i, "<![CDATA[", false) == Some(i) {
+            if let Some(end) = find_char_seq(&cs, i + 9, "]]>", false) {
+                let raw: String = cs[i + 9..end].iter().collect();
+                if let Some(top) = stack.last_mut() { top.children.push(DomChild::Text(raw)); }
+                i = end + 3;
+                continue;
+            }
+            return Err(err(code, "unterminated CDATA section", node));
+        }
+        if find_char_seq(&cs, i, "<?", false) == Some(i) {
+            if let Some(end) = find_char_seq(&cs, i + 2, "?>", false) { i = end + 2; continue; }
+            return Err(err(code, "unterminated processing instruction", node));
+        }
+        if i + 1 < n && cs[i + 1] == '!' {
+            // doctype or declaration: skip to '>'
+            let mut j = i + 2;
+            while j < n && cs[j] != '>' { j += 1; }
+            if j >= n { return Err(err(code, "unterminated declaration", node)); }
+            i = j + 1;
+            continue;
+        }
+        if i + 1 < n && cs[i + 1] == '/' {
+            // closing tag
+            let mut j = i + 2;
+            while j < n && cs[j].is_whitespace() { j += 1; }
+            let ns = j;
+            while j < n && !cs[j].is_whitespace() && cs[j] != '>' { j += 1; }
+            let mut name: String = cs[ns..j].iter().collect();
+            if !xml { name = name.to_ascii_lowercase(); }
+            while j < n && cs[j] != '>' { j += 1; }
+            if j >= n { return Err(err(code, "unterminated closing tag", node)); }
+            i = j + 1;
+            if name.is_empty() { if xml { return Err(err(code, "empty closing tag", node)); } continue; }
+            if xml {
+                if stack.len() < 2 || stack.last().unwrap().tag != name {
+                    return Err(err(code, format!("mismatched closing tag </{name}> (open: {})", stack.last().map(|x| x.tag.as_str()).unwrap_or("none")), node));
+                }
+                let finished = stack.pop().unwrap();
+                if let Some(top) = stack.last_mut() { top.children.push(DomChild::Elem(finished)); }
+            } else {
+                if let Some(pos) = stack.iter().rposition(|el| el.tag == name) {
+                    if pos == 0 {
+                        // stray close for root: ignore
+                    } else {
+                        while stack.len() > pos {
+                            let finished = stack.pop().unwrap();
+                            if let Some(top) = stack.last_mut() { top.children.push(DomChild::Elem(finished)); }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // opening tag
+        let mut j = i + 1;
+        let ns = j;
+        while j < n && !cs[j].is_whitespace() && cs[j] != '>' && cs[j] != '/' { j += 1; }
+        if j == ns {
+            // literal '<' in text
+            if xml { return Err(err(code, "invalid tag name", node)); }
+            if let Some(top) = stack.last_mut() { top.children.push(DomChild::Text("<".into())); }
+            i += 1;
+            continue;
+        }
+        let mut tag: String = cs[ns..j].iter().collect();
+        if !xml { tag = tag.to_ascii_lowercase(); }
+        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        let mut self_close = false;
+        loop {
+            while j < n && cs[j].is_whitespace() { j += 1; }
+            if j >= n { return Err(err(code, format!("unterminated tag <{tag}>"), node)); }
+            if cs[j] == '>' { j += 1; break; }
+            if cs[j] == '/' {
+                if j + 1 < n && cs[j + 1] == '>' { self_close = true; j += 2; break; }
+                j += 1; continue;
+            }
+            let as_ = j;
+            while j < n && !cs[j].is_whitespace() && cs[j] != '=' && cs[j] != '>' && cs[j] != '/' { j += 1; }
+            if j == as_ { j += 1; continue; }
+            let mut aname: String = cs[as_..j].iter().collect();
+            if !xml { aname = aname.to_ascii_lowercase(); }
+            while j < n && cs[j].is_whitespace() { j += 1; }
+            let mut aval = String::new();
+            if j < n && cs[j] == '=' {
+                j += 1;
+                while j < n && cs[j].is_whitespace() { j += 1; }
+                if j < n && (cs[j] == '"' || cs[j] == '\'') {
+                    let q = cs[j]; j += 1;
+                    let vs = j;
+                    while j < n && cs[j] != q { j += 1; }
+                    if j >= n { return Err(err(code, format!("unterminated attribute value in <{tag}>"), node)); }
+                    aval = cs[vs..j].iter().collect();
+                    j += 1;
+                } else {
+                    let vs = j;
+                    while j < n && !cs[j].is_whitespace() && cs[j] != '>' && cs[j] != '/' { j += 1; }
+                    aval = cs[vs..j].iter().collect();
+                }
+            }
+            if xml && attrs.contains_key(&aname) { return Err(err(code, format!("duplicate attribute {aname} on <{tag}>"), node)); }
+            attrs.insert(aname, html_entities(&aval));
+        }
+        i = j;
+        let new_node = DomNode { tag: tag.clone(), attrs, children: Vec::new() };
+        if self_close || (!xml && is_void_tag(&tag)) {
+            if let Some(top) = stack.last_mut() { top.children.push(DomChild::Elem(new_node)); }
+            continue;
+        }
+        stack.push(new_node);
+        if !xml && (tag == "script" || tag == "style") {
+            let close = format!("</{tag}>");
+            if let Some(rel) = find_char_seq(&cs, i, &close, true) {
+                let raw: String = cs[i..rel].iter().collect();
+                if let Some(top) = stack.last_mut() { if !raw.is_empty() { top.children.push(DomChild::Text(raw)); } }
+                let finished = stack.pop().unwrap();
+                if let Some(top) = stack.last_mut() { top.children.push(DomChild::Elem(finished)); }
+                let mut k = rel + close.chars().count();
+                while k < n && cs[k] != '>' { k += 1; }
+                i = if k < n { k + 1 } else { n };
+            }
+        }
+    }
+    if xml && stack.len() != 1 {
+        let open = stack.last().map(|x| x.tag.clone()).unwrap_or_default();
+        return Err(err(code, format!("unclosed XML tag <{open}>"), node));
+    }
+    while stack.len() > 1 {
+        let finished = stack.pop().unwrap();
+        if let Some(top) = stack.last_mut() { top.children.push(DomChild::Elem(finished)); }
+    }
+    Ok(stack.pop().unwrap().to_value())
+}
+
+fn b_html_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("html_parse", args, 1, 1, node)?;
+    parse_markup(sarg("html_parse", args, 0, node)?, false, node)
+}
+
+fn b_xml_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("xml_parse", args, 1, 1, node)?;
+    parse_markup(sarg("xml_parse", args, 0, node)?, true, node)
+}
+
+fn dom_children(node: &Value) -> &[Value] {
+    node.as_map_ref().and_then(|m| m.get("children")).and_then(|v| v.as_list_ref()).map(|xs| xs.as_slice()).unwrap_or(&[])
+}
+
+fn dom_is_element(v: &Value) -> bool { v.as_map_ref().map(|m| m.get("tag").is_some()).unwrap_or(false) }
+
+fn dom_node_text(v: &Value, out: &mut String) {
+    if let Some(s) = v.as_str_ref() { out.push_str(s); return; }
+    if dom_is_element(v) {
+        let mut pieces: Vec<String> = Vec::new();
+        for c in dom_children(v) {
+            let mut piece = String::new();
+            dom_node_text(c, &mut piece);
+            let t = piece.trim();
+            if !t.is_empty() { pieces.push(t.to_string()); }
+        }
+        if !pieces.is_empty() {
+            if !out.is_empty() && !out.chars().last().map(|c| c.is_whitespace()).unwrap_or(true) { out.push(' '); }
+            out.push_str(&pieces.join(" "));
+        }
+    }
+}
+
+fn normalize_decoded_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut last_ws = false;
+    for c in s.chars() {
+        if c.is_whitespace() { if !last_ws && !out.is_empty() { out.push(' '); last_ws = true; } }
+        else { out.push(c); last_ws = false; }
+    }
+    out.trim().to_string()
+}
+
+fn b_node_text(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("node_text", args, 1, 1, node)?;
+    let mut out = String::new();
+    dom_node_text(&args[0], &mut out);
+    Ok(Value::str(normalize_decoded_text(&out)))
+}
+
+fn b_node_attr(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("node_attr", args, 2, 2, node)?;
+    let name = sarg("node_attr", args, 1, node)?;
+    let v = args[0].as_map_ref().and_then(|m| m.get("attrs")).and_then(|a| a.as_map_ref()).and_then(|a| a.get(name)).cloned();
+    Ok(v.unwrap_or(Value::Nil))
+}
+
+fn selector_compound_match(node: &Value, sel: &str, xml: bool) -> bool {
+    let m = match node.as_map_ref() { Some(m) => m, None => return false };
+    let tag = match m.get("tag").and_then(|v| v.as_str_ref()) { Some(t) => t, None => return false };
+    let attrs = m.get("attrs").and_then(|v| v.as_map_ref());
+    let cs: Vec<char> = sel.chars().collect();
+    let mut i = 0usize;
+    // optional tag or *
+    let ts = i;
+    while i < cs.len() && !matches!(cs[i], '.' | '#' | '[') { i += 1; }
+    let mut tag_sel: String = cs[ts..i].iter().collect();
+    if !xml { tag_sel = tag_sel.to_ascii_lowercase(); }
+    if !tag_sel.is_empty() && tag_sel != "*" {
+        if xml { if tag != tag_sel { return false; } } else if tag != tag_sel { return false; }
+    }
+    while i < cs.len() {
+        match cs[i] {
+            '.' => {
+                i += 1; let st = i;
+                while i < cs.len() && !matches!(cs[i], '.' | '#' | '[') { i += 1; }
+                let want: String = cs[st..i].iter().collect();
+                let class = attrs.and_then(|a| a.get("class")).and_then(|v| v.as_str_ref()).unwrap_or("");
+                if !class.split_whitespace().any(|c| c == want) { return false; }
+            }
+            '#' => {
+                i += 1; let st = i;
+                while i < cs.len() && !matches!(cs[i], '.' | '#' | '[') { i += 1; }
+                let want: String = cs[st..i].iter().collect();
+                let id = attrs.and_then(|a| a.get("id")).and_then(|v| v.as_str_ref()).unwrap_or("");
+                if id != want { return false; }
+            }
+            '[' => {
+                i += 1; let st = i;
+                while i < cs.len() && cs[i] != ']' { i += 1; }
+                if i >= cs.len() { return false; }
+                let inside: String = cs[st..i].iter().collect();
+                i += 1;
+                let (k, want) = match inside.find('=') {
+                    Some(eq) => (&inside[..eq], Some(inside[eq + 1..].trim_matches('"').trim_matches('\''))),
+                    None => (inside.as_str(), None),
+                };
+                let val = attrs.and_then(|a| a.get(k.trim())).and_then(|v| v.as_str_ref());
+                match (val, want) {
+                    (None, _) => return false,
+                    (Some(_), None) => {}
+                    (Some(v), Some(w)) => if v != w { return false; },
+                }
+            }
+            _ => { i += 1; }
+        }
+    }
+    true
+}
+
+fn select_children_scan(node: &Value, tokens: &[String], idx: usize, xml: bool, out: &mut Vec<Value>) {
+    for child in dom_children(node) {
+        if !dom_is_element(child) { continue; }
+        if selector_compound_match(child, &tokens[idx], xml) {
+            if idx + 1 == tokens.len() { out.push(child.clone()); }
+            else { select_children_scan(child, tokens, idx + 1, xml, out); }
+        }
+        select_children_scan(child, tokens, idx, xml, out);
+    }
+}
+
+fn collect_all_elements(node: &Value, xml: bool, out: &mut Vec<Value>) {
+    for child in dom_children(node) {
+        if dom_is_element(child) {
+            out.push(child.clone());
+            collect_all_elements(child, xml, out);
+        }
+    }
+}
+
+fn selector_select(root: &Value, selector: &str, xml: bool, node: &str) -> Result<Value, AilError> {
+    let mut results: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for alt in selector.split(',') {
+        let tokens: Vec<String> = alt.split_whitespace().map(|s| s.to_string()).collect();
+        if tokens.is_empty() { continue; }
+        let mut found: Vec<Value> = Vec::new();
+        if dom_is_element(root) && selector_compound_match(root, &tokens[0], xml) {
+            if tokens.len() == 1 { found.push(root.clone()); }
+            else { select_children_scan(root, &tokens, 1, xml, &mut found); }
+        }
+        select_children_scan(root, &tokens, 0, xml, &mut found);
+        for v in found {
+            let key = v.to_json().unwrap_or_else(|_| v.display());
+            if seen.insert(key) { results.push(v); }
+        }
+    }
+    Ok(Value::list(results))
+}
+
+fn b_html_select(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("html_select", args, 2, 2, node)?;
+    let sel = sarg("html_select", args, 1, node)?;
+    selector_select(&args[0], sel, false, node)
 }
 
 // ---------------- HTTP server ----------------

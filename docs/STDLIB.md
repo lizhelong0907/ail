@@ -115,6 +115,26 @@ missing library reports a clear message.
 - Use `seq([fn() => sqlite_exec(...), fn() => sqlite_query(...)])` or a data
   dependency when operations across nodes touch the same DB path.
 
+## HTML / XML DOM (`html_parse`, `xml_parse`, `html_select`, `xml_find`, `node_text`, `node_attr`)
+
+Structured tree values instead of regex scraping. `html_parse(text)` (lenient:
+void tags, auto-closed tags, comments/doctype, raw `<script>`/`<style>`, entity
+decoding, lowercased tags/attrs) and `xml_parse(text)` (strict: mismatched,
+unclosed, duplicate attributes and bad markup raise `E_XML`; CDATA preserved;
+entities decoded) both return a document node:
+
+```
+{tag: "#document" | "div" | ..., attrs: {name: value, ...}, children: [node | "text", ...]}
+```
+
+- `html_select(root, selector)` / `xml_find(root, selector)`: selector list
+  separated by commas; compound selectors `tag`, `*`, `#id`, `.class`,
+  `[attr]`, `[attr=value]`; whitespace means descendant (`ul li`, `li.active a`).
+  Results are a list in document order.
+- `node_text(node)` recursively collects text with normalized whitespace.
+- `node_attr(node, name)` returns the attribute string or `nil`.
+- `html_text(html)` remains the quick strip-tags helper when a DOM is not needed.
+
 ## HTTP client and server
 
 - `http_get(url)` / `http_post(url, body)` -> `{status, body}` (curl-backed,
