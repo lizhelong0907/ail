@@ -2,6 +2,14 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Concurrency — recv timeout + `std/async` (timer / timeout / channel select)
+- `recv(ch, {timeout_ms: N})` (or bare integer) returns `{value: v}` | `{timeout: true}` | `nil` (closed)
+  using `mpsc::Receiver::recv_timeout`; no busy spin.
+- `use "std/async" as a`: `a::after(ms, fn)` (timer task), `a::timeout(ms, fn)` ->
+  `{ok: true, value}` | `{ok: false, timeout: true}` | `{ok: false, error: e}` (returns early; task detaches),
+  `a::select(channels, timeout_ms)` -> `{index, value}` | `{timeout: true}` | `nil` (all closed).
+  Test `concurrency_recv_timeout_and_async_module_work` (interp + AOT parity, timing bound).
+
 ### Ecosystem — self-hosted PostgreSQL wire-protocol client (`std/postgres`)
 - `use "std/postgres" as pg`: `pg_connect({host, port?, user, password?, database?, tls?, ca_file?, ca_path?, verify_tls?, timeout_ms?})`,
   `pg_connect_unix(socket_path, cfg)`, `pg_query(h, sql)`, `pg_exec(h, sql, params)`, `pg_close(h)`.

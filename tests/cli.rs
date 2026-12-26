@@ -3545,10 +3545,10 @@ r1 = seq([
   fn() => pg::pg_exec(h1, "SELECT $1 AS a, $2 AS b", ["hi there", 42]),
   fn() => pg::pg_exec(h1, "SELECT $1 AS a", [nil]),
   fn() => attempt(fn() => pg::pg_query(h1, "ERROR nope"), e => e["code"]),
-  fn() => pg::pg_close(h1)
+  fn() => pg::pg_close(h1),
+  fn() => attempt(fn() => pg::pg_connect({host: "127.0.0.1", port: __P1__, user: "u", password: "wrong"}), e => e["code"])
 ])
-bad1 = attempt(fn() => pg::pg_connect({host: "127.0.0.1", port: __P1__, user: "u", password: "wrong"}), e => e["code"])
-v1 = verify(r1[0]["columns"] == ["id", "name"] and r1[0]["rows"] == [["1", "alice"], ["2", nil]] and r1[0]["tag"] == "SELECT 2" and r1[1]["rows"] == [] and r1[1]["tag"] == "INSERT 0 1" and r1[2]["rows"] == [["hi there", "42"]] and r1[2]["columns"] == ["a", "b"] and r1[3]["rows"] == [[nil]] and r1[4] == "E_POSTGRES" and bad1 == "E_POSTGRES" and r1[5], "postgres simple + extended + error + scram")
+v1 = verify(r1[0]["columns"] == ["id", "name"] and r1[0]["rows"] == [["1", "alice"], ["2", nil]] and r1[0]["tag"] == "SELECT 2" and r1[1]["rows"] == [] and r1[1]["tag"] == "INSERT 0 1" and r1[2]["rows"] == [["hi there", "42"]] and r1[2]["columns"] == ["a", "b"] and r1[3]["rows"] == [[nil]] and r1[4] == "E_POSTGRES" and r1[5] and r1[6] == "E_POSTGRES", "postgres simple + extended + error + scram")
 h2 = pg::pg_connect({host: "127.0.0.1", port: __P2__, user: "u", password: "secret"})
 r2 = seq([fn() => pg::pg_query(h2, "SELECT 1"), fn() => pg::pg_close(h2)])
 v2 = verify(r2[0]["rows"] == [["1"]] and r2[1], "postgres md5 auth")
@@ -3607,6 +3607,50 @@ print("pg-real-ok")
         assert_eq!(code, 0, "real postgres stdout: {out} stderr: {err}");
         assert!(out.contains("pg-real-ok"), "stdout: {out}");
     }
+}
+
+#[test]
+fn concurrency_recv_timeout_and_async_module_work() {
+    let dir = tmp_dir("asyncmod");
+    let src = r#"use "std/async" as a
+ch0 = channel(1)
+t0 = seq([
+  fn() => recv(ch0, {timeout_ms: 25}),
+  fn() => a::timeout(60, fn() => 7),
+  fn() => a::timeout(60, fn() => fail("boom", "user")),
+  fn() => now_ms()
+])
+chA = channel(1)
+chB = channel(1)
+sel = seq([
+  fn() => task(fn() => when sleep_ms(30) { _ => send(chB, "B") }),
+  fn() => a::select([chA, chB], 1000),
+  fn() => a::select([chA], 30),
+  fn() => when close(chA) { _ => close(chB) },
+  fn() => a::select([chA, chB], 100)
+])
+h = a::after(10, fn() => 99)
+av = await(h)
+# timeout expiry must return early (not wait the full 300 ms) and leave fn running detached
+tm = seq([
+  fn() => now_ms(),
+  fn() => a::timeout(50, fn() => when sleep_ms(300) { _ => 1 }),
+  fn() => now_ms()
+])
+el = tm[2] - tm[0]
+v = verify(t0[0] == {timeout: true} and t0[1] == {ok: true, value: 7} and t0[2]["ok"] == false and t0[2]["error"]["code"] == "E_USER" and sel[1] == {index: 1, value: "B"} and sel[2] == {timeout: true} and sel[4] == nil and av == 99 and tm[1] == {ok: false, timeout: true} and el >= 40 and el < 290, "async helpers: recv timeout / timeout / select / after")
+print("async-ok", v)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "async module interp stderr: {ierr}");
+    assert!(iout.contains("async-ok"), "stdout: {iout}");
+    let bin = dir.join("async_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "async module build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "async module aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(iout.trim(), String::from_utf8_lossy(&o.stdout).trim(), "AOT async output must match interp");
 }
 
 fn fuzz_rng(seed: u64) -> impl FnMut() -> u64 {

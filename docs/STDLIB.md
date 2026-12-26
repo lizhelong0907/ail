@@ -47,6 +47,7 @@ Embedded AIL-source modules (AI CORE M6) — loaded like any module, no files ne
 | `use "std/smtp"` | `smtp_send(cfg)` | AIL-written SMTP client: `cfg = {host, port?, tls?: "none"|"tls"|"starttls", user?, pass?, from, to: "a@b"|["a@b",...], subject?, body, headers?: {...}, helo?, ca_file?, ca_path?, verify_tls?, timeout_ms?}`; EHLO multiline replies, `AUTH PLAIN`, `MAIL FROM`/`RCPT TO`, `DATA` with CRLF normalization and dot-stuffing, `QUIT`; returns `{ok, accepted, code, lines}`; errors → `E_SMTP` (TLS errors `E_TLS`). |
 | `use "std/mqtt"` | `mqtt_connect(cfg)`, `mqtt_publish(h, topic, payload, opts?)`, `mqtt_subscribe(h, topic, pid)`, `mqtt_read(h, timeout_ms)`, `mqtt_ping(h)`, `mqtt_disconnect(h)` | AIL-written MQTT 3.1.1 client: CONNECT (client id, optional user/pass, `tls: true` + `ca_file` for 8883), QoS 0 PUBLISH with `{retain}`, SUBSCRIBE -> SUBACK, `mqtt_read` -> `{topic, payload}` or `nil` on timeout, PINGREQ/PINGRESP, DISCONNECT; errors → `E_MQTT`. |
 | `use "std/postgres"` | `pg_connect(cfg)`, `pg_connect_unix(socket_path, cfg)`, `pg_query(h, sql)`, `pg_exec(h, sql, params)`, `pg_close(h)` | AIL-written PostgreSQL wire protocol (v3.0) client over `net_*` + `net_tls_connect`: `cfg = {host, port?: 5432, user, password?, database?: user, tls?: false, ca_file?, ca_path?, verify_tls?, timeout_ms?}`; StartupMessage, auth trust / cleartext / MD5 / SCRAM-SHA-256 (PBKDF2 + HMAC-SHA-256, server signature verified), TLS via SSLRequest, simple Query and extended Parse/Bind/Describe/Execute/Sync with text params (`nil` -> SQL NULL, int/num/bool -> `str`). Result `{columns: [...], rows: [[string|nil, ...]], tag: "SELECT 2"}` (text format; decode with `int()`/`json()` yourself). Server ErrorResponse -> `fail(..., "postgres")` = `E_POSTGRES` (message carries SQLSTATE); socket/TLS errors propagate `E_NET`/`E_TLS`. Chain calls on one connection with `seq([...])` (nodes otherwise run in parallel). |
+| `use "std/async"` | `after(ms, fn)`, `timeout(ms, fn)`, `select(channels, timeout_ms)` | AIL-written timer / timeout / channel-select helpers on `task` + `recv(ch, {timeout_ms})` + `sleep_ms`; see Concurrency below. |
 | `use "std/json"` | `json_encode(v)`, `json_decode(s)` | AIL-written JSON codec; `json_encode` matches builtin `json(x)`, `json_decode` matches `parse_json(s)` (numbers Int unless fraction/exponent). Bad input: catchable `E_USER` via `fail(..., "json")`. `use "std/json" as j` → `j::json_encode`. |
 | `use "std/<unknown>"` | — | `E_IMPORT` (`unknown stdlib module: std/<name>`) |
 
@@ -663,7 +664,13 @@ crash; use `loop_while` for long iterations.
   code; awaiting the same or an unknown handle is `E_CHANNEL`. Never-awaited tasks detach.
 - `channel([capacity]) -> handle`: unbounded by default; `capacity > 0` gives a bounded queue (`send`
   blocks when full). `send(ch, v)` (nil; `E_CHANNEL` once closed), `recv(ch) -> {value: v} | nil` (blocks;
-  `nil` means closed and drained), `try_recv(ch) -> {value: v} | nil` (never blocks), `close(ch)`.
+  `nil` means closed and drained), `recv(ch, {timeout_ms: N}) -> {value: v} | {timeout: true} | nil`
+  (waits up to N ms; `nil` still means closed), `try_recv(ch) -> {value: v} | nil` (never blocks), `close(ch)`.
+- `use "std/async"`: `after(ms, fn) -> task handle` (timer; `await(h)` gets `fn()`'s value),
+  `timeout(ms, fn) -> {ok: true, value: v} | {ok: false, timeout: true} | {ok: false, error: e}` (returns
+  early on expiry; the task keeps running detached), `select(channels, timeout_ms) -> {index: i, value: v} |
+  {timeout: true} | nil` (nil when every channel is closed; polls with `recv(ch, {timeout_ms: 0})` every
+  1 ms). Chain calls on one channel with `seq([...])` — independent plan nodes run in parallel.
 - `cell(init) -> handle`: shared mutable slot for any value. `cell_get(c)`, `cell_set(c, v)` (returns `v`),
   `cell_update(c, fn)` (applies `fn(old)` under the lock, returns the new value).
 - Handles are integers; wrong/closed/unknown handles are `E_CHANNEL` / `E_TYPE`. Ordering is still

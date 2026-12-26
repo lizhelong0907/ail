@@ -268,7 +268,7 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "await" => (1, 1),
         "channel" => (0, 1),
         "send" => (2, 2),
-        "recv" => (1, 1),
+        "recv" => (1, 2),
         "try_recv" => (1, 1),
         "close" => (1, 1),
         "cell" => (1, 1),

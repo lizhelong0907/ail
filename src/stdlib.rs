@@ -14711,12 +14711,40 @@ fn b_send(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 fn b_recv(args: &[Value], node: &str) -> Result<Value, AilError> {
-    need("recv", args, 1, 1, node)?;
+    need("recv", args, 1, 2, node)?;
     let e = chan_entry("recv", args, node)?;
+    let timeout_ms: Option<i64> = match args.get(1) {
+        None => None,
+        Some(v) if v.is_nil() => None,
+        Some(v) => {
+            if let Some(i) = v.as_int() { Some(i) }
+            else if let Some(m) = v.as_map_ref() {
+                match m.get("timeout_ms") {
+                    Some(t) => match t.as_int() {
+                        Some(i) => Some(i),
+                        None => return Err(err("E_TYPE", "recv: timeout_ms must be an integer", node)),
+                    },
+                    None => None,
+                }
+            } else {
+                return Err(err("E_TYPE", format!("recv: timeout must be milliseconds or {{timeout_ms: N}}, got {}", v.type_name()), node));
+            }
+        }
+    };
     let rx = e.rx.lock().unwrap();
-    match rx.recv() {
-        Ok(v) => Ok(map_of(vec![("value", v)])),
-        Err(_) => Ok(Value::Nil),
+    match timeout_ms {
+        None => match rx.recv() {
+            Ok(v) => Ok(map_of(vec![("value", v)])),
+            Err(_) => Ok(Value::Nil),
+        },
+        Some(ms) => {
+            if ms < 0 { return Err(err("E_ARGS", "recv: timeout_ms must be >= 0", node)); }
+            match rx.recv_timeout(std::time::Duration::from_millis(ms as u64)) {
+                Ok(v) => Ok(map_of(vec![("value", v)])),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(map_of(vec![("timeout", Value::Bool(true))])),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Value::Nil),
+            }
+        }
     }
 }
 

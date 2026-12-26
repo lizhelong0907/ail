@@ -91,6 +91,7 @@ const STD_REDIS: &str = include_str!("../std/redis.ail2");
 const STD_SMTP: &str = include_str!("../std/smtp.ail2");
 const STD_MQTT: &str = include_str!("../std/mqtt.ail2");
 const STD_POSTGRES: &str = include_str!("../std/postgres.ail2");
+const STD_ASYNC: &str = include_str!("../std/async.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -103,6 +104,7 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "smtp" => Some(STD_SMTP),
         "mqtt" => Some(STD_MQTT),
         "postgres" => Some(STD_POSTGRES),
+        "async" => Some(STD_ASYNC),
         _ => None,
     }
 }

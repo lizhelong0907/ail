@@ -5,7 +5,7 @@ argv: port [auth=trust|md5|scram] [cert] [key]
 Supports: SSLRequest (when cert given), StartupMessage, AuthenticationOk / Cleartext / MD5 / SCRAM-SHA-256,
 simple Query (Q) and extended Parse/Bind/Describe/Execute/Sync with text params (echoed back in order).
 """
-import base64, hashlib, hmac, os, socket, struct, sys
+import base64, hashlib, hmac, os, socket, struct, sys, threading
 
 port = int(sys.argv[1])
 auth = sys.argv[2] if len(sys.argv) > 2 else "trust"
@@ -256,10 +256,10 @@ s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", port))
 s.listen(8)
 print("ready", flush=True)
-while True:
-    c, _ = s.accept()
+
+def serve(c, cert_, key_):
     try:
-        handle_conn(c, cert, key)
+        handle_conn(c, cert_, key_)
     except Exception as e:
         try:
             error(c, "XX000", "fake server error: " + str(e))
@@ -269,3 +269,7 @@ while True:
         c.close()
     except Exception:
         pass
+
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=serve, args=(c, cert, key), daemon=True).start()
