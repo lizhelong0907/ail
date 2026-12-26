@@ -110,8 +110,8 @@ missing library reports a clear message.
   BEGIN/COMMIT and rolls back on any error (errors include the op index);
   `{transaction: false}` disables it. `:memory:` works inside a batch.
 - `params`: list binds `?` positionally; map binds `:name`/`@name`/`$name`;
-  values: Int, Num, Bool (0/1), string -> TEXT, nil -> NULL, maps/lists -> JSON
-  TEXT, and `{blob_base64: "..."}` -> BLOB.
+  values: Int, Num, Bool (0/1), string -> TEXT, nil -> NULL, bytes -> BLOB
+  (`{blob_base64: "..."}` is also accepted), maps/lists -> JSON TEXT.
 - Use `seq([fn() => sqlite_exec(...), fn() => sqlite_query(...)])` or a data
   dependency when operations across nodes touch the same DB path.
 
@@ -127,18 +127,41 @@ missing library reports a clear message.
   Handler receives `req = {method, path, query, raw_path, headers: {...lowercase},
   body}` and returns:
   - map `{status?: 200, headers?: {...}, body?: ...}` — string body is sent raw
-    (default `text/plain`), map/list/number/bool body is JSON-encoded (default
-    `application/json`), `nil` body empty;
+    (default `text/plain`), `bytes` body is raw `application/octet-stream`,
+    map/list/number/bool body is JSON-encoded (default `application/json`),
+    `nil` body empty;
   - string -> 200 `text/plain`; `nil` -> 404 `not found`.
   Handler errors are caught and sent as HTTP 500 JSON error; malformed request
   -> 400. One request per connection (`Connection: close`). Returns
   `{port, served, host}` when `max_requests` is reached. Supports HTTP/1.1
   Content-Length bodies (no chunked transfer encoding / TLS).
 
+## Binary data (`bytes`)
+
+`bytes` is a first-class value/contract type (`x: bytes = read_bytes(p)`;
+`type(b) == "bytes"`), immutable, equality-comparable, indexable to Int 0..255;
+`len/get/has/values`, `validate(..., "bytes")` and `type` work directly.
+
+- `bytes_from_text(s)`, `bytes_to_text(b)` (strict UTF-8, `E_ENCODING`),
+  `bytes_to_text_lossy(b)`, `bytes_from_ints([0..255])`, `bytes_to_ints(b)`,
+  `bytes_slice(b, start [, end])` (negative indices allowed),
+  `bytes_concat(b1, b2, ...)`.
+- File/stdin: `read_bytes(path)`, `write_bytes(path, b)` (returns path),
+  `append_bytes(path, b)`, `read_stdin_bytes()`; `file_size` works on binary files.
+- `json(b)` yields a JSON string holding base64; `str(b)` renders `b"<base64>"`.
+- Text-or-bytes inputs accepted by `b64_encode`, `hex_encode`, `sha256`,
+  `hmac_sha256`, `zlib_compress`. Raw byte variants: `b64_decode_bytes`,
+  `hex_decode_bytes`, `zlib_compress_bytes`, `zlib_decompress_bytes`.
+- SQLite BLOB binds from `bytes` (and legacy `{blob_base64: "..."}`), and
+  returns `bytes` on query. HTTP server requests include `body_bytes`; response
+  bodies may be `bytes` (default `application/octet-stream`); `http_request`/
+  `http_get`/`http_post` responses include `body_bytes`.
+
 ## Compression, hashing, encodings, URLs, HTML
 
-- `zlib_compress(text) -> base64 string`, `zlib_decompress(base64) -> text`
-  (dynamically loads zlib; `E_ZLIB` if missing or invalid). UTF-8 text in/out.
+- `zlib_compress(text|bytes) -> base64 string`, `zlib_decompress(base64) -> text`
+  (dynamically loads zlib; `E_ZLIB` if missing or invalid). Raw variants:
+  `zlib_compress_bytes`, `zlib_decompress_bytes`.
 - `b64_encode(s)`, `b64_decode(s)`, `hex_encode(s)`, `hex_decode(s)`.
 - `sha256(s) -> hex`, `hmac_sha256(key, s) -> hex`.
   (No symmetric encryption/AES builtin; use HTTPS/curl or external tools.)

@@ -107,6 +107,21 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "copy_file" => Some(b_copy_file(args, node)),
         "temp_dir" => Some(b_temp_dir(args, node)),
         "file_size" => Some(b_file_size(args, node)),
+        "bytes_from_text" => Some(b_bytes_from_text(args, node)),
+        "bytes_to_text" => Some(b_bytes_to_text(args, node, false)),
+        "bytes_to_text_lossy" => Some(b_bytes_to_text(args, node, true)),
+        "bytes_from_ints" => Some(b_bytes_from_ints(args, node)),
+        "bytes_to_ints" => Some(b_bytes_to_ints(args, node)),
+        "bytes_slice" => Some(b_bytes_slice(args, node)),
+        "bytes_concat" => Some(b_bytes_concat(args, node)),
+        "read_bytes" => Some(b_read_bytes(args, node)),
+        "write_bytes" => Some(b_write_bytes(args, node)),
+        "append_bytes" => Some(b_append_bytes(args, node)),
+        "read_stdin_bytes" => Some(b_read_stdin_bytes(args, node)),
+        "b64_decode_bytes" => Some(b_b64_decode_bytes(args, node)),
+        "hex_decode_bytes" => Some(b_hex_decode_bytes(args, node)),
+        "zlib_compress_bytes" => Some(b_zlib_compress_bytes(args, node)),
+        "zlib_decompress_bytes" => Some(b_zlib_decompress_bytes(args, node)),
         "read_stdin" => Some(b_read_stdin(args, node)),
         "read_line" => Some(b_read_line(args, node)),
         "eprint" => Some(b_eprint(args, node)),
@@ -288,6 +303,110 @@ fn b_arg(args: &[Value], node: &str) -> Result<Value, AilError> {
         }
     }
     if let Some(d) = args.get(1) { Ok(d.clone()) } else { Ok(Value::Nil) }
+}
+
+fn bytes_arg<'a>(name: &str, args: &'a [Value], i: usize, node: &str) -> Result<&'a [u8], AilError> {
+    match args.get(i) {
+        Some(v) if v.as_bytes_ref().is_some() => Ok(v.as_bytes_ref().unwrap()),
+        Some(v) if v.as_str_ref().is_some() => Ok(v.as_str_ref().unwrap().as_bytes()),
+        _ => Err(err("E_TYPE", format!("{name}: argument {} must be bytes or string", i + 1), node)),
+    }
+}
+
+fn bytes_only_arg<'a>(name: &str, args: &'a [Value], i: usize, node: &str) -> Result<&'a [u8], AilError> {
+    match args.get(i).and_then(|v| v.as_bytes_ref()) {
+        Some(b) => Ok(b),
+        None => Err(err("E_TYPE", format!("{name}: argument {} must be bytes", i + 1), node)),
+    }
+}
+
+fn b_bytes_from_text(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_from_text", args, 1, 1, node)?;
+    Ok(Value::bytes(sarg("bytes_from_text", args, 0, node)?.as_bytes().to_vec()))
+}
+
+fn b_bytes_to_text(args: &[Value], node: &str, lossy: bool) -> Result<Value, AilError> {
+    let name = if lossy { "bytes_to_text_lossy" } else { "bytes_to_text" };
+    need(name, args, 1, 1, node)?;
+    let b = bytes_only_arg(name, args, 0, node)?;
+    if lossy {
+        Ok(Value::str(String::from_utf8_lossy(b).into_owned()))
+    } else {
+        String::from_utf8(b.to_vec()).map(Value::str).map_err(|e| err("E_ENCODING", format!("bytes_to_text: invalid UTF-8 at byte {}", e.utf8_error().valid_up_to()), node))
+    }
+}
+
+fn b_bytes_from_ints(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_from_ints", args, 1, 1, node)?;
+    let xs = list_of(&args[0]).ok_or_else(|| err("E_TYPE", "bytes_from_ints: expects a list of integers 0..255", node))?;
+    let mut out = Vec::with_capacity(xs.len());
+    for (i, v) in xs.iter().enumerate() {
+        let n = v.as_int().ok_or_else(|| err("E_TYPE", format!("bytes_from_ints: item {i} is not an integer"), node))?;
+        if !(0..=255).contains(&n) { return Err(err("E_TYPE", format!("bytes_from_ints: item {i} out of range 0..255: {n}"), node)); }
+        out.push(n as u8);
+    }
+    Ok(Value::bytes(out))
+}
+
+fn b_bytes_to_ints(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_to_ints", args, 1, 1, node)?;
+    let b = bytes_only_arg("bytes_to_ints", args, 0, node)?;
+    Ok(Value::ints(b.iter().map(|x| *x as i64).collect()))
+}
+
+fn b_bytes_slice(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_slice", args, 2, 3, node)?;
+    let b = bytes_only_arg("bytes_slice", args, 0, node)?;
+    let len = b.len() as i64;
+    let norm = |mut i: i64| -> usize { if i < 0 { i += len; } (if i < 0 { 0 } else if i > len { len } else { i }) as usize };
+    let st = norm(iarg("bytes_slice", args, 1, node)?);
+    let en = if args.len() == 3 { norm(iarg("bytes_slice", args, 2, node)?) } else { b.len() };
+    if st >= en { Ok(Value::bytes(Vec::new())) } else { Ok(Value::bytes(b[st..en].to_vec())) }
+}
+
+fn b_bytes_concat(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("bytes_concat", args, 1, 64, node)?;
+    let mut out = Vec::new();
+    for i in 0..args.len() { out.extend_from_slice(bytes_only_arg("bytes_concat", args, i, node)?); }
+    Ok(Value::bytes(out))
+}
+
+fn b_read_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("read_bytes", args, 1, 1, node)?;
+    let p = sarg("read_bytes", args, 0, node)?;
+    std::fs::read(p).map(Value::bytes).map_err(|e| err("E_IO", format!("read_bytes {p}: {e}"), node))
+}
+
+fn b_write_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("write_bytes", args, 2, 2, node)?;
+    let p = sarg("write_bytes", args, 0, node)?;
+    let b = bytes_only_arg("write_bytes", args, 1, node)?;
+    if let Some(parent) = std::path::Path::new(p).parent() {
+        if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+    }
+    std::fs::write(p, b).map_err(|e| err("E_IO", format!("write_bytes {p}: {e}"), node))?;
+    Ok(Value::str(p))
+}
+
+fn b_append_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("append_bytes", args, 2, 2, node)?;
+    let p = sarg("append_bytes", args, 0, node)?;
+    let b = bytes_only_arg("append_bytes", args, 1, node)?;
+    use std::io::Write;
+    if let Some(parent) = std::path::Path::new(p).parent() {
+        if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).map_err(|e| err("E_IO", format!("append_bytes {p}: {e}"), node))?;
+    f.write_all(b).map_err(|e| err("E_IO", format!("append_bytes {p}: {e}"), node))?;
+    Ok(Value::str(p))
+}
+
+fn b_read_stdin_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("read_stdin_bytes", args, 0, 0, node)?;
+    use std::io::Read;
+    let mut out = Vec::new();
+    std::io::stdin().read_to_end(&mut out).map_err(|e| err("E_IO", format!("read_stdin_bytes: {e}"), node))?;
+    Ok(Value::bytes(out))
 }
 
 fn b_read_stdin(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -480,8 +599,7 @@ fn b64_decode_bytes(s: &str) -> Result<Vec<u8>, String> {
 
 fn b_b64_encode(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("b64_encode", args, 1, 1, node)?;
-    let s = sarg("b64_encode", args, 0, node)?;
-    Ok(Value::str(b64_encode_bytes(s.as_bytes())))
+    Ok(Value::str(b64_encode_bytes(bytes_arg("b64_encode", args, 0, node)?)))
 }
 
 fn b_b64_decode(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -501,8 +619,28 @@ fn hex_of(bytes: &[u8]) -> String {
 
 fn b_hex_encode(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("hex_encode", args, 1, 1, node)?;
-    let s = sarg("hex_encode", args, 0, node)?;
-    Ok(Value::str(hex_of(s.as_bytes())))
+    Ok(Value::str(hex_of(bytes_arg("hex_encode", args, 0, node)?)))
+}
+
+fn b_b64_decode_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("b64_decode_bytes", args, 1, 1, node)?;
+    let s = sarg("b64_decode_bytes", args, 0, node)?;
+    b64_decode_bytes(s).map(Value::bytes).map_err(|e| err("E_ENCODING", format!("b64_decode_bytes: {e}"), node))
+}
+
+fn b_hex_decode_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("hex_decode_bytes", args, 1, 1, node)?;
+    let s = sarg("hex_decode_bytes", args, 0, node)?;
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 { return Err(err("E_ENCODING", "hex_decode_bytes: odd number of hex digits", node)); }
+    let hv = |c: u8| -> Option<u8> { match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None } };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        let hi = hv(b[i]).ok_or_else(|| err("E_ENCODING", "hex_decode_bytes: invalid hex digit", node))?;
+        let lo = hv(b[i + 1]).ok_or_else(|| err("E_ENCODING", "hex_decode_bytes: invalid hex digit", node))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(Value::bytes(out))
 }
 
 fn b_hex_decode(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -569,20 +707,18 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 fn b_sha256(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("sha256", args, 1, 1, node)?;
-    let s = sarg("sha256", args, 0, node)?;
-    Ok(Value::str(hex_of(&sha256_bytes(s.as_bytes()))))
+    Ok(Value::str(hex_of(&sha256_bytes(bytes_arg("sha256", args, 0, node)?))))
 }
 
 fn b_hmac_sha256(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("hmac_sha256", args, 2, 2, node)?;
-    let key = sarg("hmac_sha256", args, 0, node)?;
-    let msg = sarg("hmac_sha256", args, 1, node)?;
+    let key = bytes_arg("hmac_sha256", args, 0, node)?;
+    let msg = bytes_arg("hmac_sha256", args, 1, node)?;
     let mut k = [0u8; 64];
-    let kb = key.as_bytes();
-    if kb.len() > 64 { key_block_from(&sha256_bytes(kb), &mut k); } else { k[..kb.len()].copy_from_slice(kb); }
-    let mut inner = Vec::with_capacity(64 + msg.as_bytes().len());
+    if key.len() > 64 { key_block_from(&sha256_bytes(key), &mut k); } else { k[..key.len()].copy_from_slice(key); }
+    let mut inner = Vec::with_capacity(64 + msg.len());
     for b in k { inner.push(b ^ 0x36); }
-    inner.extend_from_slice(msg.as_bytes());
+    inner.extend_from_slice(msg);
     let ih = sha256_bytes(&inner);
     let mut outer = Vec::with_capacity(96);
     for b in k { outer.push(b ^ 0x5c); }
@@ -631,41 +767,55 @@ fn zlib_api(node: &str) -> Result<&'static ZlibApi, AilError> {
     }
 }
 
-fn b_zlib_compress(args: &[Value], node: &str) -> Result<Value, AilError> {
-    need("zlib_compress", args, 1, 1, node)?;
-    let text = sarg("zlib_compress", args, 0, node)?;
+fn zlib_compress_bytes_raw(src: &[u8], node: &str) -> Result<Vec<u8>, AilError> {
     let api = zlib_api(node)?;
-    let src = text.as_bytes();
     let bound = unsafe { (api.compress_bound)(src.len() as CULong) } as usize;
     let mut out = vec![0u8; bound.max(16)];
     let mut out_len = out.len() as CULong;
     let rc = unsafe { (api.compress2)(out.as_mut_ptr(), &mut out_len, src.as_ptr(), src.len() as CULong, 6) };
     if rc != 0 { return Err(err("E_ZLIB", format!("zlib_compress failed (rc {rc})"), node)); }
     out.truncate(out_len as usize);
-    Ok(Value::str(b64_encode_bytes(&out)))
+    Ok(out)
 }
 
-fn b_zlib_decompress(args: &[Value], node: &str) -> Result<Value, AilError> {
-    need("zlib_decompress", args, 1, 1, node)?;
-    let b64 = sarg("zlib_decompress", args, 0, node)?;
-    let src = b64_decode_bytes(b64).map_err(|e| err("E_ZLIB", format!("zlib_decompress: invalid base64: {e}"), node))?;
+fn zlib_decompress_bytes_raw(src: &[u8], node: &str) -> Result<Vec<u8>, AilError> {
     let api = zlib_api(node)?;
     let mut cap = (src.len().saturating_mul(4)).max(256).min(64 * 1024 * 1024);
     loop {
         let mut out = vec![0u8; cap];
         let mut out_len = cap as CULong;
         let rc = unsafe { (api.uncompress)(out.as_mut_ptr(), &mut out_len, src.as_ptr(), src.len() as CULong) };
-        if rc == 0 {
-            out.truncate(out_len as usize);
-            let text = String::from_utf8(out).map_err(|_| err("E_ZLIB", "zlib_decompress: result is not valid UTF-8", node))?;
-            return Ok(Value::str(text));
-        }
-        if rc == -5 && cap < 256 * 1024 * 1024 {
-            cap = cap.saturating_mul(4);
-            continue;
-        }
+        if rc == 0 { out.truncate(out_len as usize); return Ok(out); }
+        if rc == -5 && cap < 256 * 1024 * 1024 { cap = cap.saturating_mul(4); continue; }
         return Err(err("E_ZLIB", format!("zlib_decompress failed (rc {rc})"), node));
     }
+}
+
+fn b_zlib_compress(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("zlib_compress", args, 1, 1, node)?;
+    let src = bytes_arg("zlib_compress", args, 0, node)?;
+    Ok(Value::str(b64_encode_bytes(&zlib_compress_bytes_raw(src, node)?)))
+}
+
+fn b_zlib_compress_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("zlib_compress_bytes", args, 1, 1, node)?;
+    let src = bytes_arg("zlib_compress_bytes", args, 0, node)?;
+    Ok(Value::bytes(zlib_compress_bytes_raw(src, node)?))
+}
+
+fn b_zlib_decompress_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("zlib_decompress_bytes", args, 1, 1, node)?;
+    let src = bytes_only_arg("zlib_decompress_bytes", args, 0, node)?;
+    Ok(Value::bytes(zlib_decompress_bytes_raw(src, node)?))
+}
+
+fn b_zlib_decompress(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("zlib_decompress", args, 1, 1, node)?;
+    let b64 = sarg("zlib_decompress", args, 0, node)?;
+    let src = b64_decode_bytes(b64).map_err(|e| err("E_ZLIB", format!("zlib_decompress: invalid base64: {e}"), node))?;
+    let out = zlib_decompress_bytes_raw(&src, node)?;
+    let text = String::from_utf8(out).map_err(|_| err("E_ZLIB", "zlib_decompress: result is not valid UTF-8 (use zlib_decompress_bytes)", node))?;
+    Ok(Value::str(text))
 }
 
 // ---------------- HTML / XML helpers ----------------
@@ -845,7 +995,15 @@ fn b_http_request(args: &[Value], node: &str) -> Result<Value, AilError> {
     if status == 0 && !out.status.success() {
         return Err(err("E_IO", format!("{method} {url} failed: {}", String::from_utf8_lossy(&out.stderr).trim()), node));
     }
-    Ok(map_of(vec![("status", Value::Int(status)), ("body", Value::str(resp_body.to_string()))]))
+    let raw = match out.stdout.iter().rposition(|b| *b == b'\n') {
+        Some(i) => out.stdout[..i].to_vec(),
+        None => Vec::new(),
+    };
+    Ok(map_of(vec![
+        ("status", Value::Int(status)),
+        ("body", Value::str(resp_body.to_string())),
+        ("body_bytes", Value::bytes(raw)),
+    ]))
 }
 
 // ---------------- URL helpers ----------------
@@ -2112,6 +2270,11 @@ fn sqlite_prepare(db: &SqliteDb, sql: &str, node: &str) -> Result<SqliteStmt, Ai
 }
 
 fn sqlite_bind_value(api: &'static SqliteApi, stmt: *mut std::ffi::c_void, idx: std::ffi::c_int, v: &Value, node: &str) -> Result<(), AilError> {
+    if let Some(bytes) = v.as_bytes_ref() {
+        let rc = unsafe { (api.bind_blob)(stmt, idx, bytes.as_ptr() as *const std::ffi::c_void, bytes.len() as std::ffi::c_int, (-1isize) as *mut std::ffi::c_void) };
+        if rc != 0 { return Err(err("E_DB", format!("sqlite bind blob failed (rc {rc})"), node)); }
+        return Ok(());
+    }
     if let Some(m) = v.as_map_ref() {
         if let Some(s) = m.get("blob_base64").and_then(|x| x.as_str_ref()) {
             let bytes = b64_decode_bytes(s).map_err(|e| err("E_DB", format!("sqlite: invalid blob_base64: {e}"), node))?;
@@ -2174,7 +2337,7 @@ fn sqlite_column_value(api: &'static SqliteApi, stmt: &SqliteStmt, i: std::ffi::
             if p.is_null() || n <= 0 { return if ty == 4 { Value::str("") } else { Value::str("") }; }
             let bytes = std::slice::from_raw_parts(p, n as usize);
             if ty == 4 {
-                Value::str(b64_encode_bytes(bytes))
+                Value::bytes(bytes.to_vec())
             } else {
                 Value::str(String::from_utf8_lossy(bytes).into_owned())
             }
@@ -2399,6 +2562,7 @@ fn http_read_request(stream: &mut std::net::TcpStream) -> Result<Option<Value>, 
     req.insert("query".to_string(), Value::str(query));
     req.insert("headers".to_string(), Value::map(headers));
     req.insert("body".to_string(), Value::str(String::from_utf8_lossy(&body).into_owned()));
+    req.insert("body_bytes".to_string(), Value::bytes(body.clone()));
     Ok(Some(Value::map(req)))
 }
 
@@ -2425,6 +2589,12 @@ fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
             body_bytes = Vec::new();
         } else if bv.as_str_ref().is_some() {
             body_bytes = bv.as_str_ref().unwrap().as_bytes().to_vec();
+        } else if bv.as_bytes_ref().is_some() {
+            body_bytes = bv.as_bytes_ref().unwrap().to_vec();
+            if !has_ct {
+                headers.push(("Content-Type".into(), "application/octet-stream".into()));
+                has_ct = true;
+            }
         } else {
             body_bytes = bv.to_json().unwrap_or_else(|_| crate::value::json_quote(&bv.display())).into_bytes();
             if !has_ct {

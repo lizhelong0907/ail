@@ -174,6 +174,7 @@ impl std::ops::Index<&str> for MapData {
 pub struct MatrixData {
     pub width: usize,
     pub flat: Vec<Value>,
+    pub bytes: Option<Vec<u8>>,
 }
 impl MatrixData {
     pub fn nrows(&self) -> usize { if self.width == 0 { 0 } else { self.flat.len() / self.width } }
@@ -457,7 +458,10 @@ impl Value {
         Value::Recs(Arc::new(RecsData { keys, ncols, flat }))
     }
     pub fn matrix(width: usize, flat: Vec<Value>) -> Value {
-        Value::Matrix(Arc::new(MatrixData { width, flat }))
+        Value::Matrix(Arc::new(MatrixData { width, flat, bytes: None }))
+    }
+    pub fn bytes(data: Vec<u8>) -> Value {
+        Value::Matrix(Arc::new(MatrixData { width: 0, flat: Vec::new(), bytes: Some(data) }))
     }
     pub fn recs_row_value(keys: &[Arc<String>], vals: &[Value]) -> Value {
         let entries: Vec<(Arc<String>, Value)> = keys.iter().cloned().zip(vals.iter().cloned()).collect();
@@ -606,11 +610,23 @@ impl Value {
     }
     #[inline(always)]
     pub fn as_matrix_ref(&self) -> Option<&MatrixData> {
-        if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 { Some(arc_raw::<MatrixData>(self.0)) } else { None }
+        if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 {
+            let m = arc_raw::<MatrixData>(self.0);
+            if m.bytes.is_none() { Some(m) } else { None }
+        } else { None }
     }
     #[inline(always)]
     pub fn as_matrix(&self) -> Option<Arc<MatrixData>> {
-        if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 { Some(clone_arc::<MatrixData>(self.0)) } else { None }
+        if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 {
+            let m = arc_raw::<MatrixData>(self.0);
+            if m.bytes.is_none() { Some(clone_arc::<MatrixData>(self.0)) } else { None }
+        } else { None }
+    }
+    #[inline(always)]
+    pub fn as_bytes_ref(&self) -> Option<&[u8]> {
+        if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 {
+            arc_raw::<MatrixData>(self.0).bytes.as_deref()
+        } else { None }
     }
     #[inline(always)]
     pub fn as_map_ref(&self) -> Option<&MapData> {
@@ -647,7 +663,11 @@ impl Value {
     pub fn is_lambda(&self) -> bool { tag_of(self.0) == T_LAMBDA }
     pub fn is_native(&self) -> bool { tag_of(self.0) == T_NATIVE }
     pub fn is_builtin(&self) -> bool { tag_of(self.0) == T_BUILTIN }
-    pub fn is_list(&self) -> bool { matches!(tag_of(self.0), T_LIST | T_INTS | T_STRS | T_FLOATS | T_RECS | T_MATRIX) && !(tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) == 0) }
+    pub fn is_list(&self) -> bool {
+        let t = tag_of(self.0);
+        if t == T_MATRIX { return self.as_matrix_ref().is_some(); }
+        matches!(t, T_LIST | T_INTS | T_STRS | T_FLOATS | T_RECS)
+    }
 
     pub fn truthy(&self) -> bool {
         !(self.is_nil() || self.as_bool() == Some(false))
@@ -658,6 +678,7 @@ impl Value {
     }
 
     pub fn type_name(&self) -> &'static str {
+        if self.as_bytes_ref().is_some() { return "bytes"; }
         match tag_of(self.0) {
             T_NIL => "nil",
             T_TRUE | T_FALSE => "bool",
@@ -678,6 +699,7 @@ impl Value {
             return if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") };
         }
         if let Some(s) = self.as_str_ref() { return s.to_string(); }
+        if let Some(b) = self.as_bytes_ref() { return format!("b\"{}\"", base64_encode(b)); }
         if let Some(xs) = self.as_list_ref() {
             return format!("[{}]", xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(", "));
         }
@@ -723,6 +745,7 @@ impl Value {
             return if n.fract() == 0.0 && n.abs() < 1e15 { Ok(format!("{}", n as i64)) } else { Ok(format!("{n}")) };
         }
         if let Some(s) = self.as_str_ref() { return Ok(json_quote(s)); }
+        if let Some(b) = self.as_bytes_ref() { return Ok(json_quote(&base64_encode(b))); }
         if let Some(xs) = self.as_list_ref() {
             let mut parts = Vec::new();
             for x in xs.iter() { parts.push(x.to_json()?); }
@@ -777,6 +800,22 @@ impl IntoAilStr for String { fn into_ail_str(self) -> String { self } }
 impl IntoAilStr for &String { fn into_ail_str(self) -> String { self.clone() } }
 impl IntoAilStr for Arc<String> { fn into_ail_str(self) -> String { (*self).clone() } }
 impl IntoAilStr for &Arc<String> { fn into_ail_str(self) -> String { (**self).clone() } }
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(A[((n >> 18) & 63) as usize] as char);
+        out.push(A[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { A[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { A[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
 
 pub fn json_quote(s: &str) -> String {
     let mut out = String::from("\"");
@@ -903,6 +942,7 @@ impl TypeExpr {
             TypeExpr::Any => true,
             TypeExpr::Number => v.as_int().is_some() || v.as_num().is_some(),
             TypeExpr::String => v.as_str_ref().is_some(),
+            TypeExpr::Bytes => v.as_bytes_ref().is_some(),
             TypeExpr::Bool => v.as_bool().is_some(),
             TypeExpr::Nil => v.is_nil(),
             TypeExpr::List(None) => v.is_list(),

@@ -1427,12 +1427,29 @@ h = "<html><head><style>x{}</style><script>alert(1)</script></head><body><h1>Hel
 v33 = verify(html_text(h) == "Hello & welcome line <two> A B", "html text")
 v34 = verify(html_escape("<a & 'b'>") == "&lt;a &amp; &#39;b&#39;&gt;" && html_unescape("&lt;a &amp; &#39;b&#39;&gt;") == "<a & 'b'>", "html escape")
 v35 = verify(html_links(h) == ["/a?x=1&y=2", "b.html"], "html links")
+# bytes and binary I/O
+bt = bytes_from_text("hello世界")
+v44 = verify(type(bt) == "bytes" && len(bt) == 11 && bt[0] == 104 && bt[8] == 231 && get(bt, 1) == 101 && get(bt, 99) == nil && has(bt, 10) && !has(bt, 11), "bytes basics")
+v45 = verify(bytes_to_text(bt) == "hello世界" && bytes_to_text_lossy(bt) == "hello世界" && bytes_from_ints(bytes_to_ints(bt)) == bt, "bytes text/ints")
+v46 = verify(bytes_slice(bt, 0, 5) == bytes_from_text("hello") && bytes_slice(bt, -6) == bytes_from_text("世界"), "bytes slice")
+v47 = verify(bytes_concat(bytes_from_text("ab"), bytes_from_text("cd")) == bytes_from_text("abcd"), "bytes concat")
+v48 = verify(bytes_to_text(b64_decode_bytes(b64_encode(bt))) == "hello世界" && bytes_to_text(hex_decode_bytes(hex_encode(bt))) == "hello世界", "bytes codecs")
+v49 = verify(sha256(bt) == sha256("hello世界") && hmac_sha256(bytes_from_text("key"), bt) == hmac_sha256("key", "hello世界"), "bytes hash")
+zb = zlib_compress_bytes(bt)
+v50 = verify(type(zb) == "bytes" && zlib_decompress_bytes(zb) == bt && zlib_decompress(zlib_compress(bt)) == "hello世界", "bytes zlib")
+v51 = verify(validate(bt, "bytes")["ok"] == true && validate(bt, "string")["ok"] == false, "bytes validate")
+bf = "__BYTEFILE__"
+wb = write_bytes(bf, bt)
+ab = append_bytes(wb, bytes_from_text("!"))
+rb = read_bytes(ab)
+v52 = verify(rb == bytes_concat(bt, bytes_from_text("!")) && file_size(ab) == 12 && bytes_to_text(rb) == "hello世界!", "bytes file io")
+v53 = verify(attempt(fn() => bytes_to_text(bytes_from_ints([255, 254])), (e) => e["code"] == "E_ENCODING") && attempt(fn() => bytes_from_ints([256]), (e) => e["code"] == "E_TYPE") && attempt(fn() => bt[99], (e) => e["code"] == "E_INDEX"), "bytes errors")
 # sqlite (seq gives explicit side-effect ordering)
 db = "__DB__"
 dbres = seq([
   fn() => sqlite_batch(db, [
     "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL, active BOOLEAN, data BLOB)",
-    {sql: "INSERT INTO users (name, score, active, data) VALUES (?, ?, ?, ?)", params: ["Alice", 9.5, true, {blob_base64: "aGk="}]},
+    {sql: "INSERT INTO users (name, score, active, data) VALUES (?, ?, ?, ?)", params: ["Alice", 9.5, true, bytes_from_text("hi")]},
     {sql: "INSERT INTO users (name, score, active, data) VALUES (:name, :score, :active, :data)", params: {name: "Bob", score: 7, active: false, data: nil}}
   ]),
   fn() => sqlite_exec(db, "UPDATE users SET score = score + 1 WHERE name = ?", ["Alice"]),
@@ -1448,7 +1465,7 @@ v36 = verify(r[0]["changes"] == 0 && r[1]["changes"] == 1 && r[1]["last_id"] == 
 upd = dbres[1]
 v37 = verify(upd["changes"] == 1 && dbres[2] == [{name: "Alice", score: 10.5}], "sqlite update/query")
 rows = dbres[3]
-v38 = verify(len(rows) == 2 && rows[0]["id"] == 1 && rows[0]["name"] == "Alice" && rows[0]["score"] == 10.5 && rows[0]["active"] == 1 && rows[0]["data"] == "aGk=" && rows[1]["name"] == "Bob" && rows[1]["score"] == 7 && rows[1]["active"] == 0 && rows[1]["data"] == nil, "sqlite rows types")
+v38 = verify(len(rows) == 2 && rows[0]["id"] == 1 && rows[0]["name"] == "Alice" && rows[0]["score"] == 10.5 && rows[0]["active"] == 1 && type(rows[0]["data"]) == "bytes" && bytes_to_text(rows[0]["data"]) == "hi" && rows[1]["name"] == "Bob" && rows[1]["score"] == 7 && rows[1]["active"] == 0 && rows[1]["data"] == nil, "sqlite rows types")
 v39 = verify(dbres[4][2]["rows"] == [{x: 42}], "sqlite memory")
 v40 = verify(dbres[6]["code"] == "E_DB" && dbres[7] == [], "sqlite rollback")
 v41 = verify(parse_json(dbres[5][2]["rows"][0]["v"])["a"] == 1, "sqlite json bind")
@@ -1456,7 +1473,8 @@ v41 = verify(parse_json(dbres[5][2]["rows"][0]["v"])["a"] == 1, "sqlite json bin
 v42 = verify(debug("d", 42) == 42 && log("info", "hello", {k: 1}) == nil, "debug/log")
 v43 = verify(attempt(fn() => fail("boom"), (e) => e["code"] == "E_USER" && e["msg"] == "boom"), "fail")
 "#;
-    let src = plan_src.replace("__DB__", db.to_str().unwrap());
+    let binfile = dir.join("test.bin");
+    let src = plan_src.replace("__DB__", db.to_str().unwrap()).replace("__BYTEFILE__", binfile.to_str().unwrap());
     let plan = write_plan(&dir, &src);
     let mut child = Command::new(bin()).args(["run", plan.to_str().unwrap(), "--", "--port=8123", "--verbose", "alpha", "beta"])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
@@ -1514,18 +1532,20 @@ cleanup = seq([fn() => v_file, fn() => remove_file(r), fn() => remove_file(a)])
     assert_eq!(code, 0, "file ops stderr: {err}");
     // HTTP server: GET, POST with headers, 404, handler error -> 500
     let port: u16 = 20000 + (std::process::id() % 10000) as u16;
-    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], hdr: req["headers"]["x-test"]}}, "/boom" => fail("boom"), _ => nil }, {max_requests: 4, timeout_ms: 4000})
+    let src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hello" => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hi"}, "/echo" => {status: 201, body: {method: req["method"], body: req["body"], blen: len(req["body_bytes"]), hdr: req["headers"]["x-test"]}}, "/bin" => {status: 200, body: bytes_from_ints([0, 1, 2, 255])}, "/boom" => fail("boom"), _ => nil }, {max_requests: 5, timeout_ms: 4000})
 client = seq([
   fn() => let _ = sleep_ms(350) in http_request("http://127.0.0.1:__PORT__/hello"),
   fn() => http_request("http://127.0.0.1:__PORT__/echo", {method: "POST", headers: {"X-Test": "yes"}, body: "abc"}),
   fn() => http_get("http://127.0.0.1:__PORT__/missing"),
-  fn() => exec("curl", ["-sS", "http://127.0.0.1:__PORT__/boom"])
+  fn() => exec("curl", ["-sS", "http://127.0.0.1:__PORT__/boom"]),
+  fn() => http_request("http://127.0.0.1:__PORT__/bin")
 ])
 v1 = verify(client[0]["status"] == 200 && client[0]["body"] == "hi", "http hello")
 e = parse_json(client[1]["body"])
-v2 = verify(client[1]["status"] == 201 && e["method"] == "POST" && e["body"] == "abc" && e["hdr"] == "yes", "http echo")
+v2 = verify(client[1]["status"] == 201 && e["method"] == "POST" && e["body"] == "abc" && e["blen"] == 3 && e["hdr"] == "yes", "http echo")
 v3 = verify(client[2]["status"] == 404 && client[2]["body"] == "not found", "http 404")
 v4 = verify(parse_json(client[3]["out"])["code"] == "E_USER", "http 500")
+v5 = verify(client[4]["status"] == 200 && client[4]["body_bytes"] == bytes_from_ints([0, 1, 2, 255]), "http binary body")
 "#.replace("__PORT__", &port.to_string());
     let plan = write_plan(&dir, &src);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);

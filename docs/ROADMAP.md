@@ -1,0 +1,24 @@
+# AIL-2 roadmap: closing the Python gap (AI-first)
+
+Goal: make AIL-2 a real replacement for AI-authored automation/data scripts,
+without turning it into Python. Keep the plan-graph model, structured JSON
+errors, explicit dataflow/`seq`, deterministic single-file modules, and AOT
+deployment. Work is ordered by how often real scripts hit the missing piece.
+
+| # | Step | Concrete deliverables | Acceptance | Status |
+|---|---|---|---|---|
+| 1 | Binary data + binary I/O | `bytes` value/contract type; binary-safe file/stdin I/O (`read_bytes`, `write_bytes`, `append_bytes`, `read_stdin_bytes`); `bytes_*` helpers; base64/hex/raw zlib/hash input; SQLite BLOB as bytes; HTTP `body`/`body_bytes` | interp + AOT tests for equality/index/len/validate, codecs, file round-trip, SQLite BLOB, HTTP binary response | **Done** (`docs/STDLIB.md` §bytes) |
+| 2 | HTML/XML DOM parsing | `html_parse`/`xml_parse` structured node tree (`tag`, `attrs`, `text`, `children`); `html_select`/`xml_find` basic tag/id/class/attr selector; entity decoding; malformed-input policy | parse nested HTML/XML, select nodes, text/attr extraction; interp + AOT tests | Pending |
+| 3 | Production HTTP/networking | pure-std HTTP/1.1 plain client (no curl for `http://`, redirects/timeouts/headers/binary); server chunked request bodies, keep-alive, concurrent connections; define TLS strategy (curl fallback; optional dynamic OpenSSL later) | local client/server tests: chunked, parallel requests, binary, connection errors; no curl dependency for plain HTTP | Pending |
+| 4 | Regex + time depth | regex lookaround and named captures (`(?P<name>...)`, `groups` map + `${name}` replacement); date timezone offsets/local formatting; (optional) gzip wrapper | targeted regex/date tests interp + AOT | Pending |
+| 5 | Crypto + compression suite | AES-GCM/CBC + HMAC/constant-time compare (pure Rust or dynamic OpenSSL), SHA-512, gzip; key/iv helpers | known-answer tests; clear error when optional system lib missing | Pending |
+| 6 | Streaming/interactive I/O | line/byte streaming helpers, process stdin/env/pipes (`sh_stream`/`exec_stream`), file stat/seek/append; HTTP streaming bodies | scripts can stream large data and interactive commands without buffering everything | Pending |
+| 7 | Diagnostics/test workflow | error provenance/dependency path in JSON errors; `ail2 test` runner over test plans; `ail2 fmt` or canonical printer; REPL/eval stdin; trace for AOT | failing nodes show dependency chain; `verify`/`attempt` plans run as a suite with summary | Pending |
+| 8 | Modules/packages + migration suite | module aliases/namespaces for flat `use`; local vendoring/package manifest (no central registry); migrate 3–5 real Python scripts and record token/LOC/gap findings | migration report; gaps filed as smaller tasks | Pending |
+
+Notes:
+- Step 1 keeps `Bytes` on the existing 0xFFF0 tag via a payload discriminator
+  (`MatrixData.bytes`), so no tag-space or hot-path regression.
+- No pip-equivalent registry: steps 7–8 target self-contained local modules plus
+  external tools via `sh`/`exec`. Ecosystem libraries outside stdlib are
+  explicitly out of scope for this roadmap.

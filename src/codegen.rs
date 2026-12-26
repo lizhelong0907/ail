@@ -41,6 +41,7 @@ fn type_code(t: &TypeExpr) -> String {
         TypeExpr::Any => "ast::TypeExpr::Any".into(),
         TypeExpr::Number => "ast::TypeExpr::Number".into(),
         TypeExpr::String => "ast::TypeExpr::String".into(),
+        TypeExpr::Bytes => "ast::TypeExpr::Bytes".into(),
         TypeExpr::Bool => "ast::TypeExpr::Bool".into(),
         TypeExpr::Nil => "ast::TypeExpr::Nil".into(),
         TypeExpr::List(None) => "ast::TypeExpr::List(None)".into(),
@@ -112,6 +113,10 @@ fn value_code(v: &Value) -> Result<String, AilError> {
     if let Some(xs) = v.as_floats_ref() {
         let parts: Vec<String> = xs.iter().map(|f| format!("Value::Num({})", float_lit(*f))).collect();
         return Ok(format!("Value::floats(vec![{}])", parts.join(", ")));
+    }
+    if let Some(bs) = v.as_bytes_ref() {
+        let parts: Vec<String> = bs.iter().map(|b| format!("{b}u8")).collect();
+        return Ok(format!("Value::bytes(vec![{}])", parts.join(", ")));
     }
     if v.as_recs_ref().is_some() || v.as_matrix_ref().is_some() {
         return value_code(&v.materialize_ints());

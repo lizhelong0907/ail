@@ -52,6 +52,9 @@ pub const BUILTINS: &[&str] = &[
     // stdlib (src/stdlib.rs)
     "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit",
     "append_file", "list_dir", "remove_file", "rename", "copy_file", "temp_dir", "file_size",
+    "bytes_from_text", "bytes_to_text", "bytes_to_text_lossy", "bytes_from_ints", "bytes_to_ints",
+    "bytes_slice", "bytes_concat", "read_bytes", "write_bytes", "append_bytes", "read_stdin_bytes",
+    "b64_decode_bytes", "hex_decode_bytes", "zlib_compress_bytes", "zlib_decompress_bytes",
     "b64_encode", "b64_decode", "hex_encode", "hex_decode", "sha256", "hmac_sha256",
     "zlib_compress", "zlib_decompress", "html_escape", "html_unescape", "html_text", "html_links", "http_request",
     "url_encode", "url_decode", "parse_query", "parse_url",
@@ -344,6 +347,7 @@ fn simple_kind(t: &TypeExpr) -> Option<&'static str> {
     match t {
         TypeExpr::Number => Some("number"),
         TypeExpr::String => Some("string"),
+        TypeExpr::Bytes => Some("bytes"),
         TypeExpr::Bool => Some("bool"),
         TypeExpr::Nil => Some("nil"),
         TypeExpr::List(_) => Some("list"),
@@ -367,6 +371,10 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::Binary(op, _, _) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") => Some("bool"),
         Expr::Ident(name) => contracts.get(name).and_then(|c| c.as_ref()).and_then(simple_kind),
         Expr::Let(_, _, body) => infer_kind(body, contracts),
+        Expr::Call(f, _) => match &**f {
+            Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes") => Some("bytes"),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1308,6 +1316,7 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
         match want {
             "any" => true,
             "string" => v.as_str_ref().is_some(),
+            "bytes" => v.as_bytes_ref().is_some(),
             "number" => v.as_int().is_some() || v.as_num().is_some(),
             "bool" => v.as_bool().is_some(),
             "nil" => v.is_nil(),
@@ -1318,7 +1327,7 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
     };
     if let Some(t0) = schema.as_str_ref() {
         if t0 == "any" { return; }
-        if !matches!(t0, "string" | "number" | "bool" | "nil" | "list" | "map") {
+        if !matches!(t0, "string" | "bytes" | "number" | "bool" | "nil" | "list" | "map") {
             errs.push(format!("{path}: unknown schema type `{t0}`"));
         } else if !type_ok(t0, v) {
             errs.push(format!("{path}: expected {t0}, got {} ({})", v.type_name(), v.display()));
@@ -1331,7 +1340,7 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
                 Some(s) => s.to_string(),
                 None => { errs.push(format!("{path}: schema type must be a string, got {}", tv.type_name())); return; }
             };
-            if !matches!(t.as_str(), "string" | "number" | "bool" | "nil" | "list" | "map" | "any") {
+            if !matches!(t.as_str(), "string" | "bytes" | "number" | "bool" | "nil" | "list" | "map" | "any") {
                 errs.push(format!("{path}: unknown schema type `{t}`"));
                 return;
             }
@@ -1417,6 +1426,7 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     if let (Some(x), Some(y)) = (b.as_floats_ref(), a.as_list_ref()) {
         return x.len() == y.len() && x.iter().zip(y.iter()).all(|(f, v)| values_equal(&Value::Num(*f), v));
     }
+    if let (Some(x), Some(y)) = (a.as_bytes_ref(), b.as_bytes_ref()) { return x == y; }
     if let (Some(x), Some(y)) = (a.as_matrix_ref(), b.as_matrix_ref()) {
         return x.width == y.width && x.flat.len() == y.flat.len() && x.flat.iter().zip(y.flat.iter()).all(|(a, b)| values_equal(a, b));
     }
@@ -1485,6 +1495,13 @@ fn index_value(av: Value, bv: Value, node: &str) -> Result<Value, AilError> {
             let idx = n as isize;
             if idx < 0 || idx as usize >= xs.len() { return Err(err("E_INDEX", format!("index {n} out of range (len {})", xs.len()), node)); }
             return Ok(Value::Num(xs[idx as usize]));
+        }
+    }
+    if let Some(bs) = av.as_bytes_ref() {
+        if let Some(n) = idx_of(&bv) {
+            let idx = n as isize;
+            if idx < 0 || idx as usize >= bs.len() { return Err(err("E_INDEX", format!("index {n} out of range (len {})", bs.len()), node)); }
+            return Ok(Value::Int(bs[idx as usize] as i64));
         }
     }
     if let Some(mx) = av.as_matrix_ref() {
@@ -3161,6 +3178,33 @@ fn try_recs_builtin(name: &str, args: &[Value], node: &str) -> Option<Result<Val
     }
 }
 
+fn try_bytes_builtin(name: &str, args: &[Value], node: &str) -> Option<Result<Value, AilError>> {
+    let bs = args.first()?.as_bytes_ref()?;
+    match name {
+        "len" => { if args.len() != 1 { return None; } Some(Ok(Value::Int(bs.len() as i64))) }
+        "get" => {
+            if args.len() != 2 { return None; }
+            let n = if let Some(i) = args[1].as_int() { Some(i as f64) } else { args[1].as_num() };
+            if let Some(n) = n {
+                let idx = n as isize;
+                if idx < 0 || idx as usize >= bs.len() { Some(Ok(Value::Nil)) } else { Some(Ok(Value::Int(bs[idx as usize] as i64))) }
+            } else { Some(Err(err("E_TYPE", "get: cannot index bytes", node))) }
+        }
+        "has" => {
+            if args.len() != 2 { return None; }
+            let idx = if let Some(i) = args[1].as_int() { Some(i) } else { args[1].as_num().map(|n| n as i64) };
+            if let Some(idx) = idx { Some(Ok(Value::Bool(idx >= 0 && (idx as usize) < bs.len()))) }
+            else { Some(Err(err("E_TYPE", "has: cannot test bytes", node))) }
+        }
+        "values" => { if args.len() == 1 { Some(Ok(args[0].clone())) } else { None } }
+        "json" => { if args.len() == 1 { Some(Ok(Value::str(match args[0].to_json() { Ok(s) => s, Err(e) => return Some(Err(err("E_TYPE", e, node))) }))) } else { None } }
+        "str" => { if args.len() == 1 { Some(Ok(Value::str(args[0].display()))) } else { None } }
+        "type" => { if args.len() == 1 { Some(Ok(Value::str("bytes"))) } else { None } }
+        "print" => { if args.len() == 1 { println!("{}", args[0].display()); Some(Ok(Value::Nil)) } else { None } }
+        _ => None,
+    }
+}
+
 fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     if args.get(0).map(|v| v.as_ints_ref().is_some()).unwrap_or(false) {
         if let Some(res) = try_int_list_builtin(name, &args, node, holes) { return res; }
@@ -3177,6 +3221,8 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
     } else if args.get(0).map(|v| v.as_matrix_ref().is_some()).unwrap_or(false) {
         if let Some(res) = try_matrix_builtin(name, &args, node) { return res; }
         args[0] = args[0].materialize_ints();
+    } else if args.get(0).map(|v| v.as_bytes_ref().is_some()).unwrap_or(false) {
+        if let Some(res) = try_bytes_builtin(name, &args, node) { return res; }
     }
     for a in args.iter_mut().skip(1) {
         if a.as_ints_ref().is_some() || a.as_strs_ref().is_some() || a.as_floats_ref().is_some() || a.as_recs_ref().is_some() || a.as_matrix_ref().is_some() { *a = a.materialize_ints(); }
@@ -4288,6 +4334,7 @@ fn curl_request(method: &str, url: &str, body: Option<&str>, node: &str) -> Resu
     let mut m = BTreeMap::new();
     m.insert("status".into(), Value::Int(status));
     m.insert("body".into(), Value::str(resp_body.to_string()));
+    m.insert("body_bytes".into(), Value::bytes(resp_body.as_bytes().to_vec()));
     Ok(Value::map(m))
 }
 
@@ -4389,6 +4436,11 @@ pub mod rt {
             if idx < 0 || idx >= nrows { return Err(AilError::new("E_INDEX", format!("index {n} out of range (len {})", nrows)).with_node(node)); }
             let i = idx as usize; let nc = r.ncols;
             return Ok(Value::recs_row_value(&r.keys, &r.flat[i * nc..i * nc + nc]));
+        }
+        if let Some(bs) = v.as_bytes_ref() {
+            let nrows = bs.len() as isize;
+            if idx < 0 || idx >= nrows { return Err(AilError::new("E_INDEX", format!("index {n} out of range (len {})", nrows)).with_node(node)); }
+            return Ok(Value::Int(bs[idx as usize] as i64));
         }
         if let Some(mx) = v.as_matrix_ref() {
             let nrows = mx.nrows() as isize;
