@@ -10,6 +10,13 @@
 - AOT codegen emits direct stack-slice calls (`eval::rt::hot1/2/3`) for fixed-arity hot stdlib builtins
   (`vec_*`, `dict_*`, `buf_*`, `net_read*`, `net_write`, `net_close`, `net_peer`, `net_local`), bypassing the
   generic `Vec<Value>` + `call_builtin` dispatch.
+- AOT int-state loop fast paths (`loop_while` scalar and tuple register loops) now accept outer node variables as
+  bounds/constants: each is snapshotted once into an i128 register before the loop (`.as_int()`, fallback to the
+  generic path when non-int), so `loop_while([0, 0], s => s[1] < n, ...)` with a node `n` runs register-fast
+  (200k iterations: 24 ms → <1 ms) instead of falling back to per-iteration list allocation.
+- Test fix: `builtin_tls_server_and_mutual_tls_work` retries the untrusted / missing-client-cert probe only on
+  connection refused (inline in the client `seq`, keeping clients in the same AIL layer as `http_serve`);
+  documented the `http_serve` layering deadlock in STDLIB/AI_PROMPT.
 - Test ports: all integration tests use disjoint port windows (fixed flaky parallel overlap in the TLS mTLS test).
 
 ### Ecosystem (v1, part 3) — TLS over raw sockets, self-hosted Redis/SMTP/MQTT, property+fuzz tests

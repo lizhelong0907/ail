@@ -205,48 +205,65 @@ fn compile_bool2(e: &Expr, params: &[String], vars: &[&str]) -> Option<String> {
 /// Numeric/bool expression compiler for inlined `loop_while` state: scalar state is a single i128
 /// register (`__lwv`), tuple state is fixed list state `[a, b, ...]` unboxed into `__lwv0..` registers
 /// (index `st[k]` reads `__lwvK`), so multi-variable loops never allocate a list per iteration.
-fn st_num(e: &Expr, params: &[String], tuple_n: Option<usize>) -> Option<String> {
+struct StCtx<'a> {
+    params: &'a [String],
+    tuple_n: Option<usize>,
+    scope: &'a HashMap<String, String>,
+    ext: Vec<(String, String)>,
+}
+
+fn st_num(e: &Expr, cx: &mut StCtx) -> Option<String> {
     match e {
         Expr::Int(i) => Some(format!("({i}i128)")),
         Expr::Ident(n) => {
-            if tuple_n.is_none() && params.len() == 1 && &params[0] == n { Some("(__lwv)".to_string()) } else { None }
+            if cx.tuple_n.is_none() && cx.params.len() == 1 && &cx.params[0] == n { return Some("(__lwv)".to_string()); }
+            if cx.params.iter().any(|p| p == n) { return None; }
+            if n.starts_with("__") { return None; }
+            let src = cx.scope.get(n)?;
+            let reg = format!("__lwe{}", cx.ext.len());
+            cx.ext.push((reg.clone(), src.clone()));
+            Some(format!("({reg})"))
         }
         Expr::Index(base, idx) => {
-            let n = tuple_n?;
+            let n = cx.tuple_n?;
             if let (Expr::Ident(bn), Expr::Int(k)) = (&**base, &**idx) {
-                if params.len() == 1 && &params[0] == bn && *k >= 0 && (*k as usize) < n {
+                if cx.params.len() == 1 && &cx.params[0] == bn && *k >= 0 && (*k as usize) < n {
                     return Some(format!("(__lwv{k} as i128)"));
                 }
             }
             None
         }
-        Expr::Unary(op, x) if op == "-" => Some(format!("eval::rt::fast_neg({})?", st_num(x, params, tuple_n)?)),
+        Expr::Unary(op, x) if op == "-" => Some(format!("eval::rt::fast_neg({})?", st_num(x, cx)?)),
         Expr::Binary(op, a, b) => {
             let fname = match op.as_str() { "+" => "add", "-" => "sub", "*" => "mul", "%" => "rem", _ => return None };
-            let av = st_num(a, params, tuple_n)?;
-            let bv = st_num(b, params, tuple_n)?;
+            let av = st_num(a, cx)?;
+            let bv = st_num(b, cx)?;
             Some(format!("eval::rt::fast_{fname}(({av}), ({bv}))?"))
         }
         _ => None,
     }
 }
 
-fn st_bool(e: &Expr, params: &[String], tuple_n: Option<usize>) -> Option<String> {
+fn st_bool(e: &Expr, cx: &mut StCtx) -> Option<String> {
     match e {
         Expr::Bool(b) => Some(b.to_string()),
-        Expr::Unary(op, x) if op == "!" => Some(format!("(!({}))", st_bool(x, params, tuple_n)?)),
+        Expr::Unary(op, x) if op == "!" => Some(format!("(!({}))", st_bool(x, cx)?)),
         Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
-            let av = st_bool(a, params, tuple_n)?;
-            let bv = st_bool(b, params, tuple_n)?;
+            let av = st_bool(a, cx)?;
+            let bv = st_bool(b, cx)?;
             Some(format!("(({av}) {op} ({bv}))"))
         }
         Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
-            let av = st_num(a, params, tuple_n)?;
-            let bv = st_num(b, params, tuple_n)?;
+            let av = st_num(a, cx)?;
+            let bv = st_num(b, cx)?;
             Some(format!("(({av}) {op} ({bv}))"))
         }
         _ => None,
     }
+}
+
+fn st_ext_decls(ext: &[(String, String)]) -> String {
+    ext.iter().map(|(reg, src)| format!("let {reg}: i128 = match ({src}).as_int() {{ Some(__x) => __x as i128, None => return None }};")).collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -563,10 +580,13 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     "{{ let mut {st} = __lw_init; let {nlv} = loop {{ let {sp1} = {st}.clone(); let __lwc = ({condc})?; if !__lwc.truthy() {{ break {st}; }} let {sp2} = {st}.clone(); let __lwb = ({bodyc})?; if let Some(__lwm) = __lwb.as_map_ref() {{ if __lwm.len() == 1 {{ if let Some(__lws) = __lwm.get(\"__ail2_stop__\") {{ break __lws.clone(); }} if let Some(__lwc2) = __lwm.get(\"__ail2_continue__\") {{ {st} = __lwc2.clone(); continue; }} }} }} if __lwb.is_nil() {{ break {st}; }} {st} = __lwb; }}; Ok({nlv}) }}"
                                 );
                                 // Numeric fast path: pure-int cond/body lambdas run as an i128 register loop.
-                                if let Some(cb) = st_bool(cbody, cparams, None) {
-                                    if let Some(nb) = st_num(bbody, bparams, None) {
+                                let mut scx = StCtx { params: cparams, tuple_n: None, scope, ext: Vec::new() };
+                                if let Some(cb) = st_bool(cbody, &mut scx) {
+                                    scx.params = bparams;
+                                    if let Some(nb) = st_num(bbody, &mut scx) {
+                                        let ext_decls = st_ext_decls(&scx.ext);
                                         return Ok(format!(
-                                            "{{ let __lw_init = ({initc})?; let __lw_fast = if let Some(__lw_i0) = __lw_init.as_int() {{ let mut __lw_i: i128 = __lw_i0 as i128; let mut __lw_ok = true; loop {{ let __lwv: i128 = __lw_i; let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => {{ __lw_ok = false; break; }} }} let __lw_n = (|| -> Option<i128> {{ Some({nb}) }})(); match __lw_n {{ Some(__nv) => {{ if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __lw_ok = false; break; }} __lw_i = __nv; }}, None => {{ __lw_ok = false; break; }} }} }} if __lw_ok {{ Some(eval::rt::int_or_num_pub(__lw_i)) }} else {{ None }} }} else {{ None }}; match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                            "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_i0 = __lw_init.as_int()?; let mut __lw_i: i128 = __lw_i0 as i128; {ext_decls} loop {{ let __lwv: i128 = __lw_i; let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} let __lw_n = (|| -> Option<i128> {{ Some({nb}) }})(); match __lw_n {{ Some(__nv) => {{ if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ return None; }} __lw_i = __nv; }}, None => return None }} }} Some(eval::rt::int_or_num_pub(__lw_i)) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
                                         ));
                                     }
                                 }
@@ -575,19 +595,21 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 if let Expr::List(items) = &**bbody {
                                     let n = items.len();
                                     if (1..=8).contains(&n) {
-                                        if let Some(cb) = st_bool(cbody, cparams, Some(n)) {
+                                        let mut tcx = StCtx { params: cparams, tuple_n: Some(n), scope, ext: Vec::new() };
+                                        if let Some(cb) = st_bool(cbody, &mut tcx) {
                                             let mut bexprs = Vec::new();
                                             let mut ok = true;
                                             for it in items {
-                                                match st_num(it, bparams, Some(n)) { Some(x) => bexprs.push(x), None => { ok = false; break; } }
+                                                match st_num(it, &mut tcx) { Some(x) => bexprs.push(x), None => { ok = false; break; } }
                                             }
                                             if ok {
                                                 let decls: String = (0..n).map(|k| format!("let mut __lwv{k}: i128 = match __lw_xs[{k}].as_int() {{ Some(__x) => __x as i128, None => return None }};")).collect();
+                                                let ext_decls = st_ext_decls(&tcx.ext);
                                                 let assign: String = (0..n).map(|k| format!("if __lw_arr[{k}] < i64::MIN as i128 || __lw_arr[{k}] > i64::MAX as i128 {{ return None; }} __lwv{k} = __lw_arr[{k}];")).collect();
                                                 let ret: String = (0..n).map(|k| format!("__lwv{k} as i64")).collect::<Vec<_>>().join(", ");
                                                 let arr: String = bexprs.join(", ");
                                                 return Ok(format!(
-                                                    "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} let __lw_arr = (|| -> Option<[i128; {n}]> {{ Some([{arr}]) }})(); match __lw_arr {{ Some(__lw_arr) => {{ {assign} }}, None => return None }} }} Some(Value::ints(vec![{ret}])) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                                    "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} {ext_decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} let __lw_arr = (|| -> Option<[i128; {n}]> {{ Some([{arr}]) }})(); match __lw_arr {{ Some(__lw_arr) => {{ {assign} }}, None => return None }} }} Some(Value::ints(vec![{ret}])) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
                                                 ));
                                             }
                                         }

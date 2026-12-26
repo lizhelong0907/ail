@@ -63,7 +63,7 @@ Median of 7 runs, process-inclusive ms, 1e6 iterations.
 | loop | AOT before | AOT now | interpreter |
 |---|---|---|---|
 | scalar `loop_while(0, i => i < 1e6, i => i + 1)` | 16.5 ms (inlined) / 158 ms (builtin) | **1.09 ms** (i128 fast path) | 76 ms |
-| tuple state `loop_while([a, i], s => s[1] < 1e6, s => [s[0] + s[1] % 7, s[1] + 1])` | 158 ms (builtin) / 110 ms (1 list per iteration) | **≤5 ms** (state unboxed into i128 registers `__lwv0..`) | 270 ms |
+| tuple state `loop_while([a, i], s => s[1] < 1e6, s => [s[0] + s[1] % 7, s[1] + 1])` | 158 ms (builtin) / 110 ms (1 list per iteration) | **≤5 ms** (state unboxed into i128 registers `__lwv0..`; outer node bounds snapshotted into registers before the loop, non-int values fall back) | 270 ms |
 | list state with non-int / nested fields | 158 ms (builtin) | 110–210 ms (Value-bound: one list per iteration) | 207 ms |
 
 AOT inlines literal-lambda `loop_while` into a native Rust `loop`; pure-int cond/body shapes run as an i128

@@ -376,6 +376,12 @@ entities decoded) both return a document node:
   `timeout_ms` is the per-connection idle timeout; with `max_requests > 0` the
   call returns once that many requests have been handled. Returns
   `{port, served, host, tls, http2: true}`.
+  Layering note: a node barrier finishes only when every node in its layer has finished, so the
+  client nodes must run in the SAME layer as `http_serve` (they depend only on the same inputs, e.g.
+  `cert`), not on an intermediate node — otherwise the client layer waits for the server and the
+  server waits for the client. Inline retries in the client's `seq([...])` instead of separate
+  retry-helper nodes. Failed TLS handshakes do not count toward `max_requests`; redirects followed by
+  `http_request` do count (one request per hop).
 
 
 ## WebSocket (`ws_exchange`, `ws_serve`)

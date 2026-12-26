@@ -1925,15 +1925,16 @@ srv = http_serve(__PORT__, req => when req["path"] {
   _ => nil
 }, {max_requests: 6, timeout_ms: 5000, tls_cert: cert, tls_key: key})
 srv2 = http_serve(__PORT2__, req => {status: 200, body: "mtls ok"}, {max_requests: 1, timeout_ms: 5000, tls_cert: cert, tls_key: key, tls_client_ca: cert})
+probe = (url, opts) => loop_while({tries: 0, out: nil}, fn(st) => st["tries"] < 60 and (st["out"] == nil or st["out"]["code"] == "E_HTTP"), fn(st) => let _ = sleep_ms(250) in let r = attempt(fn() => http_request(url, opts), (e) => {code: e["code"], msg: e["msg"]}) in {tries: st["tries"] + 1, out: r})
 cl = seq([
-  fn() => let _ = sleep_ms(2500) in attempt(fn() => http_request("https://127.0.0.1:__PORT__/hello"), (e) => e["code"]),
+  fn() => probe("https://127.0.0.1:__PORT__/hello", {})["out"],
   fn() => http_request("https://127.0.0.1:__PORT__/hello", {ca_file: cert}),
   fn() => http_request("https://localhost:__PORT__/hello", {ca_file: cert}),
   fn() => http_request("https://127.0.0.1:__PORT__/bin", {ca_file: cert}),
   fn() => http_request("https://127.0.0.1:__PORT__/redirect", {ca_file: cert}),
   fn() => http_post("https://127.0.0.1:__PORT__/hello", "x", {ca_file: cert})
 ])
-v0 = verify(cl[0] == "E_TLS", "https server rejects untrusted")
+v0 = verify(cl[0]["code"] == "E_TLS", "https server rejects untrusted (got " + str(cl[0]) + ")")
 j1 = parse_json(cl[1]["body"])
 v1 = verify(cl[1]["status"] == 200 && j1["msg"] == "hi tls" && j1["tls"] == true && j1["method"] == "GET", "https server ca_file")
 v2 = verify(cl[2]["status"] == 200 && parse_json(cl[2]["body"])["msg"] == "hi tls", "https server localhost")
@@ -1941,10 +1942,10 @@ v3 = verify(cl[3]["body_bytes"] == bytes_from_ints([0, 1, 2, 255]), "https serve
 v4 = verify(cl[4]["status"] == 200 && parse_json(cl[4]["body"])["msg"] == "hi tls" && cl[4]["url"] == "https://127.0.0.1:__PORT__/hello", "https server redirect")
 v5 = verify(cl[5]["status"] == 200 && parse_json(cl[5]["body"])["method"] == "POST", "https server post")
 cl2 = seq([
-  fn() => let _ = sleep_ms(2500) in attempt(fn() => http_request("https://127.0.0.1:__PORT2__/x", {ca_file: cert}), (e) => e["code"]),
+  fn() => probe("https://127.0.0.1:__PORT2__/x", {ca_file: cert})["out"],
   fn() => http_request("https://127.0.0.1:__PORT2__/x", {ca_file: cert, cert_file: cert, key_file: key})
 ])
-v6 = verify(cl2[0] == "E_TLS", "mtls rejects missing client cert (got " + str(cl2[0]) + ")")
+v6 = verify(cl2[0]["code"] == "E_TLS", "mtls rejects missing client cert (got " + str(cl2[0]) + ")")
 v7 = verify(cl2[1]["status"] == 200 && cl2[1]["body"] == "mtls ok", "mtls client cert succeeds")
 "#.replace("__CERT__", cert.to_str().unwrap())
    .replace("__KEY__", key.to_str().unwrap())
@@ -3141,7 +3142,14 @@ o = loop_while([9223372036854775800, 0], fn(s) => s[1] < 4, fn(s) => [s[0] + 100
 st = loop_while(["x", 0], fn(s) => s[1] < 5, fn(s) => [s[0] + "y", s[1] + 1])
 br = loop_while([0, 0], fn(s) => s[1] < 100, fn(s) => when s[1] == 10 { true => stop([s[0], -1]), _ => [s[0] + s[1], s[1] + 1] })
 nx = loop_while(0, fn(i) => i < 10, fn(i) => when i == 7 { true => stop(i * 100), _ => i + 1 })
-print(a[0], a[1], t3, f, o, st, br, nx)
+# fast path with outer node bounds (registers snapshotted before the loop) and a non-int bound fallback
+nb = 50000
+k = 7
+ob = loop_while([0, 0], fn(s) => s[1] < nb, fn(s) => [s[0] + s[1] % k, s[1] + 1])
+vfy = verify(ob == [fold(range(nb), 0, fn(acc, x) => acc + x % k), nb], "outer-bound tuple fast path")
+fb = 5.5
+ob2 = loop_while([0, 0], fn(s) => s[1] < fb, fn(s) => [s[0] + 1, s[1] + 1])
+print(a[0], a[1], t3, f, o, st, br, nx, ob, ob2)
 "#;
     let plan = write_plan(&dir, src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
