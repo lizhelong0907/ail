@@ -76,6 +76,7 @@ Median of 7 runs, process-inclusive ms, 1e6 iterations.
 | scalar `loop_while(0, i => i < 1e6, i => i + 1)` | 16.5 ms (inlined) / 158 ms (builtin) | **1–2 ms** (i128 register / affine fast path) | **~2–3 ms** (affine register loop; was 27 ms in the int stack path, 76 ms generic) |
 | tuple state `loop_while([a, i], s => s[1] < 1e6, s => [s[0] + s[1] % 7, s[1] + 1])` | 158 ms (builtin) / 110 ms (1 list per iteration) | **5–7 ms** (state unboxed into i128 registers `__lwv0..`; outer node bounds snapshotted into registers before the loop, non-int values fall back) | **~23 ms** (i128 register-program loop; was 270 ms generic) |
 | nested fixed-shape list state `loop_while([[0,0],[0,0]], s => s[0][0] < 2e5, s => [[s[0][0]+1, (s[0][1]+s[0][0])%7], s[1]])` | 36 ms AOT / 77 ms interp | **2–4 ms** (flattened into flat i128 registers; row alias `s[k]` copied slot-wise) | **5–6 ms** (same flattened register tight loop; was 77 ms with per-iteration nested list allocation) |
+| nested fixed-shape mixed state `loop_while([[0.0,1.0],[2.0,3.0]], s => s[0][0] < 2e5, s => [[s[0][0]+1.0, s[0][1]+s[1][0]*0.25], [s[1][0]+0.5, s[1][1]+1.0]])` (+ bool/int row-alias loop) | 53 ms AOT / 104 ms interp (generic, one nested list per iteration) | **~1 ms** (flattened registers with typed i128/f64/bool slots; row aliases kind-checked) | **~9 ms** (same flattened typed-register program; was 104 ms) |
 | list state with non-int / nested fields | 158 ms (builtin) | 110–210 ms (Value-bound: one list per iteration) | 207 ms |
 | `when` in loop body: bind `when s[1] + 1 { j => j }` (200k) | 18–20 ms (VM) | **<1 ms** (arm compiled into the i128 register loop, no per-iteration `BTreeMap`) | 57–62 ms |
 | `when` in loop body: bool literal `when true { true => …, _ => … }` (200k) | 16–18 ms (VM) | **<1 ms** | 50–57 ms |
@@ -88,10 +89,11 @@ Median of 7 runs, process-inclusive ms, 1e6 iterations.
 AOT inlines literal-lambda `loop_while` into a native Rust `loop`; pure-int cond/body shapes run as an i128
 register loop with checked overflow → fallback. Fixed-length int list states (`[a, b, ...]`, 1..=8 elements,
 indexing `s[k]` only) are unboxed into `__lwv0..` i128 registers, so two/three-variable accumulator loops
-never allocate a list per iteration. Fixed-shape nested int list states (`[[a, b], [c, d]]`, up to 4×4/12
-slots) are flattened the same way in both AOT (`NcCtx` nested indexing) and the interpreter tight register
-loop (`try_lw_fast_tight`), including unchanged-row aliases (`s[1]`); scalar affine loops (`i < B`, `i + K`)
-compile to a direct predicate + checked-affine tight loop. Overflow, `% 0`, non-int/mixed elements, dynamic
+never allocate a list per iteration. Fixed-shape nested scalar list states (`[[a, b], [c, d]]`, up to 4×4/12
+slots, int/float/bool or mixed, including unchanged-row aliases `s[1]`) are flattened the same way in both
+AOT (`NcCtx` nested indexing with typed i128/f64/bool slots) and the interpreter typed register loop
+(flattened int shapes use `try_lw_fast_tight`, mixed/float shapes use the typed `NVal` path); scalar affine loops (`i < B`, `i + K`)
+compile to a direct predicate + checked-affine tight loop. Overflow, `% 0`, non-scalar elements, dynamic
 shapes and unsupported bodies fall back to the generic path with identical results. `when` expressions made of wildcard / untyped bind / literal arms
 (plus guards and nested `when`) are compiled directly into the i128 register loop; list/map/typed-bind
 patterns fall back to the generic path. A loop body containing exactly one `when <hot builtin>(args) { _ => expr }`

@@ -979,9 +979,10 @@ Nested calls are capped at 1000 (`E_DEPTH`, catchable with `attempt`) — deep r
 crash; use `loop_while` for long iterations.
 
 Performance: scalar affine int states, fixed-length int/float/mixed tuple states, and fixed-shape nested
-int list states (`[[a,b],[c,d]]`, including row aliases `s[k]`) run as register loops in both interpreter
-and AOT (no per-iteration list allocation); overflow, `% 0`, non-int elements, dynamic shapes and bodies
-using unsupported forms fall back to the generic loop with identical results and errors — see `BENCH.md`.
+scalar list states (`[[a,b],[c,d]]` with int/float/bool slots up to 4×4/12 slots, including row aliases
+`s[k]`) run as register loops in both interpreter and AOT (no per-iteration list allocation); overflow,
+`% 0`, dynamic shapes, non-scalar elements and bodies using unsupported forms fall back to the generic
+loop with identical results and errors — see `BENCH.md`.
 
 ## Concurrency (`task`, `channel`, `cell`)
 

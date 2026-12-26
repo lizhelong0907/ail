@@ -2,6 +2,18 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Nested mixed int/float/bool `loop_while` state register fast path
+- `loop_while` with fixed-shape nested rows containing int/float/bool slots (`[[0.0, 1.0], [2.0, 3.0]]`,
+  `[[0, true], [2.5, false]]`, up to 4×4/12 slots, row aliases `s[k]` allowed when kinds match) now runs in
+  registers in both interpreter and AOT instead of allocating nested lists per iteration.
+  Interpreter: `try_lw_fast_float` detects mixed nested rows and uses flattened `NVal` slots (extended
+  `neval` result buffer to 12 slots, nested indexing and row-alias body compilation, typed result rows).
+  AOT: `nested_slot_kinds` accepts mixed kinds and the `NcCtx` nested template emits typed
+  `i128`/`f64`/`bool` registers with per-slot kind checks, alias kind checks and typed row output.
+  200k-step mixed float nested loop (+ bool/int alias loop): interpreter 104 ms → ~9 ms (~11×), AOT
+  53 ms → ~1 ms (~50×); output/errors identical (integration test
+  `loop_while_nested_and_affine_register_fast_paths` extended with a forced-generic parity check).
+
 ### AI availability evaluation v5 (multi-file projects) + retry-helper fix
 - Added `experiment/eval_v5_projects.py`: model returns a JSON object mapping relative filenames
   to AIL-2 source; validator writes all files and runs `ail2 run main.ail2` (up to 3 attempts).

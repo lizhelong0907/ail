@@ -5336,7 +5336,7 @@ fn nv_range_ok(v: i128) -> bool { v >= i64::MIN as i128 && v <= i64::MAX as i128
 /// Register-stack evaluator for typed numeric/bool state loops (int, float and bool slots).
 /// Any overflow / division by zero / unsupported op returns None so the generic loop replays the
 /// iteration (expressions are pure, so replay is always safe) and raises the real error.
-fn neval(ops: &[NOp], vals: &[NVal], out: &mut [NVal; 8]) -> Option<usize> {
+fn neval(ops: &[NOp], vals: &[NVal], out: &mut [NVal; 12]) -> Option<usize> {
     let mut st = [NVal::I(0); 32];
     let mut sp: usize = 0;
     macro_rules! push { ($v:expr) => {{ if sp >= 32 { return None; } st[sp] = $v; sp += 1; }}; }
@@ -5436,6 +5436,7 @@ fn neval(ops: &[NOp], vals: &[NVal], out: &mut [NVal; 8]) -> Option<usize> {
 struct FfComp<'a> {
     param: &'a str,
     scalar: bool,
+    nested: Option<(usize, usize)>,
     slot_kinds: Vec<NKind>,
     state_n: usize,
     base: usize,
@@ -5477,6 +5478,17 @@ fn nk_compile(c: &mut FfComp, e: &Expr, ops: &mut Vec<NOp>) -> Option<NKind> {
             Some(k)
         }
         Expr::Index(base, idx) => {
+            if let Some((rows, cols)) = c.nested {
+                if let Expr::Index(inner, cidx) = &**base {
+                    if let (Expr::Ident(n), Expr::Int(r), Expr::Int(cc)) = (&**inner, &**cidx, &**idx) {
+                        if n == c.param && *r >= 0 && *cc >= 0 && (*r as usize) < rows && (*cc as usize) < cols {
+                            let kk = (*r as usize) * cols + (*cc as usize);
+                            ops.push(NOp::Val(kk as u8));
+                            return Some(c.slot_kinds[kk]);
+                        }
+                    }
+                }
+            }
             if let (Expr::Ident(n), Expr::Int(k)) = (&**base, &**idx) {
                 if n == c.param && !c.scalar && *k >= 0 && (*k as usize) < c.state_n {
                     ops.push(NOp::Val(*k as u8));
@@ -5580,30 +5592,64 @@ fn try_lw_fast_float(args: &[Value]) -> Option<LwOutcome> {
     let bl = args[2].as_lambda()?;
     if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
     let init = &args[0];
-    let (mut vals, slot_kinds, state_n, scalar): (Vec<NVal>, Vec<NKind>, usize, bool);
+    let (mut vals, slot_kinds, state_n, scalar, nested): (Vec<NVal>, Vec<NKind>, usize, bool, Option<(usize, usize)>);
     if let Some(f) = init.as_num() {
-        vals = vec![NVal::F(f)]; slot_kinds = vec![NKind::Float]; state_n = 1; scalar = true;
+        vals = vec![NVal::F(f)]; slot_kinds = vec![NKind::Float]; state_n = 1; scalar = true; nested = None;
     } else if let Some(xs) = init.as_floats_ref() {
         let n = xs.len();
         if n == 0 || n > 8 { return None; }
         vals = xs.iter().map(|f| NVal::F(*f)).collect();
-        slot_kinds = vec![NKind::Float; n]; state_n = n; scalar = false;
+        slot_kinds = vec![NKind::Float; n]; state_n = n; scalar = false; nested = None;
     } else if init.as_ints_ref().is_some() {
         return None; // all-int lists use the dedicated int fast path
     } else if let Some(xs) = init.as_list_ref() {
+        // Try a flat scalar list first.
         let n = xs.len();
-        if n == 0 || n > 8 { return None; }
-        let mut v = Vec::with_capacity(n);
-        let mut ks = Vec::with_capacity(n);
-        let mut any_float = false;
-        for x in xs.iter() {
-            if let Some(b) = x.as_bool() { v.push(NVal::B(b)); ks.push(NKind::Bool); }
-            else if let Some(i) = x.as_int() { v.push(NVal::I(i as i128)); ks.push(NKind::Int); }
-            else if let Some(f) = x.as_num() { v.push(NVal::F(f)); ks.push(NKind::Float); any_float = true; }
-            else { return None; }
-        }
-        if !any_float { return None; }
-        vals = v; slot_kinds = ks; state_n = n; scalar = false;
+        if n > 0 && n <= 8 {
+            let mut v = Vec::with_capacity(n);
+            let mut ks = Vec::with_capacity(n);
+            let mut any_float = false;
+            let mut flat = true;
+            for x in xs.iter() {
+                if let Some(b) = x.as_bool() { v.push(NVal::B(b)); ks.push(NKind::Bool); }
+                else if let Some(i) = x.as_int() { v.push(NVal::I(i as i128)); ks.push(NKind::Int); }
+                else if let Some(f) = x.as_num() { v.push(NVal::F(f)); ks.push(NKind::Float); any_float = true; }
+                else { flat = false; break; }
+            }
+            if flat {
+                if !any_float { return None; }
+                vals = v; slot_kinds = ks; state_n = n; scalar = false; nested = None;
+            } else {
+                // Fixed-shape nested scalar rows: [[int|float|bool, ...], ...]
+                let rows = xs.len();
+                if rows == 0 || rows > 4 { return None; }
+                let mut v: Vec<NVal> = Vec::new();
+                let mut ks: Vec<NKind> = Vec::new();
+                let mut cols: Option<usize> = None;
+                for row in xs.iter() {
+                    let mut rv: Vec<NVal> = Vec::new();
+                    let mut rk: Vec<NKind> = Vec::new();
+                    if let Some(fs) = row.as_floats_ref() {
+                        for f in fs { rv.push(NVal::F(*f)); rk.push(NKind::Float); }
+                    } else if let Some(is) = row.as_ints_ref() {
+                        for i in is { rv.push(NVal::I(*i as i128)); rk.push(NKind::Int); }
+                    } else if let Some(rlist) = row.as_list_ref() {
+                        for x in rlist.iter() {
+                            if let Some(b) = x.as_bool() { rv.push(NVal::B(b)); rk.push(NKind::Bool); }
+                            else if let Some(i) = x.as_int() { rv.push(NVal::I(i as i128)); rk.push(NKind::Int); }
+                            else if let Some(f) = x.as_num() { rv.push(NVal::F(f)); rk.push(NKind::Float); }
+                            else { return None; }
+                        }
+                    } else { return None; }
+                    if rv.is_empty() || rv.len() > 4 { return None; }
+                    match cols { None => cols = Some(rv.len()), Some(c) if c == rv.len() => {}, _ => return None }
+                    v.extend_from_slice(&rv); ks.extend_from_slice(&rk);
+                }
+                let cols = cols?;
+                if rows * cols > 12 { return None; }
+                vals = v; slot_kinds = ks; state_n = rows * cols; scalar = false; nested = Some((rows, cols));
+            }
+        } else { return None; }
     } else {
         return None;
     }
@@ -5611,7 +5657,7 @@ fn try_lw_fast_float(args: &[Value]) -> Option<LwOutcome> {
     let cond_outer_len;
     {
         let mut cc = FfComp {
-            param: cl.params[0].as_str(), scalar, slot_kinds: slot_kinds.clone(), state_n, base: state_n, lam: &cl,
+            param: cl.params[0].as_str(), scalar, nested, slot_kinds: slot_kinds.clone(), state_n, base: state_n, lam: &cl,
             frame: cl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
             outer: Vec::new(),
         };
@@ -5623,13 +5669,37 @@ fn try_lw_fast_float(args: &[Value]) -> Option<LwOutcome> {
     let mut bops: Vec<NOp> = Vec::new();
     {
         let mut bc = FfComp {
-            param: bl.params[0].as_str(), scalar, slot_kinds: slot_kinds.clone(), state_n, base: state_n + cond_outer_len, lam: &bl,
+            param: bl.params[0].as_str(), scalar, nested, slot_kinds: slot_kinds.clone(), state_n, base: state_n + cond_outer_len, lam: &bl,
             frame: bl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
             outer: Vec::new(),
         };
         if scalar {
             let k = nk_compile(&mut bc, &bl.body, &mut bops)?;
             if k != slot_kinds[0] { return None; }
+        } else if let Some((rows, cols)) = nested {
+            let rows_e = match &bl.body { Expr::List(rs) if rs.len() == rows => rs, _ => return None };
+            for (ri, r) in rows_e.iter().enumerate() {
+                // Row alias: `s[ri]` copies that row's slots unchanged.
+                if let Expr::Index(a, b) = r {
+                    if matches!(&**a, Expr::Ident(p) if p == bl.params[0].as_str()) {
+                        if let Expr::Int(k) = &**b {
+                            if *k >= 0 && (*k as usize) < rows {
+                                let base = (*k as usize) * cols;
+                                for c in 0..cols {
+                                    bops.push(NOp::Val((base + c) as u8));
+                                    if slot_kinds[base + c] != slot_kinds[ri * cols + c] { return None; }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let cols_e = match r { Expr::List(cs) if cs.len() == cols => cs, _ => return None };
+                for (c, e) in cols_e.iter().enumerate() {
+                    let k = nk_compile(&mut bc, e, &mut bops)?;
+                    if k != slot_kinds[ri * cols + c] { return None; }
+                }
+            }
         } else {
             let items = match &bl.body { Expr::List(items) if items.len() == state_n => items, _ => return None };
             for (i, it) in items.iter().enumerate() {
@@ -5639,7 +5709,7 @@ fn try_lw_fast_float(args: &[Value]) -> Option<LwOutcome> {
         }
         for (_, nv, _) in &bc.outer { vals.push(*nv); }
     }
-    let mut res = [NVal::I(0); 8];
+    let mut res = [NVal::I(0); 12];
     let mut tick: u32 = 0;
     loop {
         tick = tick.wrapping_add(1);
@@ -5665,6 +5735,23 @@ fn try_lw_fast_float(args: &[Value]) -> Option<LwOutcome> {
     }
     if scalar {
         match vals[0] { NVal::F(f) => Some(LwOutcome::Done(Value::Num(f))), _ => None }
+    } else if let Some((rows, cols)) = nested {
+        let mut out_rows = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut row = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let v = &vals[r * cols + c];
+                let val = match (v, &slot_kinds[r * cols + c]) {
+                    (NVal::I(x), NKind::Int) => Value::Int(*x as i64),
+                    (NVal::F(f), NKind::Float) => Value::Num(*f),
+                    (NVal::B(b), NKind::Bool) => Value::Bool(*b),
+                    _ => return None,
+                };
+                row.push(val);
+            }
+            out_rows.push(Value::list(row));
+        }
+        Some(LwOutcome::Done(Value::list(out_rows)))
     } else if slot_kinds.iter().all(|k| *k == NKind::Float) {
         Some(LwOutcome::Done(Value::floats(vals[..state_n].iter().map(|v| match v { NVal::F(f) => *f, _ => 0.0 }).collect())))
     } else {

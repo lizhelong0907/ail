@@ -3477,10 +3477,12 @@ n3 = loop_while(init, fn(s) => s[0][1] < 40, fn(s) => [[s[0][0], s[0][1] + s[0][
 g1 = loop_while(0, fn(i) => (let q = i < 1000000 in q), fn(i) => (let q = i + 1 in q))
 gn1 = loop_while([[0, 1], [2, 3]], fn(s) => (let q = s[0][0] < 500 in q), fn(s) => (let q = [[s[0][0] + 1, (s[0][1] + s[0][0]) % 7], s[1]] in q))
 f1 = loop_while([[0.5, 1.5], [2.5, 3.5]], fn(s) => s[0][0] < 5.0, fn(s) => [[s[0][0] + 1.0, s[0][1]], s[1]])
+nf = loop_while([[0, true], [2.5, false]], fn(s) => s[0][0] < 10, fn(s) => [s[1], [s[0][0] + 1, s[0][1] == false]])
+gnf = loop_while([[0, true], [2.5, false]], fn(s) => (let q = s[0][0] < 10 in q), fn(s) => (let q = [s[1], [s[0][0] + 1, s[0][1] == false]] in q))
 tr = loop_while(0, fn(i) => i && i < 2, fn(i) => i + 1)
 ov = loop_while([[1, 0]], fn(s) => s[0][1] < 4, fn(s) => [[s[0][0] * 2147483647, s[0][1] + 1]])
-ok = verify(s1 == g1 and n1 == gn1, "fast register loops match forced-generic loops")
-print(json([s1, s2, s3, t1, n1, n2, n3, f1, tr, ov, ok]))
+ok = verify(s1 == g1 and n1 == gn1 and nf == gnf, "fast register loops match forced-generic loops")
+print(json([s1, s2, s3, t1, n1, n2, n3, f1, nf, tr, ov, ok]))
 "#;
     let plan = write_plan(&dir, src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
@@ -3492,7 +3494,7 @@ print(json([s1, s2, s3, t1, n1, n2, n3, f1, tr, ov, ok]))
     assert_eq!(o.status.code().unwrap_or(-1), 0, "nested loop aot stderr: {}", String::from_utf8_lossy(&o.stderr));
     let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
     assert_eq!(iout.trim(), aout, "AOT nested/affine loop fast path must match interp");
-    assert!(aout.starts_with("[1000000,21,0,[1,1000],[[500,4],[2,3]],[[300,601],[2,303]],[[1,40],[3,4]],[[5.5,1.5],[2.5,3.5]],2,[[21267647892944573000000000000000000000,4]],true]"), "unexpected output: {aout}");
+    assert!(aout.starts_with("[1000000,21,0,[1,1000],[[500,4],[2,3]],[[300,601],[2,303]],[[1,40],[3,4]],[[5.5,1.5],[2.5,3.5]],[[10.5,false],[9,false]],2,[[21267647892944573000000000000000000000,4]],true]"), "unexpected output: {aout}");
     // `% 0` inside a nested fast-path loop must fall back and raise the same E_TYPE error
     let bad = dir.join("nested_rem0.ail2");
     fs::write(&bad, "x = loop_while([[0, 0]], fn(s) => s[0][1] < 3, fn(s) => [[s[0][0] % s[0][1], s[0][1] + 1]])\nprint(x)\n").unwrap();

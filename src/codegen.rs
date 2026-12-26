@@ -558,7 +558,6 @@ fn nested_slot_kinds(e: &Expr) -> Option<(Vec<NK>, usize, usize)> {
     for r in rows_e {
         let ck = literal_slot_kinds(r)?;
         if ck.is_empty() || ck.len() > 4 { return None; }
-        if ck.iter().any(|k| *k != NK::Int) { return None; }
         match cols { None => cols = Some(ck.len()), Some(c) if c == ck.len() => {}, _ => return None }
         ks.extend_from_slice(&ck);
     }
@@ -1143,23 +1142,30 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                             if let Some(cb) = nc_bool(cbody, &ccx) {
                                                 let mut cells: Vec<String> = Vec::new();
                                                 let mut bok = true;
-                                                for r in rows_e.iter() {
+                                                for (ri, r) in rows_e.iter().enumerate() {
                                                     // Row alias `s[k]` copies that row's slots.
                                                     if let Expr::Index(a, b) = r {
                                                         if let (Expr::Ident(p), Expr::Int(k)) = (&**a, &**b) {
                                                             let kk = *k;
                                                             if p.as_str() == bparams[0].as_str() && kk >= 0 && (kk as usize) < rows {
                                                                 let base = (kk as usize) * cols;
-                                                                for c in 0..cols { cells.push(format!("__lwv{}", base + c)); }
-                                                                continue;
+                                                                let mut alias_ok = true;
+                                                                for c in 0..cols {
+                                                                    if ks[base + c] != ks[ri * cols + c] { alias_ok = false; break; }
+                                                                }
+                                                                if alias_ok {
+                                                                    for c in 0..cols { cells.push(format!("__lwv{}", base + c)); }
+                                                                    continue;
+                                                                }
+                                                                bok = false; break;
                                                             }
                                                         }
                                                     }
                                                     match r {
                                                         Expr::List(cs) if cs.len() == cols => {
-                                                            for c in cs {
-                                                                match nc_num(c, &bcx) {
-                                                                    Some((code, NK::Int)) => cells.push(code),
+                                                            for (c, ce) in cs.iter().enumerate() {
+                                                                match nc_num(ce, &bcx) {
+                                                                    Some((code, k)) if k == ks[ri * cols + c] => cells.push(code),
                                                                     _ => { bok = false; break; }
                                                                 }
                                                             }
@@ -1174,18 +1180,35 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                                     for r in 0..rows {
                                                         decls.push_str(&format!("if eval::rt::lw_len(&eval::rt::lw_slot(&__lw_init, {r})?)? != {cols} {{ return None; }} "));
                                                     }
-                                                    for r in 0..rows {
-                                                        for c in 0..cols {
-                                                            let k = r * cols + c;
-                                                            decls.push_str(&format!("let mut __lwv{k}: i128 = match eval::rt::lw_slot(&eval::rt::lw_slot(&__lw_init, {r})?, {c}).and_then(|__v| __v.as_int()) {{ Some(__x) => __x as i128, None => return None }}; "));
+                                                    let mut tys: Vec<&str> = Vec::new();
+                                                    let mut rets: Vec<String> = Vec::new();
+                                                    for (k, kind) in ks.iter().enumerate() {
+                                                        let r = k / cols;
+                                                        let c = k % cols;
+                                                        match kind {
+                                                            NK::Int => {
+                                                                decls.push_str(&format!("let mut __lwv{k}: i128 = match eval::rt::lw_slot(&eval::rt::lw_slot(&__lw_init, {r})?, {c}).and_then(|__v| __v.as_int()) {{ Some(__x) => __x as i128, None => return None }}; "));
+                                                                tys.push("i128");
+                                                                rets.push(format!("Value::Int(__lwv{k} as i64)"));
+                                                            }
+                                                            NK::Float => {
+                                                                decls.push_str(&format!("let mut __lwv{k}: f64 = match eval::rt::lw_slot(&eval::rt::lw_slot(&__lw_init, {r})?, {c}).and_then(|__v| __v.as_num()) {{ Some(__x) => __x, None => return None }}; "));
+                                                                tys.push("f64");
+                                                                rets.push(format!("Value::Num(__lwv{k})"));
+                                                            }
+                                                            NK::Bool => {
+                                                                decls.push_str(&format!("let mut __lwv{k}: bool = match eval::rt::lw_slot(&eval::rt::lw_slot(&__lw_init, {r})?, {c}).and_then(|__v| __v.as_bool()) {{ Some(__x) => __x, None => return None }}; "));
+                                                                tys.push("bool");
+                                                                rets.push(format!("Value::Bool(__lwv{k})"));
+                                                            }
                                                         }
                                                     }
-                                                    let ty = format!("({})", vec!["i128"; n].join(", "));
+                                                    let ty = format!("({})", tys.join(", "));
                                                     let lhs: String = (0..n).map(|k| format!("__lwv{k}")).collect::<Vec<_>>().join(", ");
                                                     let arr: String = cells.join(", ");
                                                     let mut row_outs: Vec<String> = Vec::new();
                                                     for r in 0..rows {
-                                                        let cs: Vec<String> = (0..cols).map(|c| format!("Value::Int(__lwv{} as i64)", r * cols + c)).collect();
+                                                        let cs: Vec<String> = (0..cols).map(|c| rets[r * cols + c].clone()).collect();
                                                         row_outs.push(format!("Value::list(vec![{}])", cs.join(", ")));
                                                     }
                                                     let ret = format!("Value::list(vec![{}])", row_outs.join(", "));
