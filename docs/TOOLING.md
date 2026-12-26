@@ -22,8 +22,10 @@ special test syntax.
 Every runtime/static JSON error now includes `"deps":[...]`: the transitive
 plan-node dependencies of the failing node (sorted). Interpreter and AOT both
 populate it. Errors also include `"stack":[...]` (lambda call frames, innermost
-first, collected while unwinding in the interpreter; AOT currently reports an
-empty stack) and `"data":null|<json>` from user-defined `fail(msg, {code, data})`.
+first, formatted `name @ call_node`; collected while unwinding in both the
+interpreter and AOT — AOT native lambda closures carry their node name, and
+nested frames reuse the outer plan-node context like the interpreter) and
+`"data":null|<json>` from user-defined `fail(msg, {code, data})`.
 Example:
 
 ```json

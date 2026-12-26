@@ -881,6 +881,51 @@ fn hot_builtin_arity(name: &str) -> Option<(usize, usize)> {
     })
 }
 
+fn expr_code_lambda(g: &mut Gen, params: &[String], ptypes: &[Option<crate::ast::TypeExpr>], body: &Expr, scope: &HashMap<String, String>, node: &str, self_name: Option<&str>) -> Result<String, AilError> {
+let mut free = BTreeSet::new();
+            let mut bound: Vec<String> = params.to_vec();
+            collect_refs(body, &mut bound, &mut free);
+            let mut capture_src: Vec<(String, String)> = Vec::new();
+            // always capture holes for nested hole expressions
+            if let Some(h) = scope.get("__holes") {
+                capture_src.push(("__holes".into(), h.clone()));
+            }
+            for name in &free {
+                if params.contains(name) { continue; }
+                if let Some(outer) = scope.get(name) {
+                    capture_src.push((name.clone(), outer.clone()));
+                }
+            }
+            let mut cap_lets = Vec::new();
+            let mut inner_scope: HashMap<String, String> = scope.clone();
+            for (name, outer) in &capture_src {
+                let cap = g.fresh("cap");
+                cap_lets.push(format!("let {cap} = ({outer}).clone();"));
+                inner_scope.insert(name.clone(), cap);
+            }
+            let mut param_vars = Vec::new();
+            for (i, p) in params.iter().enumerate() {
+                let pv = format!("p{i}");
+                inner_scope.insert(p.clone(), pv.clone());
+                param_vars.push((pv, format!("args[{i}].clone()")));
+            }
+            let body_code = expr_code(g, body, &inner_scope, node)?;
+            let n = params.len();
+            let bindings: Vec<String> = param_vars.iter().map(|(pv, src)| format!("let {pv}: Value = {src};")).collect();
+            let mut checks = String::new();
+            for (i, p) in params.iter().enumerate() {
+                if let Some(pt) = ptypes.get(i).and_then(|t| t.as_ref()) {
+                    let tc = type_code(pt);
+                    checks.push_str(&format!(" if !({tc}).matches(&args[{i}]) {{ return Err(eval::AilError::new(\"E_TYPE\", format!(\"lambda parameter `{p}` expects {{}} (got {{}})\", ({tc}).show(), args[{i}].display()))); }}"));
+                }
+            }
+            let frame_name = self_name.unwrap_or("<lambda>");
+            Ok(format!(
+                "{{ {} Ok(Value::native_named(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }}{checks} {} {body_code} }}, {fn_name})) }}",
+                cap_lets.join(" "), bindings.join(" "), fn_name = rust_str(frame_name)
+            ))
+}
+
 fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &str) -> Result<String, AilError> {
     Ok(match expr {
         Expr::Nil => "Ok(Value::Nil)".into(),
@@ -1643,49 +1688,7 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                 }
             }
         }
-        Expr::Lambda { params, ptypes, body } => {
-            let mut free = BTreeSet::new();
-            let mut bound: Vec<String> = params.to_vec();
-            collect_refs(body, &mut bound, &mut free);
-            let mut capture_src: Vec<(String, String)> = Vec::new();
-            // always capture holes for nested hole expressions
-            if let Some(h) = scope.get("__holes") {
-                capture_src.push(("__holes".into(), h.clone()));
-            }
-            for name in &free {
-                if params.contains(name) { continue; }
-                if let Some(outer) = scope.get(name) {
-                    capture_src.push((name.clone(), outer.clone()));
-                }
-            }
-            let mut cap_lets = Vec::new();
-            let mut inner_scope: HashMap<String, String> = scope.clone();
-            for (name, outer) in &capture_src {
-                let cap = g.fresh("cap");
-                cap_lets.push(format!("let {cap} = ({outer}).clone();"));
-                inner_scope.insert(name.clone(), cap);
-            }
-            let mut param_vars = Vec::new();
-            for (i, p) in params.iter().enumerate() {
-                let pv = format!("p{i}");
-                inner_scope.insert(p.clone(), pv.clone());
-                param_vars.push((pv, format!("args[{i}].clone()")));
-            }
-            let body_code = expr_code(g, body, &inner_scope, node)?;
-            let n = params.len();
-            let bindings: Vec<String> = param_vars.iter().map(|(pv, src)| format!("let {pv}: Value = {src};")).collect();
-            let mut checks = String::new();
-            for (i, p) in params.iter().enumerate() {
-                if let Some(pt) = ptypes.get(i).and_then(|t| t.as_ref()) {
-                    let tc = type_code(pt);
-                    checks.push_str(&format!(" if !({tc}).matches(&args[{i}]) {{ return Err(eval::AilError::new(\"E_TYPE\", format!(\"lambda parameter `{p}` expects {{}} (got {{}})\", ({tc}).show(), args[{i}].display()))); }}"));
-                }
-            }
-            format!(
-                "{{ {} Ok(Value::native(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }}{checks} {} {body_code} }})) }}",
-                cap_lets.join(" "), bindings.join(" ")
-            )
-        }
+        Expr::Lambda { params, ptypes, body } => expr_code_lambda(g, params, ptypes, body, scope, node, None)?,
         Expr::Let(name, val, body) => {
             let v = expr_code(g, val, scope, node)?;
             let fresh = g.fresh("letv");
@@ -1911,6 +1914,9 @@ fn node_expr_code(g: &mut Gen, node: &crate::ast::Node, scope: &HashMap<String, 
                 scope_globals_code(scope),
                 rust_str(&node.name)));
         }
+    }
+    if let Expr::Lambda { params, ptypes, body } = &node.expr {
+        return expr_code_lambda(g, params, ptypes, body, scope, &node.name, Some(&node.name));
     }
     expr_code(g, &node.expr, scope, &node.name)
 }

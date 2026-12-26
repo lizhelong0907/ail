@@ -8118,9 +8118,10 @@ print("errstruct-ok", ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10)
     let aout = String::from_utf8_lossy(&ao.stdout).to_string();
     let aerr = String::from_utf8_lossy(&ao.stderr).to_string();
     assert_eq!(ao.status.code(), Some(0), "errstruct AOT failed: {aout} {aerr}");
-    // AOT stack frames are not instrumented (interpreter only), but code/data/line parity holds.
+    // AOT native lambda closures carry the same frame names and outer-node attribution as the interpreter.
     let strip = |s: &str| s.lines().filter(|l| !l.contains("errstruct-ok")).collect::<Vec<_>>().join("\n");
     assert!(aout.contains("errstruct-oktrue") || strip(&aout).trim().is_empty(), "errstruct AOT stdout: {aout}");
+    assert!(aout.contains("inner @ caught") && aout.contains("middle @ caught") && aout.contains("<lambda> @ caught"), "AOT stack names: {aout}");
     // Direct uncaught fail: JSON carries code/data/stack fields (interpreter) and line/node metadata.
     let direct = r#"f = fn() => fail("boom", {code: "E_BOOM", data: {a: 1}})
 print("before")
@@ -8135,5 +8136,5 @@ x = f()
     let dao = Command::new(&daot).output().unwrap();
     let daerr = String::from_utf8_lossy(&dao.stderr).to_string();
     assert_eq!(dao.status.code(), Some(13), "direct fail AOT exit");
-    assert!(daerr.contains("\"code\":\"E_BOOM\"") && daerr.contains("\"data\":{\"a\":1}"), "direct fail AOT stderr: {daerr}");
+    assert!(daerr.contains("\"code\":\"E_BOOM\"") && daerr.contains("\"data\":{\"a\":1}") && daerr.contains("\"stack\":[\"f @ x\"]"), "direct fail AOT stderr: {daerr}");
 }

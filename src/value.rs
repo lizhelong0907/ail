@@ -58,9 +58,10 @@ pub struct Lambda {
 }
 
 #[derive(Clone)]
-pub struct NativeFn(pub Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>);
+pub struct NativeFn(pub Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>, pub Option<Arc<str>>);
 impl NativeFn {
     pub fn call(&self, args: &[Value]) -> Result<Value, AilError> { (self.0)(args) }
+    pub fn frame_name(&self) -> Option<&str> { self.1.as_deref() }
 }
 
 pub const SMALL_LIST_CAP: usize = 4;
@@ -418,7 +419,10 @@ impl Value {
     pub fn str(s: impl IntoAilStr) -> Value { Value::Str(Arc::new(s.into_ail_str())) }
     pub fn builtin(name: impl Into<String>) -> Value { Value::Builtin(Arc::new(name.into())) }
     pub fn native<F>(f: F) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
-        Value::Native(Arc::new(NativeFn(Arc::new(f))))
+        Value::Native(Arc::new(NativeFn(Arc::new(f), None)))
+    }
+    pub fn native_named<F>(f: F, name: &str) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
+        Value::Native(Arc::new(NativeFn(Arc::new(f), Some(Arc::from(name)))))
     }
     pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(ListData::from_vec(xs))) }
     pub fn small_list(len: usize, items: [Value; SMALL_LIST_CAP]) -> Value {

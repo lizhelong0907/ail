@@ -2,6 +2,16 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AOT lambda call-stack frames (error provenance parity)
+- AOT-generated lambda closures are now named native functions: top-level lambda nodes carry their node
+  name, nested lambdas carry `<lambda>`, and `eval::rt::native_call` pushes `name @ outer_node` frames on
+  error unwinding with the same outer plan-node context as the interpreter (thread-local outer call-node
+  guard, cleared when the outermost native call returns). `attempt` error maps and uncaught JSON errors
+  now report identical `stack` arrays in interp and AOT (e.g. `["inner @ caught","middle @ caught",
+  "<lambda> @ caught"]`).
+- Extended `structured_user_errors_data_and_call_stack_work_in_interp_and_aot` to require AOT stack
+  names and the direct-fail `["f @ x"]` frame.
+
 ### Nested mixed int/float/bool `loop_while` state register fast path
 - `loop_while` with fixed-shape nested rows containing int/float/bool slots (`[[0.0, 1.0], [2.0, 3.0]]`,
   `[[0, true], [2.5, false]]`, up to 4×4/12 slots, row aliases `s[k]` allowed when kinds match) now runs in

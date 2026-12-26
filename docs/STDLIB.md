@@ -1061,6 +1061,7 @@ AIL-2 plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`
 exit 10 on failure with the node/line; `validate(value, schema)` checks shapes;
 `attempt(fn() => expr, e => fallback)` captures structured error maps
 `{code, msg, node, line, stack, data}`; `stack` lists lambda call frames
-(innermost first, interpreter; formatted `name @ call_node`), `data` is the
+(innermost first, interpreter and AOT; formatted `name @ call_node` where AOT
+reuses the outer plan-node context), `data` is the
 JSON-decoded payload from `fail(msg, {code, data})` / third arg. `debug`/`log`
 inspect intermediate values without changing results. Run tests with `ail2 run tests.ail2 --trace trace.jsonl`.

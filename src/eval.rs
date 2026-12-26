@@ -83,9 +83,32 @@ impl Drop for DepthGuard {
 }
 
 #[inline]
+thread_local! {
+    static NATIVE_CALL_NODE: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+}
+struct NativeNodeGuard(bool);
+impl Drop for NativeNodeGuard {
+    fn drop(&mut self) {
+        if self.0 { NATIVE_CALL_NODE.with(|c| *c.borrow_mut() = None); }
+    }
+}
 fn native_call(nf: &crate::value::NativeFn, args: &[Value], node: &str) -> Result<Value, AilError> {
     let _g = DepthGuard::enter(node)?;
-    nf.call(args)
+    let outer = NATIVE_CALL_NODE.with(|c| {
+        let mut b = c.borrow_mut();
+        if b.is_none() { *b = Some(node.to_string()); true } else { false }
+    });
+    let _ng = NativeNodeGuard(outer);
+    match nf.call(args) {
+        Ok(v) => Ok(v),
+        Err(mut e) => {
+            if let Some(fname) = nf.frame_name() {
+                let fnode = NATIVE_CALL_NODE.with(|c| c.borrow().clone()).unwrap_or_else(|| node.to_string());
+                e.push_frame(format!("{fname} @ {fnode}"));
+            }
+            Err(e)
+        }
+    }
 }
 
 pub const BUILTINS: &[&str] = &[
