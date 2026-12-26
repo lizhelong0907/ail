@@ -1,0 +1,288 @@
+# std/dataframe.ail2 — table (DataFrame) toolkit over column-ordered rows (pure AIL).
+#
+# DataFrame value: {columns: ["name", ...], rows: [[v, ...], ...]} (row cells aligned with columns).
+#   use "std/dataframe" as df
+#   df::df_from_rows(columns, rows), df::df_from_records(records, columns_or_nil)
+#   df::df_to_records(d), df::df_from_csv(text), df::df_to_csv(d)
+#   df::df_columns(d), df::df_len(d), df::df_rows(d), df::df_get(d, row, col), df::df_col(d, col)
+#   df::df_select(d, cols), df::df_filter(d, row_map => bool), df::df_map_col(d, col, v => new)
+#   df::df_add_col(d, name, row_map => value), df::df_drop_col(d, col)
+#   df::df_sort(d, col, "asc"|"desc"), df::df_head(d, n), df::df_tail(d, n), df::df_slice(d, start, count)
+#   df::df_group_agg(d, group_cols, [{col?, op, as?}])  ops: count/sum/mean/min/max/first/last
+#   df::df_join(left, right, left_on, right_on, "inner"|"left")
+#   df::df_describe(d, numeric_cols), df::df_value_counts(d, col)
+# Errors: fail(..., "dataframe") -> E_DATAFRAME; bad args E_DATAFRAME/E_TYPE.
+
+_df_fail = msg => fail(msg, "dataframe")
+
+_df_check = d => when d {
+  m: map => when has(m, "columns") and has(m, "rows") {
+    true => (
+      let okc = type(m["columns"]) == "list" and all(m["columns"], fn(c) => type(c) == "string") in
+      when not okc { true => _df_fail("dataframe: columns must be list<string>"), false => (
+        let nc = len(m["columns"]) in
+        let okr = type(m["rows"]) == "list" and all(m["rows"], fn(r) => type(r) == "list" and len(r) == nc) in
+        when not okr { true => _df_fail("dataframe: every row must be a list matching columns length"), false => d }
+      )}
+    ),
+    false => _df_fail("dataframe: expected {columns, rows}")
+  },
+  _ => _df_fail("dataframe: expected {columns, rows}")
+}
+
+_df_col_idx = (cols, col) => when col {
+  n: number => when n >= 0 and n < len(cols) { true => int(n), false => _df_fail("column index out of range: " + str(col)) },
+  _ => (let i = find_index(cols, fn(c) => c == col) in when i < 0 { true => _df_fail("unknown column: " + str(col)), false => i })
+}
+
+_df_record = (cols, row) => fold(range(len(cols)), {}, fn(m, i) => put(m, cols[i], row[i]))
+
+df_from_rows = (columns, rows) => _df_check({columns: columns, rows: rows})
+
+df_from_records = (records, columns) => (
+  let cols = when columns == nil {
+    true => (
+      let keyset = dict_new() in
+      let _ = fold(records, nil, fn(_, r) => (
+        let _ = when type(r) != "map" { true => _df_fail("df_from_records: records must be maps"), _ => nil } in
+        fold(keys(r), nil, fn(__, k) => (let _ = dict_set(keyset, k, true) in nil))
+      )) in
+      sort(dict_keys(keyset))
+    ),
+    false => columns
+  } in
+  let rows = map(records, fn(r) => map(cols, fn(c) => get(r, c))) in
+  df_from_rows(cols, rows)
+)
+
+df_to_records = d => (
+  let df = _df_check(d) in
+  map(df["rows"], fn(r) => _df_record(df["columns"], r))
+)
+
+df_columns = d => (_df_check(d))["columns"]
+df_len = d => len((_df_check(d))["rows"])
+df_rows = d => (_df_check(d))["rows"]
+
+df_get = (d, row, col) => (
+  let df = _df_check(d) in
+  when row < 0 or row >= len(df["rows"]) {
+    true => _df_fail("df_get: row index out of range"),
+    false => (let i = _df_col_idx(df["columns"], col) in df["rows"][row][i])
+  }
+)
+
+df_col = (d, col) => (
+  let df = _df_check(d) in
+  let i = _df_col_idx(df["columns"], col) in
+  map(df["rows"], fn(r) => r[i])
+)
+
+df_from_csv = text => (
+  let p = csv_parse(text) in
+  df_from_rows(p["headers"], p["rows"])
+)
+
+_df_csv_cell = v => when v {
+  nil => "",
+  s: string => (
+    let esc = replace(s, "\"", "\"\"") in
+    when contains(s, ",") or contains(s, "\"") or contains(s, "\n") or contains(s, "\r") {
+      true => "\"" + esc + "\"",
+      false => s
+    }
+  ),
+  _ => str(v)
+}
+
+df_to_csv = d => (
+  let df = _df_check(d) in
+  let header = join(",", map(df["columns"], fn(c) => _df_csv_cell(c))) in
+  let body = map(df["rows"], fn(r) => join(",", map(r, fn(v) => _df_csv_cell(v)))) in
+  join("\n", flat_map([[header], body], fn(x) => x)) + "\n"
+)
+
+df_select = (d, cols) => (
+  let df = _df_check(d) in
+  let idxs = map(cols, fn(c) => _df_col_idx(df["columns"], c)) in
+  {columns: cols, rows: map(df["rows"], fn(r) => map(idxs, fn(i) => r[i]))}
+)
+
+df_filter = (d, pred) => (
+  let df = _df_check(d) in
+  let cols = df["columns"] in
+  {columns: cols, rows: filter(df["rows"], fn(r) => pred(_df_record(cols, r)))}
+)
+
+df_map_col = (d, col, f) => (
+  let df = _df_check(d) in
+  let cols = df["columns"] in
+  let idx = _df_col_idx(cols, col) in
+  let nc = len(cols) in
+  {columns: cols, rows: map(df["rows"], fn(r) => map(range(nc), fn(i) => when i == idx { true => f(r[i]), false => r[i] }))}
+)
+
+df_add_col = (d, name, f) => (
+  let df = _df_check(d) in
+  let cols = df["columns"] in
+  let _ = when any(cols, fn(c) => c == name) { true => _df_fail("df_add_col: column already exists: " + str(name)), _ => nil } in
+  let newcols = flat_map([cols, [name]], fn(x) => x) in
+  {columns: newcols, rows: map(df["rows"], fn(r) => flat_map([r, [f(_df_record(cols, r))]], fn(x) => x))}
+)
+
+df_drop_col = (d, col) => (
+  let df = _df_check(d) in
+  let cols = df["columns"] in
+  let idx = _df_col_idx(cols, col) in
+  let newcols = filter(cols, fn(c) => c != col) in
+  {columns: newcols, rows: map(df["rows"], fn(r) => flat_map([slice(r, 0, idx), slice(r, idx + 1, len(r))], fn(x) => x))}
+)
+
+df_sort = (d, col, order) => (
+  let df = _df_check(d) in
+  let idx = _df_col_idx(df["columns"], col) in
+  let sorted = sort_by(df["rows"], fn(r) => r[idx]) in
+  when order == "asc" {
+    true => {columns: df["columns"], rows: sorted},
+    false => when order == "desc" {
+      true => {columns: df["columns"], rows: rev(sorted)},
+      false => _df_fail("df_sort: order must be \"asc\" or \"desc\"")
+    }
+  }
+)
+
+df_slice = (d, start, count) => (
+  let df = _df_check(d) in
+  let n = len(df["rows"]) in
+  let s = when start < 0 { true => 0, false => when start > n { true => n, _ => start } } in
+  let e = when s + count > n { true => n, false => s + count } in
+  {columns: df["columns"], rows: slice(df["rows"], s, e)}
+)
+
+df_head = (d, n) => df_slice(d, 0, n)
+
+df_tail = (d, n) => (
+  let df = _df_check(d) in
+  let n2 = when n < 0 { true => 0, _ => n } in
+  let start = when len(df["rows"]) - n2 < 0 { true => 0, false => len(df["rows"]) - n2 } in
+  df_slice(df, start, n2)
+)
+
+_df_agg_value = (rowsg, cols, spec) => (
+  let op = spec["op"] in
+  when op {
+    "count" => len(rowsg),
+    _ => (
+      let ci = _df_col_idx(cols, spec["col"]) in
+      let vals = map(rowsg, fn(r) => r[ci]) in
+      when op {
+        "sum" => fold(vals, 0, fn(a, x) => a + x),
+        "mean" => fold(vals, 0, fn(a, x) => a + x) / len(vals),
+        "min" => fold(vals, vals[0], fn(m, x) => when x < m { true => x, false => m }),
+        "max" => fold(vals, vals[0], fn(m, x) => when x > m { true => x, false => m }),
+        "first" => vals[0],
+        "last" => vals[len(vals) - 1],
+        _ => _df_fail("df_group_agg: unknown op " + str(op))
+      }
+    )
+  }
+)
+
+df_group_agg = (d, group_cols, aggs) => (
+  let df = _df_check(d) in
+  let cols = df["columns"] in
+  let gidx = map(group_cols, fn(c) => _df_col_idx(cols, c)) in
+  let groups = dict_new() in
+  let _ = fold(df["rows"], nil, fn(_, r) => (
+    let key = json(map(gidx, fn(i) => r[i])) in
+    let g = dict_get(groups, key) in
+    let _ = when g == nil {
+      true => dict_set(groups, key, vec_from([r])),
+      false => (let _ = vec_push(g, r) in g)
+    } in
+    nil
+  )) in
+  let agg_names = map(aggs, fn(s) => when has(s, "as") { true => s["as"], false => s["op"] + "_" + s["col"] }) in
+  let out_cols = flat_map([group_cols, agg_names], fn(x) => x) in
+  let keys = sort(dict_keys(groups)) in
+  let out_rows = map(keys, fn(k) => (
+    let g = vec_to_list(dict_get(groups, k)) in
+    let gvals = parse_json(k) in
+    let avals = map(aggs, fn(s) => _df_agg_value(g, cols, s)) in
+    flat_map([gvals, avals], fn(x) => x)
+  )) in
+  df_from_rows(out_cols, out_rows)
+)
+
+df_join = (left, right, left_on, right_on, how) => (
+  let l = _df_check(left) in
+  let r = _df_check(right) in
+  when how != "inner" and how != "left" { true => _df_fail("df_join: how must be \"inner\" or \"left\""), false => (
+    let lcols = l["columns"] in
+    let rcols = r["columns"] in
+    let li = _df_col_idx(lcols, left_on) in
+    let ri = _df_col_idx(rcols, right_on) in
+    let keep = filter(range(len(rcols)), fn(j) => not (j == ri and left_on == right_on)) in
+    let rnames = map(keep, fn(j) => (let nm = rcols[j] in when any(lcols, fn(c) => c == nm) { true => nm + "_right", false => nm })) in
+    let out_cols = flat_map([lcols, rnames], fn(x) => x) in
+    let index = dict_new() in
+    let _ = fold(r["rows"], nil, fn(_, rr) => (
+      let key = json([rr[ri]]) in
+      let g = dict_get(index, key) in
+      let _ = when g == nil {
+        true => dict_set(index, key, vec_from([rr])),
+        false => (let _ = vec_push(g, rr) in g)
+      } in
+      nil
+    )) in
+    let out_rows = vec_new() in
+    let _ = fold(l["rows"], nil, fn(_, lr) => (
+      let matches = dict_get(index, json([lr[li]])) in
+      when matches == nil {
+        true => when how == "left" {
+          true => (let pad = flat_map(range(len(keep)), fn(_) => nil) in (let _ = vec_push(out_rows, flat_map([lr, pad], fn(x) => x)) in nil)),
+          false => nil
+        },
+        false => (
+          let _ = fold(vec_to_list(matches), nil, fn(_, rr) => (
+            let rvals = map(keep, fn(j) => rr[j]) in
+            let _ = vec_push(out_rows, flat_map([lr, rvals], fn(x) => x)) in
+            nil
+          )) in
+          nil
+        )
+      }
+    )) in
+    df_from_rows(out_cols, vec_to_list(out_rows))
+  ) }
+)
+
+df_describe = (d, cols) => (
+  let df = _df_check(d) in
+  let out_rows = map(cols, fn(col) => (
+    let ci = _df_col_idx(df["columns"], col) in
+    let vals = filter(map(df["rows"], fn(r) => r[ci]), fn(v) => type(v) == "number") in
+    let n = len(vals) in
+    let sm = fold(vals, 0, fn(a, x) => a + x) in
+    let mean = when n > 0 { true => sm / n, false => nil } in
+    let mn = when n > 0 { true => fold(vals, vals[0], fn(m, x) => when x < m { true => x, false => m }), false => nil } in
+    let mx = when n > 0 { true => fold(vals, vals[0], fn(m, x) => when x > m { true => x, false => m }), false => nil } in
+    [col, n, sm, mean, mn, mx]
+  )) in
+  df_from_rows(["column", "count", "sum", "mean", "min", "max"], out_rows)
+)
+
+df_value_counts = (d, col) => (
+  let df = _df_check(d) in
+  let ci = _df_col_idx(df["columns"], col) in
+  let counts = dict_new() in
+  let _ = fold(df["rows"], nil, fn(_, r) => (
+    let k = json(r[ci]) in
+    let old = dict_get(counts, k) in
+    let _ = dict_set(counts, k, when old == nil { true => 1, false => old + 1 }) in
+    nil
+  )) in
+  let entries = map(sort(dict_keys(counts)), fn(k) => [parse_json(k), dict_get(counts, k)]) in
+  let ordered = rev(sort_by(entries, fn(e) => e[1])) in
+  df_from_rows([col, "count"], ordered)
+)

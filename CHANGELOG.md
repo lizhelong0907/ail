@@ -2,6 +2,22 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### `std/dataframe` — pure-AIL table (DataFrame) toolkit
+- New embedded module `std/dataframe` (`STD_DATAFRAME`, `use "std/dataframe" as df`, `fail(..., "dataframe")` →
+  `E_DATAFRAME`): table value `{columns: [...], rows: [[...]]}`.
+- Constructors/conversions: `df_from_rows`, `df_from_records(records, columns | nil)` (nil infers sorted
+  union of keys), `df_to_records`, `df_from_csv` (builtin `csv_parse`), `df_to_csv` (local RFC-style escaping
+  for commas/quotes/newlines; round-trips quoted fields).
+- Row/column ops: `df_columns`, `df_len`, `df_rows`, `df_get` (name or index), `df_col`, `df_select`,
+  `df_filter` (predicate gets row map), `df_map_col`, `df_add_col`, `df_drop_col`, `df_sort` asc/desc,
+  `df_head`/`df_tail`/`df_slice`, `df_value_counts`, `df_describe`.
+- Relational: `df_group_agg(d, group_cols, [{col, op, as?}])` (count/sum/mean/min/max/first/last; empty
+  group_cols → whole-table aggregates; groups sorted by key), `df_join(left, right, left_on, right_on,
+  "inner"|"left")` (right key collapsed when names match, duplicate right columns suffixed `_right`, null
+  padding for unmatched left rows).
+- New integration test `dataframe_module_works_in_interp_and_aot` (all above + CSV quoting + `E_DATAFRAME`
+  paths, interp + AOT parity) → integration 145.
+
 ### `std/audio` — pure-AIL PCM WAV codec and DSP toolkit
 - New embedded module `std/audio` (`STD_AUDIO`, `use "std/audio" as au`, `fail(..., "audio")` → `E_AUDIO`):
   audio value `{rate, channels, samples: [float...]}` interleaved normalized [-1, 1].

@@ -8319,3 +8319,74 @@ print("audio-ok", dec_ok, enc_ok, ops_ok)
     assert_eq!(ao.status.code(), Some(0), "audio AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "audio interp/AOT mismatch");
 }
+
+#[test]
+fn dataframe_module_works_in_interp_and_aot() {
+    let dir = tmp_dir("dataframe");
+    let src = r##"use "std/dataframe" as df
+d = df::df_from_rows(["name", "dept", "salary"], [["alice", "eng", 100], ["bob", "eng", 120], ["carol", "sales", 90], ["dave", "eng", 110]])
+recs = df::df_from_records([{a: 1, b: "x"}, {a: 2, c: true}], nil)
+r = df::df_from_records([{a: 1, b: 2}], ["b", "a"])
+csv = df::df_to_csv(df::df_select(d, ["name", "salary"]))
+back = df::df_from_csv("a,b\n1,x\n2,y\n")
+esc_df = df::df_from_rows(["x", "y"], [["a,b", "q\"z"], ["line\nbreak", "ok"]])
+esc_csv = df::df_to_csv(esc_df)
+esc_back = df::df_from_csv(esc_csv)
+sel = df::df_select(d, ["name", "salary"])
+filt = df::df_filter(d, fn(r) => r["dept"] == "eng")
+mapped = df::df_map_col(d, "salary", fn(v) => v + 10)
+added = df::df_add_col(d, "bonus", fn(r) => r["salary"] * 0.1)
+dropped = df::df_drop_col(d, "dept")
+srt = df::df_sort(d, "salary", "desc")
+hd = df::df_head(d, 2)
+tl = df::df_tail(d, 2)
+sl = df::df_slice(d, 1, 2)
+grp = df::df_group_agg(d, ["dept"], [{op: "count", as: "n"}, {col: "salary", op: "sum"}, {col: "salary", op: "mean", as: "avg"}, {col: "name", op: "first", as: "first_name"}, {col: "name", op: "last", as: "last_name"}])
+grp2 = df::df_group_agg(d, [], [{op: "count", as: "n"}, {col: "salary", op: "max", as: "mx"}])
+jl = df::df_from_rows(["id", "dept"], [[1, "eng"], [2, "sales"], [3, "eng"]])
+jr = df::df_from_rows(["id", "bonus"], [[1, 10], [2, 20], [1, 15]])
+jin = df::df_join(jl, jr, "id", "id", "inner")
+jlf = df::df_join(jl, jr, "id", "id", "left")
+desc = df::df_describe(d, ["salary", "name"])
+vc = df::df_value_counts(d, "dept")
+base_ok = verify(
+  df::df_columns(d) == ["name", "dept", "salary"] and df::df_len(d) == 4 and len(df::df_rows(d)) == 4
+  and df::df_get(d, 1, "name") == "bob" and df::df_get(d, 2, 2) == 90 and df::df_col(d, "salary") == [100, 120, 90, 110]
+  and recs["columns"] == ["a", "b", "c"] and recs["rows"] == [[1, "x", nil], [2, nil, true]]
+  and r["columns"] == ["b", "a"] and r["rows"] == [[2, 1]]
+  and sel["rows"] == [["alice", 100], ["bob", 120], ["carol", 90], ["dave", 110]]
+  and filt["rows"] == [["alice", "eng", 100], ["bob", "eng", 120], ["dave", "eng", 110]]
+  and mapped["rows"][0][2] == 110 and mapped["rows"][3][2] == 120
+  and added["columns"] == ["name", "dept", "salary", "bonus"] and added["rows"][1][3] == 12
+  and dropped["columns"] == ["name", "salary"] and dropped["rows"][2] == ["carol", 90]
+  and srt["rows"][0][0] == "bob" and srt["rows"][3][0] == "carol"
+  and hd["rows"][1][0] == "bob" and tl["rows"][0][0] == "carol" and sl["rows"][0][0] == "bob"
+  and grp["columns"] == ["dept", "n", "sum_salary", "avg", "first_name", "last_name"]
+  and grp["rows"] == [["eng", 3, 330, 110, "alice", "dave"], ["sales", 1, 90, 90, "carol", "carol"]]
+  and grp2["rows"] == [[4, 120]]
+  and jin["columns"] == ["id", "dept", "bonus"] and jin["rows"] == [[1, "eng", 10], [1, "eng", 15], [2, "sales", 20]]
+  and jlf["rows"] == [[1, "eng", 10], [1, "eng", 15], [2, "sales", 20], [3, "eng", nil]]
+  and desc["rows"] == [["salary", 4, 420, 105, 90, 120], ["name", 0, 0, nil, nil, nil]]
+  and vc["rows"] == [["eng", 3], ["sales", 1]]
+  and back["rows"] == [["1", "x"], ["2", "y"]]
+  and esc_back["rows"] == [["a,b", "q\"z"], ["line\nbreak", "ok"]]
+  and csv == "name,salary\nalice,100\nbob,120\ncarol,90\ndave,110\n"
+  and attempt(fn() => df::df_get(d, 9, "name"), e => e["code"]) == "E_DATAFRAME"
+  and attempt(fn() => df::df_select(d, ["nope"]), e => e["code"]) == "E_DATAFRAME"
+  and attempt(fn() => df::df_join(jl, jr, "id", "id", "cross"), e => e["code"]) == "E_DATAFRAME"
+  and attempt(fn() => df::df_from_rows(["a"], [[1, 2]]), e => e["code"]) == "E_DATAFRAME"
+  and attempt(fn() => df::df_group_agg(d, ["dept"], [{op: "nope", col: "salary"}]), e => e["code"]) == "E_DATAFRAME",
+  "dataframe"
+)
+print("df-ok", base_ok)
+"##;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "dataframe interp failed: {ierr}");
+    assert!(iout.contains("df-oktrue"), "dataframe stdout: {iout}");
+    let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
+    assert_eq!(bc, 0, "dataframe AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "dataframe AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "dataframe interp/AOT mismatch");
+}
