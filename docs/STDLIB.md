@@ -305,7 +305,14 @@ entities decoded) both return a document node:
   label) and the server `CertificateVerify` signature; `verify_tls: false` disables all three.
   `cert_file` + `key_file` present a client certificate (mTLS; PKCS#8, PKCS#1 RSA, SEC1 EC keys).
   ALPN (`h2` / `http/1.1`) negotiates HTTP/2 automatically. Failures return `E_TLS`.
-  TLS 1.2 and older are not supported (the client offers TLS 1.3 only).
+  **TLS 1.2 client fallback**: the client offers TLS 1.3 (preferred) and TLS 1.2; when a legacy server
+  selects TLS 1.2 it negotiates ECDHE_RSA / ECDHE_ECDSA with `AES_128_GCM_SHA256` / `AES_256_GCM_SHA384`,
+  ECDHE on x25519 or secp256r1, TLS 1.2 PRF (SHA-256 / SHA-384) and the RFC 5288 AES-GCM record format
+  (4-byte salt + 8-byte explicit nonce), with the same certificate-chain / hostname verification,
+  ServerKeyExchange signature check, server Finished verification and mTLS (`cert_file`/`key_file`).
+  TLS 1.2 server side, TLS 1.1 and older, Ed25519 and P-384 certificates are not supported yet.
+  A clean TCP close at a record boundary (servers that skip `close_notify`) is treated as end-of-stream;
+  a timeout returns the usual `E_NET` timeout error.
   Options: `verify_tls: false` disables verification (explicit opt-in for
   self-signed/local endpoints); `ca_file: path`, `ca_path: dir` select custom CA
   trust locations (e.g. test certs or internal CAs); `cert_file` + `key_file`
@@ -612,10 +619,11 @@ reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
   `net_udp_recv(h, {max: 65535, timeout_ms}) -> {data, ip, port} | nil` (nil on timeout).
 - Unix domain sockets (Unix only; `E_NET` elsewhere): `net_unix_listen(path) -> h`,
   `net_unix_connect(path, opts) -> h`, accepted with the same `net_accept`.
-- TLS 1.3 upgrade in place (pure Rust stack, see the HTTP section): `net_tls_connect(h, host, opts) -> h`
+- TLS upgrade in place (pure Rust stack, see the HTTP section): `net_tls_connect(h, host, opts) -> h`
   upgrades a connected TCP handle (client side; opts `{verify_tls, ca_file, ca_path, cert_file, key_file,
-  timeout_s}`) and `net_tls_accept(h, cert_file, key_file, {client_ca, timeout_ms}) -> h` upgrades an
-  accepted TCP connection (server side). The same handle id keeps working with `net_read`/`net_write`/
+  timeout_s}`; negotiates TLS 1.3, falling back to TLS 1.2 with legacy servers) and
+  `net_tls_accept(h, cert_file, key_file, {client_ca, timeout_ms}) -> h` upgrades an accepted TCP
+  connection (server side, TLS 1.3 only). The same handle id keeps working with `net_read`/`net_write`/
   `net_read_exact`/`net_read_all`/`net_peer`/`net_local`/`net_close`; TLS failures raise `E_TLS`.
 
 Errors: unknown/closed handle -> `E_NET` (`unknown net handle N`), wrong handle kind -> `E_NET`,

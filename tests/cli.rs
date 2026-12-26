@@ -3830,6 +3830,63 @@ print("mysql-ok", v1, v2)
 }
 
 #[test]
+fn tls12_client_interoperates_with_legacy_servers() {
+    let dir = tmp_dir("tls12");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let (rsa_cert, rsa_key) = (fx("tls_cert.pem"), fx("tls_key.pem"));
+    let (ca, srvpem, srvkey, clipem, clikey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("pure_tls_cli.pem"), fx("pure_tls_cli.key"));
+    let base: u16 = 51200 + (std::process::id() % 300) as u16;
+    let (p1, p2, p3, p4, p5) = (base, base + 1, base + 2, base + 3, base + 4);
+    let mut children: Vec<std::process::Child> = Vec::new();
+    let mut spawn = |args: Vec<String>, children: &mut Vec<std::process::Child>| {
+        let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        children.push(c);
+    };
+    spawn(vec![fx("https_server.py"), p1.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12".into()], &mut children);
+    spawn(vec![fx("https_server.py"), p2.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12-p256".into()], &mut children);
+    spawn(vec![fx("https_server.py"), p3.to_string(), rsa_cert.clone(), rsa_key.clone(), "tls12-aes256".into()], &mut children);
+    spawn(vec![fx("pure_tls_peer.py"), "server".into(), p4.to_string(), srvpem.clone(), srvkey.clone(), "tls12".into()], &mut children);
+    spawn(vec![fx("pure_tls_peer.py"), "server_mtls".into(), p5.to_string(), srvpem.clone(), srvkey.clone(), ca.clone(), "tls12".into()], &mut children);
+    for p in [p1, p2, p3, p4, p5] {
+        let mut ok = false;
+        for _ in 0..120 {
+            if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() { ok = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ok, "tls12 fixture on {p} did not start");
+    }
+    let src = r#"read_all_soft = t => loop_while(bytes_from_ints([]), fn(acc) => true, fn(acc) => when attempt(fn() => net_read(t, 4096, {timeout_ms: 2000}), e => nil) {
+  nil => stop(acc),
+  b => when len(b) { 0 => stop(acc), _ => bytes_concat(acc, b) }
+})
+fetch = (port, host, opts) => let h = net_tcp_connect("127.0.0.1", port, {timeout_ms: 5000}) in let t = net_tls_connect(h, host, opts) in seq([
+  fn() => net_write(t, "GET /hello HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"),
+  fn() => read_all_soft(t),
+  fn() => net_close(t)
+])
+r1 = fetch(__P1__, "127.0.0.1", {ca_file: "__CERT__"})
+r2 = fetch(__P2__, "127.0.0.1", {ca_file: "__CERT__"})
+r3 = fetch(__P3__, "127.0.0.1", {ca_file: "__CERT__"})
+r4 = fetch(__P4__, "localhost", {ca_file: "__CA__"})
+r5 = fetch(__P5__, "localhost", {ca_file: "__CA__", cert_file: "__CLI__", key_file: "__CLIKEY__"})
+v1 = verify(contains(bytes_to_text(r1[1]), "hello tls") and contains(bytes_to_text(r2[1]), "hello tls") and contains(bytes_to_text(r3[1]), "hello tls") and contains(bytes_to_text(r4[1]), "hello "), "TLS 1.2 RSA cert: x25519 / secp256r1 ECDHE, AES-128-GCM-SHA256 and AES-256-GCM-SHA384")
+v2 = verify(contains(bytes_to_text(r5[1]), "peer="), "TLS 1.2 ECDSA P-256 cert with mTLS client certificate")
+bad = attempt(fn() => fetch(__P4__, "localhost", {ca_file: "__CERT__"}), e => e["code"])
+v3 = verify(bad == "E_TLS", "TLS 1.2 rejects an untrusted server certificate")
+print("tls12-ok", v1, v2, v3)
+"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
+   .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string())
+   .replace("__CERT__", &rsa_cert).replace("__CA__", &ca).replace("__CLI__", &clipem).replace("__CLIKEY__", &clikey);
+    let plan = dir.join("tls12.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    for c in children.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(code, 0, "tls12 interp stderr: {err}");
+    assert!(out.contains("tls12-oktrue") && out.matches("true").count() >= 3, "stdout: {out}");
+}
+
+#[test]
 fn concurrency_recv_timeout_and_async_module_work() {
     let dir = tmp_dir("asyncmod");
     let src = r#"use "std/async" as a

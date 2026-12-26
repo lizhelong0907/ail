@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### TLS 1.2 client fallback (pure Rust)
+- ClientHello now offers TLS 1.3 (preferred) + TLS 1.2 (`ECDHE_RSA`/`ECDHE_ECDSA` with
+  `AES_128_GCM_SHA256` / `AES_256_GCM_SHA384`), `supported_versions` [1.3, 1.2], groups x25519 +
+  secp256r1, six signature schemes. When the ServerHello selects TLS 1.2 (`legacy_version` 0x0303, no
+  1.3 version ext) the client runs the TLS 1.2 ECDHE handshake: Certificate (TLS 1.2 layout),
+  ServerKeyExchange signature verification, ECDHE on x25519 or secp256r1 (existing P-256 arithmetic),
+  TLS 1.2 PRF master secret / key block (SHA-256 or SHA-384), RFC 5288 AES-GCM record protection
+  (4-byte salt + 8-byte explicit nonce, AAD with plaintext length), `ChangeCipherSpec`, Finished
+  verify_data both ways, mTLS (`Certificate` → `ClientKeyExchange` → `CertificateVerify` order), same
+  chain/hostname verification. `net_read` treats a clean TCP EOF at a record boundary as EOF (servers
+  that skip `close_notify`).
+- Fixtures extended (`https_server.py` modes `tls12`/`tls12-p256`/`tls12-aes256`,
+  `pure_tls_peer.py` trailing `tls12` arg). Test `tls12_client_interoperates_with_legacy_servers`
+  (RSA cert x25519 / P-256 / AES-256-GCM-SHA384, ECDSA P-256 cert, mTLS, untrusted cert → `E_TLS`).
+
 ### MySQL / MariaDB client (`std/mysql.ail2`)
 - Wire protocol 4.1+ in AIL over `net_*`: handshake v10 parse, HandshakeResponse41, auth
   `mysql_native_password` (SHA-1 scramble), `caching_sha2_password` (SHA-256 scramble fast path;

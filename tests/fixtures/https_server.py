@@ -47,7 +47,15 @@ class H(http.server.BaseHTTPRequestHandler):
     do_PUT = do_POST
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H)
+MODE = sys.argv[4] if len(sys.argv) > 4 else ""
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(CERT, KEY)
+if MODE.startswith("tls12"):
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+if MODE == "tls12-p256":
+    ctx.set_ecdh_curve("prime256v1")
+if MODE == "tls12-aes256":
+    ctx.set_ciphers("ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384")
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()

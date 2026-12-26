@@ -17294,7 +17294,7 @@ fn tls_take_hs_frame(buf: &mut Vec<u8>) -> Vec<u8> {
     frame
 }
 
-fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> Result<Vec<u8>, String> {
+fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> Result<(Vec<u8>, [u8; 32]), String> {
     let mut exts = Vec::new();
     if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
         let hb = host.as_bytes();
@@ -17305,13 +17305,13 @@ fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> 
         sni.extend_from_slice(hb);
         tls_push_ext(&mut exts, 0x0000, &sni);
     }
-    tls_push_ext(&mut exts, 0x000a, &[0, 2, 0, 0x1d]);
-    let sigalgs: [u16; 4] = [0x0403, 0x0804, 0x0401, 0x0503];
+    tls_push_ext(&mut exts, 0x000a, &[0, 4, 0, 0x1d, 0, 0x17]); // supported_groups: x25519, secp256r1
+    let sigalgs: [u16; 6] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0501, 0x0805];
     let mut sa = Vec::new();
     tls_put_u16(&mut sa, (sigalgs.len() * 2) as u16);
     for s in sigalgs { tls_put_u16(&mut sa, s); }
     tls_push_ext(&mut exts, 0x000d, &sa);
-    tls_push_ext(&mut exts, 0x002b, &[2, 0x03, 0x04]);
+    tls_push_ext(&mut exts, 0x002b, &[4, 0x03, 0x04, 0x03, 0x03]); // supported_versions: TLS 1.3, TLS 1.2
     let mut ks = Vec::new();
     tls_put_u16(&mut ks, 36);
     tls_put_u16(&mut ks, 0x001d);
@@ -17329,20 +17329,115 @@ fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> 
     }
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]);
-    body.extend_from_slice(&random_bytes_raw(32)?);
+    let rv = random_bytes_raw(32)?;
+    let mut random = [0u8; 32];
+    random.copy_from_slice(&rv);
+    body.extend_from_slice(&random);
     let sid = random_bytes_raw(32)?;
     body.push(sid.len() as u8);
     body.extend_from_slice(&sid);
-    body.extend_from_slice(&[0, 4, 0x13, 0x01, 0x13, 0x02]);
+    // TLS 1.3 AES-128/256-GCM, then TLS 1.2 ECDHE_RSA/ECDSA AES-128/256-GCM
+    let suites: [u16; 6] = [0x1301, 0x1302, 0xC02F, 0xC02B, 0xC030, 0xC02C];
+    tls_put_u16(&mut body, (suites.len() * 2) as u16);
+    for cs in suites { tls_put_u16(&mut body, cs); }
     body.extend_from_slice(&[1, 0]);
     tls_put_u16(&mut body, exts.len() as u16);
     body.extend_from_slice(&exts);
-    Ok(body)
+    Ok((body, random))
+}
+
+// ---- TLS 1.2 record protection (AES-GCM with 4-byte salt + 8-byte explicit nonce) ----
+
+#[derive(Clone)]
+struct Tls12Traffic { suite: TlsSuite, key: Vec<u8>, salt: [u8; 4], seq: u64 }
+
+fn tls12_suite_from_id(id: u16) -> Option<TlsSuite> {
+    match id { 0xC02F | 0xC02B => Some(TlsSuite::Aes128GcmSha256), 0xC030 | 0xC02C => Some(TlsSuite::Aes256GcmSha384), _ => None }
+}
+
+fn tls12_prf(h: TlsHash, secret: &[u8], label: &str, seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut ls = Vec::with_capacity(label.len() + seed.len());
+    ls.extend_from_slice(label.as_bytes());
+    ls.extend_from_slice(seed);
+    let mut out = Vec::with_capacity(out_len);
+    let mut a = tls_hmac(h, secret, &ls);
+    while out.len() < out_len {
+        let mut msg = a.clone();
+        msg.extend_from_slice(&ls);
+        out.extend_from_slice(&tls_hmac(h, secret, &msg));
+        a = tls_hmac(h, secret, &a);
+    }
+    out.truncate(out_len);
+    out
+}
+
+fn tls12_encrypt_record(k: &mut Tls12Traffic, content_type: u8, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    if plaintext.is_empty() || plaintext.len() > 16384 { return Err("tls: bad plaintext length".into()); }
+    let explicit = k.seq.to_be_bytes();
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&k.salt);
+    nonce[4..].copy_from_slice(&explicit);
+    let mut aad = Vec::with_capacity(13);
+    aad.extend_from_slice(&explicit);
+    aad.push(content_type);
+    aad.extend_from_slice(&[0x03, 0x03]);
+    aad.extend_from_slice(&(plaintext.len() as u16).to_be_bytes());
+    let (ct, tag) = aes_gcm_encrypt_raw(&k.key, plaintext, &aad, &nonce)?;
+    k.seq += 1;
+    let total = 8 + ct.len() + 16;
+    let mut out = Vec::with_capacity(5 + total);
+    out.push(content_type);
+    out.extend_from_slice(&[0x03, 0x03]);
+    out.extend_from_slice(&(total as u16).to_be_bytes());
+    out.extend_from_slice(&explicit);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+fn tls12_decrypt_record(k: &mut Tls12Traffic, hdr: &[u8; 5], body: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    if body.len() < 8 + 17 { return Err("tls: TLS 1.2 encrypted record too short".into()); }
+    let explicit = &body[..8];
+    let ct = &body[8..body.len() - 16];
+    let tag = &body[body.len() - 16..];
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&k.salt);
+    nonce[4..].copy_from_slice(explicit);
+    let mut aad = Vec::with_capacity(13);
+    aad.extend_from_slice(&k.seq.to_be_bytes());
+    aad.push(hdr[0]);
+    aad.extend_from_slice(&[hdr[1], hdr[2]]);
+    aad.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+    let pt = aes_gcm_decrypt_raw(&k.key, &nonce, ct, tag, &aad)?;
+    k.seq += 1;
+    Ok((hdr[0], pt))
+}
+
+fn tls_dummy_keys() -> TlsTrafficKeys { TlsTrafficKeys { suite: TlsSuite::Aes128GcmSha256, key: Vec::new(), iv: [0u8; 12], seq: 0 } }
+
+fn tls_push_hs(out: &mut Vec<u8>, typ: u8, body: &[u8]) {
+    out.push(typ);
+    tls_put_u24(out, body.len());
+    out.extend_from_slice(body);
+}
+
+fn tls_write_handshake_plain(tcp: &std::net::TcpStream, data: &[u8], timeout: std::time::Duration) -> Result<(), String> {
+    for chunk in data.chunks(16384) {
+        let mut rec = Vec::with_capacity(5 + chunk.len());
+        rec.push(22);
+        rec.extend_from_slice(&[0x03, 0x03]);
+        tls_put_u16(&mut rec, chunk.len() as u16);
+        rec.extend_from_slice(chunk);
+        tls_write_bytes(tcp, &rec, timeout).map_err(|e| format!("tls: write failed: {e}"))?;
+    }
+    Ok(())
 }
 
 struct TlsConn {
     read: TlsTrafficKeys,
     write: TlsTrafficKeys,
+    tls12_read: Option<Tls12Traffic>,
+    tls12_write: Option<Tls12Traffic>,
     plain: Vec<u8>,
     eof: bool,
     closed: bool,
@@ -17358,6 +17453,47 @@ impl TlsConn {
                 return Ok(n);
             }
             if self.eof { return Ok(0); }
+            // Clean TCP EOF at a record boundary is end-of-stream: many servers close without close_notify.
+            {
+                let mut probe = [0u8; 1];
+                let _ = tcp.set_read_timeout(Some(timeout));
+                match tcp.peek(&mut probe) {
+                    Ok(0) => { self.eof = true; return Ok(0); }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "tls: read timed out"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if self.tls12_read.is_some() {
+                let k = self.tls12_read.as_mut().unwrap();
+                let (hdr, body) = tls_read_wire_record(tcp, timeout)?;
+                match hdr[0] {
+                    20 => continue,
+                    21 => {
+                        // encrypted alert/close_notify after CCS; tolerate plaintext alert pre-CCS
+                        if let Ok((_, pt)) = tls12_decrypt_record(k, &hdr, &body) {
+                            if pt.len() >= 2 && pt[1] == 0 { self.eof = true; return Ok(0); }
+                            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, tls_alert_msg_text(&pt)));
+                        }
+                        if body.len() >= 2 && body[1] == 0 { self.eof = true; return Ok(0); }
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, tls_alert_msg_text(&body)));
+                    }
+                    22 => {
+                        // NewSessionTicket / HelloRequest: decrypt to keep the sequence number in sync, ignore
+                        let _ = tls12_decrypt_record(k, &hdr, &body);
+                        continue;
+                    }
+                    23 => {
+                        let pt = tls12_decrypt_record(k, &hdr, &body)
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: decrypt failed: {e}")))?.1;
+                        self.plain.extend_from_slice(&pt);
+                        continue;
+                    }
+                    other => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("tls: unexpected record type {other}"))),
+                }
+            }
             let (hdr, body) = tls_read_wire_record(tcp, timeout)?;
             match hdr[0] {
                 20 => continue,
@@ -17387,9 +17523,16 @@ impl TlsConn {
 
     fn write_app(&mut self, tcp: &std::net::TcpStream, timeout: std::time::Duration, data: &[u8]) -> std::io::Result<usize> {
         for chunk in data.chunks(16384) {
-            let rec = match tls_encrypt_record(&mut self.write, chunk, 23) {
-                Ok(r) => r,
-                Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            let rec = if let Some(k) = self.tls12_write.as_mut() {
+                match tls12_encrypt_record(k, 23, chunk) {
+                    Ok(r) => r,
+                    Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                }
+            } else {
+                match tls_encrypt_record(&mut self.write, chunk, 23) {
+                    Ok(r) => r,
+                    Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+                }
             };
             tls_write_bytes(tcp, &rec, timeout)?;
         }
@@ -17399,6 +17542,10 @@ impl TlsConn {
     fn send_close(&mut self, tcp: &std::net::TcpStream, timeout: std::time::Duration) {
         if self.closed { return; }
         self.closed = true;
+        if let Some(k) = self.tls12_write.as_mut() {
+            if let Ok(rec) = tls12_encrypt_record(k, 21, &[1, 0]) { let _ = tls_write_bytes(tcp, &rec, timeout); }
+            return;
+        }
         if let Ok(rec) = tls_encrypt_record(&mut self.write, &[1, 0], 21) {
             let _ = tls_write_bytes(tcp, &rec, timeout);
         }
@@ -17519,7 +17666,7 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
     let mut priv_bytes = [0u8; 32];
     priv_bytes.copy_from_slice(&priv_bytes_v);
     let pub_bytes = x25519_base(&priv_bytes);
-    let ch_body = tls_build_client_hello(host, alpn, &pub_bytes)?;
+    let (ch_body, client_random) = tls_build_client_hello(host, alpn, &pub_bytes)?;
     let mut out = HsOut::new();
     out.msg(1, &ch_body);
     let mut transcript: Vec<u8> = out.buf.clone();
@@ -17548,6 +17695,9 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
     i += 3;
     let mut server_pub: Option<[u8; 32]> = None;
     let mut version_ok = false;
+    let mut ver_ext: Option<u16> = None;
+    let mut alpn12: Option<String> = None;
+    let mut ks_bad = false;
     if i + 2 <= sh_body.len() {
         let exts_len = u16::from_be_bytes([sh_body[i], sh_body[i + 1]]) as usize;
         i += 2;
@@ -17558,17 +17708,34 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
             i += 4;
             if i + el > exts_end { break; }
             let d = &sh_body[i..i + el];
-            if et == 0x002b && el == 2 && d[0] == 0x03 && d[1] == 0x04 { version_ok = true; }
-            if et == 0x0033 && el >= 36 {
+            if et == 0x002b && el == 2 {
+                let v = u16::from_be_bytes([d[0], d[1]]);
+                ver_ext = Some(v);
+                if v == 0x0304 { version_ok = true; }
+            }
+            if et == 0x0033 && el >= 4 {
                 let g = u16::from_be_bytes([d[0], d[1]]);
                 let kl = u16::from_be_bytes([d[2], d[3]]) as usize;
-                if g == 0x001d && kl == 32 { let mut p = [0u8; 32]; p.copy_from_slice(&d[4..36]); server_pub = Some(p); }
-                else { return Err("tls: server picked an unsupported key exchange group".into()); }
+                if g == 0x001d && kl == 32 && el >= 36 { let mut p = [0u8; 32]; p.copy_from_slice(&d[4..36]); server_pub = Some(p); }
+                else { ks_bad = true; }
             }
+            if et == 0x0010 { alpn12 = tls_parse_alpn_selected(d); }
             i += el;
         }
     }
-    if !version_ok { return Err("tls: server did not negotiate TLS 1.3 (is the server TLS 1.2 only?)".into()); }
+    if !version_ok {
+        // TLS 1.2 fallback: legacy_version 0x0303 and no supported_versions extension (or it selects 0x0303)
+        let legacy = u16::from_be_bytes([sh_body[0], sh_body[1]]);
+        if legacy != 0x0303 || matches!(ver_ext, Some(v) if v != 0x0303) {
+            return Err("tls: server did not negotiate TLS 1.3 or TLS 1.2".into());
+        }
+        let suite12 = tls12_suite_from_id(suite_id).ok_or_else(|| format!("tls: server chose unsupported TLS 1.2 cipher suite 0x{suite_id:04x} (only ECDHE_RSA/ECDSA AES-GCM suites are supported)"))?;
+        let mut srand = [0u8; 32];
+        srand.copy_from_slice(&sh_body[2..34]);
+        transcript.extend_from_slice(&sh_frame);
+        return tls12_client_continue(tcp, host, verify_tls, ca_file, ca_path, client_auth, timeout, &client_random, &srand, suite12, transcript, inbuf, alpn12);
+    }
+    if ks_bad { return Err("tls: server picked an unsupported key exchange group".into()); }
     let server_pub = server_pub.ok_or_else(|| "tls: server sent no x25519 key share".to_string())?;
     let suite = TlsSuite::from_id(suite_id).ok_or_else(|| format!("tls: server chose unsupported cipher suite 0x{suite_id:04x} (only AES-128-GCM-SHA256 and AES-256-GCM-SHA384 are supported)"))?;
     transcript.extend_from_slice(&sh_frame);
@@ -17675,7 +17842,216 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
     cout.flush_enc(&mut c_keys, tcp, timeout)?;
     // c_keys.seq advanced; handshake done
     let _ = &mut s_keys;
-    let conn = TlsConn { read: s_ap, write: c_ap, plain: Vec::new(), eof: false, closed: false };
+    let conn = TlsConn { read: s_ap, write: c_ap, tls12_read: None, tls12_write: None, plain: Vec::new(), eof: false, closed: false };
+    Ok((conn, alpn_sel))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tls12_client_continue(
+    tcp: &std::net::TcpStream,
+    host: &str,
+    verify_tls: bool,
+    ca_file: Option<&str>,
+    ca_path: Option<&str>,
+    client_auth: Option<&(Vec<Vec<u8>>, TlsPrivKey)>,
+    timeout: std::time::Duration,
+    client_random: &[u8; 32],
+    server_random: &[u8; 32],
+    suite: TlsSuite,
+    mut transcript: Vec<u8>,
+    mut inbuf: Vec<u8>,
+    alpn_sel: Option<String>,
+) -> Result<(TlsConn, Option<String>), String> {
+    let h = suite.hash();
+    let mut peer_certs: Vec<Vec<u8>> = Vec::new();
+    let mut ske: Option<(u16, Vec<u8>, u16, Vec<u8>, Vec<u8>)> = None;
+    let mut cert_req = false;
+    loop {
+        while !tls_has_hs_frame(&inbuf) {
+            let (typ, body) = tls_read_record_raw(tcp, timeout).map_err(|e| format!("tls: handshake read failed: {e}"))?;
+            match typ {
+                20 => continue,
+                21 => return Err(tls_alert_msg_text(&body)),
+                22 => inbuf.extend_from_slice(&body),
+                other => return Err(format!("tls: unexpected record type {other} during TLS 1.2 handshake")),
+            }
+        }
+        let frame = tls_take_hs_frame(&mut inbuf);
+        let typ = frame[0];
+        let body = &frame[4..];
+        transcript.extend_from_slice(&frame);
+        match typ {
+            11 => {
+                if body.len() < 3 { return Err("tls: bad TLS 1.2 Certificate".into()); }
+                let total = (body[0] as usize) << 16 | (body[1] as usize) << 8 | body[2] as usize;
+                let end = (3 + total).min(body.len());
+                let mut off = 3usize;
+                while off + 3 <= end {
+                    let l = (body[off] as usize) << 16 | (body[off + 1] as usize) << 8 | body[off + 2] as usize;
+                    off += 3;
+                    if off + l > end { return Err("tls: truncated certificate".into()); }
+                    peer_certs.push(body[off..off + l].to_vec());
+                    off += l;
+                }
+            }
+            12 => {
+                if body.len() < 8 { return Err("tls: bad ServerKeyExchange".into()); }
+                if body[0] != 3 { return Err(format!("tls: unsupported TLS 1.2 key exchange type {}", body[0])); }
+                let curve = u16::from_be_bytes([body[1], body[2]]);
+                let plen = body[3] as usize;
+                let pend = 4 + plen;
+                if pend + 4 > body.len() { return Err("tls: truncated ServerKeyExchange".into()); }
+                let pubk = body[4..pend].to_vec();
+                let sigalg = u16::from_be_bytes([body[pend], body[pend + 1]]);
+                let siglen = u16::from_be_bytes([body[pend + 2], body[pend + 3]]) as usize;
+                if pend + 4 + siglen > body.len() { return Err("tls: truncated ServerKeyExchange signature".into()); }
+                let sig = body[pend + 4..pend + 4 + siglen].to_vec();
+                let mut signed = Vec::with_capacity(64 + pend);
+                signed.extend_from_slice(client_random);
+                signed.extend_from_slice(server_random);
+                signed.extend_from_slice(&body[..pend]);
+                ske = Some((curve, pubk, sigalg, sig, signed));
+            }
+            13 => { cert_req = true; }
+            14 => { break; }
+            22 => {}
+            other => return Err(format!("tls: unexpected TLS 1.2 handshake message type {other}")),
+        }
+    }
+    let (curve, srv_pub, sigalg_code, sig, signed) = ske.ok_or_else(|| "tls: server sent no ServerKeyExchange (only ECDHE cipher suites are supported)".to_string())?;
+    if verify_tls {
+        if peer_certs.is_empty() { return Err("tls: server presented no certificate".into()); }
+        let roots = tls_roots_cached(ca_file, ca_path)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let leaf = tls_verify_chain(&peer_certs[0], &peer_certs[1..], &roots, Some(host), now)?;
+        let alg = tls_sigalg_from_code(sigalg_code).ok_or_else(|| format!("tls: unsupported ServerKeyExchange signature algorithm 0x{sigalg_code:04x}"))?;
+        tls_verify_sig(&leaf.spki, &alg, &signed, &sig)?;
+    }
+    let (pre_master, cke_body) = match curve {
+        0x001d => {
+            if srv_pub.len() != 32 { return Err("tls: bad x25519 ServerKeyExchange key".into()); }
+            let kb = random_bytes_raw(32)?;
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&kb);
+            let mut sp = [0u8; 32];
+            sp.copy_from_slice(&srv_pub);
+            let shared = x25519_scalarmult(&k, &sp);
+            if shared.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
+            let pubk = x25519_base(&k);
+            let mut body = Vec::with_capacity(33);
+            body.push(32);
+            body.extend_from_slice(&pubk);
+            (shared.to_vec(), body)
+        }
+        0x0017 => {
+            if srv_pub.len() != 65 || srv_pub[0] != 4 { return Err("tls: bad secp256r1 ServerKeyExchange key".into()); }
+            let sx = big_from_be_fixed(&srv_pub[1..33], 8);
+            let sy = big_from_be_fixed(&srv_pub[33..65], 8);
+            if !p256_on_curve(&sx, &sy) { return Err("tls: server ECDHE point is not on secp256r1".into()); }
+            let mut d = p256_red_n(&big_from_be_fixed(&random_bytes_raw(32)?, 8));
+            while big_is_zero(&d) { d = p256_red_n(&big_from_be_fixed(&random_bytes_raw(32)?, 8)); }
+            let pubpt = p256_to_affine(&p256_scalar_mul(&d, &p256_gen())).ok_or("tls: bad ECDHE key")?;
+            let srvpt = P256Jac { x: sx, y: sy, z: p256_one() };
+            let sharedpt = p256_to_affine(&p256_scalar_mul(&d, &srvpt)).ok_or("tls: ECDHE shared point is at infinity")?;
+            let shared = big_to_be(&sharedpt.0, 32);
+            let mut body = Vec::with_capacity(66);
+            body.push(65);
+            body.push(4);
+            body.extend_from_slice(&big_to_be(&pubpt.0, 32));
+            body.extend_from_slice(&big_to_be(&pubpt.1, 32));
+            (shared, body)
+        }
+        other => return Err(format!("tls: unsupported TLS 1.2 ECDHE curve 0x{other:04x}")),
+    };
+    let mut seed = Vec::with_capacity(64);
+    seed.extend_from_slice(client_random);
+    seed.extend_from_slice(server_random);
+    let master = tls12_prf(h, &pre_master, "master secret", &seed, 48);
+    let mut kseed = Vec::with_capacity(64);
+    kseed.extend_from_slice(server_random);
+    kseed.extend_from_slice(client_random);
+    let key_len = suite.key_len();
+    let kb = tls12_prf(h, &master, "key expansion", &kseed, 2 * key_len + 8);
+    let mut c_write = Tls12Traffic {
+        suite, key: kb[0..key_len].to_vec(),
+        salt: [kb[2 * key_len], kb[2 * key_len + 1], kb[2 * key_len + 2], kb[2 * key_len + 3]], seq: 0,
+    };
+    let mut s_write = Tls12Traffic {
+        suite, key: kb[key_len..2 * key_len].to_vec(),
+        salt: [kb[2 * key_len + 4], kb[2 * key_len + 5], kb[2 * key_len + 6], kb[2 * key_len + 7]], seq: 0,
+    };
+    // TLS 1.2 client flight order: [Certificate] -> ClientKeyExchange -> [CertificateVerify]
+    let mut hsout: Vec<u8> = Vec::new();
+    let mut cli_sign: Option<(TlsPrivKey, TlsSigAlg)> = None;
+    if cert_req {
+        let (certs, key) = match client_auth {
+            Some((c, k)) => (c.clone(), k.clone()),
+            None => (Vec::new(), TlsPrivKey::Rsa { n: vec![1], e: vec![1], d: vec![1] }),
+        };
+        let mut clist = Vec::new();
+        for c in &certs { tls_put_u24(&mut clist, c.len()); clist.extend_from_slice(c); }
+        let mut body = Vec::new();
+        tls_put_u24(&mut body, clist.len());
+        body.extend_from_slice(&clist);
+        tls_push_hs(&mut hsout, 11, &body);
+        if !certs.is_empty() { cli_sign = Some((key.clone(), tls_privkey_alg(&key))); }
+    }
+    tls_push_hs(&mut hsout, 16, &cke_body);
+    if let Some((key, alg)) = &cli_sign {
+        let mut tcv = transcript.clone();
+        tcv.extend_from_slice(&hsout);
+        let sigv = tls_privkey_sign(key, alg, &tcv)?;
+        let mut cvb = Vec::new();
+        tls_put_u16(&mut cvb, alg.tls_code());
+        tls_put_u16(&mut cvb, sigv.len() as u16);
+        cvb.extend_from_slice(&sigv);
+        tls_push_hs(&mut hsout, 15, &cvb);
+    }
+    transcript.extend_from_slice(&hsout);
+    tls_write_handshake_plain(tcp, &hsout, timeout)?;
+    tls_write_bytes(tcp, &[20, 0x03, 0x03, 0x00, 0x01, 0x01], timeout).map_err(|e| format!("tls: write failed: {e}"))?;
+    let fin_c = tls12_prf(h, &master, "client finished", &h.digest(&transcript), 12);
+    let mut fin_hs = Vec::new();
+    tls_push_hs(&mut fin_hs, 20, &fin_c);
+    transcript.extend_from_slice(&fin_hs);
+    let rec = tls12_encrypt_record(&mut c_write, 22, &fin_hs)?;
+    tls_write_bytes(tcp, &rec, timeout).map_err(|e| format!("tls: write failed: {e}"))?;
+    let mut got_ccs = false;
+    let mut finished_ok = false;
+    while !finished_ok {
+        let (hdr, body) = tls_read_wire_record(tcp, timeout).map_err(|e| format!("tls: handshake read failed: {e}"))?;
+        match hdr[0] {
+            20 => { got_ccs = true; }
+            21 => {
+                if let Ok((_, pt)) = tls12_decrypt_record(&mut s_write, &hdr, &body) {
+                    if pt.len() >= 2 && pt[1] == 0 { return Err("tls: server closed during handshake".into()); }
+                    return Err(tls_alert_msg_text(&pt));
+                }
+                return Err(tls_alert_msg_text(&body));
+            }
+            22 if got_ccs => {
+                let pt = tls12_decrypt_record(&mut s_write, &hdr, &body)?.1;
+                let mut pb = pt;
+                while tls_has_hs_frame(&pb) {
+                    let frame = tls_take_hs_frame(&mut pb);
+                    if frame[0] == 20 {
+                        let want = tls12_prf(h, &master, "server finished", &h.digest(&transcript), 12);
+                        if !ct_equal_raw(&want, &frame[4..]) { return Err("tls: server Finished verify_data mismatch (possible MITM or protocol error)".into()); }
+                        transcript.extend_from_slice(&frame);
+                        finished_ok = true;
+                    }
+                }
+                if !finished_ok { return Err("tls: TLS 1.2 server sent no Finished".into()); }
+            }
+            22 => { inbuf.extend_from_slice(&body); }
+            other => return Err(format!("tls: unexpected record type {other} during TLS 1.2 Finished")),
+        }
+    }
+    let conn = TlsConn {
+        read: tls_dummy_keys(), write: tls_dummy_keys(),
+        tls12_read: Some(s_write), tls12_write: Some(c_write),
+        plain: Vec::new(), eof: false, closed: false,
+    };
     Ok((conn, alpn_sel))
 }
 
@@ -17943,6 +18319,6 @@ fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, time
             return Err(e);
         }
     }
-    let conn = TlsConn { read: c_ap, write: s_ap, plain: Vec::new(), eof: false, closed: false };
+    let conn = TlsConn { read: c_ap, write: s_ap, tls12_read: None, tls12_write: None, plain: Vec::new(), eof: false, closed: false };
     Ok((conn, alpn_sel))
 }

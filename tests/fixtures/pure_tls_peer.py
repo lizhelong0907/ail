@@ -13,6 +13,9 @@ if mode in ("server", "server_mtls"):
     port = int(sys.argv[2]); cert = sys.argv[3]; key = sys.argv[4]
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(cert, key)
+    if "tls12" in sys.argv:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     if mode == "server_mtls":
         ctx.verify_mode = ssl.CERT_REQUIRED
         ctx.load_verify_locations(sys.argv[5])
@@ -51,6 +54,9 @@ elif mode == "client":
     host = sys.argv[2]; port = int(sys.argv[3]); ca = sys.argv[4]
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.load_verify_locations(ca)
+    if "tls12" in sys.argv:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     if len(sys.argv) > 6:
         ctx.load_cert_chain(sys.argv[5], sys.argv[6])
     ctx.set_alpn_protocols(["http/1.1"])
