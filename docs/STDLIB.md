@@ -7,7 +7,7 @@ available in both the interpreter and AOT binaries (the runtime embeds
 - **Structured results, explicit errors.** Functions return maps/lists (not
   opaque objects) and fail with JSON errors and stable codes: `E_ARGS`,
   `E_REGEX`, `E_DATE`, `E_CSV`, `E_DB`, `E_HTTP`, `E_ZLIB`, `E_ENCODING`,
-  `E_USER`, plus the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes.
+  `E_USER`, `E_TLS`, plus the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes.
 - **No hidden global state.** SQLite opens a connection per call or per batch;
   HTTP is a request -> response function; regex/date/CSV are pure.
 - **Parallel by default, explicit sequencing.** Nodes without a data dependency
@@ -173,22 +173,38 @@ entities decoded) both return a document node:
 
 ## HTTP client and server
 
-- `http_get(url, opts?)` / `http_post(url, body)` -> response map (same shape as
-  `http_request`, follows redirects, 30s timeout). Plain `http://` uses the
-  native client; `https://` falls back to `curl` (TLS is delegated to curl).
+- `http_get(url, opts?)` / `http_post(url, body [, opts?])` -> response map
+  (same shape as `http_request`, follows redirects, 30s timeout). Both `http://`
+  and `https://` use the native client.
+- **Built-in TLS for `https://`**: the runtime dynamically loads system OpenSSL
+  (`libssl.so.3`/`.so.1.1`/`.so`, `libssl.3.dylib`/`.dylib`, or `libssl-3-x64.dll`/
+  `libssl.dll`) via `dlopen`/`LoadLibraryA`; no Cargo dependency and no external
+  process. TLS 1.2+ defaults, SNI for DNS names, certificate-chain verification
+  via system trust store (`SSL_CTX_set_default_verify_paths`, honors
+  `SSL_CERT_FILE`/`SSL_CERT_DIR`), and hostname/IP-SAN verification are enabled
+  by default. Certificate/handshake failures return `E_TLS`. If OpenSSL is not
+  installed at runtime, `https://` falls back to `curl` (if available).
+  Options: `verify_tls: false` disables verification (explicit opt-in for
+  self-signed/local endpoints); `ca_file: path`, `ca_path: dir` select custom CA
+  trust locations (e.g. test certs or internal CAs). `http_download` supports
+  the same TLS options and native HTTPS streaming/redirects.
+  (The language's own `http_serve` server is still plain HTTP only; put it
+  behind a reverse proxy or OpenSSL `s_server` for TLS termination.)
 - `http_request(url, opts?) -> {status, body, body_bytes, headers, url}`; opts
   `{method: "GET", headers: {...}, body: ..., timeout_s: 30,
-  follow_redirects: true, max_redirects: 5}` (`body` string/bytes is sent raw,
-  map/list/number/bool is JSON-serialized; header CR/LF rejected). Plain
-  `http://` is a native std HTTP/1.1 client (no curl, no external process):
+  follow_redirects: true, max_redirects: 5, verify_tls: true, ca_file?, ca_path?}`
+  (`body` string/bytes is sent raw, map/list/number/bool is JSON-serialized;
+  header CR/LF rejected). Both `http://` and `https://` are native std HTTP/1.1
+  clients (no curl, no external process) when OpenSSL is available:
   Content-Length/chunked responses, binary bodies, case-normalized `headers`,
   redirect resolution including relative/dot-segment URLs. Response `url` is the
   final URL after redirects; `body` is lossy UTF-8 and `body_bytes` is raw.
 - `http_download(url, path, opts?) -> {status, path, bytes, headers, url}` streams
   a response body directly to a file (no full-body buffering; cap 4 GiB;
-  plain `http://` native, `https://` via curl `-o`); opts are the same as
-  `http_request` (`method`, `headers`, `body`, `timeout_s`, `follow_redirects`,
-  `max_redirects`). Creates parent directories. Redirects keep the final URL.
+  native `http://` and `https://` via built-in OpenSSL TLS when available, curl
+  otherwise); opts are the same as `http_request` (`method`, `headers`, `body`,
+  `timeout_s`, `follow_redirects`, `max_redirects`, `verify_tls`, `ca_file`,
+  `ca_path`). Creates parent directories. Redirects keep the final URL.
 - `http_serve(port, handler, opts?)` blocks accepting connections:
   opts `{host: "127.0.0.1", max_requests: 0 (unlimited), timeout_ms: 15000}`.
   Thread-per-connection HTTP/1.1 server with keep-alive (honors

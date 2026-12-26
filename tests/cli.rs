@@ -1824,3 +1824,73 @@ fn module_aliases_manifest_and_vendoring_work() {
     assert_eq!(code, 0, "fmt aliases stderr: {err}");
     assert!(formatted.contains("use \"math\" as m") && formatted.contains("use \"math\" as n"), "fmt aliases: {formatted}");
 }
+
+
+#[test]
+fn builtin_tls_https_client_verifies_and_streams() {
+    let dir = tmp_dir("tls");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cert = manifest.join("tests/fixtures/tls_cert.pem");
+    let key = manifest.join("tests/fixtures/tls_key.pem");
+    let server_py = manifest.join("tests/fixtures/https_server.py");
+    let port: u16 = 30000 + (std::process::id() % 10000) as u16;
+    let mut srv = Command::new("python3").args([server_py.to_str().unwrap(), &port.to_string(), cert.to_str().unwrap(), key.to_str().unwrap()])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut ready = false;
+    for _ in 0..120 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { ready = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready, "https fixture server did not start");
+    let dl_path = dir.join("tls_download.bin");
+    let src = r#"u = "https://127.0.0.1:__PORT__"
+cert = "__CERT__"
+rej = attempt(fn() => http_request(u + "/hello"), (e) => e["code"])
+v0 = verify(rej == "E_TLS", "self-signed rejected")
+ok = http_request(u + "/hello", {ca_file: cert})
+v1 = verify(ok["status"] == 200 && ok["body"] == "hello tls" && ok["url"] == u + "/hello" && ok["headers"]["content-type"] == "text/plain" && type(ok["body_bytes"]) == "bytes", "https ca_file")
+lh = http_request("https://localhost:__PORT__/hello", {ca_file: cert})
+v2 = verify(lh["status"] == 200 && lh["body"] == "hello tls", "https dns hostname")
+v3 = verify(http_request(u + "/bin", {verify_tls: false})["body_bytes"] == bytes_from_ints([0, 1, 2, 255]), "https binary")
+v4 = verify(http_request(u + "/chunked", {verify_tls: false})["body"] == "abcdef", "https chunked")
+rd = http_request(u + "/redirect", {ca_file: cert})
+v5 = verify(rd["status"] == 200 && rd["body"] == "hello tls" && rd["url"] == u + "/hello", "https redirect")
+put = http_request(u + "/echo", {method: "PUT", body: bytes_from_ints([1, 2, 3]), verify_tls: false})
+v6 = verify(put["body_bytes"] == bytes_from_ints([1, 2, 3]) && put["headers"]["x-method"] == "PUT", "https put")
+post = http_post(u + "/echo", "abc", {verify_tls: false})
+v7 = verify(post["body"] == "abc" && post["headers"]["x-method"] == "POST", "https http_post")
+get = http_get(u + "/hello", {verify_tls: false})
+v8 = verify(get["body"] == "hello tls", "https http_get")
+dl = http_download(u + "/bin", "__DLPATH__", {verify_tls: false})
+v9 = verify(dl["status"] == 200 && dl["bytes"] == 4 && read_bytes("__DLPATH__") == bytes_from_ints([0, 1, 2, 255]), "https download")
+dl2p = "__DLPATH2__"
+dl2 = http_download(u + "/redirect", dl2p, {ca_file: cert})
+v10 = verify(dl2["status"] == 200 && dl2["url"] == u + "/hello" && read_file(dl2p) == "hello tls", "https download redirect")
+v11 = verify(attempt(fn() => http_request(u + "/hello", {ca_file: "__KEY__"}), (e) => e["code"] == "E_TLS"), "bad ca_file")
+"#.replace("__PORT__", &port.to_string())
+       .replace("__CERT__", cert.to_str().unwrap())
+       .replace("__KEY__", key.to_str().unwrap())
+       .replace("__DLPATH__", dl_path.to_str().unwrap())
+       .replace("__DLPATH2__", dir.join("tls_dl2.bin").to_str().unwrap());
+    let plan = dir.join("tls.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    let _ = srv.kill();
+    let _ = srv.wait();
+    assert_eq!(code, 0, "tls interp stderr: {err}");
+    let bin_path = dir.join("tls_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "tls build stderr: {err}");
+    let mut srv2 = Command::new("python3").args([server_py.to_str().unwrap(), &port.to_string(), cert.to_str().unwrap(), key.to_str().unwrap()])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut ready2 = false;
+    for _ in 0..120 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { ready2 = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready2, "https fixture server did not restart");
+    let o = Command::new(&bin_path).output().unwrap();
+    let _ = srv2.kill();
+    let _ = srv2.wait();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "tls aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
