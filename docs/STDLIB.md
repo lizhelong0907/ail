@@ -546,6 +546,38 @@ Mutation is immediate and visible through every handle. Nodes with no data path 
 the same parallel layer — chain the returned value or use `seq([...])` when order matters. A `buffer`
 parameter in an FFI signature passes the buffer's data pointer to C (lock held during the call).
 
+## Mutable lists and maps (`vec_*` / `dict_*`)
+
+Immutable lists/maps copy on every append or key update (`flat_map([xs, [v]], …)`, `put(m, k, v)`, …), so
+building a big container in a `loop_while` is O(n^2). These handles are O(1) amortized, like `cell`:
+the handle is an integer id, contents are shared and thread-safe, mutators return the handle so they
+chain inside `loop_while` states.
+
+Lists:
+- `vec_new() -> h` — empty list handle.
+- `vec_from(xs) -> h` — copy of a list (`Value::Ints`/`Strs`/`Floats`/records materialized).
+- `vec_push(h, v) -> h`, `vec_pop(h) -> v | nil`, `vec_len(h) -> n`
+- `vec_get(h, i) -> v | nil` (out of range or negative -> `nil`, like `get` on lists)
+- `vec_set(h, i, v) -> h` (out of range -> `E_INDEX`)
+- `vec_slice(h, start, end) -> list` (same clamping as `slice`)
+- `vec_extend(h, xs) -> h`, `vec_clear(h) -> h`
+- `vec_to_list(h) -> list` — snapshot as an ordinary immutable list
+
+Maps:
+- `dict_new() -> h`, `dict_from(m) -> h`
+- `dict_set(h, k, v) -> h` (non-string key -> `E_TYPE`), `dict_del(h, k) -> h`
+- `dict_get(h, k) -> v | nil`, `dict_has(h, k) -> bool`, `dict_len(h) -> n`
+- `dict_keys(h) -> list` (sorted), `dict_extend(h, m) -> h`, `dict_clear(h) -> h`
+- `dict_to_map(h) -> map` — snapshot as an immutable map (sorted, equal to `put`-built maps)
+
+Error cases: unknown handle -> `E_CHANNEL` (`unknown vec handle N` / `unknown dict handle N`),
+wrong-type handle or non-string key -> `E_TYPE`.
+
+`put(m, k, v)` itself is copy-on-write: it copies the entry vector (shared `Arc` keys/values) instead of
+re-allocating every key string and re-sorting, so occasional updates on large maps stay cheap; for loops
+building a map from scratch use `dict_new`/`dict_set`. The self-hosted `std/json`, `std/csv` and
+`std/regex` modules build their results with `vec_new`/`vec_push`/`dict_new`/`dict_set`.
+
 ## FFI (C ABI)
 
 `ffi_open(path?) -> handle`, `ffi_call(handle, symbol, signature, args?) -> value`, `ffi_close(handle)`

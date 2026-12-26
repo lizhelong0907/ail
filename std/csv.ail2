@@ -11,11 +11,11 @@ csv_app = (xs, v) => flat_map([xs, [v]], x => x)
 
 csv_opt = (opts, k, d) => when has(opts, k) { true => get(opts, k), _ => d }
 
-csv_fin_row = (rows, row) => when row { [""] => rows, _ => csv_app(rows, row) }
+csv_fin_row = (rows, row) => when row { [""] => rows, _ => vec_push(rows, row) }
 
 # ---------------- raw scanner: text -> list of rows (list of strings) ----------------
 
-csv_raw = (text, delim) => let bs = bytes_from_text(text) in let n = len(bs) in let d = bytes_from_text(delim)[0] in let i0 = when n >= 3 and bs[0] == 239 and bs[1] == 187 and bs[2] == 191 { true => 3, _ => 0 } in when loop_while([[], [], buf_new(0), i0, false, false], fn(st) => st[3] < n, fn(st) => when st {
+csv_raw = (text, delim) => let bs = bytes_from_text(text) in let n = len(bs) in let d = bytes_from_text(delim)[0] in let i0 = when n >= 3 and bs[0] == 239 and bs[1] == 187 and bs[2] == 191 { true => 3, _ => 0 } in when loop_while([vec_new(), [], buf_new(0), i0, false, false], fn(st) => st[3] < n, fn(st) => when st {
   [rows, row, field, i, iq, aq] => when [iq, aq] {
     [true, _] => when bs[i] {
       34 => when i + 1 < n and bs[i + 1] == 34 {
@@ -43,10 +43,10 @@ csv_raw = (text, delim) => let bs = bytes_from_text(text) in let n = len(bs) in 
 }) {
   [rows, row, field, i, iq, aq] => when iq {
     true => fail("csv: unclosed quoted field", "csv"),
-    _ => when aq or len(buf_to_bytes(field)) > 0 or len(row) > 0 {
+    _ => vec_to_list(when aq or len(buf_to_bytes(field)) > 0 or len(row) > 0 {
       true => csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))),
       _ => rows
-    }
+    })
   }
 }
 

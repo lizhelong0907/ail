@@ -3075,3 +3075,55 @@ verify(attempt(fn() => deep(5000), e => e["code"]) == "E_DEPTH", "non-tail overf
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "tco aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn mutable_vec_and_dict_build_large_containers_in_linear_time() {
+    let dir = tmp_dir("vecdict");
+    let src = r#"
+v = vec_new()
+vl = loop_while(0, fn(i) => i < 200000, fn(i) => when vec_push(v, i * 2) { _ => i + 1 })
+xs = when vl { _ => vec_to_list(v) }
+vr = when vl { _ => v }
+vs = verify(
+  vec_len(vr) == 200000
+  and xs[199999] == 399998 and xs[0] == 0
+  and vec_get(vr, 5) == 10 and vec_get(vr, -1) == nil and vec_get(vr, 999999) == nil
+  and vec_get(vec_set(vr, 10, 777), 10) == 777
+  and attempt(fn() => vec_set(vr, 999999, 1), e => e["code"]) == "E_INDEX"
+  and vec_pop(vr) == 399998 and vec_len(vr) == 199999 and vec_pop(vec_new()) == nil
+  and vec_slice(vr, 0, 3) == [0, 2, 4] and vec_slice(vec_from([1, 2]), 0, 5) == [1, 2]
+  and vec_to_list(vec_extend(vec_from([1, 2]), [3, 4])) == [1, 2, 3, 4],
+  "vec_push builds 200k in linear time; get/set/pop/slice/extend")
+ve = vec_from([1, 2, 3])
+vc = when vs { _ => vec_clear(ve) }
+verify(vs and vec_to_list(vc) == [] and vec_len(vc) == 0, "vec_clear")
+d = dict_new()
+dl = loop_while(0, fn(i) => i < 100000, fn(i) => when dict_set(d, "k" + str(i), i) { _ => i + 1 })
+dr = when dl { _ => d }
+m = dict_to_map(dr)
+dv = verify(
+  dict_len(dr) == 100000
+  and dict_get(dr, "k99999") == 99999 and dict_get(dr, "nope") == nil
+  and dict_has(dr, "k1") and not dict_has(dr, "zz")
+  and m["k42"] == 42
+  and len(dict_keys(dr)) == 100000 and dict_keys(dr)[0] == "k0"
+  and dict_len(dict_del(dr, "k42")) == 99999
+  and not dict_has(dr, "k42") and dict_get(dr, "k42") == nil,
+  "dict_set builds 100k in linear time; to_map/keys/del")
+de = dict_extend(dict_from({a: 1}), {b: 2})
+verify(dv and dict_to_map(de) == {a: 1, b: 2} and dict_to_map(dict_clear(de)) == {} and put(dict_to_map(dict_new()), "x", 1) == {x: 1}, "dict_extend / dict_clear / from / put parity")
+verify(attempt(fn() => dict_set(dict_new(), 1, 2), e => e["code"]) == "E_TYPE" and attempt(fn() => vec_len(999999), e => e["code"]) == "E_CHANNEL", "bad handle / non-string key errors")
+big = fold(range(2000), {}, fn(acc, i) => put(acc, "k" + str(i), i))
+verify(len(big) == 2000 and big["k1999"] == 1999, "put still works on growing maps")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "vec/dict interp stderr: {err}");
+    let out = dir.join("vecdict_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "vec/dict build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "vec/dict aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

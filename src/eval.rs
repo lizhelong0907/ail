@@ -90,6 +90,8 @@ pub const BUILTINS: &[&str] = &[
     "ffi_open", "ffi_call", "ffi_close",
     "buf_new", "buf_from_bytes", "buf_to_bytes", "buf_len", "buf_get", "buf_set", "buf_push", "buf_fill", "buf_slice", "buf_copy",
     "task", "await", "channel", "send", "recv", "try_recv", "close", "cell", "cell_get", "cell_set", "cell_update",
+    "vec_new", "vec_from", "vec_push", "vec_get", "vec_set", "vec_len", "vec_pop", "vec_to_list", "vec_slice", "vec_extend", "vec_clear",
+    "dict_new", "dict_from", "dict_set", "dict_get", "dict_has", "dict_del", "dict_len", "dict_keys", "dict_to_map", "dict_extend", "dict_clear",
     "append_file", "list_dir", "remove_file", "remove_dir_all", "rename", "copy_file", "copy_tree", "temp_dir", "file_size",
     "bytes_from_text", "bytes_to_text", "bytes_to_text_lossy", "bytes_from_ints", "bytes_to_ints",
     "bytes_slice", "bytes_concat", "read_bytes", "write_bytes", "append_bytes", "read_stdin_bytes",
@@ -4487,22 +4489,21 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         }
         "put" => {
             need_args("put", &args, 3, 3, node)?;
-            let mut m = {
+            let m = {
     let __v = &args[0];
     '__m: {
-        if let Some(m) = __v.as_map() { break '__m (m.to_btreemap()); }
+        if let Some(m) = __v.as_map_ref() { break '__m (m); }
         { let other = __v; break '__m (return Err(err("E_TYPE", format!("put: expects put(map, key, value) — map expected as first argument, got {}", other.type_name()), node))); }
     }
 };
             let k = {
     let __v = &args[1];
     '__m: {
-        if let Some(k) = __v.as_str() { break '__m (k.clone()); }
+        if let Some(k) = __v.as_str() { break '__m (k); }
         { let other = __v; break '__m (return Err(err("E_TYPE", format!("put: key must be a string, got {}", other.type_name()), node))); }
     }
 };
-            m.insert(k.as_str().to_string(), args[2].clone());
-            Ok(Value::map(m))
+            Ok(Value::Map(Arc::new(m.put_entry(k, args[2].clone()))))
         }
         "merge" => {
             if args.len() < 2 {

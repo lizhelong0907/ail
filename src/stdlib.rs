@@ -262,6 +262,28 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "cell_get" => Some(b_cell_get(args, node)),
         "cell_set" => Some(b_cell_set(args, node)),
         "cell_update" => Some(b_cell_update(args, node, holes)),
+        "vec_new" => Some(b_vec_new(args, node)),
+        "vec_from" => Some(b_vec_from(args, node)),
+        "vec_push" => Some(b_vec_push(args, node)),
+        "vec_get" => Some(b_vec_get(args, node)),
+        "vec_set" => Some(b_vec_set(args, node)),
+        "vec_len" => Some(b_vec_len(args, node)),
+        "vec_pop" => Some(b_vec_pop(args, node)),
+        "vec_to_list" => Some(b_vec_to_list(args, node)),
+        "vec_slice" => Some(b_vec_slice(args, node)),
+        "vec_extend" => Some(b_vec_extend(args, node)),
+        "vec_clear" => Some(b_vec_clear(args, node)),
+        "dict_new" => Some(b_dict_new(args, node)),
+        "dict_from" => Some(b_dict_from(args, node)),
+        "dict_set" => Some(b_dict_set(args, node)),
+        "dict_get" => Some(b_dict_get(args, node)),
+        "dict_has" => Some(b_dict_has(args, node)),
+        "dict_del" => Some(b_dict_del(args, node)),
+        "dict_len" => Some(b_dict_len(args, node)),
+        "dict_keys" => Some(b_dict_keys(args, node)),
+        "dict_to_map" => Some(b_dict_to_map(args, node)),
+        "dict_extend" => Some(b_dict_extend(args, node)),
+        "dict_clear" => Some(b_dict_clear(args, node)),
         "buf_new" => Some(b_buf_new(args, node)),
         "buf_from_bytes" => Some(b_buf_from_bytes(args, node)),
         "buf_to_bytes" => Some(b_buf_to_bytes(args, node)),
@@ -14939,7 +14961,7 @@ fn chan_table() -> &'static std::sync::Mutex<Vec<Option<Arc<ChanEntry>>>> { CHAN
 fn cell_table() -> &'static std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<Value>>>>> { CELL_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
 
 fn handle_id(name: &str, args: &[Value], node: &str) -> Result<usize, AilError> {
-    let id = match args.get(0).and_then(|v| v.as_int()) { Some(i) => i, None => return Err(err("E_TYPE", format!("{name}: handle must be an integer from {}", if name == "await" { "task()" } else if name.starts_with("cell") { "cell()" } else { "channel()" }), node)) };
+    let id = match args.get(0).and_then(|v| v.as_int()) { Some(i) => i, None => return Err(err("E_TYPE", format!("{name}: handle must be an integer from {}", if name == "await" { "task()" } else if name.starts_with("cell") { "cell()" } else if name.starts_with("vec") { "vec_new()" } else if name.starts_with("dict") { "dict_new()" } else { "channel()" }), node)) };
     if id < 0 { return Err(err("E_CHANNEL", format!("{name}: negative handle {id}"), node)); }
     Ok(id as usize)
 }
@@ -15076,6 +15098,219 @@ fn b_cell_set(args: &[Value], node: &str) -> Result<Value, AilError> {
     let mut g = c.lock().map_err(|_| err("E_RUNTIME", "cell_set: cell lock poisoned", node))?;
     *g = args[1].clone();
     Ok(args[1].clone())
+}
+
+
+// ---------------- mutable vec / dict handles (value-shaped, like cell) ----------------
+// Growable containers for building large lists/maps in O(n) inside loops (immutable lists/maps copy on
+// every append/put, which is O(n^2)). Handles are integer ids; contents are thread-safe.
+
+type VecHandle = Arc<std::sync::Mutex<Vec<Value>>>;
+static VEC_TABLE: OnceLock<std::sync::Mutex<Vec<Option<VecHandle>>>> = OnceLock::new();
+fn vec_table() -> &'static std::sync::Mutex<Vec<Option<VecHandle>>> { VEC_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+
+fn vec_entry(name: &str, args: &[Value], node: &str) -> Result<VecHandle, AilError> {
+    let id = handle_id(name, args, node)?;
+    let t = vec_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.clone()) {
+        Some(e) => Ok(e),
+        None => Err(err("E_CHANNEL", format!("{name}: unknown vec handle {id}"), node)),
+    }
+}
+
+fn b_vec_new(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_new", args, 0, 0, node)?;
+    let mut t = vec_table().lock().unwrap();
+    t.push(Some(Arc::new(std::sync::Mutex::new(Vec::new()))));
+    Ok(Value::Int((t.len() - 1) as i64))
+}
+
+fn b_vec_from(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_from", args, 1, 1, node)?;
+    let xs = list_of(&args[0]).ok_or_else(|| err("E_TYPE", format!("vec_from: list expected, got {}", args[0].type_name()), node))?;
+    let mut t = vec_table().lock().unwrap();
+    t.push(Some(Arc::new(std::sync::Mutex::new(xs))));
+    Ok(Value::Int((t.len() - 1) as i64))
+}
+
+fn b_vec_push(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_push", args, 2, 2, node)?;
+    let v = vec_entry("vec_push", args, node)?;
+    { let mut g = v.lock().map_err(|_| err("E_RUNTIME", "vec_push: lock poisoned", node))?; g.push(args[1].clone()); }
+    Ok(args[0].clone())
+}
+
+fn b_vec_get(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_get", args, 2, 2, node)?;
+    let v = vec_entry("vec_get", args, node)?;
+    let i = args[1].as_int().ok_or_else(|| err("E_TYPE", "vec_get: index must be an integer", node))?;
+    let g = v.lock().map_err(|_| err("E_RUNTIME", "vec_get: lock poisoned", node))?;
+    if i < 0 || i as usize >= g.len() { Ok(Value::Nil) } else { Ok(g[i as usize].clone()) }
+}
+
+fn b_vec_set(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_set", args, 3, 3, node)?;
+    let v = vec_entry("vec_set", args, node)?;
+    let i = args[1].as_int().ok_or_else(|| err("E_TYPE", "vec_set: index must be an integer", node))?;
+    {
+        let mut g = v.lock().map_err(|_| err("E_RUNTIME", "vec_set: lock poisoned", node))?;
+        if i < 0 || i as usize >= g.len() { return Err(err("E_INDEX", format!("vec_set: index {i} out of range (len {})", g.len()), node)); }
+        g[i as usize] = args[2].clone();
+    }
+    Ok(args[0].clone())
+}
+
+fn b_vec_len(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_len", args, 1, 1, node)?;
+    let v = vec_entry("vec_len", args, node)?;
+    let g = v.lock().map_err(|_| err("E_RUNTIME", "vec_len: lock poisoned", node))?;
+    Ok(Value::Int(g.len() as i64))
+}
+
+fn b_vec_pop(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_pop", args, 1, 1, node)?;
+    let v = vec_entry("vec_pop", args, node)?;
+    let mut g = v.lock().map_err(|_| err("E_RUNTIME", "vec_pop: lock poisoned", node))?;
+    Ok(g.pop().unwrap_or(Value::Nil))
+}
+
+fn b_vec_to_list(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_to_list", args, 1, 1, node)?;
+    let v = vec_entry("vec_to_list", args, node)?;
+    let g = v.lock().map_err(|_| err("E_RUNTIME", "vec_to_list: lock poisoned", node))?;
+    Ok(Value::list(g.clone()))
+}
+
+fn b_vec_slice(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_slice", args, 3, 3, node)?;
+    let v = vec_entry("vec_slice", args, node)?;
+    let a = args[1].as_int().ok_or_else(|| err("E_TYPE", "vec_slice: start must be an integer", node))?;
+    let b = args[2].as_int().ok_or_else(|| err("E_TYPE", "vec_slice: end must be an integer", node))?;
+    let g = v.lock().map_err(|_| err("E_RUNTIME", "vec_slice: lock poisoned", node))?;
+    let n = g.len() as i64;
+    let s = a.max(0).min(n) as usize;
+    let e = b.max(0).min(n) as usize;
+    Ok(Value::list(if s >= e { Vec::new() } else { g[s..e].to_vec() }))
+}
+
+fn b_vec_extend(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_extend", args, 2, 2, node)?;
+    let v = vec_entry("vec_extend", args, node)?;
+    let xs = list_of(&args[1]).ok_or_else(|| err("E_TYPE", format!("vec_extend: list expected, got {}", args[1].type_name()), node))?;
+    { let mut g = v.lock().map_err(|_| err("E_RUNTIME", "vec_extend: lock poisoned", node))?; g.extend(xs); }
+    Ok(args[0].clone())
+}
+
+fn b_vec_clear(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("vec_clear", args, 1, 1, node)?;
+    let v = vec_entry("vec_clear", args, node)?;
+    { let mut g = v.lock().map_err(|_| err("E_RUNTIME", "vec_clear: lock poisoned", node))?; g.clear(); }
+    Ok(args[0].clone())
+}
+
+type DictHandle = Arc<std::sync::Mutex<BTreeMap<Arc<String>, Value>>>;
+static DICT_TABLE: OnceLock<std::sync::Mutex<Vec<Option<DictHandle>>>> = OnceLock::new();
+fn dict_table() -> &'static std::sync::Mutex<Vec<Option<DictHandle>>> { DICT_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+
+fn dict_entry(name: &str, args: &[Value], node: &str) -> Result<DictHandle, AilError> {
+    let id = handle_id(name, args, node)?;
+    let t = dict_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.clone()) {
+        Some(e) => Ok(e),
+        None => Err(err("E_CHANNEL", format!("{name}: unknown dict handle {id}"), node)),
+    }
+}
+
+fn dict_key(name: &str, v: &Value, node: &str) -> Result<Arc<String>, AilError> {
+    v.as_str().ok_or_else(|| err("E_TYPE", format!("{name}: key must be a string, got {}", v.type_name()), node))
+}
+
+fn b_dict_new(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_new", args, 0, 0, node)?;
+    let mut t = dict_table().lock().unwrap();
+    t.push(Some(Arc::new(std::sync::Mutex::new(BTreeMap::new()))));
+    Ok(Value::Int((t.len() - 1) as i64))
+}
+
+fn b_dict_from(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_from", args, 1, 1, node)?;
+    let m = args[0].as_map().ok_or_else(|| err("E_TYPE", format!("dict_from: map expected, got {}", args[0].type_name()), node))?;
+    let map: BTreeMap<Arc<String>, Value> = m.entries().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut t = dict_table().lock().unwrap();
+    t.push(Some(Arc::new(std::sync::Mutex::new(map))));
+    Ok(Value::Int((t.len() - 1) as i64))
+}
+
+fn b_dict_set(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_set", args, 3, 3, node)?;
+    let d = dict_entry("dict_set", args, node)?;
+    let k = dict_key("dict_set", &args[1], node)?;
+    { let mut g = d.lock().map_err(|_| err("E_RUNTIME", "dict_set: lock poisoned", node))?; g.insert(k, args[2].clone()); }
+    Ok(args[0].clone())
+}
+
+fn b_dict_get(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_get", args, 2, 2, node)?;
+    let d = dict_entry("dict_get", args, node)?;
+    let k = dict_key("dict_get", &args[1], node)?;
+    let g = d.lock().map_err(|_| err("E_RUNTIME", "dict_get: lock poisoned", node))?;
+    Ok(g.get(&k).cloned().unwrap_or(Value::Nil))
+}
+
+fn b_dict_has(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_has", args, 2, 2, node)?;
+    let d = dict_entry("dict_has", args, node)?;
+    let k = dict_key("dict_has", &args[1], node)?;
+    let g = d.lock().map_err(|_| err("E_RUNTIME", "dict_has: lock poisoned", node))?;
+    Ok(Value::Bool(g.contains_key(&k)))
+}
+
+fn b_dict_del(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_del", args, 2, 2, node)?;
+    let d = dict_entry("dict_del", args, node)?;
+    let k = dict_key("dict_del", &args[1], node)?;
+    { let mut g = d.lock().map_err(|_| err("E_RUNTIME", "dict_del: lock poisoned", node))?; g.remove(&k); }
+    Ok(args[0].clone())
+}
+
+fn b_dict_len(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_len", args, 1, 1, node)?;
+    let d = dict_entry("dict_len", args, node)?;
+    let g = d.lock().map_err(|_| err("E_RUNTIME", "dict_len: lock poisoned", node))?;
+    Ok(Value::Int(g.len() as i64))
+}
+
+fn b_dict_keys(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_keys", args, 1, 1, node)?;
+    let d = dict_entry("dict_keys", args, node)?;
+    let g = d.lock().map_err(|_| err("E_RUNTIME", "dict_keys: lock poisoned", node))?;
+    Ok(Value::list(g.keys().map(|k| Value::Str(k.clone())).collect()))
+}
+
+fn b_dict_to_map(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_to_map", args, 1, 1, node)?;
+    let d = dict_entry("dict_to_map", args, node)?;
+    let g = d.lock().map_err(|_| err("E_RUNTIME", "dict_to_map: lock poisoned", node))?;
+    let entries: Vec<(Arc<String>, Value)> = g.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    Ok(Value::map_sorted(entries))
+}
+
+fn b_dict_extend(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_extend", args, 2, 2, node)?;
+    let d = dict_entry("dict_extend", args, node)?;
+    let m = args[1].as_map_ref().ok_or_else(|| err("E_TYPE", format!("dict_extend: map expected, got {}", args[1].type_name()), node))?;
+    {
+        let mut g = d.lock().map_err(|_| err("E_RUNTIME", "dict_extend: lock poisoned", node))?;
+        for (k, v) in m.entries().iter() { g.insert(k.clone(), v.clone()); }
+    }
+    Ok(args[0].clone())
+}
+
+fn b_dict_clear(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("dict_clear", args, 1, 1, node)?;
+    let d = dict_entry("dict_clear", args, node)?;
+    { let mut g = d.lock().map_err(|_| err("E_RUNTIME", "dict_clear: lock poisoned", node))?; g.clear(); }
+    Ok(args[0].clone())
 }
 
 fn b_cell_update(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {

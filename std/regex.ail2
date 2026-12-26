@@ -17,9 +17,9 @@ rx_cat = (a, b) => flat_map([a, b], x => x)
 
 # ---------------- UTF-8 decode: text -> [codepoints, byte_offsets] ----------------
 
-rx_decode = text => let bs = bytes_from_text(text) in let n = len(bs) in when loop_while([[], [0], 0], fn(st) => st[2] < n, fn(st) => when st {
-  [cps, offs, i] => when bs[i] < 128 { true => [rx_app(cps, bs[i]), rx_app(offs, i + 1), i + 1], _ => when bs[i] < 224 and i + 1 < n { true => [rx_app(cps, (bs[i] - 192) * 64 + (bs[i + 1] - 128)), rx_app(offs, i + 2), i + 2], _ => when bs[i] < 240 and i + 2 < n { true => [rx_app(cps, (bs[i] - 224) * 4096 + (bs[i + 1] - 128) * 64 + (bs[i + 2] - 128)), rx_app(offs, i + 3), i + 3], _ => when bs[i] < 240 or i + 3 >= n { true => [rx_app(cps, bs[i]), rx_app(offs, i + 1), i + 1], _ => [rx_app(cps, (bs[i] - 240) * 262144 + (bs[i + 1] - 128) * 4096 + (bs[i + 2] - 128) * 64 + (bs[i + 3] - 128)), rx_app(offs, i + 4), i + 4] } } } }
-}) { [cps, offs, i] => [cps, offs] }
+rx_decode = text => let bs = bytes_from_text(text) in let n = len(bs) in when loop_while([vec_new(), vec_from([0]), 0], fn(st) => st[2] < n, fn(st) => when st {
+  [cps, offs, i] => when bs[i] < 128 { true => [vec_push(cps, bs[i]), vec_push(offs, i + 1), i + 1], _ => when bs[i] < 224 and i + 1 < n { true => [vec_push(cps, (bs[i] - 192) * 64 + (bs[i + 1] - 128)), vec_push(offs, i + 2), i + 2], _ => when bs[i] < 240 and i + 2 < n { true => [vec_push(cps, (bs[i] - 224) * 4096 + (bs[i + 1] - 128) * 64 + (bs[i + 2] - 128)), vec_push(offs, i + 3), i + 3], _ => when bs[i] < 240 or i + 3 >= n { true => [vec_push(cps, bs[i]), vec_push(offs, i + 1), i + 1], _ => [vec_push(cps, (bs[i] - 240) * 262144 + (bs[i + 1] - 128) * 4096 + (bs[i + 2] - 128) * 64 + (bs[i + 3] - 128)), vec_push(offs, i + 4), i + 4] } } } }
+}) { [cps, offs, i] => [vec_to_list(cps), vec_to_list(offs)] }
 
 rx_char_len = b => when b < 128 { true => 1, _ => when b < 224 { true => 2, _ => when b < 240 { true => 3, _ => 4 } } }
 
@@ -317,12 +317,12 @@ re_test = (pattern, text) => re_match(pattern, text) != nil
 
 re_find = (pattern, text) => when re_match(pattern, text) { nil => nil, m => m["match"] }
 
-re_find_all = (pattern, text) => let comp = rx_compile(pattern) in let dec = rx_decode(text) in let cps = dec[0] in let offs = dec[1] in let bs = bytes_from_text(text) in when loop_while([[], 0, nil], fn(st) => st[1] <= len(cps) and st[2] == nil, fn(st) => when st {
+re_find_all = (pattern, text) => let comp = rx_compile(pattern) in let dec = rx_decode(text) in let cps = dec[0] in let offs = dec[1] in let bs = bytes_from_text(text) in when loop_while([vec_new(), 0, nil], fn(st) => st[1] <= len(cps) and st[2] == nil, fn(st) => when st {
   [out, pos, _] => when rx_search(comp, cps, pos) {
     nil => [out, pos, true],
-    m => let e = m[1] in let s2 = when e > m[0] { true => e, _ => m[0] + 1 } in [rx_app(out, rx_text(bs, offs[m[0]], offs[e])), s2, nil]
+    m => let e = m[1] in let s2 = when e > m[0] { true => e, _ => m[0] + 1 } in [vec_push(out, rx_text(bs, offs[m[0]], offs[e])), s2, nil]
   }
-}) { [out, pos, _] => out }
+}) { [out, pos, _] => vec_to_list(out) }
 
 re_replace = (pattern, text, repl) => let comp = rx_compile(pattern) in let dec = rx_decode(text) in let cps = dec[0] in let offs = dec[1] in let bs = bytes_from_text(text) in let nb = len(bs) in when loop_while(["", 0, 0, nil], fn(st) => st[2] <= len(cps) and st[3] == nil, fn(st) => when st {
   [out, last_b, pos, _] => when rx_search(comp, cps, pos) {
@@ -331,9 +331,9 @@ re_replace = (pattern, text, repl) => let comp = rx_compile(pattern) in let dec 
   }
 }) { [out, last_b, pos, _] => out + rx_text(bs, last_b, nb) }
 
-re_split = (pattern, text) => let comp = rx_compile(pattern) in let dec = rx_decode(text) in let cps = dec[0] in let offs = dec[1] in let bs = bytes_from_text(text) in let nb = len(bs) in when loop_while([[], 0, 0, nil], fn(st) => st[2] <= len(cps) and st[3] == nil, fn(st) => when st {
+re_split = (pattern, text) => let comp = rx_compile(pattern) in let dec = rx_decode(text) in let cps = dec[0] in let offs = dec[1] in let bs = bytes_from_text(text) in let nb = len(bs) in when loop_while([vec_new(), 0, 0, nil], fn(st) => st[2] <= len(cps) and st[3] == nil, fn(st) => when st {
   [parts, last_b, pos, _] => when rx_search(comp, cps, pos) {
     nil => [parts, last_b, pos, true],
-    m => let e = m[1] in let s2 = when e > m[0] { true => e, _ => m[0] + 1 } in let lb2 = when e > m[0] { true => offs[e], _ => offs[m[0]] } in [rx_app(parts, rx_text(bs, last_b, offs[m[0]])), lb2, s2, nil]
+    m => let e = m[1] in let s2 = when e > m[0] { true => e, _ => m[0] + 1 } in let lb2 = when e > m[0] { true => offs[e], _ => offs[m[0]] } in [vec_push(parts, rx_text(bs, last_b, offs[m[0]])), lb2, s2, nil]
   }
-}) { [parts, last_b, pos, _] => rx_app(parts, rx_text(bs, last_b, nb)) }
+}) { [parts, last_b, pos, _] => vec_to_list(vec_push(parts, rx_text(bs, last_b, nb))) }

@@ -2,6 +2,25 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance (v1) — mutable `vec_*` / `dict_*` handles, copy-on-write `put`
+- New handle builtins mirroring `cell` (integer id into a thread-safe table): `vec_new`/`vec_from`/`vec_push`/
+  `vec_get`/`vec_set`/`vec_pop`/`vec_len`/`vec_slice`/`vec_extend`/`vec_clear`/`vec_to_list` and
+  `dict_new`/`dict_from`/`dict_set`/`dict_get`/`dict_has`/`dict_del`/`dict_len`/`dict_keys`/`dict_extend`/
+  `dict_clear`/`dict_to_map`. Mutators return the handle so they chain in `loop_while` state.
+  Unknown handle -> `E_CHANNEL`, bad key -> `E_TYPE`, `vec_set` out of range -> `E_INDEX`; handles are
+  opaque integers across interp and AOT.
+- `put` is now copy-on-write: new `MapData::put_entry` clones the sorted entry vector (shared `Arc` keys and
+  values) and binary-searches instead of rebuilding a `BTreeMap<String, _>` (no per-key string alloc).
+  `Value::map_sorted` builds a map from already-sorted `Arc<String>` entries.
+- Interp measurements (n=20000): map build loop `22.4s` (put/quadratic) -> `0.05s` (`dict_set`);
+  list append loop `0.40s` (`flat_map`/quadratic) -> `0.02s` (`vec_push`); 200k `vec_push` + 100k `dict_set`
+  ~0.07s in interp and ~0.07s AOT.
+- Self-hosted stdlib switched to handle-based accumulation: `std/json` arrays/objects, `std/csv` rows,
+  `std/regex` `rx_decode` / `re_find_all` / `re_split` (all previously O(n^2)).
+  `std/json` roundtrip of 5000 records (207KB) 1.46s interp; `re_find_all` over ~26KB text 0.52s interp.
+- Test: `mutable_vec_and_dict_build_large_containers_in_linear_time` (interp + AOT, 200k pushes, 100k
+  inserts, all ops, error codes, `put` parity). Total **2 unit + 77 integration**.
+
 ### AI CORE M6 (v5) — self-hosted `std/regex`
 - New `std/regex.ail2` (~350 lines pure AIL): code-point matcher with byte offsets, recursive-descent
   pattern parser (mutually recursive lambda group), backtracking VM with explicit task/choice stacks and a

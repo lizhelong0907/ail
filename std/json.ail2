@@ -106,8 +106,6 @@ json_num = (bs, i) => when loop_while(i, fn(j) => j < len(bs) and json_num_char(
   end => json_mknum(bytes_to_text(bytes_slice(bs, i, end)), end)
 }
 
-json_app = (xs, v) => flat_map([xs, [v]], x => x)
-
 # ---------------- decoder (mutually recursive: json_value / json_arr / json_obj form a lambda group) ----------------
 
 json_value = (bs, i) => when json_skip(bs, i) {
@@ -126,12 +124,12 @@ json_value = (bs, i) => when json_skip(bs, i) {
 json_arr = (bs, i) => when json_skip(bs, i + 1) {
   k => when json_byte(bs, k) {
     93 => [[], k + 1],
-    _ => loop_while([[], k], fn(st) => true, fn(st) => when st {
+    _ => loop_while([vec_new(), k], fn(st) => true, fn(st) => when st {
       [acc, p] => when json_value(bs, p) {
         [v, q] => when json_skip(bs, q) {
           m => when json_byte(bs, m) {
-            44 => [json_app(acc, v), m + 1],
-            93 => stop([json_app(acc, v), m + 1]),
+            44 => [vec_push(acc, v), m + 1],
+            93 => stop([vec_to_list(vec_push(acc, v)), m + 1]),
             c => fail("json: expected , or ] at " + str(m), "json")
           }
         }
@@ -143,15 +141,15 @@ json_arr = (bs, i) => when json_skip(bs, i + 1) {
 json_obj = (bs, i) => when json_skip(bs, i + 1) {
   k => when json_byte(bs, k) {
     125 => [{}, k + 1],
-    _ => loop_while([{}, k], fn(st) => true, fn(st) => when st {
+    _ => loop_while([dict_new(), k], fn(st) => true, fn(st) => when st {
       [acc, p] => when json_dstr(bs, p) {
         [key, q] => when json_skip(bs, q) {
           m => when json_byte(bs, m) {
             58 => when json_value(bs, m + 1) {
               [v, r] => when json_skip(bs, r) {
                 n => when json_byte(bs, n) {
-                  44 => [put(acc, key, v), n + 1],
-                  125 => stop([put(acc, key, v), n + 1]),
+                  44 => [dict_set(acc, key, v), n + 1],
+                  125 => stop([dict_to_map(dict_set(acc, key, v)), n + 1]),
                   c => fail("json: expected , or } at " + str(n), "json")
                 }
               }

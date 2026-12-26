@@ -147,6 +147,16 @@ impl MapData {
     pub fn to_btreemap(&self) -> BTreeMap<String, Value> {
         self.entries().iter().map(|(k, v)| (k.as_str().to_string(), v.clone())).collect()
     }
+    /// Copy-on-write single-key update (keys are `Arc<String>`, values are `Arc`-shared): O(n) pointer
+    /// copies instead of re-allocating every key string.
+    pub fn put_entry(&self, k: Arc<String>, v: Value) -> MapData {
+        let mut ents: Vec<(Arc<String>, Value)> = self.entries().to_vec();
+        match ents.binary_search_by(|(ek, _)| ek.as_str().cmp(k.as_str())) {
+            Ok(i) => { ents[i].1 = v; }
+            Err(i) => { ents.insert(i, (k, v)); }
+        }
+        MapData::from_sorted(ents)
+    }
     fn from_sorted(entries: Vec<(Arc<String>, Value)>) -> MapData {
         match entries.len() {
             0 => MapData::Big(Vec::new()),
@@ -481,6 +491,7 @@ impl Value {
     pub fn map_sorted_entries(entries: Vec<(Arc<String>, Value)>) -> Value {
         Value::Map(Arc::new(MapData::from_sorted(entries)))
     }
+    pub fn map_sorted(entries: Vec<(Arc<String>, Value)>) -> Value { Value::Map(Arc::new(MapData::from_sorted(entries))) }
     pub fn map(m: BTreeMap<String, Value>) -> Value {
         let entries: Vec<(Arc<String>, Value)> = m.into_iter().map(|(k, v)| (Arc::new(k), v)).collect();
         Value::Map(Arc::new(MapData::from_sorted(entries)))
