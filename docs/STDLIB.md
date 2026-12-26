@@ -6,8 +6,9 @@ available in both the interpreter and AOT binaries (the runtime embeds
 
 - **Structured results, explicit errors.** Functions return maps/lists (not
   opaque objects) and fail with JSON errors and stable codes: `E_ARGS`,
-  `E_REGEX`, `E_DATE`, `E_CSV`, `E_DB`, `E_HTTP`, `E_ZLIB`, `E_ZIP`,
-  `E_ENCODING`, `E_USER`, `E_TLS`, plus the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes.
+  `E_REGEX`, `E_DATE`, `E_CSV`, `E_DB`, `E_HTTP`, `E_ZLIB`, `E_ZIP`, `E_TAR`,
+  `E_TOML`, `E_YAML`, `E_INI`, `E_MATH`, `E_WS`, `E_ENCODING`, `E_USER`, `E_TLS`, plus
+  the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes.
 - **No hidden global state.** SQLite opens a connection per call or per batch;
   HTTP is a request -> response function; regex/date/CSV are pure.
 - **Parallel by default, explicit sequencing.** Nodes without a data dependency
@@ -54,8 +55,10 @@ Existing: `read_file`, `write_file` (returns path, creates parents), `read_json`
 `parent`, `glob`, `cwd`, `env(name, default?)`.
 
 Added: `append_file(path, value)` (returns path), `list_dir(path)` (sorted names),
-`remove_file(path)`, `rename(old, new)` (returns new), `copy_file(src, dst)`
-(returns dst), `temp_dir()`, `file_size(path)`.
+`remove_file(path)`, `remove_dir_all(path)` (returns path), `rename(old, new)`
+(returns new), `copy_file(src, dst)` (returns dst), `copy_tree(src, dst)`
+(recursive directory copy, returns dst), `temp_dir()`, `file_size(path)`,
+`basename(path)`, `extension(path)` (includes leading dot, or `""`).
 
 Streaming/random-access helpers:
 - `file_stat(path) -> {exists, is_file, is_dir, size, mtime_ms, path}` (missing
@@ -73,6 +76,16 @@ Process streaming (`exec_stream`, `sh_stream`):
   deadlocks; `on_line` is called for each complete line (event `stream` is
   `"stdout"`/`"stderr"`, `line` is lossy text); callback errors fail the call
   after child cleanup. Binary output is in `out_bytes`/`err_bytes`.
+
+## Numbers and math
+
+`abs(x)` preserves Int/Num; `sqrt`, `pow(a, b)`, `log2`, `log10`, `exp`, `sin`,
+`cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `hypot(a, b)` return Num;
+`floor`/`ceil`/`round(x)` return Int; `round(x, digits)` returns Num (half away
+from zero, not banker's rounding); `ln(x)` natural log and `log_base(x, base)`
+(plain `log` remains the structured logging builtin); `pi()`, `e()`;
+`is_nan(x)`, `is_inf(x)`; `random_float()` uniform in `[0, 1)` from OS entropy.
+Domain/range errors return `E_MATH` (e.g. `sqrt(-1)`, `ln(0)`, `asin(2)`).
 
 ## Text and regex (pure Rust engine, no external crate)
 
@@ -101,9 +114,11 @@ All timestamps are integer milliseconds since Unix epoch (Int).
 `now()` is still seconds (Num); `now_ms()` is milliseconds (Int).
 
 - `date_parse(iso) -> ms`: `YYYY-MM-DD`, optional `THH:MM[:SS[.fff]]`, optional
-  `Z` or `±HH:MM` / `±HHMM` timezone offset.
-- `date_format(ms [, fmt [, tz_offset_min]]) -> string`: default
-  `%Y-%m-%dT%H:%M:%S%.3fZ`; supports `%Y %m %d %H %M %S %.3f %s %j %u %w %z %:z %%`.
+  `Z` or `±HH:MM` / `±HHMM` timezone offset; also parses RFC 2822 dates such as
+  `Mon, 15 Jul 2024 12:34:56 +0200` or `15 Jul 2024 12:34:56 GMT`.
+- `date_format(ms [, fmt [, tz_or_offset]]) -> string`: default
+  `%Y-%m-%dT%H:%M:%S%.3fZ`; supports `%Y %y %C %m %d %e %H %I %M %S %.3f %p
+  %a %A %b %B %F %T %R %s %j %u %w %z %:z %n %t %%`.
   `tz_offset_min` shifts local calendar fields and renders `%z`/`%:z` (e.g.
   `-300` -> `-0500`/`-05:00`); `%s` remains true UTC epoch seconds.
 - `date_parts(ms [, tz_offset_min]) -> {year, month, day, hour, minute, second, ms,
@@ -124,7 +139,7 @@ All timestamps are integer milliseconds since Unix epoch (Int).
   directory or use fixed offsets). `date_parse` understands ISO offsets; the
   default timezone for formatting without an argument remains UTC.
 
-## CSV
+## CSV, TOML, YAML
 
 - `csv_parse(text, opts?) -> {headers: [...], rows: [[...]]}`; opts:
   `{header: true|false, delimiter: ",", types: false, trim: false}`. Handles
@@ -137,6 +152,31 @@ All timestamps are integer milliseconds since Unix epoch (Int).
   sorted; `header: false` omits it) or list of lists (`header: [...]` adds a
   header row); opts delimiter; quotes fields containing delimiter/quote/newline.
   Non-string cells: `nil` -> empty, bool/int/num display, maps/lists JSON.
+
+## TOML, YAML, INI
+
+- `toml_parse(text) -> value`, `toml_write(value) -> string` (`E_TOML`):
+  tables `[a.b]`, arrays of tables `[[items]]`, dotted and quoted keys, arrays
+  (multiline/trailing commas), inline tables, basic/literal/multiline strings,
+  decimal/hex/octal/binary integers, floats (`inf`/`nan`), booleans. Date/time
+  literals are returned as their raw ISO string (pass to `date_parse` when
+  needed). `toml_write` accepts maps/lists/scalars (nil and bytes are not
+  representable and raise `E_TOML`); duplicate keys, duplicate table headers and
+  malformed syntax raise `E_TOML` with line/column.
+- `yaml_parse(text) -> value`, `yaml_write(value) -> string` (`E_YAML`):
+  common configuration subset — block mappings and sequences by indentation,
+  compact `- key: value` entries, flow `[...]`/`{...}`, quoted/plain scalars,
+  null/`~`, booleans (true/false/yes/no/on/off), decimal/hex/octal/binary ints
+  and floats (`.inf`/`.nan`), block scalars `|`/`>` with `-`/`+` chomping,
+  comments, single `---` document marker. Duplicate keys and tab indentation
+  are `E_YAML`. Not supported: anchors/aliases (`&`/`*`), tags (`!!str`),
+  multi-document streams, complex keys. `yaml_write` emits deterministic block
+  YAML; `bytes` values are written as base64 strings.
+- `ini_parse(text) -> map`, `ini_write(map) -> string` (`E_INI`): sections
+  `[name]` become nested maps; keys before any section are top-level; `key =
+  value` / `key: value`, `;`/`#` comment lines, indented continuation lines;
+  values are strings. Duplicate sections/keys are `E_INI`; `ini_write` emits
+  top-level keys then sections (sorted) and round-trips through `ini_parse`.
 
 ## SQLite
 
@@ -260,6 +300,37 @@ entities decoded) both return a document node:
   `timeout_ms` is the per-connection idle timeout; with `max_requests > 0` the
   call returns once that many requests have been handled.
 
+
+## WebSocket (`ws_exchange`, `ws_serve`)
+
+- `ws_exchange(url, messages, opts?) -> {messages, closed, close_code, close_reason, url}`
+  connects to `ws://` or `wss://` (TLS via the built-in dynamic OpenSSL
+  backend, same `verify_tls`/`ca_file`/`ca_path`/`cert_file`/`key_file` options
+  as `http_request`), performs the HTTP/1.1 upgrade, sends `messages`, then
+  reads responses. Each input message is a string (text frame), `bytes`
+  (binary frame), or map `{type: "text"|"binary"|"ping"|"close", data?, code?,
+  reason?}`. opts: `{expect: N, timeout_s: 30, headers: {...}, verify_tls,
+  ca_file, ca_path, cert_file, key_file}`. `expect` defaults to the number of
+  text/binary messages sent; `expect: 0` reads until the peer closes. Returned
+  messages are `{type: "text"|"binary", data: string|bytes}`. Incoming pings are
+  answered with pongs automatically (ping/pong frames are not included in
+  messages); a peer close frame sets `closed: true`, `close_code` and
+  `close_reason`, and is echoed. After reaching `expect`, the client sends a
+  close frame (1000).
+- `ws_serve(port, handler, opts?) -> {port, connections, messages, host, tls}`
+  accepts WebSocket connections (thread per connection, blocks until
+  `max_connections` is reached when set). opts: `{host: "127.0.0.1",
+  max_connections: 0, max_messages: 0, timeout_ms: 30000, tls_cert?, tls_key?,
+  tls_client_ca?}` (TLS/mTLS uses the same dynamic OpenSSL server backend as
+  `http_serve`). `handler(msg)` receives `{type: "text"|"binary", data}` and
+  returns a string (text frame), `bytes` (binary frame), `nil` (no reply), or a
+  map `{type: "text"|"binary"|"ping"|"close", data?, code?, reason?}`; a close
+  reply (or `{close: true, code?, reason?}`) closes the connection. Incoming
+  pings are answered automatically; fragmented messages are reassembled;
+  client frames must be masked; 16 MiB message cap. Handshake/domain failures
+  are `E_WS`, TLS setup/verification failures `E_TLS`. Per-message-deflate and
+  subprotocol negotiation are not implemented.
+
 ## Binary data (`bytes`)
 
 `bytes` is a first-class value/contract type (`x: bytes = read_bytes(p)`;
@@ -308,11 +379,28 @@ entities decoded) both return a document node:
     `data: nil` or omitted creates a directory entry); compressible entries use
     raw DEFLATE when system zlib is available, otherwise stored blocks.
     Path traversal names are rejected with `E_ZIP`.
+- **TAR archives** (ustar + PAX/GNU long names; path or bytes input; gzip is
+  auto-detected via magic bytes for `.tgz`/`.tar.gz`/`.tar` inputs; `E_TAR`):
+  - `tar_list(tar) -> list<{name, size, type, mtime, link}>` (`type`:
+    `file`/`dir`/`symlink`/`hardlink`/`device`/`other`; `link` is nil for
+    non-links).
+  - `tar_read(tar, name) -> bytes` reads a regular file (not links/dirs).
+  - `tar_extract(tar, dest_dir) -> list<path>` extracts regular files and
+    directories safely (absolute/`..`/backslash/colon names are `E_TAR`;
+    symlinks/hardlinks/device entries are refused with `E_TAR`; 256 MiB/file).
+  - `tar_create(path, entries) -> path` from a map `name -> string|bytes` or a
+    list of `{name, data?, type?}` (`type: "dir"` or trailing `/` for dirs);
+    long paths use PAX headers. If `path` ends with `.tgz` or `.tar.gz` the
+    archive is gzip-compressed; otherwise raw `.tar` bytes are written.
 - `b64_encode(s)`, `b64_decode(s)`, `hex_encode(s)`, `hex_decode(s)`.
 - `sha256(s) -> hex`, `sha512(s) -> hex`, `md5(s) -> hex` (legacy checksums),
   `sha1(s) -> hex` (legacy checksums), `hmac_sha256(key, s) -> hex`,
   `hmac_sha512(key, s) -> hex`, `ct_equal(a, b) -> bool` (constant-time
   comparison for bytes/strings); hash inputs accept strings or `bytes`.
+- `pbkdf2_hmac(algo, password, salt, iterations [, dklen]) -> bytes` with
+  `algo` `sha256`/`sha512`/`sha1` (iterations 1..10M, default dklen = hash size),
+  `uuid()` (random v4), `random_int(lo, hi)` (inclusive, OS CSPRNG),
+  `random_float()` (`[0, 1)`).
 - `random_bytes(n) -> bytes` (0..1 MiB; OS CSPRNG: `/dev/urandom` / `BCryptGenRandom`).
 - AES-256/192/128 (pure Rust, keys 16/24/32 bytes):
   - `aes_gcm_encrypt(key, plaintext, opts?) -> {nonce, ciphertext, tag}`; opts
@@ -322,7 +410,13 @@ entities decoded) both return a document node:
   - `aes_cbc_encrypt(key, iv, plaintext) -> bytes` / `aes_cbc_decrypt(key, iv, ciphertext) -> bytes`
     (16-byte IV, PKCS#7 padding; bad padding/key is `E_CRYPTO`).
 - `url_encode(s)`, `url_decode(s)` (form `+` -> space),
-  `parse_query(q) -> map`, `parse_url(url) -> {scheme, host, port, path, query, fragment}`.
+  `url_build_query(map) -> string` (sorted keys, percent-encoded, nil -> empty),
+  `parse_query(q) -> map` (round-trips with `url_build_query`),
+  `parse_url(url) -> {scheme, host, port, path, query, fragment}`.
+- `html_serialize(node)` / `xml_serialize(node)`: serialize a DOM node back to
+  HTML/XML markup (escapes text/attribute values; HTML void tags stay unclosed;
+  XML uses self-closing tags for empty elements; parser comments/doctype are
+  not retained in the DOM).
 - `html_escape(s)`, `html_unescape(s)`, `html_text(html) -> normalized text`
   (drops tags, script/style contents, decodes common/numeric entities),
   `html_links(html) -> list<href>`. These are lightweight string helpers; use the DOM functions above when structure matters.

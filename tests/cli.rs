@@ -2034,3 +2034,208 @@ assert z.read('sub/c.bin') == bytes([1,2,255])
 "#, dir.join("created.zip").to_str().unwrap()]).status();
     if let Ok(st) = check { assert!(st.success(), "python zipfile rejects created archive"); }
 }
+
+#[test]
+fn tar_toml_yaml_math_and_fs_helpers_work_in_interp_and_aot() {
+    let dir = tmp_dir("formats");
+    let tar_in = dir.join("in.tar.gz");
+    let long_name = format!("very/long/{}file.txt", "segment_".repeat(15));
+    let py = Command::new("python3").args(["-c", r#"
+import sys, tarfile, io
+p = sys.argv[1]
+long = 'very/long/' + 'segment_' * 15 + 'file.txt'
+with tarfile.open(p, 'w:gz', format=tarfile.PAX_FORMAT) as t:
+    info = tarfile.TarInfo('dir/'); info.type = tarfile.DIRTYPE; t.addfile(info)
+    data = b'hello tar world ' * 100
+    info = tarfile.TarInfo('dir/a.txt'); info.size = len(data); t.addfile(info, io.BytesIO(data))
+    info = tarfile.TarInfo(long); info.size = 5; t.addfile(info, io.BytesIO(b'long!'))
+"#, tar_in.to_str().unwrap()]).status();
+    assert!(py.map(|s| s.success()).unwrap_or(false), "python3 tarfile fixture failed");
+    let toml_file = dir.join("in.toml");
+    fs::write(&toml_file, r#"title = "TOML Example"
+"quoted"."dotted key" = "x"
+a.b.c = 3
+
+[owner]
+name = "Tom"
+dob = 1979-05-27T07:32:00Z
+
+[database]
+ports = [8000, 8001, 8002]
+temp_targets = { cpu = 79.5, case = 72.0 }
+enabled = true
+count = 1_000
+hex = 0xDEAD_BEEF
+
+[servers.alpha]
+ip = "10.0.0.1"
+
+[[products]]
+name = "Hammer"
+
+[[products]]
+name = "Nail"
+color = "gray"
+
+[strings]
+multi = """line1
+line2 \n "quoted" """
+lit = 'C:\Users\test'
+mlit = '''
+raw
+line'''
+"#).unwrap();
+    let yaml_file = dir.join("in.yaml");
+    fs::write(&yaml_file, r#"# demo
+name: demo
+enabled: true
+count: 3
+ratio: 1.5
+empty: null
+note: "a # b" # comment
+tags:
+  - alpha
+  - beta
+top_tags:
+- one
+- two
+servers:
+  - name: web1
+    port: 8080
+    opts:
+      tls: true
+      retries: 2
+  - name: web2
+    port: 8081
+database:
+  host: localhost
+  ports: [5432, 5433]
+  inline: {a: 1, b: [x, y]}
+script: |
+  line1
+  line2
+folded: >
+  hello
+  world
+"quoted key": "value: with colon"
+"#).unwrap();
+    let tar_out = dir.join("created.tgz");
+    let src = r#"
+tt = tar_list("__TARIN__")
+v1 = verify(len(tt) == 3 && tt[0]["name"] == "dir/" && tt[0]["type"] == "dir" && tt[1]["name"] == "dir/a.txt" && tt[1]["size"] == 1600, "tar list")
+v2 = verify(len(tar_read("__TARIN__", "dir/a.txt")) == 1600 && bytes_to_text(tar_read("__TARIN__", "__LONG__")) == "long!", "tar read pax long")
+tout = tar_extract("__TARIN__", "__TARDEST__")
+v3 = verify(len(tout) == 2 && re_test("^hello tar", read_file(join_path("__TARDEST__", "dir/a.txt"))), "tar extract")
+tcr = tar_create("__TAROUT__", [{"name": "a.txt", "data": "aaa"}, {"name": "sub/", "data": nil}, {"name": "sub/b.bin", "data": bytes_from_ints([1, 2, 255])}, {"name": "__LONG__", "data": "long!"}])
+v4 = verify(len(tar_list(tcr)) == 4 && bytes_to_text(tar_read(tcr, "a.txt")) == "aaa" && bytes_to_ints(tar_read(tcr, "sub/b.bin")) == [1, 2, 255] && bytes_to_text(tar_read(tcr, "__LONG__")) == "long!", "tar create gz")
+
+tm = toml_parse(read_file("__TOMLIN__"))
+v5 = verify(tm["title"] == "TOML Example" && tm["owner"]["name"] == "Tom" && tm["owner"]["dob"] == "1979-05-27T07:32:00Z" && tm["a"]["b"]["c"] == 3, "toml basics")
+v6 = verify(tm["database"]["ports"] == [8000, 8001, 8002] && tm["database"]["temp_targets"] == {cpu: 79.5, case: 72} && tm["database"]["enabled"] == true && tm["database"]["count"] == 1000 && tm["database"]["hex"] == 3735928559, "toml values")
+v7 = verify(len(tm["products"]) == 2 && tm["products"][1]["color"] == "gray" && tm["servers"]["alpha"]["ip"] == "10.0.0.1" && tm["quoted"]["dotted key"] == "x", "toml tables")
+v8 = verify(tm["strings"]["multi"] == "line1\nline2 \n \"quoted\" " && tm["strings"]["lit"] == "C:\\Users\\test" && tm["strings"]["mlit"] == "raw\nline", "toml strings")
+toutm = toml_write({title: "My App", owner: {name: "Tom", age: 42}, tags: ["a", "b"], items: [{name: "x", v: 1}, {name: "y", v: 2}]})
+v9 = verify(toml_parse(toutm) == {title: "My App", owner: {name: "Tom", age: 42}, tags: ["a", "b"], items: [{name: "x", v: 1}, {name: "y", v: 2}]}, "toml roundtrip")
+write_file("__TOMLOUT__", toutm)
+v10 = verify(attempt(fn() => toml_parse("a = 1\na = 2\n"), (e) => e["code"]) == "E_TOML" && attempt(fn() => toml_parse("[a]\nx=1\n[a]\ny=2\n"), (e) => e["code"]) == "E_TOML", "toml errors")
+
+ym = yaml_parse(read_file("__YAMLIN__"))
+v11 = verify(ym["name"] == "demo" && ym["enabled"] == true && ym["count"] == 3 && ym["ratio"] == 1.5 && ym["empty"] == nil && ym["note"] == "a # b", "yaml scalars")
+v12 = verify(ym["tags"] == ["alpha", "beta"] && ym["top_tags"] == ["one", "two"] && ym["servers"][0]["opts"]["tls"] == true && ym["servers"][1]["port"] == 8081, "yaml nesting")
+v13 = verify(ym["database"]["inline"] == {a: 1, b: ["x", "y"]} && ym["database"]["ports"] == [5432, 5433] && ym["script"] == "line1\nline2\n" && ym["folded"] == "hello world\n" && ym["quoted key"] == "value: with colon", "yaml flow/block")
+ymo = {name: "app", enabled: true, count: 3, ratio: 1.5, empty: nil, tags: ["a", "b"], nested: {x: 1, y: [true, false]}, items: [{id: 1, name: "one"}, {id: 2, name: "two"}]}
+yout = yaml_write(ymo)
+v14 = verify(yaml_parse(yout) == ymo, "yaml roundtrip")
+write_file("__YAMLOUT__", yout)
+v15 = verify(attempt(fn() => yaml_parse("a: 1\na: 2\n"), (e) => e["code"]) == "E_YAML" && attempt(fn() => yaml_parse("a:\n\tb: 1\n"), (e) => e["code"]) == "E_YAML", "yaml errors")
+
+v16 = verify(abs(-5) == 5 && abs(-2.5) == 2.5 && sqrt(9) == 3.0 && floor(2.9) == 2 && ceil(2.1) == 3 && round(2.5) == 3 && abs(round(1.2345, 2) - 1.23) < 0.000001, "math basic")
+v17 = verify(abs(log_base(8, 2) - 3) < 0.000001 && abs(log2(8) - 3) < 0.000001 && abs(log10(1000) - 3) < 0.000001 && abs(ln(exp(1)) - 1) < 0.000001 && abs(sin(pi() / 2) - 1) < 0.000001 && hypot(3, 4) == 5.0, "math log/trig")
+v18 = verify(is_inf(exp(1000)) == true && is_nan(exp(1000) / exp(1000)) == true && attempt(fn() => sqrt(-1), (e) => e["code"]) == "E_MATH" && attempt(fn() => ln(0), (e) => e["code"]) == "E_MATH" && attempt(fn() => asin(2), (e) => e["code"]) == "E_MATH", "math errors")
+v19 = verify(random_float() >= 0.0 && random_float() < 1.0 && basename("/a/b/c.txt") == "c.txt" && extension("/a/b/c.txt") == ".txt" && extension("/a/b/c") == "", "random/path helpers")
+v20 = verify(re_test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", uuid()) && hex_encode(pbkdf2_hmac("sha256", "password", "salt", 2, 32)) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43", "uuid pbkdf2")
+base = join_path("__DIR__", "tree")
+dst = join_path("__DIR__", "tree_copy")
+ops = seq([fn() => mkdir(join_path(base, "sub")), fn() => write_file(join_path(base, "sub/a.txt"), "hello"), fn() => copy_tree(base, dst)])
+v21 = verify(ops[2] == dst && read_file(join_path(dst, "sub/a.txt")) == "hello", "copy_tree")
+ops2 = let _ = v21 in seq([fn() => remove_dir_all(base), fn() => file_exists(base), fn() => file_exists(dst)])
+v22 = verify(ops2[0] == base && ops2[1] == false && ops2[2] == true, "remove_dir_all")
+ini = ini_parse("[server]\nhost = localhost\nport = 8080\n[client]\nname = app\nurl = http://x/?a=1\n")
+v23 = verify(ini["server"]["host"] == "localhost" && ini["client"]["url"] == "http://x/?a=1" && ini_parse(ini_write(ini)) == ini, "ini roundtrip")
+v24 = verify(attempt(fn() => ini_parse("[a]\nx=1\n[a]\n"), (e) => e["code"]) == "E_INI" && attempt(fn() => ini_parse("[a]\nx=1\nx=2\n"), (e) => e["code"]) == "E_INI", "ini errors")
+"#
+        .replace("__TARIN__", tar_in.to_str().unwrap())
+        .replace("__TAROUT__", tar_out.to_str().unwrap())
+        .replace("__TARDEST__", dir.join("tardest").to_str().unwrap())
+        .replace("__LONG__", &long_name)
+        .replace("__TOMLIN__", toml_file.to_str().unwrap())
+        .replace("__TOMLOUT__", dir.join("out.toml").to_str().unwrap())
+        .replace("__YAMLIN__", yaml_file.to_str().unwrap())
+        .replace("__YAMLOUT__", dir.join("out.yaml").to_str().unwrap())
+        .replace("__DIR__", dir.to_str().unwrap());
+    let plan = dir.join("formats.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "formats interp stderr: {err}");
+    let bin_path = dir.join("formats_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "formats build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "formats aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let pycheck = Command::new("python3").args(["-c", r#"
+import sys, tarfile, tomllib, yaml
+with tarfile.open(sys.argv[1], 'r:gz') as t:
+    assert t.extractfile('a.txt').read() == b'aaa'
+    assert t.extractfile('sub/b.bin').read() == bytes([1, 2, 255])
+    assert t.extractfile('very/long/' + 'segment_' * 15 + 'file.txt').read() == b'long!'
+assert tomllib.load(open(sys.argv[2], 'rb'))['owner']['name'] == 'Tom'
+assert yaml.safe_load(open(sys.argv[3]))['name'] == 'app'
+"#, tar_out.to_str().unwrap(), dir.join("out.toml").to_str().unwrap(), dir.join("out.yaml").to_str().unwrap()]).status();
+    if let Ok(st) = pycheck { assert!(st.success(), "python rejects created tar/toml/yaml"); }
+}
+
+#[test]
+fn websocket_client_server_and_tls_work_in_interp_and_aot() {
+    let dir = tmp_dir("ws");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cert = manifest.join("tests/fixtures/tls_cert.pem");
+    let key = manifest.join("tests/fixtures/tls_key.pem");
+    let port: u16 = 35000 + (std::process::id() % 10000) as u16;
+    let port2 = port + 1;
+    let src = r#"
+srv = ws_serve(__PORT__, msg => when msg["type"] {
+  "binary" => {type: "binary", data: bytes_concat(bytes_from_text("B:"), msg["data"])},
+  _ => "E:" + msg["data"]
+}, {max_connections: 1, timeout_ms: 5000})
+res = seq([
+  fn() => let _ = sleep_ms(500) in ws_exchange("ws://127.0.0.1:__PORT__/chat", ["hello", bytes_from_ints([1, 2, 3]), {type: "ping", data: "p"}], {expect: 2})
+])
+r = res[0]
+m = r["messages"]
+v1 = verify(len(m) == 2 && m[0]["type"] == "text" && m[0]["data"] == "E:hello", "ws text echo")
+v2 = verify(m[1]["type"] == "binary" && bytes_to_ints(m[1]["data"]) == [66, 58, 1, 2, 3] && r["url"] == "ws://127.0.0.1:__PORT__/chat", "ws binary echo")
+srv2 = ws_serve(__PORT2__, msg => when msg["type"] {
+  "binary" => {type: "binary", data: bytes_concat(bytes_from_text("S:"), msg["data"])},
+  _ => "S:" + msg["data"]
+}, {max_connections: 2, timeout_ms: 5000, tls_cert: "__CERT__", tls_key: "__KEY__"})
+res2 = seq([
+  fn() => let _ = sleep_ms(500) in attempt(fn() => ws_exchange("wss://127.0.0.1:__PORT2__/", ["x"]), (e) => e["code"]),
+  fn() => ws_exchange("wss://127.0.0.1:__PORT2__/secure", ["secure", bytes_from_ints([7, 8])], {ca_file: "__CERT__", expect: 2})
+])
+v3 = verify(res2[0] == "E_TLS", "wss rejects untrusted")
+m2 = res2[1]["messages"]
+v4 = verify(len(m2) == 2 && m2[0]["data"] == "S:secure" && bytes_to_ints(m2[1]["data"]) == [83, 58, 7, 8], "wss client")
+"#.replace("__PORT__", &port.to_string())
+   .replace("__PORT2__", &port2.to_string())
+   .replace("__CERT__", cert.to_str().unwrap())
+   .replace("__KEY__", key.to_str().unwrap());
+    let plan = dir.join("ws.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "ws interp stderr: {err}");
+    let bin_path = dir.join("ws_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "ws build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "ws aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

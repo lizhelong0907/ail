@@ -103,6 +103,8 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "append_file" => Some(b_append_file(args, node)),
         "list_dir" => Some(b_list_dir(args, node)),
         "remove_file" => Some(b_remove_file(args, node)),
+        "remove_dir_all" => Some(b_remove_dir_all(args, node)),
+        "copy_tree" => Some(b_copy_tree(args, node)),
         "rename" => Some(b_rename(args, node)),
         "copy_file" => Some(b_copy_file(args, node)),
         "temp_dir" => Some(b_temp_dir(args, node)),
@@ -138,6 +140,32 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "log" => Some(b_log(args, node)),
         "fail" => Some(b_fail(args, node)),
         "exit" => Some(b_exit(args, node)),
+        "abs" => Some(b_math_abs(args, node)),
+        "sqrt" => Some(b_math_sqrt(args, node)),
+        "pow" => Some(b_math_pow(args, node)),
+        "floor" => Some(b_math_floor(args, node)),
+        "ceil" => Some(b_math_ceil(args, node)),
+        "round" => Some(b_math_round(args, node)),
+        "ln" => Some(b_math_ln(args, node)),
+        "log_base" => Some(b_math_log_base(args, node)),
+        "log2" => Some(b_math_log2(args, node)),
+        "log10" => Some(b_math_log10(args, node)),
+        "exp" => Some(b_math_exp(args, node)),
+        "sin" => Some(b_math_sin(args, node)),
+        "cos" => Some(b_math_cos(args, node)),
+        "tan" => Some(b_math_tan(args, node)),
+        "asin" => Some(b_math_asin(args, node)),
+        "acos" => Some(b_math_acos(args, node)),
+        "atan" => Some(b_math_atan(args, node)),
+        "atan2" => Some(b_math_atan2(args, node)),
+        "hypot" => Some(b_math_hypot(args, node)),
+        "is_nan" => Some(b_is_nan(args, node)),
+        "is_inf" => Some(b_is_inf(args, node)),
+        "random_float" => Some(b_random_float(args, node)),
+        "pi" => Some(b_math_pi(args, node)),
+        "e" => Some(b_math_e(args, node)),
+        "basename" => Some(b_basename(args, node)),
+        "extension" => Some(b_extension(args, node)),
         "b64_encode" => Some(b_b64_encode(args, node)),
         "b64_decode" => Some(b_b64_decode(args, node)),
         "hex_encode" => Some(b_hex_encode(args, node)),
@@ -149,6 +177,9 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "hmac_sha256" => Some(b_hmac_sha256(args, node)),
         "sha512" => Some(b_sha512(args, node)),
         "random_bytes" => Some(b_random_bytes(args, node)),
+        "random_int" => Some(b_random_int(args, node)),
+        "uuid" => Some(b_uuid(args, node)),
+        "pbkdf2_hmac" => Some(b_pbkdf2_hmac(args, node)),
         "ct_equal" => Some(b_ct_equal(args, node)),
         "aes_gcm_encrypt" => Some(b_aes_gcm_encrypt(args, node)),
         "aes_gcm_decrypt" => Some(b_aes_gcm_decrypt(args, node)),
@@ -164,11 +195,17 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "zip_read" => Some(b_zip_read(args, node)),
         "zip_extract" => Some(b_zip_extract(args, node)),
         "zip_create" => Some(b_zip_create(args, node)),
+        "tar_list" => Some(b_tar_list(args, node)),
+        "tar_read" => Some(b_tar_read(args, node)),
+        "tar_extract" => Some(b_tar_extract(args, node)),
+        "tar_create" => Some(b_tar_create(args, node)),
         "html_escape" => Some(b_html_escape(args, node)),
         "html_unescape" => Some(b_html_unescape(args, node)),
         "html_parse" => Some(b_html_parse(args, node)),
         "xml_parse" => Some(b_xml_parse(args, node)),
         "html_select" => Some(b_html_select(args, node)),
+        "html_serialize" => Some(b_html_serialize(args, node)),
+        "xml_serialize" => Some(b_xml_serialize(args, node)),
         "xml_find" => Some(b_html_select(args, node)),
         "node_text" => Some(b_node_text(args, node)),
         "node_attr" => Some(b_node_attr(args, node)),
@@ -178,6 +215,7 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "http_get" => Some(b_http_get(args, node)),
         "http_post" => Some(b_http_post(args, node)),
         "url_encode" => Some(b_url_encode(args, node)),
+        "url_build_query" => Some(b_url_build_query(args, node)),
         "url_decode" => Some(b_url_decode(args, node)),
         "parse_query" => Some(b_parse_query(args, node)),
         "parse_url" => Some(b_parse_url(args, node)),
@@ -192,6 +230,12 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "csv_parse" => Some(b_csv_parse(args, node)),
         "csv_records" => Some(b_csv_records(args, node)),
         "csv_write" => Some(b_csv_write(args, node)),
+        "toml_parse" => Some(b_toml_parse(args, node)),
+        "toml_write" => Some(b_toml_write(args, node)),
+        "yaml_parse" => Some(b_yaml_parse(args, node)),
+        "yaml_write" => Some(b_yaml_write(args, node)),
+        "ini_parse" => Some(b_ini_parse(args, node)),
+        "ini_write" => Some(b_ini_write(args, node)),
         "re_test" => Some(b_re_test(args, node)),
         "re_find" => Some(b_re_find(args, node)),
         "re_find_all" => Some(b_re_find_all(args, node)),
@@ -203,6 +247,8 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "sqlite_batch" => Some(b_sqlite_batch(args, node)),
         "seq" => Some(b_seq(args, node, holes)),
         "http_serve" => Some(b_http_serve(args, node, holes)),
+        "ws_exchange" => Some(b_ws_exchange(args, node)),
+        "ws_serve" => Some(b_ws_serve(args, node, holes)),
         _ => None,
     }
 }
@@ -751,6 +797,43 @@ fn b_copy_file(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::str(dst))
 }
 
+fn b_remove_dir_all(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("remove_dir_all", args, 1, 1, node)?;
+    let p = sarg("remove_dir_all", args, 0, node)?;
+    std::fs::remove_dir_all(p).map_err(|e| err("E_IO", format!("remove_dir_all {p}: {e}"), node))?;
+    Ok(Value::str(p))
+}
+
+fn copy_tree_rec(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    let rd = std::fs::read_dir(src).map_err(|e| format!("read_dir {}: {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("read_dir {}: {e}", src.display()))?;
+        let name = entry.file_name();
+        let from = entry.path();
+        let to = dst.join(&name);
+        let ft = entry.file_type().map_err(|e| format!("stat {}: {e}", from.display()))?;
+        if ft.is_dir() {
+            copy_tree_rec(&from, &to)?;
+        } else if ft.is_file() {
+            std::fs::copy(&from, &to).map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+        } else {
+            return Err(format!("copy_tree: unsupported file type at {}", from.display()));
+        }
+    }
+    Ok(())
+}
+
+fn b_copy_tree(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("copy_tree", args, 2, 2, node)?;
+    let src = sarg("copy_tree", args, 0, node)?;
+    let dst = sarg("copy_tree", args, 1, node)?;
+    let sp = std::path::Path::new(src);
+    if !sp.is_dir() { return Err(err("E_IO", format!("copy_tree: {src} is not a directory"), node)); }
+    copy_tree_rec(sp, std::path::Path::new(dst)).map_err(|e| err("E_IO", format!("copy_tree {src} -> {dst}: {e}"), node))?;
+    Ok(Value::str(dst))
+}
+
 fn b_temp_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("temp_dir", args, 0, 0, node)?;
     Ok(Value::str(std::env::temp_dir().to_string_lossy().into_owned()))
@@ -817,6 +900,175 @@ fn b_exit(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("exit", args, 1, 1, node)?;
     let code = iarg("exit", args, 0, node)? as i32;
     std::process::exit(code);
+}
+
+// ---------------- Numeric / math helpers ----------------
+
+fn math_f64(name: &str, args: &[Value], i: usize, node: &str) -> Result<f64, AilError> {
+    match args.get(i) {
+        Some(v) if v.as_num().is_some() => Ok(v.as_num().unwrap()),
+        Some(v) if v.as_int().is_some() => Ok(v.as_int().unwrap() as f64),
+        Some(v) => Err(err("E_TYPE", format!("{name}: number expected, got {}", v.type_name()), node)),
+        None => Err(err("E_ARGS", format!("{name}: missing argument"), node)),
+    }
+}
+
+fn b_math_abs(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("abs", args, 1, 1, node)?;
+    if let Some(i) = args[0].as_int() {
+        return i.checked_abs().map(Value::Int).ok_or_else(|| err("E_MATH", "abs: integer overflow", node));
+    }
+    let x = math_f64("abs", args, 0, node)?;
+    Ok(Value::Num(x.abs()))
+}
+fn b_math_sqrt(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sqrt", args, 1, 1, node)?;
+    let x = math_f64("sqrt", args, 0, node)?;
+    if x < 0.0 { return Err(err("E_MATH", "sqrt: domain error (negative input)", node)); }
+    Ok(Value::Num(x.sqrt()))
+}
+fn b_math_pow(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("pow", args, 2, 2, node)?;
+    let a = math_f64("pow", args, 0, node)?;
+    let b = math_f64("pow", args, 1, node)?;
+    let r = a.powf(b);
+    if r.is_nan() && !a.is_nan() && !b.is_nan() { return Err(err("E_MATH", "pow: domain error", node)); }
+    Ok(Value::Num(r))
+}
+fn b_math_floor(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("floor", args, 1, 1, node)?;
+    let x = math_f64("floor", args, 0, node)?;
+    if !x.is_finite() || x < i64::MIN as f64 || x > i64::MAX as f64 { return Err(err("E_MATH", "floor: result out of integer range", node)); }
+    Ok(Value::Int(x.floor() as i64))
+}
+fn b_math_ceil(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ceil", args, 1, 1, node)?;
+    let x = math_f64("ceil", args, 0, node)?;
+    if !x.is_finite() || x < i64::MIN as f64 || x > i64::MAX as f64 { return Err(err("E_MATH", "ceil: result out of integer range", node)); }
+    Ok(Value::Int(x.ceil() as i64))
+}
+fn b_math_round(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("round", args, 1, 2, node)?;
+    let x = math_f64("round", args, 0, node)?;
+    if args.len() == 1 {
+        if !x.is_finite() || x < i64::MIN as f64 || x > i64::MAX as f64 { return Err(err("E_MATH", "round: result out of integer range", node)); }
+        return Ok(Value::Int(x.round() as i64));
+    }
+    let digits = iarg("round", args, 1, node)?;
+    if !(-15..=15).contains(&digits) { return Err(err("E_ARGS", "round: digits must be -15..15", node)); }
+    let scale = 10f64.powi(digits as i32);
+    let y = (x * scale).round() / scale;
+    Ok(Value::Num(y))
+}
+fn b_math_ln(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ln", args, 1, 1, node)?;
+    let x = math_f64("ln", args, 0, node)?;
+    if x <= 0.0 { return Err(err("E_MATH", "ln: domain error (input must be > 0)", node)); }
+    Ok(Value::Num(x.ln()))
+}
+fn b_math_log_base(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("log_base", args, 2, 2, node)?;
+    let x = math_f64("log_base", args, 0, node)?;
+    let base = math_f64("log_base", args, 1, node)?;
+    if x <= 0.0 { return Err(err("E_MATH", "log_base: input must be > 0", node)); }
+    if base <= 0.0 || base == 1.0 { return Err(err("E_MATH", "log_base: base must be > 0 and != 1", node)); }
+    Ok(Value::Num(x.log(base)))
+}
+fn b_math_log2(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("log2", args, 1, 1, node)?;
+    let x = math_f64("log2", args, 0, node)?;
+    if x <= 0.0 { return Err(err("E_MATH", "log2: domain error (input must be > 0)", node)); }
+    Ok(Value::Num(x.log2()))
+}
+fn b_math_log10(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("log10", args, 1, 1, node)?;
+    let x = math_f64("log10", args, 0, node)?;
+    if x <= 0.0 { return Err(err("E_MATH", "log10: domain error (input must be > 0)", node)); }
+    Ok(Value::Num(x.log10()))
+}
+fn b_math_exp(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("exp", args, 1, 1, node)?;
+    Ok(Value::Num(math_f64("exp", args, 0, node)?.exp()))
+}
+fn b_math_sin(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sin", args, 1, 1, node)?;
+    Ok(Value::Num(math_f64("sin", args, 0, node)?.sin()))
+}
+fn b_math_cos(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("cos", args, 1, 1, node)?;
+    Ok(Value::Num(math_f64("cos", args, 0, node)?.cos()))
+}
+fn b_math_tan(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("tan", args, 1, 1, node)?;
+    Ok(Value::Num(math_f64("tan", args, 0, node)?.tan()))
+}
+fn b_math_asin(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("asin", args, 1, 1, node)?;
+    let x = math_f64("asin", args, 0, node)?;
+    if !(-1.0..=1.0).contains(&x) { return Err(err("E_MATH", "asin: domain error (input must be -1..1)", node)); }
+    Ok(Value::Num(x.asin()))
+}
+fn b_math_acos(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("acos", args, 1, 1, node)?;
+    let x = math_f64("acos", args, 0, node)?;
+    if !(-1.0..=1.0).contains(&x) { return Err(err("E_MATH", "acos: domain error (input must be -1..1)", node)); }
+    Ok(Value::Num(x.acos()))
+}
+fn b_math_atan(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("atan", args, 1, 1, node)?;
+    Ok(Value::Num(math_f64("atan", args, 0, node)?.atan()))
+}
+fn b_math_atan2(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("atan2", args, 2, 2, node)?;
+    let y = math_f64("atan2", args, 0, node)?;
+    let x = math_f64("atan2", args, 1, node)?;
+    Ok(Value::Num(y.atan2(x)))
+}
+fn b_math_hypot(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("hypot", args, 2, 2, node)?;
+    let a = math_f64("hypot", args, 0, node)?;
+    let b = math_f64("hypot", args, 1, node)?;
+    Ok(Value::Num(a.hypot(b)))
+}
+fn b_is_nan(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("is_nan", args, 1, 1, node)?;
+    Ok(Value::Bool(args[0].as_num().map(|x| x.is_nan()).unwrap_or(false)))
+}
+fn b_is_inf(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("is_inf", args, 1, 1, node)?;
+    Ok(Value::Bool(args[0].as_num().map(|x| x.is_infinite()).unwrap_or(false)))
+}
+fn b_random_float(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("random_float", args, 0, 0, node)?;
+    let b = random_bytes_raw(8).map_err(|e| err("E_CRYPTO", e, node))?;
+    let x = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) >> 11;
+    Ok(Value::Num((x as f64) / ((1u64 << 53) as f64)))
+}
+fn b_math_pi(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("pi", args, 0, 0, node)?;
+    Ok(Value::Num(std::f64::consts::PI))
+}
+fn b_math_e(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("e", args, 0, 0, node)?;
+    Ok(Value::Num(std::f64::consts::E))
+}
+
+fn b_basename(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("basename", args, 1, 1, node)?;
+    let p = sarg("basename", args, 0, node)?;
+    let trimmed = p.trim_end_matches('/');
+    if trimmed.is_empty() { return Ok(Value::str("")); }
+    let base = trimmed.rsplit('/').next().unwrap_or("");
+    Ok(Value::str(base))
+}
+fn b_extension(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("extension", args, 1, 1, node)?;
+    let p = sarg("extension", args, 0, node)?;
+    let base = p.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    match std::path::Path::new(base).extension().and_then(|e| e.to_str()) {
+        Some(e) => Ok(Value::str(format!(".{e}"))),
+        None => Ok(Value::str("")),
+    }
 }
 
 // ---------------- base64 / hex / hashes ----------------
@@ -1048,16 +1300,7 @@ fn b_hmac_sha512(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("hmac_sha512", args, 2, 2, node)?;
     let key = bytes_arg("hmac_sha512", args, 0, node)?;
     let msg = bytes_arg("hmac_sha512", args, 1, node)?;
-    let mut k = [0u8; 128];
-    if key.len() > 128 { k[..64].copy_from_slice(&sha512_bytes(key)); } else { k[..key.len()].copy_from_slice(key); }
-    let mut inner = Vec::with_capacity(128 + msg.len());
-    for b in k { inner.push(b ^ 0x36); }
-    inner.extend_from_slice(msg);
-    let ih = sha512_bytes(&inner);
-    let mut outer = Vec::with_capacity(192);
-    for b in k { outer.push(b ^ 0x5c); }
-    outer.extend_from_slice(&ih);
-    Ok(Value::str(hex_of(&sha512_bytes(&outer))))
+    Ok(Value::str(hex_of(&hmac_sha512_raw(key, msg))))
 }
 
 fn b_sha256(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -1069,16 +1312,7 @@ fn b_hmac_sha256(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("hmac_sha256", args, 2, 2, node)?;
     let key = bytes_arg("hmac_sha256", args, 0, node)?;
     let msg = bytes_arg("hmac_sha256", args, 1, node)?;
-    let mut k = [0u8; 64];
-    if key.len() > 64 { key_block_from(&sha256_bytes(key), &mut k); } else { k[..key.len()].copy_from_slice(key); }
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    for b in k { inner.push(b ^ 0x36); }
-    inner.extend_from_slice(msg);
-    let ih = sha256_bytes(&inner);
-    let mut outer = Vec::with_capacity(96);
-    for b in k { outer.push(b ^ 0x5c); }
-    outer.extend_from_slice(&ih);
-    Ok(Value::str(hex_of(&sha256_bytes(&outer))))
+    Ok(Value::str(hex_of(&hmac_sha256_raw(key, msg))))
 }
 
 fn key_block_from(h: &[u8; 32], k: &mut [u8; 64]) { k[..32].copy_from_slice(h); }
@@ -1221,6 +1455,108 @@ fn b_random_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
     let n = iarg("random_bytes", args, 0, node)?;
     if n < 0 { return Err(err("E_ARGS", "random_bytes: length must be >= 0", node)); }
     random_bytes_raw(n as usize).map(Value::bytes).map_err(|e| err("E_CRYPTO", e, node))
+}
+
+fn b_uuid(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("uuid", args, 0, 0, node)?;
+    let mut b = random_bytes_raw(16).map_err(|e| err("E_CRYPTO", e, node))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex_of(&b);
+    Ok(Value::str(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])))
+}
+
+fn b_random_int(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("random_int", args, 2, 2, node)?;
+    let lo = iarg("random_int", args, 0, node)?;
+    let hi = iarg("random_int", args, 1, node)?;
+    if lo > hi { return Err(err("E_ARGS", "random_int: low must be <= high", node)); }
+    let span = (hi as i128 - lo as i128 + 1) as u128;
+    let zone = (1u128 << 64) - ((1u128 << 64) % span);
+    loop {
+        let rb = random_bytes_raw(8).map_err(|e| err("E_CRYPTO", e, node))?;
+        let x = u64::from_le_bytes([rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7]]) as u128;
+        if x < zone {
+            let v = lo as i128 + (x % span) as i128;
+            return Ok(Value::Int(v as i64));
+        }
+    }
+}
+
+fn hmac_sha256_raw(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 { k[..32].copy_from_slice(&sha256_bytes(key)); } else { k[..key.len()].copy_from_slice(key); }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    for b in k { inner.push(b ^ 0x36); }
+    inner.extend_from_slice(msg);
+    let ih = sha256_bytes(&inner);
+    let mut outer = Vec::with_capacity(96);
+    for b in k { outer.push(b ^ 0x5c); }
+    outer.extend_from_slice(&ih);
+    sha256_bytes(&outer)
+}
+
+fn hmac_sha1_raw(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 { k[..20].copy_from_slice(&sha1_bytes(key)); } else { k[..key.len()].copy_from_slice(key); }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    for b in k { inner.push(b ^ 0x36); }
+    inner.extend_from_slice(msg);
+    let ih = sha1_bytes(&inner);
+    let mut outer = Vec::with_capacity(84);
+    for b in k { outer.push(b ^ 0x5c); }
+    outer.extend_from_slice(&ih);
+    sha1_bytes(&outer)
+}
+
+fn hmac_sha512_raw(key: &[u8], msg: &[u8]) -> [u8; 64] {
+    let mut k = [0u8; 128];
+    if key.len() > 128 { k[..64].copy_from_slice(&sha512_bytes(key)); } else { k[..key.len()].copy_from_slice(key); }
+    let mut inner = Vec::with_capacity(128 + msg.len());
+    for b in k { inner.push(b ^ 0x36); }
+    inner.extend_from_slice(msg);
+    let ih = sha512_bytes(&inner);
+    let mut outer = Vec::with_capacity(192);
+    for b in k { outer.push(b ^ 0x5c); }
+    outer.extend_from_slice(&ih);
+    sha512_bytes(&outer)
+}
+
+fn hmac_algo_raw(algo: &str, key: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+    match algo {
+        "sha256" => Ok(hmac_sha256_raw(key, msg).to_vec()),
+        "sha512" => Ok(hmac_sha512_raw(key, msg).to_vec()),
+        "sha1" => Ok(hmac_sha1_raw(key, msg).to_vec()),
+        other => Err(format!("unsupported pbkdf2_hmac hash {other:?} (use sha256, sha512, or sha1)")),
+    }
+}
+
+fn b_pbkdf2_hmac(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("pbkdf2_hmac", args, 4, 5, node)?;
+    let algo = sarg("pbkdf2_hmac", args, 0, node)?.to_ascii_lowercase();
+    let pass = bytes_arg("pbkdf2_hmac", args, 1, node)?;
+    let salt = bytes_arg("pbkdf2_hmac", args, 2, node)?;
+    let iters = iarg("pbkdf2_hmac", args, 3, node)?;
+    if !(1..=10_000_000).contains(&iters) { return Err(err("E_ARGS", "pbkdf2_hmac: iterations must be 1..10000000", node)); }
+    let hlen: usize = match algo.as_str() { "sha256" => 32, "sha512" => 64, "sha1" => 20, _ => return Err(err("E_ARGS", "pbkdf2_hmac: algo must be sha256, sha512, or sha1", node)) };
+    let dklen_i = if args.len() == 5 { iarg("pbkdf2_hmac", args, 4, node)? } else { hlen as i64 };
+    if dklen_i <= 0 || dklen_i > 1024 * 1024 { return Err(err("E_ARGS", "pbkdf2_hmac: dklen must be 1..1048576", node)); }
+    let dklen = dklen_i as usize;
+    let blocks = (dklen + hlen - 1) / hlen;
+    let mut out: Vec<u8> = Vec::with_capacity(blocks * hlen);
+    for bi in 1..=blocks as u32 {
+        let mut msg = salt.to_vec();
+        msg.extend_from_slice(&bi.to_be_bytes());
+        let mut u = hmac_algo_raw(&algo, pass, &msg).map_err(|e| err("E_CRYPTO", e, node))?;
+        let mut t = u.clone();
+        for _ in 1..iters {
+            u = hmac_algo_raw(&algo, pass, &u).map_err(|e| err("E_CRYPTO", e, node))?;
+            for (a, b) in t.iter_mut().zip(u.iter()) { *a ^= *b; }
+        }
+        out.extend_from_slice(&t);
+    }
+    out.truncate(dklen);
+    Ok(Value::bytes(out))
 }
 
 fn ct_equal_raw(a: &[u8], b: &[u8]) -> bool {
@@ -1925,6 +2261,359 @@ fn pure_gzip_decompress(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+
+// ---------------- TAR archives (ustar + PAX long names, optional gzip) ----------------
+
+const TAR_ENTRY_CAP: usize = 256 * 1024 * 1024;
+
+#[derive(Clone)]
+struct TarEntry {
+    name: String,
+    typeflag: u8,
+    size: usize,
+    data_off: usize,
+    mtime: i64,
+    linkname: String,
+}
+
+fn tar_field_str(b: &[u8]) -> String {
+    let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).trim().to_string()
+}
+
+fn tar_parse_num(b: &[u8]) -> Result<u64, String> {
+    if b.first().map(|&x| x & 0x80 != 0).unwrap_or(false) {
+        let mut v = (b[0] & 0x7f) as u64;
+        for &x in &b[1..] {
+            v = v.checked_mul(256).and_then(|z| z.checked_add(x as u64)).ok_or_else(|| "tar numeric overflow".to_string())?;
+        }
+        return Ok(v);
+    }
+    let s = tar_field_str(b);
+    if s.is_empty() { return Ok(0); }
+    u64::from_str_radix(&s, 8).map_err(|_| format!("invalid tar octal field {s:?}"))
+}
+
+fn tar_parse_pax(data: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let sp = data[pos..].iter().position(|&b| b == b' ').ok_or_else(|| "bad pax record".to_string())?;
+        let len_s = std::str::from_utf8(&data[pos..pos + sp]).map_err(|_| "bad pax length".to_string())?;
+        let len: usize = len_s.trim().parse().map_err(|_| "bad pax length".to_string())?;
+        if len < sp + 2 || pos + len > data.len() { return Err("bad pax record length".into()); }
+        let rec = &data[pos + sp + 1..pos + len];
+        let rec = rec.strip_suffix(b"\n").ok_or_else(|| "unterminated pax record".to_string())?;
+        if let Some(eq) = rec.iter().position(|&b| b == b'=') {
+            let key = String::from_utf8_lossy(&rec[..eq]).to_string();
+            let val = String::from_utf8_lossy(&rec[eq + 1..]).to_string();
+            out.insert(key, val);
+        }
+        pos += len;
+    }
+    Ok(out)
+}
+
+fn tar_input_bytes(v: &Value, node: &str) -> Result<Vec<u8>, AilError> {
+    let raw = if let Some(b) = v.as_bytes_ref() { b.to_vec() }
+        else if let Some(p) = v.as_str_ref() { std::fs::read(p).map_err(|e| err("E_IO", format!("read tar {p}: {e}"), node))? }
+        else { return Err(err("E_TYPE", "tar input must be a path string or bytes", node)); };
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        return pure_gzip_decompress(&raw, 512 * 1024 * 1024).map_err(|e| err("E_TAR", format!("gzip tar: {e}"), node));
+    }
+    Ok(raw)
+}
+
+fn tar_parse(data: &[u8]) -> Result<Vec<TarEntry>, String> {
+    if data.len() < 512 { return Err("tar archive too short".into()); }
+    let mut entries: Vec<TarEntry> = Vec::new();
+    let mut pos = 0usize;
+    let mut zeros = 0usize;
+    let mut pending_path: Option<String> = None;
+    let mut pending_link: Option<String> = None;
+    let mut pending_size: Option<usize> = None;
+    while pos + 512 <= data.len() {
+        let h = &data[pos..pos + 512];
+        if h.iter().all(|&b| b == 0) {
+            pos += 512;
+            zeros += 1;
+            if zeros >= 2 { break; }
+            continue;
+        }
+        zeros = 0;
+        let stored = tar_parse_num(&h[148..156])?;
+        let mut sum = 0u64;
+        for (i, &b) in h.iter().enumerate() {
+            sum += if (148..156).contains(&i) { b' ' as u64 } else { b as u64 };
+        }
+        if sum != stored { return Err(format!("tar header checksum mismatch at offset {pos}")); }
+        let mut name = tar_field_str(&h[0..100]);
+        let prefix = tar_field_str(&h[345..500]);
+        if !prefix.is_empty() {
+            name = format!("{prefix}/{name}");
+        }
+        let typeflag = h[156];
+        let header_size = tar_parse_num(&h[124..136])? as usize;
+        let mtime = tar_parse_num(&h[136..148])? as i64;
+        let linkname = tar_field_str(&h[157..257]);
+        let data_off = pos + 512;
+        let is_pax = typeflag == b'x' || typeflag == b'g';
+        let is_long = typeflag == b'L' || typeflag == b'K';
+        if (is_pax || is_long) && (data_off + header_size > data.len()) {
+            return Err("truncated tar metadata entry".into());
+        }
+        if is_pax {
+            let pax = tar_parse_pax(&data[data_off..data_off + header_size])?;
+            if typeflag == b'x' {
+                if let Some(v) = pax.get("path") { pending_path = Some(v.clone()); }
+                if let Some(v) = pax.get("linkpath") { pending_link = Some(v.clone()); }
+                if let Some(v) = pax.get("size") { pending_size = Some(v.parse::<usize>().map_err(|_| "bad pax size".to_string())?); }
+            }
+            pos = data_off + ((header_size + 511) / 512) * 512;
+            continue;
+        }
+        if is_long {
+            let s = String::from_utf8_lossy(&data[data_off..data_off + header_size]).trim_end_matches('\0').to_string();
+            if typeflag == b'L' { pending_path = Some(s); } else { pending_link = Some(s); }
+            pos = data_off + ((header_size + 511) / 512) * 512;
+            continue;
+        }
+        let mut size = pending_size.take().unwrap_or(header_size);
+        let final_name = pending_path.take().unwrap_or(name);
+        let final_link = pending_link.take().unwrap_or(linkname);
+        if typeflag == b'5' { size = size.min(size); }
+        if data_off.checked_add(size).map(|x| x > data.len()).unwrap_or(true) {
+            return Err(format!("truncated tar entry data: {final_name}"));
+        }
+        entries.push(TarEntry { name: final_name, typeflag, size, data_off, mtime, linkname: final_link });
+        let padded = ((size + 511) / 512) * 512;
+        pos = data_off.checked_add(padded).ok_or_else(|| "tar offset overflow".to_string())?;
+        if pos > data.len() {
+            // Accept an archive whose last file lacks final padding only if data itself was present.
+            if data_off + size <= data.len() { pos = data.len(); } else { return Err("truncated tar padding".into()); }
+        }
+    }
+    Ok(entries)
+}
+
+fn tar_type_name(typeflag: u8) -> &'static str {
+    match typeflag {
+        b'0' | 0 => "file",
+        b'5' => "dir",
+        b'2' => "symlink",
+        b'1' => "hardlink",
+        b'3' | b'4' | b'6' => "device",
+        _ => "other",
+    }
+}
+
+fn tar_safe_parts(name: &str) -> Result<Vec<&str>, String> {
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains('\0') || name.contains(':') {
+        return Err(format!("unsafe tar entry path: {name:?}"));
+    }
+    let mut parts = Vec::new();
+    for p in name.split('/') {
+        if p.is_empty() || p == "." { continue; }
+        if p == ".." { return Err(format!("unsafe tar entry path: {name:?}")); }
+        parts.push(p);
+    }
+    if parts.is_empty() { return Err(format!("empty tar entry path: {name:?}")); }
+    Ok(parts)
+}
+
+fn b_tar_list(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("tar_list", args, 1, 1, node)?;
+    let data = tar_input_bytes(&args[0], node)?;
+    let entries = tar_parse(&data).map_err(|e| err("E_TAR", format!("tar_list: {e}"), node))?;
+    let out: Vec<Value> = entries.iter().map(|e| map_of(vec![
+        ("name", Value::str(&e.name)),
+        ("size", Value::Int(e.size as i64)),
+        ("type", Value::str(tar_type_name(e.typeflag))),
+        ("mtime", Value::Int(e.mtime)),
+        ("link", if e.linkname.is_empty() { Value::Nil } else { Value::str(&e.linkname) }),
+    ])).collect();
+    Ok(Value::list(out))
+}
+
+fn b_tar_read(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("tar_read", args, 2, 2, node)?;
+    let name = sarg("tar_read", args, 1, node)?;
+    let data = tar_input_bytes(&args[0], node)?;
+    let entries = tar_parse(&data).map_err(|e| err("E_TAR", format!("tar_read: {e}"), node))?;
+    let e = entries.iter().find(|e| e.name == name)
+        .ok_or_else(|| err("E_TAR", format!("tar_read: entry not found: {name}"), node))?;
+    if !matches!(e.typeflag, b'0' | 0) {
+        return Err(err("E_TAR", format!("tar_read: {name} is not a regular file"), node));
+    }
+    if e.size > TAR_ENTRY_CAP { return Err(err("E_TAR", format!("tar_read: {name} exceeds 256 MiB limit"), node)); }
+    Ok(Value::bytes(data[e.data_off..e.data_off + e.size].to_vec()))
+}
+
+fn b_tar_extract(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("tar_extract", args, 2, 2, node)?;
+    let dest = sarg("tar_extract", args, 1, node)?;
+    let data = tar_input_bytes(&args[0], node)?;
+    let entries = tar_parse(&data).map_err(|e| err("E_TAR", format!("tar_extract: {e}"), node))?;
+    std::fs::create_dir_all(dest).map_err(|e| err("E_IO", format!("tar_extract: create {dest}: {e}"), node))?;
+    let mut written: Vec<Value> = Vec::new();
+    for e in &entries {
+        let parts = tar_safe_parts(&e.name).map_err(|m| err("E_TAR", format!("tar_extract: {m}"), node))?;
+        let mut path = std::path::PathBuf::from(dest);
+        for p in &parts { path.push(p); }
+        if e.typeflag == b'5' || e.name.ends_with('/') {
+            std::fs::create_dir_all(&path).map_err(|err2| err("E_IO", format!("tar_extract: mkdir {}: {err2}", path.display()), node))?;
+            continue;
+        }
+        if !matches!(e.typeflag, b'0' | 0) {
+            return Err(err("E_TAR", format!("tar_extract: refusing non-regular entry {} ({})", e.name, tar_type_name(e.typeflag)), node));
+        }
+        if e.size > TAR_ENTRY_CAP { return Err(err("E_TAR", format!("tar_extract: {} exceeds 256 MiB limit", e.name), node)); }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err2| err("E_IO", format!("tar_extract: mkdir {}: {err2}", parent.display()), node))?;
+        }
+        std::fs::write(&path, &data[e.data_off..e.data_off + e.size]).map_err(|err2| err("E_IO", format!("tar_extract: write {}: {err2}", path.display()), node))?;
+        written.push(Value::str(path.to_string_lossy().as_ref()));
+    }
+    Ok(Value::list(written))
+}
+
+fn tar_octal_field(out: &mut Vec<u8>, val: u64, width: usize) {
+    let s = format!("{:0width$o}", val, width = width - 1);
+    let bytes: Vec<u8> = s.bytes().take(width - 1).collect();
+    out.extend_from_slice(&bytes);
+    while out.len() % width != 0 { out.push(0); }
+}
+
+fn tar_build_header(name: &str, prefix: &str, size: usize, mtime: i64, typeflag: u8) -> Vec<u8> {
+    let mut h = vec![0u8; 512];
+    let nb = name.as_bytes();
+    h[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+    let mode = if typeflag == b'5' { 0o755u64 } else { 0o644u64 };
+    let fields: [(usize, usize, u64); 5] = [
+        (100, 8, mode), (108, 8, 0), (116, 8, 0), (124, 12, size as u64), (136, 12, mtime.max(0) as u64),
+    ];
+    for (off, w, val) in fields {
+        let mut tmp = Vec::new();
+        tar_octal_field(&mut tmp, val, w);
+        h[off..off + w].copy_from_slice(&tmp[..w]);
+    }
+    for b in &mut h[148..156] { *b = b' '; }
+    h[156] = typeflag;
+    let pb = prefix.as_bytes();
+    h[345..345 + pb.len().min(155)].copy_from_slice(&pb[..pb.len().min(155)]);
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[265..269].copy_from_slice(b"ail2");
+    let mut sum: u64 = 0;
+    for &b in h.iter() { sum += b as u64; }
+    let ck = format!("{:06o}\0 ", sum);
+    h[148..156].copy_from_slice(ck.as_bytes());
+    h
+}
+
+fn tar_pax_record(key: &str, value: &str) -> Vec<u8> {
+    let body = format!("{key}={value}\n");
+    let mut total = body.len() + 2;
+    loop {
+        let cand = total.to_string().len() + 1 + body.len();
+        if cand == total { break; }
+        total = cand;
+    }
+    format!("{total} {body}").into_bytes()
+}
+
+fn b_tar_create(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("tar_create", args, 2, 2, node)?;
+    let path = sarg("tar_create", args, 0, node)?;
+    let entries = &args[1];
+    let mut prepared: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    if let Some(m) = entries.as_map_ref() {
+        for (k, v) in m.iter() {
+            let name = k.as_str().to_string();
+            let data = if let Some(b) = v.as_bytes_ref() { b.to_vec() }
+                else if let Some(s) = v.as_str_ref() { s.as_bytes().to_vec() }
+                else { return Err(err("E_TYPE", format!("tar_create: entry {} must be string or bytes", k.as_str()), node)); };
+            let is_dir = name.ends_with('/');
+            if is_dir && !data.is_empty() { return Err(err("E_TAR", format!("tar_create: directory entry {name} has data"), node)); }
+            prepared.push((name, data, is_dir));
+        }
+    } else if let Some(list) = entries.as_list_ref() {
+        for (idx, item) in list.as_slice().iter().enumerate() {
+            let im = item.as_map_ref().ok_or_else(|| err("E_TYPE", format!("tar_create: entry {idx} must be a map {{name, data}}"), node))?;
+            let name = im.get("name").and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_TYPE", format!("tar_create: entry {idx} missing name"), node))?.to_string();
+            let type_is_dir = im.get("type").and_then(|v| v.as_str_ref()).map(|t| t == "dir").unwrap_or(false) || name.ends_with('/');
+            let data = match im.get("data") {
+                Some(v) if v.as_bytes_ref().is_some() => v.as_bytes_ref().unwrap().to_vec(),
+                Some(v) if v.as_str_ref().is_some() => v.as_str_ref().unwrap().as_bytes().to_vec(),
+                Some(v) if v.is_nil() && type_is_dir => Vec::new(),
+                None if type_is_dir => Vec::new(),
+                _ => return Err(err("E_TYPE", format!("tar_create: entry {name} data must be string or bytes"), node)),
+            };
+            if type_is_dir && !data.is_empty() { return Err(err("E_TAR", format!("tar_create: directory entry {name} has data"), node)); }
+            prepared.push((name, data, type_is_dir));
+        }
+    } else {
+        return Err(err("E_TYPE", "tar_create: entries must be a map name->data or list of {name, data}", node));
+    }
+    let mtime = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let mut out: Vec<u8> = Vec::new();
+    for (raw_name, data, is_dir) in &prepared {
+        let mut name = raw_name.clone();
+        if *is_dir && !name.ends_with('/') { name.push('/'); }
+        tar_safe_parts(&name).map_err(|m| err("E_TAR", format!("tar_create: {m}"), node))?;
+        if data.len() > TAR_ENTRY_CAP { return Err(err("E_TAR", format!("tar_create: entry {name} exceeds 256 MiB limit"), node)); }
+        // Split ustar prefix/name when possible; otherwise emit a PAX path header.
+        let nb = name.as_bytes();
+        let (hdr_name, hdr_prefix, need_pax) = if nb.len() <= 100 {
+            (name.clone(), String::new(), false)
+        } else if nb.len() <= 256 {
+            // Split at a slash so suffix <= 100 and prefix <= 155.
+            let mut split = None;
+            for (i, &b) in nb.iter().enumerate() {
+                if b == b'/' {
+                    let p_len = i;
+                    let n_len = nb.len() - i - 1;
+                    if p_len <= 155 && n_len >= 1 && n_len <= 100 { split = Some(i); break; }
+                }
+            }
+            if let Some(i) = split {
+                (String::from_utf8_lossy(&nb[i+1..]).to_string(), String::from_utf8_lossy(&nb[..i]).to_string(), false)
+            } else {
+                (name.chars().take(100).collect::<String>(), String::new(), true)
+            }
+        } else {
+            (name.chars().take(100).collect::<String>(), String::new(), true)
+        };
+        if need_pax {
+            let rec = tar_pax_record("path", &name);
+            let pax_hdr = tar_build_header("PaxHeaders/ail2", "", rec.len(), mtime, b'x');
+            out.extend_from_slice(&pax_hdr);
+            out.extend_from_slice(&rec);
+            let pad = (512 - (rec.len() % 512)) % 512;
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+        let typeflag = if *is_dir { b'5' } else { b'0' };
+        let hdr = tar_build_header(&hdr_name, &hdr_prefix, if *is_dir { 0 } else { data.len() }, mtime, typeflag);
+        out.extend_from_slice(&hdr);
+        if !*is_dir {
+            out.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+    }
+    out.extend(std::iter::repeat_n(0u8, 1024));
+    let lpath = path.to_ascii_lowercase();
+    let final_bytes = if lpath.ends_with(".tgz") || lpath.ends_with(".tar.gz") {
+        gzip_compress_raw(&out, node)?
+    } else { out };
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| err("E_IO", format!("tar_create: mkdir {}: {e}", parent.display()), node))?;
+        }
+    }
+    std::fs::write(path, &final_bytes).map_err(|e| err("E_IO", format!("tar_create: write {path}: {e}"), node))?;
+    Ok(Value::str(path))
+}
 
 // ---------------- ZIP archives (store + deflate read, stored write) ----------------
 
@@ -3119,6 +3808,519 @@ fn b_multipart_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::list(out))
 }
 
+// ---------------- WebSocket client (ws:// and wss://) and server ----------------
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_MAX_MSG: usize = 16 * 1024 * 1024;
+
+fn ws_accept_key(key: &str) -> String {
+    let mut data = Vec::with_capacity(key.len() + WS_GUID.len());
+    data.extend_from_slice(key.trim().as_bytes());
+    data.extend_from_slice(WS_GUID.as_bytes());
+    b64_encode_bytes(&sha1_bytes(&data))
+}
+
+fn ws_random_key() -> Result<String, String> {
+    Ok(b64_encode_bytes(&random_bytes_raw(16)?))
+}
+
+fn ws_write_frame<W: std::io::Write + ?Sized>(w: &mut W, opcode: u8, payload: &[u8], mask: bool) -> Result<(), String> {
+    let mut hdr = Vec::with_capacity(14);
+    hdr.push(0x80u8 | (opcode & 0x0f));
+    let mb = if mask { 0x80u8 } else { 0u8 };
+    let len = payload.len();
+    if len < 126 { hdr.push(mb | len as u8); }
+    else if len <= 65535 { hdr.push(mb | 126); hdr.extend_from_slice(&(len as u16).to_be_bytes()); }
+    else { hdr.push(mb | 127); hdr.extend_from_slice(&(len as u64).to_be_bytes()); }
+    if mask {
+        let key = random_bytes_raw(4)?;
+        hdr.extend_from_slice(&key);
+        w.write_all(&hdr).map_err(|e| format!("websocket write: {e}"))?;
+        let mut masked = Vec::with_capacity(len);
+        for (i, b) in payload.iter().enumerate() { masked.push(b ^ key[i % 4]); }
+        w.write_all(&masked).map_err(|e| format!("websocket write: {e}"))?;
+    } else {
+        w.write_all(&hdr).map_err(|e| format!("websocket write: {e}"))?;
+        w.write_all(payload).map_err(|e| format!("websocket write: {e}"))?;
+    }
+    w.flush().map_err(|e| format!("websocket flush: {e}"))?;
+    Ok(())
+}
+
+fn ws_read_exact<R: std::io::Read + ?Sized>(r: &mut R, n: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; n];
+    let mut off = 0usize;
+    while off < n {
+        match r.read(&mut out[off..]) {
+            Ok(0) => return Err("websocket: unexpected EOF".into()),
+            Ok(k) => off += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("websocket read: {e}")),
+        }
+    }
+    Ok(out)
+}
+
+fn ws_read_http_head<R: std::io::Read + ?Sized>(r: &mut R) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match r.read(&mut b) {
+            Ok(0) => return Err("websocket: EOF during handshake".into()),
+            Ok(_) => {
+                out.push(b[0]);
+                if out.len() > 65536 { return Err("websocket: handshake headers too large".into()); }
+                if out.ends_with(b"\r\n\r\n") { return Ok(out); }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("websocket handshake read: {e}")),
+        }
+    }
+}
+
+fn ws_parse_head(head: &[u8]) -> Result<(String, BTreeMap<String, String>), String> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let first = lines.next().ok_or_else(|| "empty websocket handshake".to_string())?.to_string();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() { break; }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            headers.entry(key).and_modify(|old: &mut String| { old.push_str(", "); old.push_str(&val); }).or_insert(val);
+        }
+    }
+    Ok((first, headers))
+}
+
+enum WsEvent {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Option<u16>, String),
+}
+
+struct WsFrameState {
+    frag_opcode: Option<u8>,
+    frag_data: Vec<u8>,
+}
+impl WsFrameState { fn new() -> Self { WsFrameState { frag_opcode: None, frag_data: Vec::new() } } }
+
+fn ws_read_event<R: std::io::Read + ?Sized>(r: &mut R, st: &mut WsFrameState, expect_masked: bool) -> Result<WsEvent, String> {
+    loop {
+        let h = ws_read_exact(r, 2)?;
+        let fin = h[0] & 0x80 != 0;
+        if h[0] & 0x70 != 0 { return Err("websocket: reserved bits set".into()); }
+        let opcode = h[0] & 0x0f;
+        let masked = h[1] & 0x80 != 0;
+        if masked != expect_masked {
+            return Err(if expect_masked { "websocket: client frame must be masked" } else { "websocket: server frame must not be masked" }.into());
+        }
+        let l7 = (h[1] & 0x7f) as usize;
+        let len = if l7 == 126 {
+            let b = ws_read_exact(r, 2)?;
+            u16::from_be_bytes([b[0], b[1]]) as usize
+        } else if l7 == 127 {
+            let b = ws_read_exact(r, 8)?;
+            let n = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            if n > WS_MAX_MSG as u64 { return Err("websocket: frame too large".into()); }
+            n as usize
+        } else { l7 };
+        let is_control = opcode >= 8;
+        if is_control && (!fin || len > 125) { return Err("websocket: invalid control frame".into()); }
+        if len > WS_MAX_MSG { return Err("websocket: frame too large".into()); }
+        let key = if masked {
+            let k = ws_read_exact(r, 4)?;
+            Some([k[0], k[1], k[2], k[3]])
+        } else { None };
+        let mut payload = ws_read_exact(r, len)?;
+        if let Some(k) = key { for i in 0..payload.len() { payload[i] ^= k[i % 4]; } }
+        match opcode {
+            0x0 => {
+                let op = st.frag_opcode.ok_or_else(|| "websocket: unexpected continuation frame".to_string())?;
+                if st.frag_data.len() + payload.len() > WS_MAX_MSG { return Err("websocket: message too large".into()); }
+                st.frag_data.extend_from_slice(&payload);
+                if fin {
+                    st.frag_opcode = None;
+                    let data = std::mem::take(&mut st.frag_data);
+                    if op == 1 {
+                        let s = String::from_utf8(data).map_err(|_| "websocket: invalid UTF-8 text message".to_string())?;
+                        return Ok(WsEvent::Text(s));
+                    }
+                    return Ok(WsEvent::Binary(data));
+                }
+            }
+            0x1 | 0x2 => {
+                if st.frag_opcode.is_some() { return Err("websocket: new data frame inside fragmented message".into()); }
+                if !fin {
+                    st.frag_opcode = Some(opcode);
+                    st.frag_data = payload;
+                } else if opcode == 1 {
+                    let s = String::from_utf8(payload).map_err(|_| "websocket: invalid UTF-8 text message".to_string())?;
+                    return Ok(WsEvent::Text(s));
+                } else {
+                    return Ok(WsEvent::Binary(payload));
+                }
+            }
+            0x8 => {
+                let (code, reason) = if payload.len() >= 2 {
+                    (Some(u16::from_be_bytes([payload[0], payload[1]])), String::from_utf8_lossy(&payload[2..]).to_string())
+                } else { (None, String::new()) };
+                return Ok(WsEvent::Close(code, reason));
+            }
+            0x9 => return Ok(WsEvent::Ping(payload)),
+            0xA => return Ok(WsEvent::Pong(payload)),
+            other => return Err(format!("websocket: unsupported opcode {other}")),
+        }
+    }
+}
+
+fn ws_close_payload(code: Option<u16>, reason: &str) -> Vec<u8> {
+    match code {
+        Some(c) => {
+            let mut p = c.to_be_bytes().to_vec();
+            p.extend_from_slice(&reason.as_bytes()[..reason.len().min(123)]);
+            p
+        }
+        None => Vec::new(),
+    }
+}
+
+fn ws_err_from(msg: String, node: &str) -> AilError {
+    if msg.starts_with("tls:") || msg.contains("TLS ") {
+        err("E_TLS", msg, node)
+    } else {
+        err("E_WS", msg, node)
+    }
+}
+
+fn b_ws_exchange(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ws_exchange", args, 2, 3, node)?;
+    let url = sarg("ws_exchange", args, 0, node)?.to_string();
+    let msgs_val = args[1].as_list_ref().ok_or_else(|| err("E_TYPE", "ws_exchange: second argument must be a list of messages", node))?;
+    let opts = args.get(2).and_then(|v| v.as_map_ref());
+    let timeout = opt_int(args, 2, "timeout_s", 30).max(1);
+    let expect_opt = opts.and_then(|m| m.get("expect")).and_then(|v| v.as_int());
+    if let Some(e) = expect_opt { if e < 0 { return Err(err("E_ARGS", "ws_exchange: expect must be >= 0", node)); } }
+    let tls = tls_opts_from(opts);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if let Some(hs) = opts.and_then(|m| m.get("headers")).and_then(|v| v.as_map_ref()) {
+        for (k, v) in hs.iter() {
+            let val = csv_cell_text(v);
+            if k.contains('\r') || k.contains('\n') || val.contains('\r') || val.contains('\n') {
+                return Err(err("E_WS", "ws_exchange: header names/values must not contain CR/LF", node));
+            }
+            headers.push((k.to_string(), val));
+        }
+    }
+    enum OutMsg { Text(String), Binary(Vec<u8>), Ping(Vec<u8>), Close(Option<u16>, String) }
+    let mut sends: Vec<OutMsg> = Vec::new();
+    for (idx, m) in msgs_val.as_slice().iter().enumerate() {
+        if let Some(s) = m.as_str_ref() { sends.push(OutMsg::Text(s.to_string())); }
+        else if let Some(b) = m.as_bytes_ref() { sends.push(OutMsg::Binary(b.to_vec())); }
+        else if let Some(mm) = m.as_map_ref() {
+            let ty = mm.get("type").and_then(|v| v.as_str_ref()).unwrap_or("text");
+            let data = mm.get("data").or_else(|| mm.get("text")).or_else(|| mm.get("bytes"));
+            match ty {
+                "text" => {
+                    let s = data.and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_WS", format!("ws_exchange: message {idx} text data must be a string"), node))?;
+                    sends.push(OutMsg::Text(s.to_string()));
+                }
+                "binary" => {
+                    let b = data.and_then(|v| v.as_bytes_ref()).ok_or_else(|| err("E_WS", format!("ws_exchange: message {idx} binary data must be bytes"), node))?;
+                    sends.push(OutMsg::Binary(b.to_vec()));
+                }
+                "ping" => {
+                    let p = data.and_then(|v| v.as_bytes_ref()).map(|b| b.to_vec()).or_else(|| data.and_then(|v| v.as_str_ref()).map(|s| s.as_bytes().to_vec())).unwrap_or_default();
+                    if p.len() > 125 { return Err(err("E_WS", "ws_exchange: ping payload max 125 bytes", node)); }
+                    sends.push(OutMsg::Ping(p));
+                }
+                "close" => {
+                    let code = mm.get("code").and_then(|v| v.as_int()).map(|c| c as u16);
+                    let reason = mm.get("reason").and_then(|v| v.as_str_ref()).unwrap_or("").to_string();
+                    sends.push(OutMsg::Close(code, reason));
+                }
+                other => return Err(err("E_ARGS", format!("ws_exchange: message {idx} has unknown type {other:?}"), node)),
+            }
+        } else {
+            return Err(err("E_TYPE", format!("ws_exchange: message {idx} must be string, bytes, or {{type, data}}"), node));
+        }
+    }
+    let (secure, http_url) = if let Some(rest) = url.strip_prefix("ws://") { (false, format!("http://{rest}")) }
+        else if let Some(rest) = url.strip_prefix("wss://") { (true, format!("https://{rest}")) }
+        else { return Err(err("E_ARGS", "ws_exchange: URL must start with ws:// or wss://", node)); };
+    let (scheme, host, port, path) = parse_http_url(&http_url).map_err(|e| err("E_WS", format!("ws_exchange: {e}"), node))?;
+    let tcp = http_connect_tcp(&host, port, timeout).map_err(|e| ws_err_from(e, node))?;
+    let mut stream = if secure {
+        HttpStream::Tls(tls_connect(tcp, &host, &tls, timeout).map_err(|e| ws_err_from(e, node))?)
+    } else { HttpStream::Plain(tcp) };
+    use std::io::Write;
+    let key = ws_random_key().map_err(|e| ws_err_from(e, node))?;
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: ail2\r\n", http_host_header(&host, port, &scheme));
+    for (k, v) in &headers {
+        let lk = k.to_ascii_lowercase();
+        if matches!(lk.as_str(), "host" | "upgrade" | "connection" | "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions") { continue; }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).map_err(|e| err("E_WS", format!("ws_exchange: write handshake: {e}"), node))?;
+    stream.flush().map_err(|e| err("E_WS", format!("ws_exchange: flush handshake: {e}"), node))?;
+    let head = ws_read_http_head(&mut stream).map_err(|e| ws_err_from(e, node))?;
+    let (first, rh) = ws_parse_head(&head).map_err(|e| err("E_WS", format!("ws_exchange: {e}"), node))?;
+    let status = first.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    if status != 101 {
+        return Err(err("E_WS", format!("ws_exchange: server rejected upgrade (status {status}: {first})"), node));
+    }
+    let want_accept = ws_accept_key(&key);
+    match rh.get("sec-websocket-accept") {
+        Some(a) if a.trim() == want_accept => {}
+        _ => return Err(err("E_WS", "ws_exchange: invalid Sec-WebSocket-Accept from server", node)),
+    }
+    let mut text_bin_sent = 0usize;
+    for m in &sends {
+        match m {
+            OutMsg::Text(s) => { ws_write_frame(&mut stream, 1, s.as_bytes(), true).map_err(|e| ws_err_from(e, node))?; text_bin_sent += 1; }
+            OutMsg::Binary(b) => { ws_write_frame(&mut stream, 2, b, true).map_err(|e| ws_err_from(e, node))?; text_bin_sent += 1; }
+            OutMsg::Ping(p) => { ws_write_frame(&mut stream, 9, p, true).map_err(|e| ws_err_from(e, node))?; }
+            OutMsg::Close(code, reason) => {
+                let p = ws_close_payload(*code, reason);
+                let _ = ws_write_frame(&mut stream, 8, &p, true);
+            }
+        }
+    }
+    let target = expect_opt.unwrap_or(text_bin_sent as i64);
+    let until_close = match expect_opt { Some(0) => true, None if text_bin_sent == 0 => true, _ => false };
+    let mut st = WsFrameState::new();
+    let mut out_msgs: Vec<Value> = Vec::new();
+    let mut peer_closed = false;
+    let mut close_code: Option<u16> = None;
+    let mut close_reason = String::new();
+    loop {
+        if !until_close && out_msgs.len() as i64 >= target { break; }
+        match ws_read_event(&mut stream, &mut st, false) {
+            Ok(WsEvent::Text(s)) => out_msgs.push(map_of(vec![("type", Value::str("text")), ("data", Value::str(s))])),
+            Ok(WsEvent::Binary(b)) => out_msgs.push(map_of(vec![("type", Value::str("binary")), ("data", Value::bytes(b))])),
+            Ok(WsEvent::Ping(p)) => { let _ = ws_write_frame(&mut stream, 10, &p, true); }
+            Ok(WsEvent::Pong(_)) => {}
+            Ok(WsEvent::Close(code, reason)) => {
+                peer_closed = true;
+                close_code = code;
+                close_reason = reason;
+                let p = ws_close_payload(code, "");
+                let _ = ws_write_frame(&mut stream, 8, &p, true);
+                break;
+            }
+            Err(e) => {
+                if peer_closed { break; }
+                return Err(ws_err_from(e, node));
+            }
+        }
+    }
+    if !peer_closed {
+        let p = ws_close_payload(Some(1000), "");
+        let _ = ws_write_frame(&mut stream, 8, &p, true);
+    }
+    Ok(map_of(vec![
+        ("messages", Value::list(out_msgs)),
+        ("closed", Value::Bool(peer_closed)),
+        ("close_code", match close_code { Some(c) => Value::Int(c as i64), None => Value::Nil }),
+        ("close_reason", Value::str(close_reason)),
+        ("url", Value::str(url)),
+    ]))
+}
+
+fn ws_send_reply<W: std::io::Write + ?Sized>(w: &mut W, reply: &Value) -> Result<bool, String> {
+    if reply.is_nil() { return Ok(false); }
+    if let Some(s) = reply.as_str_ref() { ws_write_frame(w, 1, s.as_bytes(), false)?; return Ok(false); }
+    if let Some(b) = reply.as_bytes_ref() { ws_write_frame(w, 2, b, false)?; return Ok(false); }
+    if let Some(m) = reply.as_map_ref() {
+        if m.get("close").and_then(|v| v.as_bool()).unwrap_or(false) || m.get("type").and_then(|v| v.as_str_ref()) == Some("close") {
+            let code = m.get("code").and_then(|v| v.as_int()).map(|c| c as u16);
+            let reason = m.get("reason").and_then(|v| v.as_str_ref()).unwrap_or("");
+            let p = ws_close_payload(code, reason);
+            ws_write_frame(w, 8, &p, false)?;
+            return Ok(true);
+        }
+        let ty = m.get("type").and_then(|v| v.as_str_ref()).unwrap_or("text");
+        let data = m.get("data");
+        match ty {
+            "text" => {
+                let s = data.and_then(|v| v.as_str_ref()).ok_or_else(|| "handler text reply requires string data".to_string())?;
+                ws_write_frame(w, 1, s.as_bytes(), false)?;
+            }
+            "binary" => {
+                let b = data.and_then(|v| v.as_bytes_ref()).map(|b| b.to_vec())
+                    .or_else(|| data.and_then(|v| v.as_str_ref()).map(|s| s.as_bytes().to_vec()))
+                    .ok_or_else(|| "handler binary reply requires bytes data".to_string())?;
+                ws_write_frame(w, 2, &b, false)?;
+            }
+            "ping" => {
+                let p = data.and_then(|v| v.as_bytes_ref()).map(|b| b.to_vec()).or_else(|| data.and_then(|v| v.as_str_ref()).map(|s| s.as_bytes().to_vec())).unwrap_or_default();
+                if p.len() > 125 { return Err("ping payload too large".into()); }
+                ws_write_frame(w, 9, &p, false)?;
+            }
+            other => return Err(format!("unknown reply type {other:?}")),
+        }
+        return Ok(false);
+    }
+    Err(format!("invalid handler reply type {}", reply.type_name()))
+}
+
+fn ws_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, max_messages: i64, counter: Arc<std::sync::atomic::AtomicI64>, tls_ctx: Option<Arc<TlsServerCtx>>) {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    // Windows accept() from a nonblocking listener can leave the accepted socket nonblocking.
+    let _ = raw_stream.set_nonblocking(false);
+    let tmo = timeout_ms.max(1);
+    let mut stream = if let Some(ctx) = tls_ctx {
+        let _ = raw_stream.set_read_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
+        let _ = raw_stream.set_write_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
+        match tls_accept(&ctx, raw_stream, tmo) {
+            Ok(mut t) => { t.set_poll_timeout(std::time::Duration::from_millis(tmo as u64)); ServerStream::Tls(t) }
+            Err(_) => return,
+        }
+    } else {
+        let _ = raw_stream.set_read_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
+        let _ = raw_stream.set_write_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
+        ServerStream::Plain(raw_stream)
+    };
+    let head = match ws_read_http_head(&mut stream) { Ok(h) => h, Err(_) => return };
+    let (first, headers) = match ws_parse_head(&head) { Ok(x) => x, Err(_) => return };
+    let req_parts: Vec<&str> = first.split_whitespace().collect();
+    if req_parts.len() < 3 || req_parts[0] != "GET" {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let upgrade_ok = headers.get("upgrade").map(|v| v.to_ascii_lowercase().contains("websocket")).unwrap_or(false);
+    let conn_ok = headers.get("connection").map(|v| v.to_ascii_lowercase().contains("upgrade")).unwrap_or(false);
+    let key = headers.get("sec-websocket-key").cloned();
+    if !upgrade_ok || !conn_ok || key.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+        let body = b"{\"code\":\"E_WS\",\"msg\":\"invalid websocket upgrade request\"}";
+        let hdr = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(body);
+        return;
+    }
+    let accept = ws_accept_key(key.as_deref().unwrap());
+    let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    if stream.write_all(resp.as_bytes()).is_err() { return; }
+    let _ = stream.flush();
+    let mut st = WsFrameState::new();
+    let mut handled = 0i64;
+    loop {
+        if max_messages > 0 && handled >= max_messages {
+            let p = ws_close_payload(Some(1000), "");
+            let _ = ws_write_frame(&mut stream, 8, &p, false);
+            break;
+        }
+        let ev = match ws_read_event(&mut stream, &mut st, true) { Ok(e) => e, Err(_) => break };
+        match ev {
+            WsEvent::Ping(p) => { let _ = ws_write_frame(&mut stream, 10, &p, false); }
+            WsEvent::Pong(_) => {}
+            WsEvent::Close(code, _) => {
+                let p = ws_close_payload(code, "");
+                let _ = ws_write_frame(&mut stream, 8, &p, false);
+                break;
+            }
+            WsEvent::Text(s) => {
+                counter.fetch_add(1, Ordering::SeqCst);
+                handled += 1;
+                let msg = map_of(vec![("type", Value::str("text")), ("data", Value::str(s))]);
+                match crate::eval::rt::apply_holes(&handler, &[msg], &node, holes.as_ref()) {
+                    Ok(reply) => match ws_send_reply(&mut stream, &reply) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => { let p = ws_close_payload(Some(1011), &e); let _ = ws_write_frame(&mut stream, 8, &p, false); break; }
+                    }
+                    Err(e) => { let p = ws_close_payload(Some(1011), &e.msg); let _ = ws_write_frame(&mut stream, 8, &p, false); break; }
+                }
+            }
+            WsEvent::Binary(b) => {
+                counter.fetch_add(1, Ordering::SeqCst);
+                handled += 1;
+                let msg = map_of(vec![("type", Value::str("binary")), ("data", Value::bytes(b))]);
+                match crate::eval::rt::apply_holes(&handler, &[msg], &node, holes.as_ref()) {
+                    Ok(reply) => match ws_send_reply(&mut stream, &reply) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => { let p = ws_close_payload(Some(1011), &e); let _ = ws_write_frame(&mut stream, 8, &p, false); break; }
+                    }
+                    Err(e) => { let p = ws_close_payload(Some(1011), &e.msg); let _ = ws_write_frame(&mut stream, 8, &p, false); break; }
+                }
+            }
+        }
+    }
+}
+
+fn b_ws_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    need("ws_serve", args, 2, 3, node)?;
+    let port = iarg("ws_serve", args, 0, node)?;
+    if !(0..=65535).contains(&port) { return Err(err("E_WS", format!("ws_serve: port out of range: {port}"), node)); }
+    let handler = args[1].clone();
+    let host = opt_str(args, 2, "host", "127.0.0.1");
+    let max_connections = opt_int(args, 2, "max_connections", 0);
+    let max_messages = opt_int(args, 2, "max_messages", 0);
+    let timeout_ms = opt_int(args, 2, "timeout_ms", 30_000).max(1);
+    if max_connections < 0 || max_messages < 0 { return Err(err("E_ARGS", "ws_serve: max_connections/max_messages must be >= 0", node)); }
+    let opts_map = args.get(2).and_then(|v| v.as_map_ref());
+    let tls_cert = opts_map.and_then(|m| m.get("tls_cert")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let tls_key = opts_map.and_then(|m| m.get("tls_key")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let tls_client_ca = opts_map.and_then(|m| m.get("tls_client_ca")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    if tls_cert.is_some() != tls_key.is_some() { return Err(err("E_TLS", "ws_serve: tls_cert and tls_key must be provided together", node)); }
+    if tls_client_ca.is_some() && tls_cert.is_none() { return Err(err("E_TLS", "ws_serve: tls_client_ca requires tls_cert/tls_key", node)); }
+    let tls_ctx: Option<Arc<TlsServerCtx>> = if let Some(cert_path) = &tls_cert {
+        Some(Arc::new(tls_server_ctx_create(cert_path, tls_key.as_deref().unwrap_or(""), tls_client_ca.as_deref()).map_err(|e| err("E_TLS", e, node))?))
+    } else { None };
+    let tls_enabled = tls_ctx.is_some();
+    let listener = std::net::TcpListener::bind((host.as_str(), port as u16)).map_err(|e| err("E_WS", format!("ws_serve: bind {host}:{port}: {e}"), node))?;
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
+    listener.set_nonblocking(max_connections > 0).map_err(|e| err("E_WS", format!("ws_serve: set_nonblocking: {e}"), node))?;
+    let conn_count = Arc::new(AtomicI64::new(0));
+    let msg_count = Arc::new(AtomicI64::new(0));
+    let holes_shared = Arc::new(holes.clone());
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    loop {
+        if max_connections > 0 && conn_count.load(Ordering::SeqCst) >= max_connections { break; }
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let _ = stream.set_nonblocking(false);
+                conn_count.fetch_add(1, Ordering::SeqCst);
+                let h = handler.clone();
+                let n = node.to_string();
+                let hs = holes_shared.clone();
+                let mc = msg_count.clone();
+                let tc = tls_ctx.clone();
+                match std::thread::Builder::new().name("ail2-ws".to_string()).spawn(move || {
+                    ws_serve_conn(stream, h, n, hs, timeout_ms, max_messages, mc, tc);
+                }) {
+                    Ok(jh) => handles.push(jh),
+                    Err(e) => {
+                        for jh in handles { let _ = jh.join(); }
+                        return Err(err("E_WS", format!("ws_serve: spawn worker: {e}"), node));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                for jh in handles { let _ = jh.join(); }
+                return Err(err("E_WS", format!("ws_serve: accept: {e}"), node));
+            }
+        }
+    }
+    for jh in handles { let _ = jh.join(); }
+    Ok(map_of(vec![
+        ("port", Value::Int(actual_port as i64)),
+        ("connections", Value::Int(conn_count.load(Ordering::SeqCst))),
+        ("messages", Value::Int(msg_count.load(Ordering::SeqCst))),
+        ("host", Value::str(host.as_str())),
+        ("tls", Value::Bool(tls_enabled)),
+    ]))
+}
+
 // ---------------- HTTP client with options ----------------
 // Plain http:// uses the native std client (no external tools); https/other
 // schemes fall back to curl (which also handles TLS). Both return
@@ -3803,6 +5005,17 @@ fn b_url_encode(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(Value::str(pct_encode(sarg("url_encode", args, 0, node)?)))
 }
 
+fn b_url_build_query(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("url_build_query", args, 1, 1, node)?;
+    let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "url_build_query: expects a map", node))?;
+    let mut parts: Vec<String> = Vec::new();
+    for (k, v) in m.iter() {
+        let vs = if let Some(s) = v.as_str_ref() { s.to_string() } else if v.is_nil() { String::new() } else { v.display() };
+        parts.push(format!("{}={}", pct_encode(k.as_str()), pct_encode(&vs)));
+    }
+    Ok(Value::str(parts.join("&")))
+}
+
 fn b_url_decode(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("url_decode", args, 1, 1, node)?;
     pct_decode(sarg("url_decode", args, 0, node)?, true).map(Value::str).map_err(|e| err("E_ENCODING", format!("url_decode: {e}"), node))
@@ -3949,6 +5162,9 @@ fn date_comps(ms: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64, i64) {
     (y, mo, d, hour, min, sec, milli, wd, doy)
 }
 
+const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
 fn format_iso(ms: i64, fmt: &str, offset_min: i64) -> String {
     let (y, mo, d, hour, min, sec, milli, wd, doy) = date_comps(ms + offset_min * 60_000);
     let mut out = String::new();
@@ -3959,6 +5175,8 @@ fn format_iso(ms: i64, fmt: &str, offset_min: i64) -> String {
             i += 1;
             match chars[i] {
                 'Y' => out.push_str(&format!("{:04}", y)),
+                'y' => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+                'C' => out.push_str(&format!("{:02}", y.div_euclid(100))),
                 'm' => out.push_str(&format!("{:02}", mo)),
                 'd' => out.push_str(&format!("{:02}", d)),
                 'H' => out.push_str(&format!("{:02}", hour)),
@@ -3969,6 +5187,18 @@ fn format_iso(ms: i64, fmt: &str, offset_min: i64) -> String {
                 'j' => out.push_str(&format!("{:03}", doy)),
                 'u' => { let u = if wd == 0 { 7 } else { wd }; out.push_str(&format!("{}", u)); }
                 'w' => out.push_str(&format!("{}", wd)),
+                'e' => out.push_str(&format!("{:2}", d)),
+                'b' => out.push_str(&MONTH_NAMES[(mo - 1).clamp(0, 11) as usize][..3]),
+                'B' => out.push_str(MONTH_NAMES[(mo - 1).clamp(0, 11) as usize]),
+                'a' => out.push_str(&WEEKDAY_NAMES[wd.clamp(0, 6) as usize][..3]),
+                'A' => out.push_str(WEEKDAY_NAMES[wd.clamp(0, 6) as usize]),
+                'I' => { let h12 = hour % 12; out.push_str(&format!("{:02}", if h12 == 0 { 12 } else { h12 })); }
+                'p' => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+                'F' => out.push_str(&format!("{:04}-{:02}-{:02}", y, mo, d)),
+                'T' => out.push_str(&format!("{:02}:{:02}:{:02}", hour, min, sec)),
+                'R' => out.push_str(&format!("{:02}:{:02}", hour, min)),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
                 'z' => {
                     let sign = if offset_min < 0 { '-' } else { '+' };
                     let a = offset_min.abs();
@@ -3996,9 +5226,63 @@ fn format_iso(ms: i64, fmt: &str, offset_min: i64) -> String {
     out
 }
 
+fn parse_rfc2822_ms(s: &str) -> Result<i64, String> {
+    let t = s.trim();
+    let t = if let Some(i) = t.find(',') { t[i + 1..].trim() } else { t };
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    if parts.len() < 4 { return Err(format!("not an RFC 2822 date: {s:?}")); }
+    let d: i64 = parts[0].trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().map_err(|_| "invalid RFC2822 day".to_string())?;
+    let mon_s = parts[1].to_ascii_lowercase();
+    let mo = MONTH_NAMES.iter().position(|m| m.to_ascii_lowercase().starts_with(&mon_s[..mon_s.len().min(3)]) && mon_s.len() >= 3)
+        .map(|i| i as i64 + 1).ok_or_else(|| format!("invalid RFC2822 month {:?}", parts[1]))?;
+    let y: i64 = parts[2].parse().map_err(|_| "invalid RFC2822 year".to_string())?;
+    let y = if y < 100 { if y >= 70 { 1900 + y } else { 2000 + y } } else { y };
+    let tp: Vec<&str> = parts[3].split(':').collect();
+    if tp.len() < 2 || tp.len() > 3 { return Err(format!("invalid RFC2822 time {:?}", parts[3])); }
+    let hour: i64 = tp[0].parse().map_err(|_| "invalid RFC2822 hour".to_string())?;
+    let min: i64 = tp[1].parse().map_err(|_| "invalid RFC2822 minute".to_string())?;
+    let (sec, ms) = if tp.len() == 3 {
+        if let Some((s0, f)) = tp[2].split_once('.') {
+            let sv: i64 = s0.parse().map_err(|_| "invalid RFC2822 second".to_string())?;
+            let mut f3: String = f.chars().take(3).collect(); while f3.len() < 3 { f3.push('0'); }
+            (sv, f3.parse::<i64>().map_err(|_| "invalid RFC2822 fraction".to_string())?)
+        } else { (tp[2].parse().map_err(|_| "invalid RFC2822 second".to_string())?, 0) }
+    } else { (0, 0) };
+    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) { return Err("RFC2822 date out of range".into()); }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) { return Err("RFC2822 time out of range".into()); }
+    let mut offset_min = 0i64;
+    if let Some(tz) = parts.get(4) {
+        let up = tz.to_ascii_uppercase();
+        if matches!(up.as_str(), "GMT" | "UTC" | "UT" | "Z") { offset_min = 0; }
+        else if up.len() == 5 && (up.starts_with('+') || up.starts_with('-')) {
+            let sign = if up.starts_with('-') { -1 } else { 1 };
+            let oh: i64 = up[1..3].parse().map_err(|_| "invalid RFC2822 offset".to_string())?;
+            let om: i64 = up[3..5].parse().map_err(|_| "invalid RFC2822 offset".to_string())?;
+            if oh > 23 || om > 59 { return Err("RFC2822 offset out of range".into()); }
+            offset_min = sign * (oh * 60 + om);
+        } else if up.len() == 6 && up.contains(':') {
+            let sign = if up.starts_with('-') { -1 } else { 1 };
+            let oh: i64 = up[1..3].parse().map_err(|_| "invalid RFC2822 offset".to_string())?;
+            let om: i64 = up[4..6].parse().map_err(|_| "invalid RFC2822 offset".to_string())?;
+            offset_min = sign * (oh * 60 + om);
+        } else {
+            return Err(format!("unsupported RFC2822 zone {tz:?}"));
+        }
+    }
+    let days = days_from_civil(y, mo, d);
+    Ok(((days * 86400 + hour * 3600 + min * 60 + sec - offset_min * 60) * 1000) + ms)
+}
+
 fn b_date_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("date_parse", args, 1, 1, node)?;
-    parse_iso_ms(sarg("date_parse", args, 0, node)?).map(Value::Int).map_err(|e| err("E_DATE", format!("date_parse: {e}"), node))
+    let s = sarg("date_parse", args, 0, node)?;
+    match parse_iso_ms(s) {
+        Ok(v) => Ok(Value::Int(v)),
+        Err(e) => match parse_rfc2822_ms(s) {
+            Ok(v) => Ok(Value::Int(v)),
+            Err(_) => Err(err("E_DATE", format!("date_parse: {e}"), node)),
+        }
+    }
 }
 
 
@@ -4257,6 +5541,1167 @@ fn b_date_diff(args: &[Value], node: &str) -> Result<Value, AilError> {
 // placeholder: csv/regex/sqlite/http implemented below
 
 // temporary stubs (replaced below)
+
+// ---------------- TOML parser / writer ----------------
+
+#[derive(Clone, Debug)]
+enum TVal {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Arr(Vec<TVal>),
+    Tab(BTreeMap<String, TVal>),
+}
+
+impl TVal {
+    fn into_value(self) -> Value {
+        match self {
+            TVal::Str(s) => Value::str(s),
+            TVal::Int(i) => Value::Int(i),
+            TVal::Float(f) => Value::Num(f),
+            TVal::Bool(b) => Value::Bool(b),
+            TVal::Arr(xs) => Value::list(xs.into_iter().map(|x| x.into_value()).collect()),
+            TVal::Tab(m) => {
+                let mut bm = BTreeMap::new();
+                for (k, v) in m { bm.insert(k, v.into_value()); }
+                Value::map(bm)
+            }
+        }
+    }
+}
+
+struct TomlParser<'a> {
+    src: &'a str,
+    cs: Vec<char>,
+    pos: usize,
+}
+
+impl<'a> TomlParser<'a> {
+    fn new(src: &'a str) -> Self { TomlParser { src, cs: src.chars().collect(), pos: 0 } }
+    fn eof(&self) -> bool { self.pos >= self.cs.len() }
+    fn peek(&self) -> Option<char> { self.cs.get(self.pos).copied() }
+    fn peek_at(&self, n: usize) -> Option<char> { self.cs.get(self.pos + n).copied() }
+    fn bump(&mut self) -> Option<char> { let c = self.peek(); if c.is_some() { self.pos += 1; } c }
+    fn starts_with(&self, s: &str) -> bool {
+        let mut p = self.pos;
+        for ch in s.chars() {
+            if self.cs.get(p) != Some(&ch) { return false; }
+            p += 1;
+        }
+        true
+    }
+    fn err(&self, msg: impl Into<String>) -> String {
+        let before: String = self.cs[..self.pos.min(self.cs.len())].iter().collect();
+        let line = before.matches('\n').count() + 1;
+        let col = before.rsplit('\n').next().map(|l| l.chars().count()).unwrap_or(0) + 1;
+        format!("line {line}, col {col}: {}", msg.into())
+    }
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t')) { self.pos += 1; }
+    }
+    fn skip_comment(&mut self) {
+        if self.peek() == Some('#') {
+            while let Some(c) = self.peek() { if c == '\n' { break; } self.pos += 1; }
+        }
+    }
+    fn skip_ws_nl(&mut self) {
+        loop {
+            match self.peek() {
+                Some(' ' | '\t' | '\r' | '\n') => { self.pos += 1; }
+                Some('#') => { self.skip_comment(); }
+                _ => break,
+            }
+        }
+    }
+    fn require_line_end(&mut self) -> Result<(), String> {
+        self.skip_inline_ws();
+        self.skip_comment();
+        match self.peek() {
+            None => Ok(()),
+            Some('\n') => { self.pos += 1; Ok(()) }
+            Some('\r') if self.peek_at(1) == Some('\n') => { self.pos += 2; Ok(()) }
+            Some(c) => Err(self.err(format!("unexpected character {c:?} after value"))),
+        }
+    }
+    fn parse_key_segment(&mut self) -> Result<String, String> {
+        self.skip_inline_ws();
+        match self.peek() {
+            Some('"') => self.parse_basic_string(),
+            Some('\'') => self.parse_literal_string(),
+            Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '-' => {
+                let start = self.pos;
+                while let Some(x) = self.peek() { if x.is_ascii_alphanumeric() || x == '_' || x == '-' { self.pos += 1; } else { break; } }
+                Ok(self.cs[start..self.pos].iter().collect())
+            }
+            Some(c) => Err(self.err(format!("invalid key character {c:?}"))),
+            None => Err(self.err("unexpected end of input in key")),
+        }
+    }
+    fn parse_key_path(&mut self) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        loop {
+            out.push(self.parse_key_segment()?);
+            self.skip_inline_ws();
+            if self.peek() == Some('.') {
+                self.pos += 1;
+                continue;
+            }
+            break;
+        }
+        Ok(out)
+    }
+    fn parse_hex_escape(&mut self, digits: usize) -> Result<char, String> {
+        let mut v: u32 = 0;
+        for _ in 0..digits {
+            let c = self.bump().ok_or_else(|| self.err("truncated unicode escape"))?;
+            let h = c.to_digit(16).ok_or_else(|| self.err("invalid unicode escape"))?;
+            v = v.checked_mul(16).and_then(|x| x.checked_add(h)).ok_or_else(|| self.err("unicode escape overflow"))?;
+        }
+        char::from_u32(v).ok_or_else(|| self.err("invalid unicode scalar in escape"))
+    }
+    fn parse_escape(&mut self, multiline: bool) -> Result<Option<char>, String> {
+        let c = self.bump().ok_or_else(|| self.err("truncated escape"))?;
+        match c {
+            'b' => Ok(Some('\u{0008}')),
+            't' => Ok(Some('\t')),
+            'n' => Ok(Some('\n')),
+            'f' => Ok(Some('\u{000C}')),
+            'r' => Ok(Some('\r')),
+            '"' => Ok(Some('"')),
+            '\\' => Ok(Some('\\')),
+            'u' => Ok(Some(self.parse_hex_escape(4)?)),
+            'U' => Ok(Some(self.parse_hex_escape(8)?)),
+            '\n' if multiline => { while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) { self.pos += 1; } Ok(None) }
+            '\r' if multiline && self.peek() == Some('\n') => { self.pos += 1; while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) { self.pos += 1; } Ok(None) }
+            other => Err(self.err(format!("invalid escape \\{other}"))),
+        }
+    }
+    fn parse_basic_string(&mut self) -> Result<String, String> {
+        if self.bump() != Some('"') { return Err(self.err("expected string")); }
+        if self.peek() == Some('"') && self.peek_at(1) == Some('"') { return self.parse_multiline_basic_inner(); }
+        let mut out = String::new();
+        loop {
+            let c = self.bump().ok_or_else(|| self.err("unterminated string"))?;
+            match c {
+                '"' => return Ok(out),
+                '\\' => { if let Some(ch) = self.parse_escape(false)? { out.push(ch); } }
+                '\n' | '\r' => return Err(self.err("newline in single-line string")),
+                _ => out.push(c),
+            }
+        }
+    }
+    fn parse_multiline_basic_inner(&mut self) -> Result<String, String> {
+        self.pos += 2;
+        if self.peek() == Some('\r') && self.peek_at(1) == Some('\n') { self.pos += 2; }
+        else if self.peek() == Some('\n') { self.pos += 1; }
+        let mut out = String::new();
+        loop {
+            if self.eof() { return Err(self.err("unterminated multiline string")); }
+            if self.starts_with("\"\"\"") {
+                self.pos += 3;
+                if self.peek() == Some('"') { out.push('"'); self.pos += 1; }
+                return Ok(out);
+            }
+            let c = self.bump().unwrap();
+            if c == '\\' { if let Some(ch) = self.parse_escape(true)? { out.push(ch); } }
+            else { out.push(c); }
+        }
+    }
+    fn parse_literal_string(&mut self) -> Result<String, String> {
+        if self.bump() != Some('\'') { return Err(self.err("expected literal string")); }
+        if self.peek() == Some('\'') && self.peek_at(1) == Some('\'') { return self.parse_multiline_literal_inner(); }
+        let mut out = String::new();
+        loop {
+            let c = self.bump().ok_or_else(|| self.err("unterminated literal string"))?;
+            match c {
+                '\'' => return Ok(out),
+                '\n' | '\r' => return Err(self.err("newline in literal string")),
+                _ => out.push(c),
+            }
+        }
+    }
+    fn parse_multiline_literal_inner(&mut self) -> Result<String, String> {
+        self.pos += 2;
+        if self.peek() == Some('\r') && self.peek_at(1) == Some('\n') { self.pos += 2; }
+        else if self.peek() == Some('\n') { self.pos += 1; }
+        let mut out = String::new();
+        loop {
+            if self.eof() { return Err(self.err("unterminated multiline literal string")); }
+            if self.starts_with("'''") {
+                self.pos += 3;
+                if self.peek() == Some('\'') { out.push('\''); self.pos += 1; }
+                return Ok(out);
+            }
+            out.push(self.bump().unwrap());
+        }
+    }
+    fn parse_value(&mut self) -> Result<TVal, String> {
+        self.skip_inline_ws();
+        match self.peek() {
+            Some('"') => Ok(TVal::Str(self.parse_basic_string()?)),
+            Some('\'') => Ok(TVal::Str(self.parse_literal_string()?)),
+            Some('[') => self.parse_array(),
+            Some('{') => self.parse_inline_table(),
+            Some('t') if self.starts_with("true") => { self.pos += 4; Ok(TVal::Bool(true)) }
+            Some('f') if self.starts_with("false") => { self.pos += 5; Ok(TVal::Bool(false)) }
+            Some(_) => self.parse_number_or_datetime(),
+            None => Err(self.err("expected value")),
+        }
+    }
+    fn parse_array(&mut self) -> Result<TVal, String> {
+        self.pos += 1;
+        let mut xs = Vec::new();
+        loop {
+            self.skip_ws_nl();
+            if self.peek() == Some(']') { self.pos += 1; break; }
+            if self.eof() { return Err(self.err("unterminated array")); }
+            xs.push(self.parse_value()?);
+            self.skip_ws_nl();
+            match self.peek() {
+                Some(',') => { self.pos += 1; }
+                Some(']') => { self.pos += 1; break; }
+                Some(c) => return Err(self.err(format!("expected ',' or ']' in array, got {c:?}"))),
+                None => return Err(self.err("unterminated array")),
+            }
+        }
+        Ok(TVal::Arr(xs))
+    }
+    fn parse_inline_table(&mut self) -> Result<TVal, String> {
+        self.pos += 1;
+        let mut map: BTreeMap<String, TVal> = BTreeMap::new();
+        loop {
+            self.skip_ws_nl();
+            if self.peek() == Some('}') { self.pos += 1; break; }
+            if self.eof() { return Err(self.err("unterminated inline table")); }
+            let key = self.parse_key_path()?;
+            self.skip_inline_ws();
+            if self.bump() != Some('=') { return Err(self.err("expected '=' in inline table")); }
+            let val = self.parse_value()?;
+            toml_set_dotted(&mut map, &key, val).map_err(|e| self.err(e))?;
+            self.skip_ws_nl();
+            match self.peek() {
+                Some(',') => { self.pos += 1; }
+                Some('}') => { self.pos += 1; break; }
+                Some(c) => return Err(self.err(format!("expected ',' or '}}' in inline table, got {c:?}"))),
+                None => return Err(self.err("unterminated inline table")),
+            }
+        }
+        Ok(TVal::Tab(map))
+    }
+    fn parse_number_or_datetime(&mut self) -> Result<TVal, String> {
+        let start = self.pos;
+        if self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && self.peek_at(2).map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && self.peek_at(3).map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && self.peek_at(4) == Some('-')
+        {
+            self.pos += 10;
+            if matches!(self.peek(), Some('T' | 't')) {
+                self.pos += 1;
+                self.consume_time_part()?;
+            } else if self.peek() == Some(' ') && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false) && self.peek_at(2).map(|c| c.is_ascii_digit()).unwrap_or(false) && self.peek_at(3) == Some(':') {
+                self.pos += 1;
+                self.consume_time_part()?;
+            }
+            let raw: String = self.cs[start..self.pos].iter().collect();
+            return Ok(TVal::Str(raw));
+        }
+        if self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && self.peek_at(2) == Some(':')
+        {
+            self.consume_time_part()?;
+            let raw: String = self.cs[start..self.pos].iter().collect();
+            return Ok(TVal::Str(raw));
+        }
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | '_') { self.pos += 1; } else { break; }
+        }
+        if self.pos == start { return Err(self.err("invalid value")); }
+        let tok: String = self.cs[start..self.pos].iter().collect();
+        let clean: String = tok.chars().filter(|&c| c != '_').collect();
+        let low = clean.to_ascii_lowercase();
+        let (sign, body): (i64, &str) = if let Some(r) = low.strip_prefix('+') { (1, r) }
+            else if let Some(r) = low.strip_prefix('-') { (-1, r) } else { (1, low.as_str()) };
+        if body == "inf" { return Ok(TVal::Float(if sign < 0 { f64::NEG_INFINITY } else { f64::INFINITY })); }
+        if body == "nan" { return Ok(TVal::Float(f64::NAN)); }
+        if let Some(hex) = body.strip_prefix("0x") {
+            let v = i64::from_str_radix(hex, 16).map_err(|_| self.err(format!("invalid hex integer {tok:?}")))?;
+            return Ok(TVal::Int(sign * v));
+        }
+        if let Some(oct) = body.strip_prefix("0o") {
+            let v = i64::from_str_radix(oct, 8).map_err(|_| self.err(format!("invalid octal integer {tok:?}")))?;
+            return Ok(TVal::Int(sign * v));
+        }
+        if let Some(bin) = body.strip_prefix("0b") {
+            let v = i64::from_str_radix(bin, 2).map_err(|_| self.err(format!("invalid binary integer {tok:?}")))?;
+            return Ok(TVal::Int(sign * v));
+        }
+        if body.contains('.') || body.contains('e') {
+            let f: f64 = body.parse().map_err(|_| self.err(format!("invalid float {tok:?}")))?;
+            return Ok(TVal::Float(if sign < 0 { -f } else { f }));
+        }
+        let v: i64 = body.parse().map_err(|_| self.err(format!("invalid number {tok:?}")))?;
+        Ok(TVal::Int(sign * v))
+    }
+    fn consume_time_part(&mut self) -> Result<(), String> {
+        for _ in 0..2 { if !self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) { return Err(self.err("invalid time in datetime")); } self.pos += 1; }
+        if self.peek() != Some(':') { return Err(self.err("invalid time in datetime")); }
+        self.pos += 1;
+        for _ in 0..2 { if !self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) { return Err(self.err("invalid time in datetime")); } self.pos += 1; }
+        if self.peek() == Some(':') {
+            self.pos += 1;
+            for _ in 0..2 { if !self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) { return Err(self.err("invalid time in datetime")); } self.pos += 1; }
+            if self.peek() == Some('.') {
+                self.pos += 1;
+                let mut any = false;
+                while self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) { self.pos += 1; any = true; }
+                if !any { return Err(self.err("invalid fractional seconds")); }
+            }
+        }
+        if matches!(self.peek(), Some('Z' | 'z')) { self.pos += 1; }
+        else if matches!(self.peek(), Some('+' | '-')) {
+            self.pos += 1;
+            for _ in 0..2 { if !self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) { return Err(self.err("invalid offset in datetime")); } self.pos += 1; }
+            if self.peek() != Some(':') { return Err(self.err("invalid offset in datetime")); }
+            self.pos += 1;
+            for _ in 0..2 { if !self.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) { return Err(self.err("invalid offset in datetime")); } self.pos += 1; }
+        }
+        Ok(())
+    }
+}
+
+fn toml_descend_table<'a>(m: &'a mut BTreeMap<String, TVal>, key: &str) -> Result<&'a mut BTreeMap<String, TVal>, String> {
+    if !m.contains_key(key) {
+        m.insert(key.to_string(), TVal::Tab(BTreeMap::new()));
+    }
+    match m.get_mut(key).unwrap() {
+        TVal::Tab(t) => Ok(t),
+        TVal::Arr(arr) => {
+            if let Some(TVal::Tab(t)) = arr.last_mut() { Ok(t) } else { Err(format!("key {key:?} is an array, not a table")) }
+        }
+        _ => Err(format!("key {key:?} already defined as a non-table")),
+    }
+}
+
+fn toml_table_at_mut<'a>(root: &'a mut BTreeMap<String, TVal>, path: &[String]) -> Result<&'a mut BTreeMap<String, TVal>, String> {
+    let mut cur = root;
+    for seg in path {
+        cur = toml_descend_table(cur, seg)?;
+    }
+    Ok(cur)
+}
+
+fn toml_ensure_table(root: &mut BTreeMap<String, TVal>, path: &[String]) -> Result<(), String> {
+    if path.is_empty() { return Ok(()); }
+    let parent = toml_table_at_mut(root, &path[..path.len() - 1])?;
+    let last = path.last().unwrap();
+    match parent.get_mut(last) {
+        None => { parent.insert(last.clone(), TVal::Tab(BTreeMap::new())); }
+        Some(TVal::Tab(_)) => {}
+        Some(TVal::Arr(arr)) => {
+            if !matches!(arr.last(), Some(TVal::Tab(_))) { return Err(format!("table {last:?} conflicts with an array value")); }
+        }
+        Some(_) => return Err(format!("table {last:?} conflicts with a value")),
+    }
+    Ok(())
+}
+
+fn toml_push_array_table(root: &mut BTreeMap<String, TVal>, path: &[String]) -> Result<(), String> {
+    if path.is_empty() { return Err("empty array-of-tables name".into()); }
+    let parent = toml_table_at_mut(root, &path[..path.len() - 1])?;
+    let last = path.last().unwrap();
+    match parent.get_mut(last) {
+        None => { parent.insert(last.clone(), TVal::Arr(vec![TVal::Tab(BTreeMap::new())])); }
+        Some(TVal::Arr(arr)) => {
+            if !arr.is_empty() && !arr.iter().all(|x| matches!(x, TVal::Tab(_))) {
+                return Err(format!("array {last:?} conflicts with a non-table array"));
+            }
+            arr.push(TVal::Tab(BTreeMap::new()));
+        }
+        Some(TVal::Tab(_)) => return Err(format!("[{last}] already defined as a table, cannot make it an array of tables")),
+        Some(_) => return Err(format!("{last:?} already defined as a value")),
+    }
+    Ok(())
+}
+
+fn toml_set_dotted(tbl: &mut BTreeMap<String, TVal>, path: &[String], val: TVal) -> Result<(), String> {
+    if path.is_empty() { return Err("empty key".into()); }
+    if path.len() == 1 {
+        let k = &path[0];
+        if tbl.contains_key(k) { return Err(format!("duplicate key {k:?}")); }
+        tbl.insert(k.clone(), val);
+        return Ok(());
+    }
+    let k = &path[0];
+    if !tbl.contains_key(k) {
+        tbl.insert(k.clone(), TVal::Tab(BTreeMap::new()));
+    }
+    match tbl.get_mut(k).unwrap() {
+        TVal::Tab(sub) => toml_set_dotted(sub, &path[1..], val),
+        _ => Err(format!("key {k:?} is not a table")),
+    }
+}
+
+fn parse_toml(src: &str) -> Result<Value, String> {
+    let mut p = TomlParser::new(src);
+    let mut root: BTreeMap<String, TVal> = BTreeMap::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut defined_tables: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    loop {
+        p.skip_ws_nl();
+        if p.eof() { break; }
+        if p.peek() == Some('[') {
+            let is_arr = p.peek_at(1) == Some('[');
+            p.pos += if is_arr { 2 } else { 1 };
+            let path = p.parse_key_path()?;
+            p.skip_inline_ws();
+            if is_arr {
+                if !p.starts_with("]]") { return Err(p.err("expected ']]' to close array-of-tables header")); }
+                p.pos += 2;
+                toml_push_array_table(&mut root, &path).map_err(|e| p.err(e))?;
+            } else {
+                if p.peek() != Some(']') { return Err(p.err("expected ']' to close table header")); }
+                p.pos += 1;
+                let tkey = path.join("\u{0}");
+                if !defined_tables.insert(tkey) { return Err(p.err(format!("table [{}] defined more than once", path.join(".")))); }
+                toml_ensure_table(&mut root, &path).map_err(|e| p.err(e))?;
+            }
+            p.require_line_end()?;
+            cur = path;
+            continue;
+        }
+        let key = p.parse_key_path()?;
+        p.skip_inline_ws();
+        if p.bump() != Some('=') { return Err(p.err("expected '=' after key")); }
+        let val = p.parse_value()?;
+        p.require_line_end()?;
+        let tbl = toml_table_at_mut(&mut root, &cur).map_err(|e| p.err(e))?;
+        toml_set_dotted(tbl, &key, val).map_err(|e| p.err(e))?;
+    }
+    Ok(TVal::Tab(root).into_value())
+}
+
+fn b_toml_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("toml_parse", args, 1, 1, node)?;
+    let text = sarg("toml_parse", args, 0, node)?;
+    parse_toml(text).map_err(|e| err("E_TOML", format!("toml_parse: {e}"), node))
+}
+
+fn toml_key_repr(k: &str) -> String {
+    if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { k.to_string() }
+    else { toml_quote_string(k) }
+}
+
+fn toml_quote_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_path_repr(path: &[String]) -> String {
+    path.iter().map(|k| toml_key_repr(k)).collect::<Vec<_>>().join(".")
+}
+
+fn toml_inline_repr(v: &Value, node: &str) -> Result<String, AilError> {
+    if let Some(s) = v.as_str_ref() { return Ok(toml_quote_string(s)); }
+    if let Some(i) = v.as_int() { return Ok(i.to_string()); }
+    if let Some(n) = v.as_num() {
+        if n.is_nan() { return Ok("nan".into()); }
+        if n.is_infinite() { return Ok(if n < 0.0 { "-inf" } else { "inf" }.into()); }
+        let s = format!("{n}");
+        return Ok(if s.contains('.') || s.contains('e') || s.contains('E') { s } else { format!("{s}.0") });
+    }
+    if let Some(b) = v.as_bool() { return Ok(if b { "true".into() } else { "false".into() }); }
+    if v.is_nil() { return Err(err("E_TOML", "toml_write: nil values are not representable in TOML", node)); }
+    if let Some(xs) = v.as_list_ref() {
+        let mut parts = Vec::new();
+        for x in xs.iter() { parts.push(toml_inline_repr(x, node)?); }
+        return Ok(format!("[{}]", parts.join(", ")));
+    }
+    if let Some(m) = v.as_map_ref() {
+        let mut parts = Vec::new();
+        for (k, val) in m.iter() {
+            parts.push(format!("{} = {}", toml_key_repr(k.as_str()), toml_inline_repr(val, node)?));
+        }
+        return Ok(format!("{{ {} }}", parts.join(", ")));
+    }
+    Err(err("E_TOML", format!("toml_write: unsupported value type {}", v.type_name()), node))
+}
+
+fn toml_is_table_array(v: &Value) -> bool {
+    if let Some(xs) = v.as_list_ref() {
+        !xs.is_empty() && xs.iter().all(|x| x.as_map_ref().is_some())
+    } else { false }
+}
+
+fn toml_write_entries(map: &crate::value::MapData, prefix: &[String], out: &mut String, node: &str) -> Result<(), AilError> {
+    for (k, v) in map.iter() {
+        if v.as_map_ref().is_some() || toml_is_table_array(v) { continue; }
+        out.push_str(&toml_key_repr(k.as_str()));
+        out.push_str(" = ");
+        out.push_str(&toml_inline_repr(v, node)?);
+        out.push('\n');
+    }
+    for (k, v) in map.iter() {
+        if let Some(sub) = v.as_map_ref() {
+            let mut path = prefix.to_vec();
+            path.push(k.as_str().to_string());
+            if !out.is_empty() && !out.ends_with("\n\n") { out.push('\n'); }
+            out.push('[');
+            out.push_str(&toml_path_repr(&path));
+            out.push_str("]\n");
+            toml_write_entries(sub, &path, out, node)?;
+        }
+    }
+    for (k, v) in map.iter() {
+        if !toml_is_table_array(v) { continue; }
+        let xs = v.as_list_ref().unwrap();
+        let mut path = prefix.to_vec();
+        path.push(k.as_str().to_string());
+        for elem in xs.iter() {
+            let sub = elem.as_map_ref().unwrap();
+            if !out.is_empty() && !out.ends_with("\n\n") { out.push('\n'); }
+            out.push_str("[[");
+            out.push_str(&toml_path_repr(&path));
+            out.push_str("]]\n");
+            toml_write_entries(sub, &path, out, node)?;
+        }
+    }
+    Ok(())
+}
+
+fn b_toml_write(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("toml_write", args, 1, 1, node)?;
+    let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "toml_write: expects a map at top level", node))?;
+    let mut out = String::new();
+    toml_write_entries(m, &[], &mut out, node)?;
+    Ok(Value::str(out))
+}
+
+// ---------------- YAML subset parser / writer ----------------
+
+fn yaml_indent_of(raw: &str) -> Result<usize, String> {
+    let mut n = 0usize;
+    for c in raw.chars() {
+        if c == ' ' { n += 1; }
+        else if c == '\t' { return Err("tab indentation is not allowed in YAML".into()); }
+        else { break; }
+    }
+    Ok(n)
+}
+
+fn yaml_strip_comment(s: &str) -> String {
+    let cs: Vec<char> = s.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < cs.len() {
+        let c = cs[i];
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' { i += 2; continue; }
+            if q == '\'' && c == '\'' && cs.get(i + 1) == Some(&'\'') { i += 2; continue; }
+            if c == q { quote = None; }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' { quote = Some(c); i += 1; continue; }
+        if c == '#' && (i == 0 || cs[i - 1].is_whitespace()) {
+            return cs[..i].iter().collect::<String>().trim_end().to_string();
+        }
+        i += 1;
+    }
+    s.trim_end().to_string()
+}
+
+fn yaml_split_key(s: &str) -> Option<(String, String)> {
+    let cs: Vec<char> = s.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < cs.len() {
+        let c = cs[i];
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' { i += 2; continue; }
+            if q == '\'' && c == '\'' && cs.get(i + 1) == Some(&'\'') { i += 2; continue; }
+            if c == q { quote = None; }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' { quote = Some(c); i += 1; continue; }
+        if c == ':' {
+            let next = cs.get(i + 1).copied();
+            if next.is_none() || next.map(|x| x.is_whitespace()).unwrap_or(false) {
+                let key: String = cs[..i].iter().collect::<String>().trim().to_string();
+                let val: String = cs[i + 1..].iter().collect::<String>().trim().to_string();
+                return Some((key, val));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn yaml_is_seq_line(content: &str) -> bool {
+    content == "-" || content.starts_with("- ") || content.starts_with("-\t")
+}
+
+fn yaml_parse_double_quoted(t: &str) -> Result<String, String> {
+    let cs: Vec<char> = t.chars().collect();
+    if cs.len() < 2 || cs[0] != '"' || cs[cs.len() - 1] != '"' { return Err("unterminated double-quoted YAML string".into()); }
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i + 1 < cs.len() {
+        let c = cs[i];
+        if c != '\\' { out.push(c); i += 1; continue; }
+        i += 1;
+        if i + 1 > cs.len() { return Err("truncated YAML escape".into()); }
+        let e = cs[i];
+        i += 1;
+        match e {
+            '0' => out.push('\0'), 'a' => out.push('\u{0007}'), 'b' => out.push('\u{0008}'), 't' => out.push('\t'),
+            'n' => out.push('\n'), 'v' => out.push('\u{000B}'), 'f' => out.push('\u{000C}'), 'r' => out.push('\r'),
+            'e' => out.push('\u{001B}'), ' ' => out.push(' '), '"' => out.push('"'), '/' => out.push('/'), '\\' => out.push('\\'),
+            'x' | 'u' | 'U' => {
+                let n = match e { 'x' => 2, 'u' => 4, _ => 8 };
+                let mut v: u32 = 0;
+                for _ in 0..n {
+                    if i >= cs.len() { return Err("truncated unicode escape".into()); }
+                    let h = cs[i].to_digit(16).ok_or_else(|| "invalid YAML unicode escape".to_string())?;
+                    v = v * 16 + h;
+                    i += 1;
+                }
+                out.push(char::from_u32(v).ok_or_else(|| "invalid YAML unicode escape".to_string())?);
+            }
+            other => return Err(format!("unsupported YAML escape \\{other}")),
+        }
+    }
+    Ok(out)
+}
+
+fn yaml_parse_single_quoted(t: &str) -> Result<String, String> {
+    let cs: Vec<char> = t.chars().collect();
+    if cs.len() < 2 || cs[0] != '\'' || cs[cs.len() - 1] != '\'' { return Err("unterminated single-quoted YAML string".into()); }
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i + 1 < cs.len() {
+        if cs[i] == '\'' && cs.get(i + 1) == Some(&'\'') { out.push('\''); i += 2; continue; }
+        out.push(cs[i]);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn yaml_scalar_value(tok: &str) -> Result<Value, String> {
+    let t = tok.trim();
+    if t.starts_with('"') { return Ok(Value::str(yaml_parse_double_quoted(t)?)); }
+    if t.starts_with('\'') { return Ok(Value::str(yaml_parse_single_quoted(t)?)); }
+    if t.is_empty() || matches!(t, "null" | "Null" | "NULL" | "~") { return Ok(Value::Nil); }
+    let low = t.to_ascii_lowercase();
+    match low.as_str() {
+        "true" | "yes" | "on" => return Ok(Value::Bool(true)),
+        "false" | "no" | "off" => return Ok(Value::Bool(false)),
+        ".inf" | "+.inf" => return Ok(Value::Num(f64::INFINITY)),
+        "-.inf" => return Ok(Value::Num(f64::NEG_INFINITY)),
+        ".nan" => return Ok(Value::Num(f64::NAN)),
+        _ => {}
+    }
+    let clean: String = t.chars().filter(|&c| c != '_').collect();
+    let (sign, body): (i64, &str) = if let Some(r) = clean.strip_prefix('+') { (1, r) }
+        else if let Some(r) = clean.strip_prefix('-') { (-1, r) } else { (1, clean.as_str()) };
+    if let Some(hex) = body.strip_prefix("0x") {
+        if let Ok(v) = i64::from_str_radix(hex, 16) { return Ok(Value::Int(sign * v)); }
+    }
+    if let Some(oct) = body.strip_prefix("0o") {
+        if let Ok(v) = i64::from_str_radix(oct, 8) { return Ok(Value::Int(sign * v)); }
+    }
+    if let Some(bin) = body.strip_prefix("0b") {
+        if let Ok(v) = i64::from_str_radix(bin, 2) { return Ok(Value::Int(sign * v)); }
+    }
+    if !body.is_empty() && body.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(v) = body.parse::<i64>() { return Ok(Value::Int(sign * v)); }
+    }
+    if (body.contains('.') || body.contains('e') || body.contains('E')) && body.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')) {
+        if let Ok(f) = body.parse::<f64>() { return Ok(Value::Num(if sign < 0 { -f } else { f })); }
+    }
+    Ok(Value::str(t))
+}
+
+struct YamlFlow { cs: Vec<char>, pos: usize }
+impl YamlFlow {
+    fn new(s: &str) -> Self { YamlFlow { cs: s.chars().collect(), pos: 0 } }
+    fn peek(&self) -> Option<char> { self.cs.get(self.pos).copied() }
+    fn skip_ws(&mut self) { while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) { self.pos += 1; } }
+    fn parse_all(&mut self) -> Result<Value, String> {
+        self.skip_ws();
+        let v = self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.cs.len() { return Err("trailing characters in YAML flow value".into()); }
+        Ok(v)
+    }
+    fn parse_value(&mut self) -> Result<Value, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some('[') => self.parse_list(),
+            Some('{') => self.parse_map(),
+            Some('"') => { let s = self.collect_quoted('"')?; Ok(Value::str(yaml_parse_double_quoted(&s)?)) }
+            Some('\'') => { let s = self.collect_quoted('\'')?; Ok(Value::str(yaml_parse_single_quoted(&s)?)) }
+            Some(_) => {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if matches!(c, ',' | ']' | '}') { break; }
+                    self.pos += 1;
+                }
+                let tok: String = self.cs[start..self.pos].iter().collect();
+                yaml_scalar_value(tok.trim())
+            }
+            None => Err("unexpected end in YAML flow value".into()),
+        }
+    }
+    fn collect_quoted(&mut self, q: char) -> Result<String, String> {
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.cs.len() {
+            let c = self.cs[self.pos];
+            if q == '"' && c == '\\' { self.pos = (self.pos + 2).min(self.cs.len()); continue; }
+            if q == '\'' && c == '\'' && self.cs.get(self.pos + 1) == Some(&'\'') { self.pos += 2; continue; }
+            if c == q { self.pos += 1; return Ok(self.cs[start..self.pos].iter().collect()); }
+            self.pos += 1;
+        }
+        Err("unterminated quoted string in YAML flow".into())
+    }
+    fn parse_list(&mut self) -> Result<Value, String> {
+        self.pos += 1;
+        let mut out = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(']') { self.pos += 1; break; }
+            if self.peek().is_none() { return Err("unterminated YAML flow list".into()); }
+            out.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => { self.pos += 1; }
+                Some(']') => { self.pos += 1; break; }
+                _ => return Err("expected ',' or ']' in YAML flow list".into()),
+            }
+        }
+        Ok(Value::list(out))
+    }
+    fn parse_map(&mut self) -> Result<Value, String> {
+        self.pos += 1;
+        let mut map: BTreeMap<String, Value> = BTreeMap::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some('}') { self.pos += 1; break; }
+            if self.peek().is_none() { return Err("unterminated YAML flow map".into()); }
+            let key = match self.peek() {
+                Some('"') => { let s = self.collect_quoted('"')?; yaml_parse_double_quoted(&s)? }
+                Some('\'') => { let s = self.collect_quoted('\'')?; yaml_parse_single_quoted(&s)? }
+                _ => {
+                    let start = self.pos;
+                    while let Some(c) = self.peek() { if c == ':' || c == '}' || c == ',' { break; } self.pos += 1; }
+                    self.cs[start..self.pos].iter().collect::<String>().trim().to_string()
+                }
+            };
+            self.skip_ws();
+            if self.peek() != Some(':') { return Err(format!("expected ':' after key {key:?} in YAML flow map")); }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            if map.insert(key.clone(), val).is_some() { return Err(format!("duplicate YAML key {key:?}")); }
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => { self.pos += 1; }
+                Some('}') => { self.pos += 1; break; }
+                _ => return Err("expected ',' or '}' in YAML flow map".into()),
+            }
+        }
+        Ok(Value::map(map))
+    }
+}
+
+fn yaml_parse_inline_value(s: &str) -> Result<Value, String> {
+    let t = s.trim();
+    if t.starts_with('[') || t.starts_with('{') {
+        return YamlFlow::new(t).parse_all();
+    }
+    yaml_scalar_value(t)
+}
+
+fn yaml_block_scalar_marker(s: &str) -> Option<&'static str> {
+    match s.trim() {
+        "|" => Some("|"), "|-" => Some("|-"), "|+" => Some("|+"),
+        ">" => Some(">"), ">-" => Some(">-"), ">+" => Some(">+"),
+        _ => None,
+    }
+}
+
+struct YamlParser { lines: Vec<String>, idx: usize }
+
+impl YamlParser {
+    fn new(src: &str) -> Self {
+        YamlParser { lines: src.lines().map(|l| l.trim_end_matches('\r').to_string()).collect(), idx: 0 }
+    }
+    fn content_at(&self, i: usize) -> Result<Option<(usize, String)>, String> {
+        let raw = &self.lines[i];
+        let ind = yaml_indent_of(raw)?;
+        let rest: String = raw.chars().skip(ind).collect();
+        let stripped = yaml_strip_comment(&rest);
+        let t = stripped.trim().to_string();
+        if t.is_empty() { Ok(None) } else { Ok(Some((ind, t))) }
+    }
+    fn next_content(&self, mut i: usize) -> Result<Option<usize>, String> {
+        while i < self.lines.len() {
+            if self.content_at(i)?.is_some() { return Ok(Some(i)); }
+            i += 1;
+        }
+        Ok(None)
+    }
+    fn parse_document(&mut self) -> Result<Value, String> {
+        let Some(li) = self.next_content(0)? else { return Ok(Value::Nil); };
+        let (ind, c) = self.content_at(li)?.unwrap();
+        if c == "---" || c.starts_with("--- ") {
+            self.idx = li + 1;
+            if c.len() > 3 {
+                let rest = c[3..].trim();
+                if !rest.is_empty() { return yaml_parse_inline_value(rest); }
+            }
+        }
+        let Some(li2) = self.next_content(self.idx)? else { return Ok(Value::Nil); };
+        let (ind2, c2) = self.content_at(li2)?.unwrap();
+        if c2 == "..." { return Ok(Value::Nil); }
+        self.idx = li2;
+        self.parse_block(ind2)
+    }
+    fn parse_block(&mut self, min_indent: usize) -> Result<Value, String> {
+        let Some(li) = self.next_content(self.idx)? else { return Ok(Value::Nil); };
+        let (ind, content) = self.content_at(li)?.unwrap();
+        if ind < min_indent { return Ok(Value::Nil); }
+        if content == "..." { self.idx = self.lines.len(); return Ok(Value::Nil); }
+        self.idx = li;
+        if yaml_is_seq_line(&content) {
+            self.parse_sequence(ind)
+        } else if yaml_split_key(&content).is_some() {
+            self.parse_mapping(ind, None)
+        } else {
+            self.idx = li + 1;
+            if let Some(marker) = yaml_block_scalar_marker(&content) {
+                self.parse_block_scalar(ind, marker)
+            } else {
+                yaml_parse_inline_value(&content)
+            }
+        }
+    }
+    fn parse_mapping(&mut self, indent: usize, first: Option<String>) -> Result<Value, String> {
+        let mut map: BTreeMap<String, Value> = BTreeMap::new();
+        let mut first = first;
+        loop {
+            let content = if let Some(f) = first.take() {
+                f
+            } else {
+                let Some(li) = self.next_content(self.idx)? else { break; };
+                let (li_ind, c) = self.content_at(li)?.unwrap();
+                if li_ind < indent { break; }
+                if li_ind > indent { return Err(format!("unexpected indentation in YAML mapping (expected {indent}, got {li_ind})")); }
+                if yaml_is_seq_line(&c) { break; }
+                self.idx = li + 1;
+                c
+            };
+            let (key_raw, val_raw) = yaml_split_key(&content).ok_or_else(|| format!("expected key: value, got {content:?}"))?;
+            let key = if key_raw.starts_with('"') { yaml_parse_double_quoted(&key_raw)? }
+                else if key_raw.starts_with('\'') { yaml_parse_single_quoted(&key_raw)? }
+                else { key_raw.trim().to_string() };
+            if key.is_empty() { return Err("empty YAML key".into()); }
+            let val = if val_raw.is_empty() {
+                match self.next_content(self.idx)? {
+                    None => Value::Nil,
+                    Some(li) => {
+                        let (ni, nc) = self.content_at(li)?.unwrap();
+                        if ni > indent {
+                            self.idx = li;
+                            self.parse_block(ni)?
+                        } else if ni == indent && yaml_is_seq_line(&nc) {
+                            self.idx = li;
+                            self.parse_sequence(indent)?
+                        } else {
+                            Value::Nil
+                        }
+                    }
+                }
+            } else if let Some(marker) = yaml_block_scalar_marker(&val_raw) {
+                self.parse_block_scalar(indent, marker)?
+            } else {
+                yaml_parse_inline_value(&val_raw)?
+            };
+            if map.insert(key.clone(), val).is_some() { return Err(format!("duplicate YAML key {key:?}")); }
+        }
+        Ok(Value::map(map))
+    }
+    fn parse_sequence(&mut self, indent: usize) -> Result<Value, String> {
+        let mut out: Vec<Value> = Vec::new();
+        loop {
+            let Some(li) = self.next_content(self.idx)? else { break; };
+            let (li_ind, content) = self.content_at(li)?.unwrap();
+            if li_ind < indent { break; }
+            if li_ind != indent { return Err(format!("unexpected indentation in YAML sequence (expected {indent}, got {li_ind})")); }
+            if !yaml_is_seq_line(&content) { break; }
+            let raw_line = self.lines[li].clone();
+            let rest = content[1..].trim_start().to_string();
+            self.idx = li + 1;
+            if rest.is_empty() {
+                let Some(nli) = self.next_content(self.idx)? else { out.push(Value::Nil); continue; };
+                let (ni, _) = self.content_at(nli)?.unwrap();
+                if ni > indent {
+                    self.idx = nli;
+                    out.push(self.parse_block(ni)?);
+                } else {
+                    out.push(Value::Nil);
+                }
+            } else if yaml_split_key(&rest).is_some() {
+                let spaces_after_dash = content[1..].chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let virtual_indent = indent + 1 + spaces_after_dash;
+                let _ = raw_line;
+                out.push(self.parse_mapping(virtual_indent, Some(rest))?);
+            } else if let Some(marker) = yaml_block_scalar_marker(&rest) {
+                out.push(self.parse_block_scalar(indent, marker)?);
+            } else {
+                out.push(yaml_parse_inline_value(&rest)?);
+            }
+        }
+        Ok(Value::list(out))
+    }
+    fn parse_block_scalar(&mut self, parent_indent: usize, marker: &str) -> Result<Value, String> {
+        let style = marker.chars().next().unwrap();
+        let chomp = if marker.contains('-') { '-' } else if marker.contains('+') { '+' } else { ' ' };
+        let mut raw_lines: Vec<String> = Vec::new();
+        let mut content_indent: Option<usize> = None;
+        while self.idx < self.lines.len() {
+            let raw = &self.lines[self.idx];
+            if raw.trim().is_empty() {
+                raw_lines.push(String::new());
+                self.idx += 1;
+                continue;
+            }
+            let ind = yaml_indent_of(raw)?;
+            if ind <= parent_indent { break; }
+            let base = *content_indent.get_or_insert(ind);
+            let take = base.min(ind);
+            let content: String = raw.chars().skip(take).collect();
+            raw_lines.push(content);
+            self.idx += 1;
+        }
+        while chomp != '+' && raw_lines.last().map(|s| s.is_empty()).unwrap_or(false) { raw_lines.pop(); }
+        let mut text = if style == '|' {
+            raw_lines.join("\n")
+        } else {
+            let mut out = String::new();
+            let mut prev_text = false;
+            for line in &raw_lines {
+                if line.is_empty() {
+                    out.push('\n');
+                    prev_text = false;
+                } else {
+                    if prev_text { out.push(' '); }
+                    out.push_str(line);
+                    prev_text = true;
+                }
+            }
+            out
+        };
+        match chomp {
+            '-' => { text = text.trim_end_matches('\n').to_string(); }
+            '+' => { if !raw_lines.is_empty() { text.push('\n'); } }
+            _ => {
+                text = text.trim_end_matches('\n').to_string();
+                if !text.is_empty() { text.push('\n'); }
+            }
+        }
+        Ok(Value::str(text))
+    }
+}
+
+fn parse_yaml(src: &str) -> Result<Value, String> {
+    let mut p = YamlParser::new(src);
+    p.parse_document()
+}
+
+fn b_yaml_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("yaml_parse", args, 1, 1, node)?;
+    let text = sarg("yaml_parse", args, 0, node)?;
+    parse_yaml(text).map_err(|e| err("E_YAML", format!("yaml_parse: {e}"), node))
+}
+
+fn yaml_quote_needed(s: &str) -> bool {
+    if s.is_empty() || s.trim() != s { return true; }
+    if s.starts_with(|c: char| matches!(c, '-' | '?' | ':' | ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`')) { return true; }
+    if s.contains('\n') || s.contains(": ") || s.contains(" #") || s.ends_with(':') { return true; }
+    let low = s.to_ascii_lowercase();
+    if matches!(low.as_str(), "null" | "~" | "true" | "false" | "yes" | "no" | "on" | "off" | ".inf" | "-.inf" | "+.inf" | ".nan") { return true; }
+    if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() { return true; }
+    false
+}
+
+fn yaml_key_repr(k: &str) -> String {
+    if !yaml_quote_needed(k) && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')) { k.to_string() }
+    else { toml_quote_string(k) }
+}
+
+fn yaml_scalar_repr(v: &Value, node: &str) -> Result<Option<String>, AilError> {
+    if v.is_nil() { return Ok(Some("null".into())); }
+    if let Some(b) = v.as_bool() { return Ok(Some(if b { "true".into() } else { "false".into() })); }
+    if let Some(i) = v.as_int() { return Ok(Some(i.to_string())); }
+    if let Some(n) = v.as_num() {
+        if n.is_nan() { return Ok(Some(".nan".into())); }
+        if n.is_infinite() { return Ok(Some(if n < 0.0 { "-.inf" } else { ".inf" }.into())); }
+        let s = format!("{n}");
+        return Ok(Some(if s.contains('.') || s.contains('e') || s.contains('E') { s } else { format!("{s}.0") }));
+    }
+    if let Some(s) = v.as_str_ref() {
+        return Ok(Some(if yaml_quote_needed(s) { toml_quote_string(s) } else { s.to_string() }));
+    }
+    if let Some(b) = v.as_bytes_ref() { return Ok(Some(toml_quote_string(&b64_encode_bytes(b)))); }
+    if let Some(xs) = v.as_list_ref() {
+        if xs.is_empty() { return Ok(Some("[]".into())); }
+        return Ok(None);
+    }
+    if let Some(m) = v.as_map_ref() {
+        if m.is_empty() { return Ok(Some("{}".into())); }
+        return Ok(None);
+    }
+    Err(err("E_YAML", format!("yaml_write: unsupported value type {}", v.type_name()), node))
+}
+
+fn yaml_write_block(v: &Value, indent: usize, out: &mut String, node: &str) -> Result<(), AilError> {
+    let pad = " ".repeat(indent);
+    if let Some(m) = v.as_map_ref() {
+        if m.is_empty() { out.push_str(&pad); out.push_str("{}\n"); return Ok(()); }
+        for (k, val) in m.iter() {
+            out.push_str(&pad);
+            out.push_str(&yaml_key_repr(k.as_str()));
+            out.push(':');
+            match yaml_scalar_repr(val, node)? {
+                Some(s) => { out.push(' '); out.push_str(&s); out.push('\n'); }
+                None => { out.push('\n'); yaml_write_block(val, indent + 2, out, node)?; }
+            }
+        }
+        return Ok(());
+    }
+    if let Some(xs) = v.as_list_ref() {
+        if xs.is_empty() { out.push_str(&pad); out.push_str("[]\n"); return Ok(()); }
+        for item in xs.iter() {
+            out.push_str(&pad);
+            out.push('-');
+            match yaml_scalar_repr(item, node)? {
+                Some(s) => { out.push(' '); out.push_str(&s); out.push('\n'); }
+                None => { out.push('\n'); yaml_write_block(item, indent + 2, out, node)?; }
+            }
+        }
+        return Ok(());
+    }
+    let s = yaml_scalar_repr(v, node)?.unwrap_or_else(|| "null".into());
+    out.push_str(&pad);
+    out.push_str(&s);
+    out.push('\n');
+    Ok(())
+}
+
+fn b_yaml_write(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("yaml_write", args, 1, 1, node)?;
+    let mut out = String::new();
+    yaml_write_block(&args[0], 0, &mut out, node)?;
+    Ok(Value::str(out))
+}
+
+// ---------------- INI parser / writer ----------------
+
+fn parse_ini(src: &str) -> Result<Value, String> {
+    let mut root: BTreeMap<String, Value> = BTreeMap::new();
+    let mut section: Option<String> = None;
+    let mut current: BTreeMap<String, Value> = BTreeMap::new();
+    let mut last_key: Option<String> = None;
+    fn flush(root: &mut BTreeMap<String, Value>, section: &Option<String>, current: &mut BTreeMap<String, Value>) {
+        if let Some(sec) = section {
+            root.insert(sec.clone(), Value::map(std::mem::take(current)));
+        } else {
+            for (k, v) in std::mem::take(current) { root.insert(k, v); }
+        }
+    }
+    for (lineno, raw) in src.lines().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') { continue; }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let key = last_key.as_ref().ok_or_else(|| format!("line {}: indented continuation without a key", lineno + 1))?;
+            let old = current.get(key).and_then(|v| v.as_str_ref()).unwrap_or("").to_string();
+            let joined = if old.is_empty() { trimmed.to_string() } else { format!("{old}\n{trimmed}") };
+            current.insert(key.clone(), Value::str(joined));
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if !trimmed.ends_with(']') { return Err(format!("line {}: unterminated section header", lineno + 1)); }
+            let name = trimmed[1..trimmed.len() - 1].trim().to_string();
+            if name.is_empty() { return Err(format!("line {}: empty section name", lineno + 1)); }
+            flush(&mut root, &section, &mut current);
+            if root.contains_key(&name) { return Err(format!("line {}: duplicate section [{name}]", lineno + 1)); }
+            section = Some(name);
+            last_key = None;
+            continue;
+        }
+        let sep = trimmed.find('=').or_else(|| trimmed.find(':')).ok_or_else(|| format!("line {}: expected key = value", lineno + 1))?;
+        let key = trimmed[..sep].trim().to_string();
+        if key.is_empty() { return Err(format!("line {}: empty key", lineno + 1)); }
+        if current.contains_key(&key) { return Err(format!("line {}: duplicate key {key:?}", lineno + 1)); }
+        let val = trimmed[sep + 1..].trim().to_string();
+        current.insert(key.clone(), Value::str(val));
+        last_key = Some(key);
+    }
+    flush(&mut root, &section, &mut current);
+    Ok(Value::map(root))
+}
+
+fn b_ini_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ini_parse", args, 1, 1, node)?;
+    parse_ini(sarg("ini_parse", args, 0, node)?).map_err(|e| err("E_INI", format!("ini_parse: {e}"), node))
+}
+
+fn ini_scalar(v: &Value, node: &str, key: &str) -> Result<String, AilError> {
+    if let Some(s) = v.as_str_ref() { return Ok(s.replace('\n', "\n  ")); }
+    if v.is_nil() { return Ok(String::new()); }
+    if v.as_int().is_some() || v.as_num().is_some() || v.as_bool().is_some() { return Ok(v.display()); }
+    Err(err("E_INI", format!("ini_write: value for {key:?} must be scalar"), node))
+}
+
+fn b_ini_write(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ini_write", args, 1, 1, node)?;
+    let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "ini_write: expects a map", node))?;
+    let mut out = String::new();
+    for (k, v) in m.iter() {
+        if v.as_map_ref().is_some() { continue; }
+        out.push_str(&format!("{} = {}\n", k.as_str(), ini_scalar(v, node, k.as_str())?));
+    }
+    for (k, v) in m.iter() {
+        if let Some(sub) = v.as_map_ref() {
+            if !out.is_empty() && !out.ends_with("\n\n") { out.push('\n'); }
+            out.push_str(&format!("[{}]\n", k.as_str()));
+            for (sk, sv) in sub.iter() {
+                out.push_str(&format!("{} = {}\n", sk.as_str(), ini_scalar(sv, node, sk.as_str())?));
+            }
+        }
+    }
+    Ok(Value::str(out))
+}
 
 fn parse_csv_raw(text: &str, delim: char) -> Result<Vec<Vec<String>>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -5969,6 +8414,65 @@ fn selector_select(root: &Value, selector: &str, xml: bool, node: &str) -> Resul
     }
     Ok(Value::list(results))
 }
+
+fn dom_escape_text(s: &str, attr: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attr => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn dom_serialize_into(node: &Value, xml: bool, out: &mut String) {
+    if let Some(s) = node.as_str_ref() {
+        out.push_str(&dom_escape_text(s, false));
+        return;
+    }
+    let m = match node.as_map_ref() { Some(m) => m, None => { out.push_str(&dom_escape_text(&node.display(), false)); return; } };
+    let tag = match m.get("tag").and_then(|v| v.as_str_ref()) { Some(t) => t, None => return };
+    let children = m.get("children").and_then(|v| v.as_list_ref());
+    if tag == "#document" {
+        if let Some(ch) = children { for c in ch.iter() { dom_serialize_into(c, xml, out); } }
+        return;
+    }
+    out.push('<');
+    out.push_str(tag);
+    if let Some(attrs) = m.get("attrs").and_then(|v| v.as_map_ref()) {
+        for (k, v) in attrs.iter() {
+            out.push(' ');
+            out.push_str(k.as_str());
+            out.push_str("=\"");
+            let val = if let Some(s) = v.as_str_ref() { s.to_string() } else { v.display() };
+            out.push_str(&dom_escape_text(&val, true));
+            out.push('"');
+        }
+    }
+    let void_html = !xml && matches!(tag, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr");
+    if void_html { out.push('>'); return; }
+    let has_children = children.map(|c| !c.is_empty()).unwrap_or(false);
+    if xml && !has_children { out.push_str("/>"); return; }
+    out.push('>');
+    if let Some(ch) = children { for c in ch.iter() { dom_serialize_into(c, xml, out); } }
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+}
+
+fn b_dom_serialize(args: &[Value], node: &str, xml: bool) -> Result<Value, AilError> {
+    let name = if xml { "xml_serialize" } else { "html_serialize" };
+    need(name, args, 1, 1, node)?;
+    let mut out = String::new();
+    dom_serialize_into(&args[0], xml, &mut out);
+    Ok(Value::str(out))
+}
+fn b_html_serialize(args: &[Value], node: &str) -> Result<Value, AilError> { b_dom_serialize(args, node, false) }
+fn b_xml_serialize(args: &[Value], node: &str) -> Result<Value, AilError> { b_dom_serialize(args, node, true) }
 
 fn b_html_select(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("html_select", args, 2, 2, node)?;

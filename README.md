@@ -83,7 +83,7 @@ Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list)
 
 ## Builtins
 
-Capabilities: built-in `bytes`, DOM/selectors, regex, CSV, SQLite, HTTPS/mTLS client+server, gzip/zlib (pure-Rust fallback), `zip_list`/`zip_read`/`zip_extract`/`zip_create`, IANA time zones, multipart.
+Capabilities: built-in `bytes`, DOM/selectors + serialization, regex, CSV/TOML/YAML, SQLite, math, HTTPS/mTLS client+server, WebSocket client+server, gzip/zlib (pure-Rust fallback), ZIP + TAR archives, IANA time zones, multipart, PBKDF2/UUID.
 
 Core: `len str int type json parse_json read_file write_file read_json write_json append_file list_dir remove_file rename copy_file temp_dir file_size file_exists mkdir parent glob lines split join replace map filter fold fold_while all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has put merge entries values get_or update stop continue verify verify_eq validate gather transaction attempt print join_path env cwd sh exec sleep_ms trim contains startswith endswith upper lower now`
 

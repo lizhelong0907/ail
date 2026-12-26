@@ -26,6 +26,14 @@ Post-roadmap additions (also completed, with interp + AOT tests):
 - CSS selector `>` child combinator and rich attribute operators; IANA TZif
   time zones with DST; pure-Rust DEFLATE inflate + ZIP read/write; multipart
   encode/parse (`multipart_encode`, `multipart_parse`).
+- WebSocket client/server (`ws_exchange`, `ws_serve`) with TLS/mTLS,
+  fragmentation, ping/pong and close handling; TAR archives (`tar_list`/
+  `tar_read`/`tar_extract`/`tar_create`, PAX long names, automatic gzip);
+  TOML (`toml_parse`/`toml_write`) and YAML subset (`yaml_parse`/`yaml_write`)
+  parsers/writers; math builtins; `pbkdf2_hmac`, `uuid`, `random_int`,
+  `random_float`; `url_build_query`, DOM serialization, `remove_dir_all`,
+  `copy_tree`, `basename`/`extension`, RFC 2822 date parsing and more strftime
+  directives.
 
 Notes:
 - Step 1 keeps `Bytes` on the existing 0xFFF0 tag via a payload discriminator

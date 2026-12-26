@@ -31,6 +31,15 @@
 - AOT compiles pure numeric/boolean lambda bodies to raw `i128` expressions with checked fallback and fuses `map(filter(...))`; C/Rust baseline harness in `bench/native/`.
 
 ### Runtime & stdlib
+- **WebSocket + TAR + TOML/YAML + math + crypto utilities**:
+  - WebSocket client `ws_exchange` and server `ws_serve` (ws/wss, TLS/mTLS via dynamic OpenSSL, masking, fragmentation reassembly, ping/pong, close codes, 16 MiB cap); interop-tested against Python `websockets`.
+  - TAR archives: `tar_list`/`tar_read`/`tar_extract`/`tar_create` (ustar + PAX/GNU long names, auto gzip via magic or `.tgz`/`.tar.gz`, traversal protection, symlink extraction refused).
+  - TOML parser/writer `toml_parse`/`toml_write` (tables, arrays of tables, dotted/quoted keys, inline tables, arrays, multiline strings, int bases, floats, date/time literals preserved as strings).
+  - YAML subset parser/writer `yaml_parse`/`yaml_write` (block mappings/sequences, compact `- key: value`, flow collections, quoted/plain scalars, block scalars `|`/`>`, comments, booleans/numbers).
+  - Math builtins: `abs`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `ln`, `log_base`, `log2`, `log10`, `exp`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `hypot`, `is_nan`, `is_inf`, `pi`, `e`, `random_float` (`E_MATH` on domain errors).
+  - INI parser/writer `ini_parse`/`ini_write` (sections, key=value or key:value, continuations, comments).
+  - Crypto/util: `pbkdf2_hmac` (sha256/sha512/sha1), `uuid` (v4), `random_int`, `url_build_query`, `html_serialize`/`xml_serialize`, `remove_dir_all`, `copy_tree`, `basename`, `extension`; additional `date_format` directives and RFC 2822 `date_parse`.
+  - Interp + AOT integration tests and Python cross-validation for TAR/TOML/YAML/WebSocket.
 - **REPL multi-line input**: unclosed brackets/braces/strings continue on the next line (`...>` continuation prompt; piped stdin too); `:help` updated.
 - **Selectors, IANA time zones, ZIP, multipart, pure-Rust DEFLATE**:
   - `html_select`/`xml_find`: `>` direct-child combinator and attribute operators `!=`, `~=`, `^=`, `$=`, `*=` with quoted values.
