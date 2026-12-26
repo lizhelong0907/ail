@@ -7981,3 +7981,106 @@ print("pollwatch-ok", ok)
     assert_eq!(o2.status.code(), Some(0), "pollwatch AOT stderr: {}", String::from_utf8_lossy(&o2.stderr));
     assert_eq!(String::from_utf8_lossy(&o2.stdout), out1, "pollwatch interp/AOT parity");
 }
+
+#[test]
+fn legacy_tls10_tls11_client_server_ecdsa_and_mtls() {
+    let dir = tmp_dir("tlslegacy");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |name: &str| manifest.join("tests/fixtures").join(name).to_string_lossy().to_string();
+    let rsa_cert = fx("tls_cert.pem"); let rsa_key = fx("tls_key.pem");
+    let ec_cert = fx("pure_tls_srv.pem"); let ec_key = fx("pure_tls_srv.key");
+    let ca = fx("pure_tls_ca.pem"); let cli_cert = fx("pure_tls_cli.pem"); let cli_key = fx("pure_tls_cli.key");
+    let ports = alloc_ports(5);
+    let mut children = ChildGuard::new();
+    // Each fixture handles 2 successful connections: interpreter + AOT client parity runs.
+    children.spawn_py(vec![fx("legacy_tls_server.py"), ports[0].to_string(), "tls10".into(), rsa_cert.clone(), rsa_key.clone(), "2".into()]);
+    children.spawn_py(vec![fx("legacy_tls_server.py"), ports[1].to_string(), "tls11".into(), rsa_cert.clone(), rsa_key.clone(), "2".into()]);
+    children.spawn_py(vec![fx("legacy_tls_server.py"), ports[2].to_string(), "tls10".into(), ec_cert.clone(), ec_key.clone(), "2".into()]);
+    children.spawn_py(vec![fx("legacy_tls_server.py"), ports[3].to_string(), "tls11".into(), ec_cert.clone(), ec_key.clone(), "2".into()]);
+    children.spawn_py(vec![fx("legacy_tls_server.py"), ports[4].to_string(), "tls10".into(), ec_cert.clone(), ec_key.clone(), "2".into(), ca.clone()]);
+    // Fixtures ignore non-TLS readiness probes, but give them a moment plus TCP readiness.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let client_tpl = r##"read_all = t => loop_while(bytes_from_ints([]), fn(acc) => true, fn(acc) => when attempt(fn() => net_read(t, 4096, {timeout_ms: 2000}), e => nil) {
+  nil => stop(acc),
+  b => when len(b) { 0 => stop(acc), _ => bytes_concat(acc, b) }
+})
+fetch = (port, host, opts) => let h = net_tcp_connect("127.0.0.1", port, {timeout_ms: 5000}) in let t = net_tls_connect(h, host, opts) in seq([
+  fn() => net_write(t, "ping\n"),
+  fn() => read_all(t),
+  fn() => net_close(t)
+])
+r1 = fetch(__P0__, "127.0.0.1", {ca_file: "__RSA_CERT__"})
+r2 = fetch(__P1__, "127.0.0.1", {ca_file: "__RSA_CERT__"})
+r3 = fetch(__P2__, "localhost", {ca_file: "__CA__"})
+r4 = fetch(__P3__, "localhost", {ca_file: "__CA__"})
+r5 = fetch(__P4__, "localhost", {ca_file: "__CA__", cert_file: "__CLI_CERT__", key_file: "__CLI_KEY__"})
+v = verify(
+  contains(bytes_to_text(r1[1]), "ECHO:ping") and contains(bytes_to_text(r2[1]), "ECHO:ping")
+  and contains(bytes_to_text(r3[1]), "ECHO:ping") and contains(bytes_to_text(r4[1]), "ECHO:ping")
+  and contains(bytes_to_text(r5[1]), "ECHO:ping"), "legacy TLS 1.0/1.1 RSA/ECDSA/mTLS client")
+print("legacy-client-ok", v)
+"##;
+    let src = client_tpl.replace("__P0__", &ports[0].to_string()).replace("__P1__", &ports[1].to_string())
+        .replace("__P2__", &ports[2].to_string()).replace("__P3__", &ports[3].to_string()).replace("__P4__", &ports[4].to_string())
+        .replace("__RSA_CERT__", &rsa_cert).replace("__CA__", &ca).replace("__CLI_CERT__", &cli_cert).replace("__CLI_KEY__", &cli_key);
+    let plan = write_plan(&dir, &src);
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "legacy client interp failed: {err}");
+    assert!(out.contains("legacy-client-oktrue"), "legacy client stdout: {out} {err}");
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "legacy client AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "legacy client AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), out, "legacy client interp/AOT mismatch");
+    drop(children);
+
+    // AIL legacy TLS servers: RSA plain (TLS 1.0 + 1.1) and ECDSA mTLS (TLS 1.0).
+    let srvs = alloc_ports(3);
+    let srv_tpl = r##"l = net_tcp_listen("127.0.0.1", __PORT__)
+ready = net_local(l)
+listening = print("ready-legacy:", ready["port"])
+handled = when ready { rp => loop_while(0, fn(i) => i < __N__, fn(i) => when net_accept(l, {timeout_ms: 10000}) {
+  nil => stop(i),
+  c => when attempt(fn() => net_tls_accept(c, "__CERT__", "__KEY__"__OPT__), err => ({err: err})) {
+    {err: e} => (when print("ERR", json(e)) { _ => i + 1 }),
+    t => when seq([
+      fn() => net_read(t, 4096, {timeout_ms: 3000}),
+      fn() => net_write(t, "PONG:ok", {timeout_ms: 3000}),
+      fn() => net_close(t)
+    ]) { _ => i + 1 }
+  }
+}) }
+verify(handled == __N__, "legacy server handled all connections")
+done = when handled { _ => print("srv-done") }
+"##;
+    let mut srv_children: Vec<std::process::Child> = Vec::new();
+    let specs: [(&str, u16, &str, &str, usize, String); 2] = [
+        ("rsa", srvs[0], &rsa_cert, &rsa_key, 2, String::new()),
+        ("mtls", srvs[1], &ec_cert, &ec_key, 1, format!(", {{client_ca: \"{ca}\", timeout_ms: 5000}}")),
+    ];
+    for (name, port, cert, key, n, opt) in specs.iter() {
+        let srcs = srv_tpl.replace("__PORT__", &port.to_string()).replace("__N__", &n.to_string())
+            .replace("__CERT__", cert).replace("__KEY__", key).replace("__OPT__", opt);
+        let p = dir.join(format!("srv_{name}.ail2")); fs::write(&p, srcs).unwrap();
+        let c = Command::new(bin()).args(["run", p.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        srv_children.push(c);
+    }
+    for c in srv_children.iter_mut() { wait_ready_line(c, "ready-legacy:"); }
+    let run_py = |args: &[&str]| {
+        let o = Command::new("python3").arg(fx("legacy_tls_client.py")).args(args).output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    let (c10, o10, e10) = run_py(&[&srvs[0].to_string(), "tls10"]);
+    assert_eq!(c10, 0, "Python TLS1.0 client -> AIL server failed: {o10} {e10}");
+    assert!(o10.contains("\"version\": \"TLSv1\"") && o10.contains("PONG:ok"), "tls10 client out: {o10}");
+    let (c11, o11, e11) = run_py(&[&srvs[0].to_string(), "tls11"]);
+    assert_eq!(c11, 0, "Python TLS1.1 client -> AIL server failed: {o11} {e11}");
+    assert!(o11.contains("TLSv1.1") && o11.contains("PONG:ok"), "tls11 client out: {o11}");
+    let (cm, om, em) = run_py(&[&srvs[1].to_string(), "tls10", &cli_cert, &cli_key]);
+    assert_eq!(cm, 0, "Python TLS1.0 mTLS client -> AIL server failed: {om} {em}");
+    assert!(om.contains("PONG:ok"), "mtls client out: {om}");
+    for mut c in srv_children {
+        let st = c.wait().unwrap();
+        assert_eq!(st.code(), Some(0), "AIL legacy server exited nonzero");
+    }
+}

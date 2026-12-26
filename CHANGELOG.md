@@ -2,6 +2,25 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### TLS 1.0 / 1.1 legacy compatibility (client + server, ECDSA certs, mTLS)
+- Pure-Rust TLS now falls back to TLS 1.1/1.0 for legacy peers on both client and server
+  (`net_tls_connect`, `net_tls_accept`, HTTPS/WSS servers), using ECDHE_RSA / ECDHE_ECDSA with
+  `AES_128_CBC_SHA` / `AES_256_CBC_SHA` (`0xC013/0xC014/0xC009/0xC00A`), ECDHE x25519 or
+  secp256r1. Legacy versions are only chosen when TLS 1.3/1.2 are absent; modern suites stay
+  preferred; RC4/3DES/RSA-key-exchange suites still fail with `E_TLS`.
+- Crypto/protocol details: RFC 2246/4346 PRF (P_MD5(S1) XOR P_SHA1(S2) with secret splitting),
+  MAC-then-encrypt CBC records (implicit chained IV for TLS 1.0, random explicit IV for TLS 1.1),
+  unpadded AES-CBC helpers (`aes_cbc_encrypt_nopad` / `aes_cbc_decrypt_nopad`), legacy
+  ServerKeyExchange / CertificateVerify signatures (RSA PKCS#1 v1.5 MD5+SHA1 raw 36-byte block or
+  ECDSA SHA-1 DER), secure-renegotiation extension, optional mTLS (`client_ca` +
+  `cert_file`/`key_file`), session-less ServerHello. Certificate chain/hostname verification and
+  `E_TLS` errors are shared with TLS 1.2/1.3.
+- Tests: unit `tls10_prf_and_key_expansion_match_gnutls_vector` (Go crypto/tls GnuTLS vector);
+  integration `legacy_tls10_tls11_client_server_ecdsa_and_mtls` (fixtures
+  `tests/fixtures/legacy_tls_server.py` / `legacy_tls_client.py`; interpreter + AOT client parity
+  against Python TLS 1.0/1.1 servers with RSA + ECDSA certs and mTLS; Python TLS 1.0/1.1 clients
+  against AIL legacy servers incl. mTLS). Unit 16, integration 142.
+
 ### AI availability evaluation v4 (new capabilities) + `gui_click` alias
 - New evaluation harness `experiment/eval_v4.py` (AIL-only, up to 3 repair attempts with real
   `ail2 run` feedback; validator checks stdout/files/SQLite DB with Python sqlite3) covering 5 new

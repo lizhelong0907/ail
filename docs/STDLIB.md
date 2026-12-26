@@ -455,11 +455,20 @@ entities decoded) both return a document node:
   optional `CertificateRequest` / client-certificate chain + CertificateVerify verification
   (`client_ca`), RFC 5288 AES-GCM records and both Finished checks. Applies to `net_tls_accept`,
   HTTPS/WSS servers and every other TLS server builtin.
+  **TLS 1.0 / 1.1 legacy compatibility (client + server)**: when the peer only offers TLS 1.0/1.1,
+  both sides negotiate `ECDHE_RSA`/`ECDHE_ECDSA` with `AES_128_CBC_SHA` / `AES_256_CBC_SHA`
+  (ECDHE x25519 or secp256r1), the RFC 2246/4346 PRF (MD5/SHA-1 with secret splitting),
+  MAC-then-encrypt CBC records (implicit chained IV on TLS 1.0, random explicit IV on TLS 1.1),
+  legacy ServerKeyExchange / CertificateVerify signatures (RSA PKCS#1 v1.5 MD5+SHA1 or ECDSA
+  SHA-1, DER), secure-renegotiation extension on the server, and optional mTLS
+  (`client_ca` + `cert_file`/`key_file`). Legacy versions are chosen only when TLS 1.3/1.2 are
+  not offered; AEAD suites stay preferred. RC4/3DES/RSA-key-exchange legacy suites are rejected
+  with `E_TLS`.
   **Private keys** (server certificates and mTLS client certificates, TLS 1.2 + 1.3): RSA
   (PKCS#8/PKCS#1), ECDSA P-256/P-384/P-521 and Ed25519 (PKCS#8) keys can sign — PKCS#8, SEC1 and
   PKCS#1 PEM blocks are parsed, the key's public half is derived and checked against the
-  certificate. TLS 1.1 and older and other EC curves (e.g. P-521) stay unsupported and are rejected
-  with a clear `E_TLS`.
+  certificate. TLS 1.0/1.1 are compatibility-only (deprecated CBC/SHA-1); other EC curves and
+  legacy non-ECDHE/RC4/3DES suites stay unsupported and are rejected with a clear `E_TLS`.
   A clean TCP close at a record boundary (servers that skip `close_notify`) is treated as end-of-stream;
   a timeout returns the usual `E_NET` timeout error.
   Options: `verify_tls: false` disables verification (explicit opt-in for
