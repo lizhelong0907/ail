@@ -4304,6 +4304,92 @@ fn lf_compile(c: &mut LfComp, e: &Expr, ops: &mut Vec<LOp>, binds: &mut Vec<(Str
     }
 }
 
+// ---- side-effect fast path: one hot builtin call (`vec_push`, `dict_set`, ...) in the loop body ----
+
+enum LfArg {
+    Lit(Value),
+    Dyn(Vec<LOp>, LfKind),
+}
+
+enum LfBodyItem {
+    Pure(Vec<LOp>),
+    Call { name: String, args: Vec<LfArg>, tail: Vec<LOp> },
+}
+
+fn lf_side_builtin(name: &str) -> bool {
+    matches!(name, "vec_push" | "vec_set" | "dict_set" | "buf_push" | "vec_clear" | "dict_clear")
+}
+
+fn lf_call_arg(c: &mut LfComp, e: &Expr, binds: &mut Vec<(String, u32, LfKind)>) -> Option<LfArg> {
+    match e {
+        Expr::Int(i) => Some(LfArg::Lit(Value::Int(*i))),
+        Expr::Bool(b) => Some(LfArg::Lit(Value::Bool(*b))),
+        Expr::Str(s) => Some(LfArg::Lit(Value::str(s.clone()))),
+        Expr::Ident(n) => {
+            if binds.iter().any(|(nm, _, _)| nm == n) || n == c.param {
+                let mut ops = Vec::new();
+                let k = lf_compile(c, e, &mut ops, binds, None)?;
+                Some(LfArg::Dyn(ops, k))
+            } else if is_builtin(n) {
+                None
+            } else {
+                // outer value (vec/dict handle, string, list, ...) is immutable: clone once
+                let v = lookup(n, &c.lam.globals, &c.frame)?.clone();
+                Some(LfArg::Lit(v))
+            }
+        }
+        _ => {
+            let mut ops = Vec::new();
+            let k = lf_compile(c, e, &mut ops, binds, None)?;
+            if k != LfKind::Int { return None; }
+            Some(LfArg::Dyn(ops, k))
+        }
+    }
+}
+
+fn lf_body_item(c: &mut LfComp, e: &Expr, binds: &mut Vec<(String, u32, LfKind)>, want: Option<LfKind>) -> Option<LfBodyItem> {
+    if let Expr::When { subject, arms } = e {
+        if arms.len() == 1 && matches!(arms[0].pattern, Pattern::Wild) && arms[0].guard.is_none() {
+            if let Expr::Call(callee, args) = &**subject {
+                if let Expr::Ident(fname) = &**callee {
+                    let shadowed = binds.iter().any(|(nm, _, _)| nm == fname) || *fname == c.param;
+                    if !shadowed && is_builtin(fname) && lf_side_builtin(fname) {
+                        let want_arity = match fname.as_str() { "vec_set" | "dict_set" => 3, "vec_push" | "buf_push" => 2, _ => 1 };
+                        if args.len() == want_arity {
+                            let mut av = Vec::new();
+                            for a in args { av.push(lf_call_arg(c, a, binds)?); }
+                            let mut tail: Vec<LOp> = Vec::new();
+                            lf_compile(c, &arms[0].body, &mut tail, binds, want)?;
+                            return Some(LfBodyItem::Call { name: fname.clone(), args: av, tail });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut ops: Vec<LOp> = Vec::new();
+    lf_compile(c, e, &mut ops, binds, want)?;
+    Some(LfBodyItem::Pure(ops))
+}
+
+fn lf_invoke_call(name: &str, args: &[LfArg], vals: &[i128]) -> Option<()> {
+    let mut av: Vec<Value> = Vec::with_capacity(args.len());
+    let mut out = [0i128; 8];
+    for a in args {
+        match a {
+            LfArg::Lit(v) => av.push(v.clone()),
+            LfArg::Dyn(ops, k) => {
+                let sp = lexec(ops, vals, &mut out)?;
+                if sp != 1 { return None; }
+                av.push(if *k == LfKind::Bool { Value::Bool(out[0] != 0) } else { Value::Int(out[0] as i64) });
+            }
+        }
+    }
+    let holes = HashMap::new();
+    call_builtin(name, av, "", &holes).ok()?;
+    Some(())
+}
+
 #[inline]
 fn lexec(ops: &[LOp], vals: &[i128], out: &mut [i128; 8]) -> Option<usize> {
     let mut st = [0i128; 32];
@@ -4370,7 +4456,36 @@ fn lexec(ops: &[LOp], vals: &[i128], out: &mut [i128; 8]) -> Option<usize> {
     Some(sp)
 }
 
-fn try_loop_while_fast(args: &[Value]) -> Option<Value> {
+fn loop_while_finish(mut state: Value, cond: &Value, body: &Value, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    loop {
+        let c = call_value(cond, &[state.clone()], node, holes)?;
+        if !c.truthy() { break; }
+        let next = call_value(body, &[state.clone()], node, holes)?;
+        if let Some(m) = next.as_map_ref() {
+            if m.len() == 1 && m.contains_key("__ail2_stop__") { return Ok(m["__ail2_stop__"].clone()); }
+            if m.len() == 1 && m.contains_key("__ail2_continue__") { state = m["__ail2_continue__"].clone(); continue; }
+        }
+        if next.is_nil() { break; }
+        state = next;
+    }
+    Ok(state)
+}
+
+enum LwOutcome {
+    Done(Value),
+    /// The fast path already executed side effects; continue generically from this state.
+    Continue(Value),
+}
+
+fn try_loop_while_fast(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Option<Value>, AilError> {
+    match try_lw_fast_inner(args) {
+        None => Ok(None),
+        Some(LwOutcome::Done(v)) => Ok(Some(v)),
+        Some(LwOutcome::Continue(st)) => Ok(Some(loop_while_finish(st, &args[1], &args[2], node, holes)?)),
+    }
+}
+
+fn try_lw_fast_inner(args: &[Value]) -> Option<LwOutcome> {
     let cl = args[1].as_lambda()?;
     let bl = args[2].as_lambda()?;
     if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
@@ -4407,41 +4522,113 @@ fn try_loop_while_fast(args: &[Value]) -> Option<Value> {
         for (_, raw, _) in &cc.outer { vals.push(*raw); }
         cond_outer_len = cc.outer.len();
     }
-    let mut bops: Vec<LOp> = Vec::new();
-    let mut bbinds: Vec<(String, u32, LfKind)> = Vec::new();
+    let mut res = [0i128; 8];
+    // Pure body attempt: runs as one stack program with no calls.
+    let mut pure_ops: Vec<LOp> = Vec::new();
+    let mut pure_ok = false;
     {
         let mut bc = LfComp {
             param: bl.params[0].as_str(), param_kind, scalar, state_n, base: state_n + cond_outer_len, lam: &bl,
             frame: bl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
             outer: Vec::new(), scratch: 0,
         };
-        if scalar {
-            lf_compile(&mut bc, &bl.body, &mut bops, &mut bbinds, Some(param_kind))?;
-        } else {
-            let items = match &bl.body { Expr::List(items) if items.len() == state_n => items, _ => return None };
-            for it in items { lf_compile(&mut bc, it, &mut bops, &mut bbinds, Some(LfKind::Int))?; }
-        }
-        for (_, raw, _) in &bc.outer { vals.push(*raw); }
-    }
-    let mut res = [0i128; 8];
-    loop {
-        let sp = lexec(&cops, &vals, &mut res)?;
-        if sp != 1 { return None; }
-        if res[0] == 0 { break; }
-        let sp = lexec(&bops, &vals, &mut res)?;
-        if sp != state_n { return None; }
-        if !scalar {
-            for k in 0..state_n {
-                if res[k] < i64::MIN as i128 || res[k] > i64::MAX as i128 { return None; }
+        let mut bbinds: Vec<(String, u32, LfKind)> = Vec::new();
+        let attempt: Option<()> = (|| {
+            if scalar {
+                lf_compile(&mut bc, &bl.body, &mut pure_ops, &mut bbinds, Some(param_kind))?;
+            } else {
+                let items = match &bl.body { Expr::List(items) if items.len() == state_n => items, _ => return None };
+                for it in items { lf_compile(&mut bc, it, &mut pure_ops, &mut bbinds, Some(LfKind::Int))?; }
             }
+            Some(())
+        })();
+        if attempt.is_some() {
+            for (_, raw, _) in &bc.outer { vals.push(*raw); }
+            pure_ok = true;
         }
-        for k in 0..state_n { vals[k] = res[k]; }
     }
-    if scalar {
-        if param_kind == LfKind::Bool { Some(Value::Bool(vals[0] != 0)) } else { Some(Value::Int(vals[0] as i64)) }
+    if pure_ok {
+        loop {
+            let sp = lexec(&cops, &vals, &mut res)?;
+            if sp != 1 { return None; }
+            if res[0] == 0 { break; }
+            let sp = lexec(&pure_ops, &vals, &mut res)?;
+            if sp != state_n { return None; }
+            if !scalar {
+                for k in 0..state_n {
+                    if res[k] < i64::MIN as i128 || res[k] > i64::MAX as i128 { return None; }
+                }
+            }
+            for k in 0..state_n { vals[k] = res[k]; }
+        }
     } else {
-        Some(Value::ints(vals[..state_n].iter().map(|v| *v as i64).collect()))
+        // Side-effect attempt: body items are pure int exprs plus at most one hot builtin call.
+        let mut item_ops: Vec<Vec<LOp>> = Vec::new();
+        let mut call_name = String::new();
+        let mut call_args: Vec<LfArg> = Vec::new();
+        let mut have_call = false;
+        {
+            let mut bc = LfComp {
+                param: bl.params[0].as_str(), param_kind, scalar, state_n, base: state_n + cond_outer_len, lam: &bl,
+                frame: bl.locals.iter().map(|(k, v)| (k.as_str(), v.clone())).collect(),
+                outer: Vec::new(), scratch: 0,
+            };
+            let mut bbinds: Vec<(String, u32, LfKind)> = Vec::new();
+            let src_items: Vec<&Expr> = if scalar {
+                vec![&bl.body]
+            } else {
+                match &bl.body { Expr::List(items) if items.len() == state_n => items.iter().collect(), _ => return None }
+            };
+            for it in src_items {
+                let want = Some(if scalar { param_kind } else { LfKind::Int });
+                match lf_body_item(&mut bc, it, &mut bbinds, want)? {
+                    LfBodyItem::Pure(ops) => item_ops.push(ops),
+                    LfBodyItem::Call { name, args, tail } => {
+                        if have_call { return None; }
+                        have_call = true;
+                        call_name = name;
+                        call_args = args;
+                        item_ops.push(tail);
+                    }
+                }
+            }
+            if !have_call { return None; }
+            for (_, raw, _) in &bc.outer { vals.push(*raw); }
+        }
+        let bail = |vals: &[i128]| -> Option<LwOutcome> {
+            let st = if scalar {
+                if param_kind == LfKind::Bool { Value::Bool(vals[0] != 0) } else { Value::Int(vals[0] as i64) }
+            } else {
+                Value::ints(vals[..state_n].iter().map(|v| *v as i64).collect())
+            };
+            Some(LwOutcome::Continue(st))
+        };
+        let mut tmp = [0i128; 8];
+        let mut pres = [0i128; 8];
+        loop {
+            let sp = match lexec(&cops, &vals, &mut res) { Some(sp) => sp, None => return bail(&vals) };
+            if sp != 1 { return bail(&vals); }
+            if res[0] == 0 { break; }
+            // Pure items (including the when-arm body) are evaluated before the call, so a bailout here
+            // never leaves a side effect behind for the generic loop to replay.
+            if item_ops.len() != state_n { return bail(&vals); }
+            for k in 0..state_n {
+                let ok = match lexec(&item_ops[k], &vals, &mut tmp) {
+                    Some(1) => tmp[0] >= i64::MIN as i128 && tmp[0] <= i64::MAX as i128,
+                    _ => false,
+                };
+                if !ok { return bail(&vals); }
+                pres[k] = tmp[0];
+            }
+            if lf_invoke_call(&call_name, &call_args, &vals).is_none() { return bail(&vals); }
+            for k in 0..state_n { vals[k] = pres[k]; }
+        }
     }
+    Some(LwOutcome::Done(if scalar {
+        if param_kind == LfKind::Bool { Value::Bool(vals[0] != 0) } else { Value::Int(vals[0] as i64) }
+    } else {
+        Value::ints(vals[..state_n].iter().map(|v| *v as i64).collect())
+    }))
 }
 
 fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
@@ -5465,22 +5652,8 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         }
         "loop_while" => {
             need_args("loop_while", &args, 3, 3, node)?;
-            if let Some(v) = try_loop_while_fast(&args) { return Ok(v); }
-            let mut state = args[0].clone();
-            let cond = &args[1];
-            let body = &args[2];
-            loop {
-                let c = call_value(cond, &[state.clone()], node, holes)?;
-                if !c.truthy() { break; }
-                let next = call_value(body, &[state.clone()], node, holes)?;
-                if let Some(m) = next.as_map_ref() {
-                    if m.len() == 1 && m.contains_key("__ail2_stop__") { return Ok(m["__ail2_stop__"].clone()); }
-                    if m.len() == 1 && m.contains_key("__ail2_continue__") { state = m["__ail2_continue__"].clone(); continue; }
-                }
-                if next.is_nil() { break; }
-                state = next;
-            }
-            Ok(state)
+            if let Some(v) = try_loop_while_fast(&args, node, holes)? { return Ok(v); }
+            loop_while_finish(args[0].clone(), &args[1], &args[2], node, holes)
         }
         "print" => {
             println!("{}", args.iter().map(|v| v.display()).collect::<Vec<_>>().join(""));

@@ -3751,7 +3751,10 @@ vd = verify(d[1] == 50 and len(vec_to_list(v4)) == 50 and vec_to_list(v5)[49] ==
 vs = vec_from([0, 0, 0])
 e = loop_while([0, 0], fn(s) => s[1] < 30, fn(s) => [when vec_set(vs, 0, s[0]) { _ => s[0] + 1 }, s[1] + 1])
 ve = verify(e == [30, 30] and vec_get(vs, 0) == 29, "vec_set 3-arg fast path")
-print(a, b, c, d, e, lv[0], lc[9])
+d0 = dict_new()
+f = loop_while([0, 0], fn(s) => s[1] < 25, fn(s) => [s[0] + s[1], when dict_set(d0, "sum", s[0]) { _ => s[1] + 1 }])
+vf = verify(f[1] == 25 and dict_get(d0, "sum") == sum(range(24)), "dict_set literal-key fast path")
+print(a, b, c, d, e, f, vf, lv[0], lc[9])
 "#;
     let plan = write_plan(&dir, src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);

@@ -67,7 +67,7 @@ Median of 7 runs, process-inclusive ms, 1e6 iterations.
 | list state with non-int / nested fields | 158 ms (builtin) | 110–210 ms (Value-bound: one list per iteration) | 207 ms |
 | `when` in loop body: bind `when s[1] + 1 { j => j }` (200k) | 18–20 ms (VM) | **<1 ms** (arm compiled into the i128 register loop, no per-iteration `BTreeMap`) | 57–62 ms |
 | `when` in loop body: bool literal `when true { true => …, _ => … }` (200k) | 16–18 ms (VM) | **<1 ms** | 50–57 ms |
-| `when` with `vec_push` side effect (200k) | 59 ms (VM) | **9–10 ms** (single hot builtin call compiled into the register loop; pure parts pre-evaluated, fallback resumes from current state so side effects never replay) | 66–74 ms |
+| `when` with `vec_push` side effect (200k) | 59 ms (VM) | **9–10 ms** (single hot builtin call compiled into the register loop; pure parts pre-evaluated, fallback resumes from current state so side effects never replay) | **19–21 ms** (was 66–74 ms; same side-call fast path in the interpreter, generic continuation from the current state on bailout) |
 | interpreter `loop_while` pure-int/mini-`when` loops (200k) | — | — | **4–11 ms** (was 50–74 ms; same register-program fast path as AOT, generic fallback on overflow/`% 0`/unsupported shapes) |
 
 AOT inlines literal-lambda `loop_while` into a native Rust `loop`; pure-int cond/body shapes run as an i128

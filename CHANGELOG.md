@@ -2,6 +2,14 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance (v5) — interpreter side-effect hot builtin calls inside `loop_while`
+- `fn try_loop_while_fast` now accepts one `when <hot builtin>(args) { _ => pure }` item per body
+  (`vec_push`/`vec_set`/`dict_set`/`buf_push`/`vec_clear`/`dict_clear`) with state/tuple/outer/literal
+  args. Pure items (incl. the arm body) are evaluated before the call; a bailout after side effects
+  continues generically from the current state via `loop_while_finish` (shared with the generic
+  `loop_while` arm) so completed iterations are never replayed. 200k `vec_push` interp: 66–74 ms → 19–21 ms.
+  Extended test `aot_loop_while_side_effect_fast_path_matches_interp` with `dict_set` literal-key case.
+
 ### Networking — DNS MX / SRV / TXT records
 - `net_resolve(host, {type: "MX"|"SRV"|"TXT", server, port, timeout_ms})`: structured MX
   `{preference, exchange}`, SRV `{priority, weight, port, target}` (sorted), TXT strings (multi-string
