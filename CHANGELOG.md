@@ -2,6 +2,23 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Tooling: `ail2 lsp` language server and `ail2 doc` markdown generator
+- `src/lsp.rs` (new module, zero dependencies): Content-Length JSON-RPC framing over stdio,
+  `initialize` capabilities (full text sync, completion with `:` trigger char, hover, documentSymbol).
+- Diagnostics run the real front end: lexer/parser errors (`E_PARSE`, line/col parsed from the
+  message) plus a full resolve of imports/aliases/type aliases (writes the buffer to a hidden sibling
+  temp file so relative and `std/` `use` paths resolve, runs `load_plan` + `eval::static_check`, then
+  removes it) so `E_STATIC` diagnostics match `ail2 check` for unsaved buffers.
+- Completion is context-aware: inside `alias::` it parses the embedded `std/<module>` source and
+  offers its exported node names (deduped, internal `__` names skipped); otherwise builtins from
+  `BUILTINS` with arity from `builtin_arity` plus language keywords.
+- Hover: builtin arity or plan-node contract/line; documentSymbol: buffer-local nodes with contracts.
+- `ail2 doc <file.ail2> [-o out.md]`: markdown with imports, types, per-node contract/line/deps
+  (lambda and `let` bindings excluded from deps) and source snippet; `-o` writes the file.
+- Test `lsp_server_and_doc_generation_work`: real JSON-RPC session (initialize → didOpen clean →
+  didChange E_STATIC → E_PARSE → `json::json_d` completion finds `json_decode` → builtin completion
+  `len` → builtin/node hover → documentSymbol → shutdown/exit 0) plus `ail2 doc` stdout and `-o`.
+
 ### System integration: signals, inotify file watching, pid helpers
 - `pid()`, `pid_alive(pid)` (`kill(pid, 0)`, EPERM = alive).
 - Signals: `signal_subscribe(name|list|number) -> handle` installs `sigaction` handlers with `SA_RESTART`

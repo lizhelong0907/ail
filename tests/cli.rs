@@ -4686,6 +4686,140 @@ print("syswatch-ok", ok, sent, dead)
     assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
 }
 
+struct LspProc {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl LspProc {
+    fn start() -> LspProc {
+        use std::process::Stdio;
+        let mut child = Command::new(bin()).arg("lsp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn ail2 lsp");
+        let stdin = child.stdin.take().unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        LspProc { child, stdin, out }
+    }
+    fn send(&mut self, body: &str) {
+        use std::io::Write;
+        write!(self.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        self.stdin.flush().unwrap();
+    }
+    fn recv(&mut self) -> String {
+        use std::io::{BufRead, Read};
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            assert!(self.out.read_line(&mut line).unwrap() > 0, "lsp closed stdout unexpectedly");
+            let t = line.trim_end_matches(['\r', '\n']);
+            if t.is_empty() { break; }
+            if let Some(rest) = t.strip_prefix("Content-Length:") { len = rest.trim().parse().unwrap(); }
+        }
+        let mut buf = vec![0u8; len];
+        self.out.read_exact(&mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+}
+
+impl Drop for LspProc {
+    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+}
+
+#[test]
+fn lsp_server_and_doc_generation_work() {
+    let dir = tmp_dir("lspdoc");
+    let plan_path = dir.join("demo.ail2");
+    let uri = format!("file://{}", plan_path.display());
+    let mut p = LspProc::start();
+    p.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#);
+    let init = p.recv();
+    assert!(init.contains("\"completionProvider\"") && init.contains("\"hoverProvider\""), "init: {init}");
+    assert!(init.contains("\"name\":\"ail2\""), "init: {init}");
+    p.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
+
+    let good = "use \"std/json\" as json\n\ndouble = fn(x) => x * 2\n\nok = double(21)\n";
+    fs::write(&plan_path, good).unwrap();
+    let open = format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"ail2","version":1,"text":{}}}}}}}"#, json_str(good));
+    p.send(&open);
+    let d0 = p.recv();
+    assert!(d0.contains("\"method\":\"textDocument/publishDiagnostics\"") && d0.contains("\"diagnostics\":[]"), "clean doc diags: {d0}");
+
+    // type error → E_STATIC diagnostic on the offending line
+    let bad = "bad: number = upper(\"a\")\n";
+    fs::write(&plan_path, bad).unwrap();
+    p.send(&format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":2}},"contentChanges":[{{"text":{}}}]}}}}"#, json_str(bad)));
+    let d1 = p.recv();
+    assert!(d1.contains("E_STATIC") && d1.contains("\"line\":0"), "static diag: {d1}");
+
+    // syntax error → E_PARSE
+    let broken = "x = (\n";
+    p.send(&format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":3}},"contentChanges":[{{"text":{}}}]}}}}"#, json_str(broken)));
+    let d2 = p.recv();
+    assert!(d2.contains("E_PARSE"), "parse diag: {d2}");
+
+    // module-aware completion: `json::json_d` → std/json exports
+    let comp_doc = "use \"std/json\" as json\n\ny = json::json_d\n";
+    p.send(&format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":4}},"contentChanges":[{{"text":{}}}]}}}}"#, json_str(comp_doc)));
+    let _ = p.recv();
+    p.send(&format!(r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":14}}}}}}"#));
+    let comp = p.recv();
+    assert!(comp.contains("\"label\":\"json_decode\"") && comp.contains("std/json"), "module completion: {comp}");
+
+    // builtin completion + hover + node hover + documentSymbol
+    let hover_doc = "double = fn(x) => x * 2\n\ny = len([1, 2]) + double(1)\n";
+    p.send(&format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{uri}","version":5}},"contentChanges":[{{"text":{}}}]}}}}"#, json_str(hover_doc)));
+    let _ = p.recv();
+    p.send(&format!(r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":6}}}}}}"#));
+    let comp2 = p.recv();
+    assert!(comp2.contains("\"label\":\"len\"") && comp2.contains("builtin"), "builtin completion: {comp2}");
+    p.send(&format!(r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":5}}}}}}"#));
+    let h1 = p.recv();
+    assert!(h1.contains("builtin `len`") && h1.contains("1 arg"), "builtin hover: {h1}");
+    p.send(&format!(r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{uri}"}},"position":{{"line":2,"character":24}}}}}}"#));
+    let h2 = p.recv();
+    assert!(h2.contains("node `double`") && h2.contains("line 1"), "node hover: {h2}");
+    p.send(&format!(r#"{{"jsonrpc":"2.0","id":6,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":"{uri}"}}}}}}"#));
+    let syms = p.recv();
+    assert!(syms.contains("\"name\":\"double\"") && syms.contains("\"name\":\"y\"") && syms.contains("\"kind\":12"), "symbols: {syms}");
+
+    p.send(r#"{"jsonrpc":"2.0","id":7,"method":"shutdown","params":null}"#);
+    let sd = p.recv();
+    assert!(sd.contains("\"result\":null"), "shutdown: {sd}");
+    p.send(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#);
+    let status = p.child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "lsp exit status");
+
+    // `ail2 doc` markdown reference
+    let doc_plan = "type Point = record{x: number, y: number}\np: Point = {x: 1, y: 2}\ndouble = fn(x) => x * 2\nsum2: number = double(p[\"x\"]) + double(p[\"y\"])\n";
+    let dp = write_plan(&dir, doc_plan);
+    let (code, out, err) = run(&["doc", dp.to_str().unwrap()]);
+    assert_eq!(code, 0, "doc stderr: {err}");
+    for needle in ["## Types", "type Point = record{x: number, y: number}", "### `sum2`: number", "- deps: `double`, `p`", "```ail2"] {
+        assert!(out.contains(needle), "doc missing {needle:?} in:\n{out}");
+    }
+    let out_md = dir.join("demo.md");
+    let (code2, _, err2) = run(&["doc", dp.to_str().unwrap(), "-o", out_md.to_str().unwrap()]);
+    assert_eq!(code2, 0, "doc -o stderr: {err2}");
+    let written = fs::read_to_string(&out_md).unwrap();
+    assert!(written.contains("### `double`") && written.contains("### `p`: Point"));
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");

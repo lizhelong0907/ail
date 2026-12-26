@@ -2,6 +2,7 @@ mod ast;
 mod codegen;
 mod eval;
 mod lexer;
+mod lsp;
 mod parser;
 mod stdlib;
 mod value;
@@ -26,6 +27,8 @@ fn usage() -> ! {
     eprintln!("  ail2 repl                             interactive/pipe expression + assignment REPL");
     eprintln!("  ail2 profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL2_TRACE");
     eprintln!("  ail2 add <alias> <file-or-dir>        vendor module under ./vendor and record in ail2.json");
+    eprintln!("  ail2 lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)");
+    eprintln!("  ail2 doc <file.ail2> [-o out.md]      generate a markdown reference (types, nodes, contracts, deps, source)");
     eprintln!("  ail2 --version");
     exit(2);
 }
@@ -347,6 +350,8 @@ fn main() {
                 exit(15);
             }
         }
+        "lsp" => { exit(lsp::run_lsp()); }
+        "doc" => { exit(lsp::run_doc(&args[2..])); }
         "profile" => {
             if args.len() < 3 { usage(); }
             let path = args[2].clone();

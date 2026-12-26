@@ -61,6 +61,27 @@ per executed node: `{"node":"a","deps":[],"ms":0}`. Interpreter tracing remains
 `ail2 run plan --trace trace.jsonl`. Generated AOT errors carry `deps` just like
 the interpreter.
 
+## `ail2 lsp` — Language Server (stdio JSON-RPC 2.0)
+
+Speaks LSP over stdin/stdout (Content-Length framing, no external crates):
+
+- `textDocument/didOpen` / `didChange` (full sync) → `textDocument/publishDiagnostics`:
+  syntax errors (`E_PARSE`, with line/column extracted from the lexer message), then a full
+  resolve (imports/aliases via a sibling temp file, so `use "std/x"` and relative `use` resolve)
+  plus `static_check` → `E_STATIC` errors with node/msg/line.
+- `textDocument/completion`: after `alias::` completes exported node names of the imported
+  `std/<name>` module (`use "std/json" as json` → `json::json_d` suggests `json_decode`, …);
+  otherwise completes all 318 builtins (`detail` carries arity) and keywords.
+- `textDocument/hover`: builtin → `builtin \`name\` — N arg(s)`; plan node → `node \`x\`: contract (line N)`.
+- `textDocument/documentSymbol`: top-level nodes of the current buffer (kind Function, contract as `detail`).
+- `shutdown` → `null`, `exit` → closes; unknown request methods return JSON-RPC `-32601`.
+
+## `ail2 doc <file.ail2> [-o out.md]`
+
+Generates a markdown reference from a plan: imports, `## Types` (`type Name = ...`), then
+`## Nodes` with each node's contract, line, dependency list (referenced plan nodes, lambda/let-bound
+names excluded) and its source snippet (up to the next declaration).
+
 ## `ail2 profile <trace.jsonl> [-n N] [--json]`
 
 Summarizes a trace file written by `ail2 run --trace trace.jsonl` or an AOT binary with
