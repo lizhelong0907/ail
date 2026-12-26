@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M6 (v2) — self-hosted `std/csv` + csv_write header:false fix
+- New `std/csv.ail2`: CSV reader/writer in pure AIL — `csv_parse(text)`, `csv_parse_opts(text, opts)`,
+  `csv_records(text)`, `csv_records_opts(text, opts)`, `csv_write(rows)`, `csv_write_opts(rows, opts)`
+  (opts `{header, delimiter, types, trim}`). Byte state machine over `buffer`/`loop_while`: quoted fields,
+  doubled quotes, embedded newlines, CRLF, UTF-8 BOM, blank-line skipping, typed cells, map/list writers.
+  Errors `fail(..., "csv")` → `E_CSV` (added to `b_fail`'s kind table).
+- Embedded via `include_str!`; `use "std/csv"` flat import shadows builtin `csv_parse`/`csv_records`/
+  `csv_write` with the AIL implementations; `use "std/csv" as c` namespaces them.
+- Fixed builtin bug found by the comparison: `csv_write(map_rows, {header: false})` produced an empty
+  line per row instead of the keyed cells (docs: header:false omits the header only).
+- Test: `self_hosted_std_csv_module_matches_builtins` (parse corpus × options incl. error codes equal to
+  builtin, records, writers, flat-import shadowing, interp + AOT). Total **2 unit + 72 integration**.
+
 ### AI CORE M3c — thicker static checks (`ail2 check` / `E_STATIC`)
 - `static_check` now also reports: **lambda-call arity** (call to a lambda node with the wrong number of
   args; param/`let`/pattern shadowing respected), **`when` on a literal with no matching arm** (e.g.

@@ -52,7 +52,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M3c | **Thicker static checks** | lambda-call arity, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v1)** — types beyond primitive kinds still runtime |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
-| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json` ported (v1), embedded module loader done |
+| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json` + `std/csv` ported, embedded module loader done |
 
 M1–M5 are the precondition for M6: you cannot write an AIL stdlib without loops, mutable state,
 types and FFI.
@@ -237,8 +237,17 @@ directory (a local `std/json.ail2` next to the plan still wins if present). Unkn
   non-recursive helpers `json_dstr`, `json_skip`, `json_num`, …) — exercising the mutual-recursion groups
   added in M3b.
 - Also fixed while porting: numeric literals now accept exponents (`1.5e3`, `2e-3`), lexer.rs.
-- Next for M6: port `csv` / `ini` / `date` / `regex` the same way, then have `json`/`parse_json` builtins
-  delegate to the AIL module (or be removed) once the AIL version is the single source of truth.
+- `std/csv.ail2` (M6 v2): `csv_parse(text)` / `csv_parse_opts(text, opts)` / `csv_records(text)` /
+  `csv_records_opts` / `csv_write(rows)` / `csv_write_opts` — byte-level state machine over `buffer` +
+  `loop_while` with quoted fields, doubled quotes, embedded newlines, CRLF, BOM, blank-line skipping,
+  typed cells (`types: true`), trim, custom delimiter, header/no-header, maps/lists writer. Verified
+  equal to the builtins across 9 texts × 6 option sets (incl. error positions) and both writer shapes.
+  `fail(..., "csv")` maps to `E_CSV`. Flat `use "std/csv"` shadows the builtin names with the AIL ones.
+  While porting, fixed a builtin bug: `csv_write(rows_of_maps, {header: false})` emitted an empty line
+  instead of the keyed values (docs say header:false only *omits the header*).
+  Note: AIL lambdas are fixed-arity, so optional arguments are exposed as `_opts` variants taking a map.
+- Next for M6: port `ini` / `date` / `regex` the same way, then have the `json`/`csv`/`ini` builtins
+  delegate to (or be removed in favour of) the AIL modules once they are the single source of truth.
 
 ## Acceptance for the program
 

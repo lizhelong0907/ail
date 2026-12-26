@@ -2883,3 +2883,43 @@ fn static_checks_catch_arity_and_when_exhaustiveness() {
     let (code, _, err) = run(&["run", ok.to_str().unwrap()]);
     assert_eq!(code, 0, "valid plan stderr: {err}");
 }
+
+#[test]
+fn self_hosted_std_csv_module_matches_builtins() {
+    let dir = tmp_dir("stdcsv");
+    let src = r#"
+use "std/csv" as c
+texts = ["a,b,c\n1,2,3\n4,5,6\n", "a,\"b,c\",d\n1,\"x\"\"y\",3\n", "h1,h2\r\nv1,v2\r\n", "a,b\n\n1,2\n", "a,b\n\"multi\nline\",2\n", "", "x,y\n1,\n", "a;b\n1;2\n", "  a , b \n 1 , 2 \n"]
+optsl = [{}, {header: false}, {delimiter: ";"}, {trim: true}, {types: true}, {header: false, delimiter: ";", trim: true}]
+pa = map(texts, fn(t) => map(optsl, fn(o) => attempt(fn() => c::csv_parse_opts(t, o), e => "ERR:" + e["code"])))
+pb = map(texts, fn(t) => map(optsl, fn(o) => attempt(fn() => csv_parse(t, o), e => "ERR:" + e["code"])))
+verify(pa == pb, "csv_parse_opts matches builtin csv_parse across corpus and options")
+verify(c::csv_parse("a,b\n1,2\n") == csv_parse("a,b\n1,2\n"), "csv_parse default opts")
+ra = map(texts, fn(t) => attempt(fn() => c::csv_records_opts(t, {}), e => "ERR:" + e["code"]))
+rb = map(texts, fn(t) => attempt(fn() => csv_records(t, {}), e => "ERR:" + e["code"]))
+verify(ra == rb, "csv_records matches builtin")
+rowsm = [[{a: 1, b: "x,y"}, {a: 2, b: nil}], [{a: "q\"z", c: true}], []]
+rowsl = [[["p", "q"], [1, "a\"b"]], [["solo"]], []]
+verify(map(rowsm, fn(r) => c::csv_write_opts(r, {})) == map(rowsm, csv_write), "csv_write maps match")
+verify(map(rowsl, fn(r) => c::csv_write_opts(r, {header: ["h1", "h2"]})) == map(rowsl, fn(r) => csv_write(r, {header: ["h1", "h2"]})), "csv_write lists match")
+verify(c::csv_write_opts(rowsm[0], {delimiter: ";"}) == csv_write(rowsm[0], {delimiter: ";"}) and c::csv_write_opts(rowsm[1], {header: false}) == csv_write(rowsm[1], {header: false}), "csv_write opts match")
+verify(attempt(fn() => c::csv_parse("a,\"b\n"), e => e["code"]) == "E_CSV" and attempt(fn() => c::csv_parse("a,b\"c\n"), e => e["code"]) == "E_CSV", "csv errors are catchable E_CSV")
+verify(c::csv_write_opts(rowsm[1], {header: false}) == "\"q\"\"z\",true\n", "header:false omits the header and still writes keyed cells")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/csv interp stderr: {err}");
+    let out = dir.join("stdcsv_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/csv build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "std/csv aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+
+    // flat import shadows the builtins with the AIL implementations
+    let flat = dir.join("flat.ail2");
+    fs::write(&flat, "use \"std/csv\"\nt = csv_parse(\"a,b\\n1,2\\n\")\nr = csv_write(records)\nrecords = csv_records(\"a,b\\n1,2\\n\")\nverify(t[\"headers\"] == [\"a\", \"b\"] and records == [{a: \"1\", b: \"2\"}] and r == \"a,b\\n1,2\\n\", \"flat import\")\n").unwrap();
+    let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/csv flat stderr: {err}");
+}

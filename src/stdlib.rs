@@ -917,6 +917,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
     let code: &'static str = match args.get(1).and_then(|v| v.as_str_ref()) {
         Some("io") => "E_IO", Some("type") => "E_TYPE", Some("user") | None => "E_USER",
         Some("args") => "E_ARGS", Some("db") => "E_DB", Some("http") => "E_HTTP",
+        Some("csv") => "E_CSV",
         Some(_) => "E_USER",
     };
     Err(err(code, msg, node))
@@ -9551,7 +9552,7 @@ fn b_csv_write(args: &[Value], node: &str) -> Result<Value, AilError> {
         let headers: Vec<String> = match &header_opt {
             Some(v) => match list_of(v) {
                 Some(xs) => xs.iter().map(|x| x.as_str_ref().unwrap_or("").to_string()).collect(),
-                None if matches!(v.as_bool(), Some(false)) => Vec::new(),
+                None if matches!(v.as_bool(), Some(false)) => rows[0].as_map_ref().unwrap().iter().map(|(k, _)| k.to_string()).collect(),
                 _ => rows[0].as_map_ref().unwrap().iter().map(|(k, _)| k.to_string()).collect(),
             },
             None => rows[0].as_map_ref().unwrap().iter().map(|(k, _)| k.to_string()).collect(),
