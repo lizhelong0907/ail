@@ -46,6 +46,8 @@ pub struct Proto {
 #[derive(Clone)]
 pub struct Lambda {
     pub params: Vec<String>,
+    /// Optional per-parameter type annotations (`(x: number) => ...`); checked on every call.
+    pub ptypes: Vec<Option<crate::ast::TypeExpr>>,
     pub body: Expr,
     pub globals: Arc<BTreeMap<String, Value>>,
     pub locals: Vec<(String, Value)>,

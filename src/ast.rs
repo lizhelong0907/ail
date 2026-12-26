@@ -13,7 +13,8 @@ pub enum Expr {
     Index(Box<Expr>, Box<Expr>),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
-    Lambda { params: Vec<String>, body: Box<Expr> },
+    /// Lambda parameters with optional type annotations: `(x: number, y) => ...`.
+    Lambda { params: Vec<String>, ptypes: Vec<Option<TypeExpr>>, body: Box<Expr> },
     Hole { contract: TypeExpr, hint: Option<String>, must: Option<Box<Expr>> },
     When { subject: Box<Expr>, arms: Vec<Arm> },
     Let(String, Box<Expr>, Box<Expr>),
@@ -159,9 +160,15 @@ pub fn format_expr(e: &Expr) -> String {
         Expr::Index(a, b) => format!("{}[{}]", format_expr(a), format_expr(b)),
         Expr::Unary(op, e) => format!("({op}{})", format_expr(e)),
         Expr::Binary(op, a, b) => format!("({} {op} {})", format_expr(a), format_expr(b)),
-        Expr::Lambda { params, body } => {
-            if params.len() == 1 { format!("{} => ({})", params[0], format_expr(body)) }
-            else { format!("({}) => ({})", params.join(", "), format_expr(body)) }
+        Expr::Lambda { params, ptypes, body } => {
+            let ps: Vec<String> = params.iter().enumerate().map(|(i, p)| {
+                match ptypes.get(i).and_then(|t| t.as_ref()) {
+                    Some(t) => format!("{p}: {}", t.show()),
+                    None => p.clone(),
+                }
+            }).collect();
+            if ps.len() == 1 { format!("{} => ({})", ps[0], format_expr(body)) }
+            else { format!("({}) => ({})", ps.join(", "), format_expr(body)) }
         }
         Expr::Hole { contract, hint, must } => {
             let mut parts = vec![contract.show()];

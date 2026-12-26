@@ -159,12 +159,12 @@ fn rename_expr(e: &ast::Expr, map: &HashMap<String, String>, bound: &mut Vec<Str
         Expr::Index(a, b) => Expr::Index(Box::new(rename_expr(a, map, bound)), Box::new(rename_expr(b, map, bound))),
         Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(rename_expr(x, map, bound))),
         Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(rename_expr(a, map, bound)), Box::new(rename_expr(b, map, bound))),
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, ptypes, body } => {
             let n = bound.len();
             bound.extend(params.iter().cloned());
             let b = rename_expr(body, map, bound);
             bound.truncate(n);
-            Expr::Lambda { params: params.clone(), body: Box::new(b) }
+            Expr::Lambda { params: params.clone(), ptypes: ptypes.clone(), body: Box::new(b) }
         }
         Expr::Hole { contract, hint, must } => Expr::Hole {
             contract: contract.clone(),
@@ -299,7 +299,12 @@ fn resolve_expr_types(e: &mut ast::Expr, defs: &std::collections::BTreeMap<Strin
         ast::Expr::Index(a, b) => { resolve_expr_types(a, defs, active)?; resolve_expr_types(b, defs, active)?; }
         ast::Expr::Unary(_, x) => resolve_expr_types(x, defs, active)?,
         ast::Expr::Binary(_, a, b) => { resolve_expr_types(a, defs, active)?; resolve_expr_types(b, defs, active)?; }
-        ast::Expr::Lambda { body, .. } => resolve_expr_types(body, defs, active)?,
+        ast::Expr::Lambda { ptypes, body, .. } => {
+            for pt in ptypes.iter_mut() {
+                if let Some(t) = pt { *t = resolve_type_expr(t, defs, active)?; }
+            }
+            resolve_expr_types(body, defs, active)?;
+        }
         ast::Expr::When { subject, arms } => {
             resolve_expr_types(subject, defs, active)?;
             for arm in arms.iter_mut() {

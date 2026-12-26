@@ -196,26 +196,68 @@ impl Parser {
         Ok(ty)
     }
 
+    /// Parse one lambda parameter: `name` or `name: Type`.
+    fn parse_lambda_param(&mut self) -> Result<(String, Option<TypeExpr>), String> {
+        let name = self.ident()?;
+        if matches!(self.peek(), Tok::Colon) {
+            self.pos += 1;
+            let ty = self.parse_type()?;
+            return Ok((name, Some(ty)));
+        }
+        Ok((name, None))
+    }
+
+    fn split_params(ps: Vec<(String, Option<TypeExpr>)>) -> (Vec<String>, Vec<Option<TypeExpr>>) {
+        let mut names = Vec::with_capacity(ps.len());
+        let mut tys = Vec::with_capacity(ps.len());
+        for (n, t) in ps { names.push(n); tys.push(t); }
+        (names, tys)
+    }
+
     // ---------- expressions ----------
     pub fn parse_expr(&mut self) -> Result<Expr, String> {
         // Lambda sugar has the lowest precedence so `when` arms/guards can still use `=>`.
         if let Tok::Ident(name) = self.peek().clone() {
-            if matches!(self.peek_at(1), Tok::Arrow)
-                && !matches!(name.as_str(), "fn" | "when" | "if" | "true" | "false" | "nil")
-            {
+            let not_kw = !matches!(name.as_str(), "fn" | "when" | "if" | "true" | "false" | "nil");
+            if not_kw && matches!(self.peek_at(1), Tok::Arrow) {
                 self.pos += 2;
                 let body = self.parse_expr()?;
-                return Ok(Expr::Lambda { params: vec![name], body: Box::new(body) });
+                return Ok(Expr::Lambda { params: vec![name], ptypes: vec![None], body: Box::new(body) });
+            }
+            if not_kw && matches!(self.peek_at(1), Tok::Colon) {
+                // `x: Type => body`: try the typed single-parameter lambda form.
+                let save = self.pos;
+                self.pos += 2;
+                if let Ok(ty) = self.parse_type() {
+                    if matches!(self.peek(), Tok::Arrow) {
+                        self.pos += 1;
+                        let body = self.parse_expr()?;
+                        return Ok(Expr::Lambda { params: vec![name], ptypes: vec![Some(ty)], body: Box::new(body) });
+                    }
+                }
+                self.pos = save;
             }
         }
         if matches!(self.peek(), Tok::LParen) {
             let save = self.pos;
             self.pos += 1; // consume '('
-            let mut params = Vec::new();
+            let mut params: Vec<(String, Option<TypeExpr>)> = Vec::new();
             let mut ok = true;
             loop {
                 match self.peek() {
-                    Tok::Ident(n) => { params.push(n.clone()); self.pos += 1; }
+                    Tok::Ident(n) => {
+                        let n = n.clone();
+                        if matches!(self.peek_at(1), Tok::Colon) {
+                            self.pos += 2;
+                            match self.parse_type() {
+                                Ok(ty) => { params.push((n, Some(ty))); }
+                                Err(_) => { ok = false; break; }
+                            }
+                        } else {
+                            params.push((n, None));
+                            self.pos += 1;
+                        }
+                    }
                     _ => { ok = false; break; }
                 }
                 match self.peek() {
@@ -226,11 +268,12 @@ impl Parser {
             }
             if ok
                 && matches!(self.peek(), Tok::Arrow)
-                && params.iter().all(|p| !matches!(p.as_str(), "fn" | "when" | "if" | "true" | "false" | "nil"))
+                && params.iter().all(|(p, _)| !matches!(p.as_str(), "fn" | "when" | "if" | "true" | "false" | "nil"))
             {
                 self.pos += 1;
                 let body = self.parse_expr()?;
-                return Ok(Expr::Lambda { params, body: Box::new(body) });
+                let (names, ptypes) = Self::split_params(params);
+                return Ok(Expr::Lambda { params: names, ptypes, body: Box::new(body) });
             }
             self.pos = save;
         }
@@ -422,15 +465,16 @@ impl Parser {
                 }
                 "fn" => {
                     self.expect(&Tok::LParen)?;
-                    let mut params = Vec::new();
+                    let mut params: Vec<(String, Option<TypeExpr>)> = Vec::new();
                     while !matches!(self.peek(), Tok::RParen) {
                         if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
-                        params.push(self.ident()?);
+                        params.push(self.parse_lambda_param()?);
                     }
                     self.expect(&Tok::RParen)?;
                     self.expect(&Tok::Arrow)?;
                     let body = self.parse_expr()?;
-                    Ok(Expr::Lambda { params, body: Box::new(body) })
+                    let (names, ptypes) = Self::split_params(params);
+                    Ok(Expr::Lambda { params: names, ptypes, body: Box::new(body) })
                 }
                 _ => {
                     let mut full = name;

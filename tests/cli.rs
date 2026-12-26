@@ -142,7 +142,7 @@ fn contract_pass_fail_and_exit_code() {
 
     // A value whose kind cannot be inferred is caught at runtime with E_CONTRACT.
     let runtime_bad = dir.join("runtime_bad.ail2");
-    fs::write(&runtime_bad, "m = {k: \"s\"}\nx: number = get(m, \"k\")\n").unwrap();
+    fs::write(&runtime_bad, "m = parse_json(\"{\\\"k\\\": \\\"s\\\"}\")\nx: number = get(m, \"k\")\n").unwrap();
     let (code, _, err) = run(&["run", runtime_bad.to_str().unwrap()]);
     assert_eq!(code, 10, "stderr: {err}");
     assert!(err.contains("E_CONTRACT"), "stderr: {err}");
@@ -5514,6 +5514,446 @@ s.close()
     assert_eq!(sout.status.code(), Some(0), "chacha tls server stderr: {}", String::from_utf8_lossy(&sout.stderr));
     drop(children);
 }
+
+#[test]
+fn typed_lambda_parameter_annotations() {
+    let dir = tmp_dir("lamtype");
+    let src = r#"f = fn(x: number) => x + 1
+a = f(2)
+g = (s: string, n) => s + str(n)
+b = g("v", 3)
+h = x: number => x * 2
+c = h(5)
+err = attempt(fn() => f(get({"v": "oops"}, "v")), e => e["code"])
+err2 = attempt(fn() => h(get({"v": "bad"}, "v")), e => e["code"])
+err3 = attempt(fn() => g(get({"v": 1}, "v"), 2), e => e["code"])
+rec = fn(n: number) => when n { 0 => 1, k => k * rec(k - 1) }
+r = rec(5)
+rerr = attempt(fn() => rec(get({"v": "x"}, "v")), e => e["code"])
+even = fn(n: number) => when n { 0 => true, k => odd(k - 1) }
+odd = fn(n: number) => when n { 0 => false, k => even(k - 1) }
+eo1 = even(10)
+eo2 = odd(7)
+eoerr = attempt(fn() => odd(get({"v": "z"}, "v")), e => e["code"])
+ys: list<number> = map(["a", "b"], fn(s: string) => len(s))
+pair = fn(p: list) => len(p)
+pl = pair([1, 2, 3])
+plerr = attempt(fn() => pair(get({"a": 5}, "a")), e => e["code"])
+ok = verify(a == 3 and b == "v3" and c == 10 and err == "E_TYPE" and err2 == "E_TYPE" and err3 == "E_TYPE" and r == 120 and rerr == "E_TYPE" and eo1 and eo2 and eoerr == "E_TYPE" and ys == [1, 1] and pl == 3 and plerr == "E_TYPE", "typed lambda params")
+print("lamtype-ok", ok, a, b, c, r, eo1, eo2, ys)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "lamtype interp stderr: {ierr}");
+    assert!(iout.contains("lamtype-oktrue"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "lamtype build failed: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "lamtype aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "lamtype interp/AOT parity");
+    let bad_cases: &[(&str, &str)] = &[
+        ("xs = [\"a\", \"b\"]\nys = map(xs, fn(x: number) => x + 1)\n", "`map` yields list elements of string"),
+        ("f = fn(x: number) => when x { \"a\" => 1, _ => 2 }\ny = f(3)\n", "can never match"),
+        ("f = fn(x: number) => x\ny = f(\"s\")\n", "lambda `f` parameter 1 expects number, got string"),
+        ("s = loop_while(\"x\", fn(v: number) => true, fn(v: number) => v)\n", "loop_while state is string"),
+        ("ys: list<string> = map([1, 2], (n: number) => n + 1)\n", "wants list of string"),
+        ("z = (fn(x: number) => x)(\"s\")\n", "lambda parameter `x` expects number, got string"),
+    ];
+    for (i, (s, needle)) in bad_cases.iter().enumerate() {
+        let f = dir.join(format!("bad{i}.ail2"));
+        fs::write(&f, s).unwrap();
+        let (code, out, err) = run(&["check", f.to_str().unwrap()]);
+        assert_eq!(code, 15, "lamtype bad {i} should fail static check: out={out} err={err}");
+        let combined = format!("{out}{err}");
+        assert!(combined.contains("E_STATIC") && combined.contains(needle), "lamtype bad {i}: expected {needle:?} in {combined}");
+    }
+}
+
+#[test]
+fn when_inference_map_values_and_typed_map_callback() {
+    let dir = tmp_dir("wheninfer");
+    let good = r#"m: map<string, number> = {"a": 1}
+v = when get(m, "a") { 1 => "one", n: number => "num", _ => "other" }
+g = when get_or(m, "b", 0) { n: number => n + 1, _ => -1 }
+w = when get(m, "a.b") { "s" => 1, _ => 2 }
+ys: list<string> = map(["a", "b"], (s: string) => upper(s))
+zs: list<number> = map(["ab", "c"], (s: string) => len(s))
+d = parse_json("{\"a\":\"x\"}")
+q = when get(d, "a") { "x" => 1, _ => 2 }
+ok = verify(v == "one" and g == 1 and w == 2 and ys == ["A", "B"] and zs == [2, 1] and q == 1, "when infer runtime")
+print("wheninfer-ok", ok, v, g, w)
+"#;
+    let plan = write_plan(&dir, good);
+    let (code, out, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "wheninfer good check failed: out={out} err={err}");
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "wheninfer interp stderr: {ierr}");
+    assert!(iout.contains("wheninfer-oktrue"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, good, &[]);
+    assert_eq!(bcode, 0, "wheninfer build failed: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "wheninfer aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "wheninfer interp/AOT parity");
+    let bad: &[(&str, &str)] = &[
+        ("m: map<string, number> = {\"a\": 1}\nv = when get(m, \"a\") { \"str\" => 1, _ => 2 }\n", "can never match"),
+        ("m: map<string, number> = {\"a\": 1}\nx = get(m, \"a\")\ny = when x { \"s\" => 1, _ => 2 }\n", "can never match"),
+        ("m: map<string, number> = {\"a\": 1}\nv = when get_or(m, \"b\", 0) { true => 1, _ => 2 }\n", "can never match"),
+        ("ys: list<string> = map([1, 2], (n: number) => n + 1)\n", "wants list of string"),
+        ("ys: list<number> = map([\"a\"], (s: string) => upper(s))\n", "wants list of number"),
+        ("m = {k: \"s\"}\nx: number = get(m, \"k\")\n", "expression is string"),
+    ];
+    for (i, (s, needle)) in bad.iter().enumerate() {
+        let f = dir.join(format!("bad{i}.ail2"));
+        fs::write(&f, s).unwrap();
+        let (code, out, err) = run(&["check", f.to_str().unwrap()]);
+        assert_eq!(code, 15, "wheninfer bad {i} should fail static check: out={out} err={err}");
+        let combined = format!("{out}{err}");
+        assert!(combined.contains("E_STATIC") && combined.contains(needle), "wheninfer bad {i}: expected {needle:?} in {combined}");
+    }
+}
+
+#[test]
+fn blocking_net_ops_cancellable_promptly() {
+    let dir = tmp_dir("netcancel");
+    let src = r#"l = net_tcp_listen("127.0.0.1", 0)
+lport = net_local(l)
+port = lport["port"]
+ta = task(fn() => net_accept(l))
+ra = seq([fn() => sleep_ms(150), fn() => cancel(ta), fn() => attempt(fn() => await(ta), e => e["code"])])
+cli = when ra { _ => net_tcp_connect("127.0.0.1", port) }
+rt = when ra { _ => task(fn() => when net_accept(l, {timeout_ms: 5000}) { c => when net_read(c, 64) { d => bytes_to_text(d) } }) }
+rr = when rt { _ => seq([fn() => sleep_ms(200), fn() => cancel(rt), fn() => attempt(fn() => await(rt), e => e["code"])]) }
+cli2 = when rr { _ => net_tcp_connect("127.0.0.1", port) }
+rt2 = when rr { _ => task(fn() => when net_accept(l, {timeout_ms: 5000}) { c => net_read_exact(c, 100) }) }
+rre = when rt2 { _ => seq([fn() => sleep_ms(200), fn() => cancel(rt2), fn() => attempt(fn() => await(rt2), e => e["code"])]) }
+peer = when rre { _ => task(fn() => when net_accept(l, {timeout_ms: 5000}) { c => sleep_ms(8000) }) }
+cli3 = when rre { _ => net_tcp_connect("127.0.0.1", port) }
+big = bytes_from_text(loop_while("", fn(s) => len(s) < 16 * 1024 * 1024, fn(s) => s + "0123456789abcdef"))
+wt = when {a: cli3, b: peer, c: big} { _ => task(fn() => net_write(cli3, big)) }
+rw = when wt { _ => seq([fn() => sleep_ms(250), fn() => cancel(wt), fn() => attempt(fn() => await(wt), e => e["code"])]) }
+ok = verify(ra[2] == "E_CANCELLED" and rr[2] == "E_CANCELLED" and rre[2] == "E_CANCELLED" and rw[2] == "E_CANCELLED", "net cancel codes: " + str(ra[2]) + " " + str(rr[2]) + " " + str(rre[2]) + " " + str(rw[2]))
+print("netcancel-ok", ok, ra[2], rr[2], rre[2], rw[2])
+"#;
+    let plan = write_plan(&dir, src);
+    let t0 = Instant::now();
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    let ms = t0.elapsed().as_millis();
+    assert_eq!(code, 0, "netcancel interp stderr: {ierr}");
+    assert!(iout.contains("netcancel-oktrue"), "stdout: {iout}");
+    assert!(ms < 6000, "cancelling blocking net ops should be prompt, took {ms}ms");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "netcancel build failed: {berr}");
+    let t1 = Instant::now();
+    let o = Command::new(&aot_bin).output().unwrap();
+    let ams = t1.elapsed().as_millis();
+    assert_eq!(o.status.code(), Some(0), "netcancel aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "netcancel interp/AOT parity");
+    assert!(ams < 6000, "cancelling blocking net ops in AOT should be prompt, took {ams}ms");
+}
+
+#[test]
+fn ws_serve_policy_rate_limit_bearer_and_auth() {
+    let dir = tmp_dir("wspol");
+    let ports = alloc_ports(3);
+    let src = r#"st1 = ws_serve(__P1__, msg => "E:" + msg["data"], {max_connections: 2, timeout_ms: 4000, bearer_token: "s3cret"})
+r1 = seq([
+  fn() => let _ = sleep_ms(400) in attempt(fn() => ws_exchange("ws://127.0.0.1:__P1__/", ["hi"]), e => e["code"]),
+  fn() => ws_exchange("ws://127.0.0.1:__P1__/", ["hi"], {headers: {authorization: "Bearer s3cret"}})
+])
+ok1 = verify(r1[0] == "E_WS" and len(r1[1]["messages"]) == 1 and r1[1]["messages"][0]["data"] == "E:hi", "ws bearer policy")
+st2 = ws_serve(__P2__, msg => msg["data"], {max_connections: 2, timeout_ms: 4000, rate_limit: 1})
+r2 = seq([
+  fn() => let _ = sleep_ms(400) in ws_exchange("ws://127.0.0.1:__P2__/", ["a"]),
+  fn() => attempt(fn() => ws_exchange("ws://127.0.0.1:__P2__/", ["b"]), e => e["code"])
+])
+ok2 = verify(len(r2[0]["messages"]) == 1 and r2[1] == "E_WS", "ws rate limit policy")
+st3 = ws_serve(__P3__, msg => msg["data"], {max_connections: 2, timeout_ms: 4000, auth: fn(req) => when req["headers"]["x-token"] { "ok" => true, _ => {allow: false, status: 403, body: "denied"} }})
+r3 = seq([
+  fn() => let _ = sleep_ms(400) in attempt(fn() => ws_exchange("ws://127.0.0.1:__P3__/no", ["a"]), e => e["code"]),
+  fn() => ws_exchange("ws://127.0.0.1:__P3__/yes", ["c"], {headers: {"x-token": "ok"}})
+])
+ok3 = verify(r3[0] == "E_WS" and r3[1]["messages"][0]["data"] == "c", "ws auth policy")
+print("wspol-ok", ok1, ok2, ok3)
+"#.replace("__P1__", &ports[0].to_string()).replace("__P2__", &ports[1].to_string()).replace("__P3__", &ports[2].to_string());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "wspol interp stderr: {ierr}");
+    assert!(iout.contains("wspol-oktruetruetrue"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "wspol build failed: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "wspol aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "wspol interp/AOT parity");
+}
+
+#[test]
+fn daemonize_detaches_with_pidfile_interp_and_aot() {
+    let dir = tmp_dir("daemon");
+    // fork: false -> in-process detach (setsid + chdir + stdio redirect + pid file)
+    let pidf0 = dir.join("d0.pid");
+    let outf0 = dir.join("d0.out");
+    let logf0 = dir.join("d0.log");
+    let chdir0 = dir.join("work0");
+    fs::create_dir_all(&chdir0).unwrap();
+    let src0 = format!(r#"d = daemonize({{fork: false, pid_file: "{}", stdout: "{}", stderr: "{}", chdir: "{}"}})
+write_bytes("{}", bytes_from_text("pid=" + str(d["pid"]) + " forked=" + str(d["forked"]) + " cwd=" + cwd()))
+"#, pidf0.display(), logf0.display(), logf0.display(), chdir0.display(), outf0.display());
+    let p0 = dir.join("d0.ail2");
+    fs::write(&p0, src0).unwrap();
+    let (code, _, err) = run(&["run", p0.to_str().unwrap()]);
+    assert_eq!(code, 0, "daemonize fork:false stderr: {err}");
+    let out0 = fs::read_to_string(&outf0).expect("fork:false output");
+    let pid0 = fs::read_to_string(&pidf0).expect("fork:false pidfile");
+    assert!(out0.contains(&format!("pid={}", pid0.trim())) && out0.contains("forked=false") && out0.contains(&format!("cwd={}", chdir0.display())), "fork:false output: {out0}");
+    // fork: true (default) -> detached child re-runs the plan; parent exits immediately
+    let run_case = |tag: &str, use_aot: bool| {
+        let pidf = dir.join(format!("{tag}.pid"));
+        let outf = dir.join(format!("{tag}.out"));
+        let logf = dir.join(format!("{tag}.log"));
+        let work = dir.join(format!("work_{tag}"));
+        fs::create_dir_all(&work).unwrap();
+        let src = format!(r#"d = daemonize({{pid_file: "{}", stdout: "{}", stderr: "{}", chdir: "{}"}})
+work = when d {{ info => seq([
+  fn() => sleep_ms(400),
+  fn() => write_bytes("{}", bytes_from_text("alive pid=" + str(info["pid"]) + " forked=" + str(info["forked"]) + " respawned=" + str(info["respawned"]) + " cwd=" + cwd()))
+]) }}
+"#, pidf.display(), logf.display(), logf.display(), work.display(), outf.display());
+        let plan = dir.join(format!("{tag}.ail2"));
+        fs::write(&plan, &src).unwrap();
+        let t0 = Instant::now();
+        if use_aot {
+            let (bcode, bin, berr) = build_aot(&dir, &src, &[]);
+            assert_eq!(bcode, 0, "daemonize {tag} build failed: {berr}");
+            let st = Command::new(&bin).status().unwrap();
+            assert_eq!(st.code(), Some(0), "daemonize {tag} aot parent exit");
+        } else {
+            let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+            assert_eq!(code, 0, "daemonize {tag} parent exit: {err}");
+        }
+        let pms = t0.elapsed().as_millis();
+        assert!(pms < 4000, "daemonize {tag} parent should exit immediately, took {pms}ms");
+        // pid file appears quickly
+        let mut pid_s = String::new();
+        for _ in 0..100 {
+            if let Ok(s) = fs::read_to_string(&pidf) { if !s.trim().is_empty() { pid_s = s; break; } }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let pid: u32 = pid_s.trim().parse().unwrap_or_else(|_| panic!("daemonize {tag}: bad pidfile {pid_s:?}"));
+        // detached child writes its marker after ~400ms without being waited on
+        let mut marker = String::new();
+        for _ in 0..100 {
+            if let Ok(s) = fs::read_to_string(&outf) { if s.contains("alive") { marker = s; break; } }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(marker.contains(&format!("pid={pid}")) && marker.contains("forked=true") && marker.contains("respawned=true"), "daemonize {tag} marker: {marker:?}");
+        assert!(marker.contains(&format!("cwd={}", work.display())), "daemonize {tag} cwd: {marker:?}");
+        // let the child finish, then it must be gone
+        let mut gone = false;
+        for _ in 0..100 {
+            if !Path::new(&format!("/proc/{pid}")).exists() { gone = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !gone { let _ = Command::new("kill").args(["-9", &pid.to_string()]).status(); }
+        assert!(gone, "daemonize {tag}: daemon child {pid} did not exit");
+    };
+    run_case("interp", false);
+    run_case("aot", true);
+}
+
+#[test]
+fn ffi_header_parsing_and_define_structs() {
+    let dir = tmp_dir("ffihdr");
+    let hdr = dir.join("sample.h");
+    fs::write(&hdr, r#"#ifndef SAMPLE_H
+#define SAMPLE_H
+#define MAX_ITEMS 8
+#define SHIFTED (1 << 4)
+#define API_EXPORT
+typedef unsigned int u32;
+typedef struct Point {
+    double x __attribute__((aligned(8)));
+    double y;
+    int flags : 3;
+    char name[16];
+} Point;
+typedef struct Node {
+    struct Node *next;
+    Point p;
+    u32 id;
+} Node;
+enum Mode { MODE_A = 0, MODE_B, MODE_C = MAX_ITEMS + 2 };
+typedef void (*callback_t)(int);
+typedef int (*cmp_fn)(const void *, const void *);
+static inline int helper(int x) { return x * 2; }
+API_EXPORT int add(int a, int b);
+const char *greet(const char *name);
+double scale(Point *p, double factor, unsigned long count);
+int variadic_fmt(const char *fmt, ...);
+void reset(void);
+size_t strlen(const char *s);
+int abs(int x);
+double ldexp(double x, int exp);
+int libc_func(const char *path, unsigned char *out, size_t n);
+#endif
+"#).unwrap();
+    let src = format!(r#"h = ffi_load_header("{}")
+h2 = ffi_parse_header(read_file("{}"))
+c = h["constants"]
+ty = h["typedefs"]
+pt = h["structs"]["Point"]["fields"]
+nd = h["structs"]["Node"]["fields"]
+fn_add = h["functions"]["add"]
+fn_greet = h["functions"]["greet"]
+fn_scale = h["functions"]["scale"]
+fn_var = h["functions"]["variadic_fmt"]
+fn_reset = h["functions"]["reset"]
+fn_lc = h["functions"]["libc_func"]
+fn_array = h["structs"]["Point"]["fields"][3]
+ok0 = verify(
+  c["MAX_ITEMS"] == 8 and c["SHIFTED"] == 16 and c["MODE_A"] == 0 and c["MODE_B"] == 1 and c["MODE_C"] == 10
+  and h["enums"]["Mode"]["MODE_C"] == 10
+  and ty["u32"] == "uint" and ty["callback_t"] == "ptr" and ty["cmp_fn"] == "ptr"
+  and len(pt) == 4 and pt[0]["ctype"] == "double" and pt[0]["name"] == "x"
+  and pt[2]["name"] == "flags" and pt[2]["ctype"] == "int"
+  and fn_array["name"] == "name" and fn_array["ctype"] == "char" and fn_array["array"] == 16
+  and len(nd) == 3 and nd[0]["ctype"] == "Node*" and nd[1]["ctype"] == "Point" and nd[2]["ctype"] == "uint"
+  and fn_add["sig"] == "int(int, int)" and fn_greet["sig"] == "char*(char*)"
+  and fn_scale["sig"] == "double(Point*, double, ulong)"
+  and fn_var["sig"] == "int(char*, ...)" and fn_var["variadic"] == true
+  and fn_reset["sig"] == "void()"
+  and fn_lc["sig"] == "int(char*, void*, size_t)"
+  and not has(h["functions"], "helper")
+  and h2["functions"]["add"]["sig"] == fn_add["sig"]
+  and len(h["warnings"]) == 0, "parsed header fields: " + json(h["warnings"]))
+names = ffi_define_structs(h)
+v1 = verify(sort(names) == ["Node", "Point"], "defined structs: " + str(names))
+lib = ffi_open("")
+res = seq([
+  fn() => ffi_call(lib, "strlen", h["functions"]["strlen"]["sig"], ["hello"]),
+  fn() => ffi_call(lib, "abs", h["functions"]["abs"]["sig"], [-7]),
+  fn() => ffi_call(lib, "ldexp", h["functions"]["ldexp"]["sig"], [2.0, 3]),
+  fn() => ffi_alloc("Point"),
+  fn() => ffi_close(lib)
+])
+pt_ptr = res[3]
+m = seq([
+  fn() => ffi_set(pt_ptr, "Point", {{x: 1.5, y: -2.5, flags: 0, name: map(range(16), fn(k) => 0)}}),
+  fn() => ffi_get(pt_ptr, "Point"),
+  fn() => ffi_free(pt_ptr)
+])
+g = m[1]
+ok = verify(ok0 and v1 and res[0] == 5 and res[1] == 7 and res[2] == 16.0 and abs(g["x"] - 1.5) < 0.000001 and abs(g["y"] + 2.5) < 0.000001, "ffi header calls")
+print("ffihdr-ok", ok, res[0], res[1], res[2], sort(names))
+"#, hdr.display(), hdr.display());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "ffihdr interp stderr: {ierr}");
+    assert!(iout.contains("ffihdr-oktrue"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "ffihdr build failed: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "ffihdr aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "ffihdr interp/AOT parity");
+}
+
+#[test]
+fn stateful_properties_concurrency_and_large_text() {
+    let dir = tmp_dir("density");
+    let src = r#"# ---------- stateful property tests over a deterministic LCG ----------
+fail = fn(cond) => when cond { true => 0, _ => 1 }
+prop = fold_while(range(120), [1, 0], fn(st, _i) =>
+  let s = (st[0] * 1103515245 + 12345) % 2147483648 in
+  let n = s % 64 in
+  let bs = bytes_from_ints(map(range(n), fn(k) => 32 + ((s + k * 37) % 95))) in
+  let txt = bytes_to_text(bs) in
+  let hx = hex_encode(bs) in
+  let z = zlib_compress(txt) in
+  let gz = gzip_compress(txt) in
+  let arr = map(range(40), fn(k) => (s + k * 13) % 23) in
+  let sorted = sort(arr) in
+  let jval = {n: n, txt: txt, arr: arr} in
+  let ok1 = hex_decode_bytes(hx) == bs
+    and zlib_decompress(z) == txt
+    and gzip_decompress(gz) == txt
+    and url_decode(url_encode(txt)) == txt
+    and b64_decode(b64_encode(txt)) == txt
+    and parse_json(json(jval)) == jval
+    and trim("  " + txt + "\t") == trim(txt)
+    and replace(txt, "a", "b") == join("b", split(txt, "a"))
+    and upper(lower(txt)) == upper(txt)
+    and sum(arr) == sum(sorted)
+    and len(uniq(arr)) <= len(arr)
+    and len(uniq(arr)) == len(uniq(sorted))
+    and fold(zip(sorted, slice(sorted, 1, 40)), true, fn(acc, p) => acc and p[0] <= p[1])
+    and len(filter(arr, fn(v) => v % 2 == 0)) + len(filter(arr, fn(v) => v % 2 != 0)) == len(arr) in
+  [s, st[1] + fail(ok1)])
+pst = prop
+pok = verify(pst[1] == 0, "property failures: " + str(pst[1]))
+# stateful dict vs persistent map model
+dops = fold(range(80), [1, dict_new(), {}], fn(st, _i) =>
+  let s = (st[0] * 1103515245 + 12345) % 2147483648 in
+  let k = "k" + str(s % 11) in
+  let v = s % 1000 in
+  let _ = dict_set(st[1], k, v) in
+  [s, st[1], put(st[2], k, v)])
+d = dops[1]
+m = dops[2]
+dkeys = dict_keys(d)
+dok = verify(len(dkeys) == len(m) and len(dkeys) <= 11 and len(dkeys) > 3 and all(dkeys, fn(k) => dict_get(d, k) == get(m, k)) and dict_to_map(d) == m and dict_len(d) == len(m), "dict/map model mismatch")
+# vec model check
+vops = fold(range(60), [1, vec_new()], fn(st, _i) =>
+  let s = (st[0] * 1103515245 + 12345) % 2147483648 in
+  let _ = vec_push(st[1], s % 97) in
+  [s, st[1]])
+vv = vops[1]
+lcg_n = fn(i) => fold(range(i + 1), 1, fn(s, _k) => (s * 1103515245 + 12345) % 2147483648) % 97
+vok = verify(vec_len(vv) == 60 and fold(range(60), 0, fn(acc, i) => acc + when vec_get(vv, i) == lcg_n(i) { true => 0, _ => 1 }) == 0, "vec model mismatch")
+vget = verify(vec_to_list(vv) == map(range(60), fn(i) => lcg_n(i)), "vec_to_list mismatch")
+# ---------- concurrency stress ----------
+NT = 24
+tasks = map(range(NT), fn(k) => task(fn() => fold(range(1, 400), 0, fn(acc, i) => (acc + i * (k + 1)) % 1000003)))
+vals = map(tasks, fn(t) => await(t))
+got_sum = fold(vals, 0, fn(a, b) => a + b)
+exp_sum = fold(range(NT), 0, fn(acc, k) => acc + fold(range(1, 400), 0, fn(a, i) => (a + i * (k + 1)) % 1000003))
+ch = channel(64)
+senders = map(range(32), fn(k) => task(fn() => send(ch, k * 3)))
+got_msgs = map(range(32), fn(_i) => recv(ch)["value"])
+waited = map(senders, fn(t) => await(t))
+ssum = fold(got_msgs, 0, fn(a, b) => a + b)
+nested = map(range(8), fn(k) => task(fn() => await(task(fn() => k + 1))))
+nvals = map(nested, fn(t) => await(t))
+cok = verify(got_sum == exp_sum and ssum == 1488 and nvals == [1, 2, 3, 4, 5, 6, 7, 8] and len(waited) == 32, "concurrency mismatch " + str(got_sum) + " " + str(exp_sum) + " " + str(ssum))
+ct = task(fn() => loop_while(0, fn(i) => true, fn(i) => i + 1))
+cres = seq([fn() => sleep_ms(30), fn() => cancel(ct), fn() => attempt(fn() => await(ct), e => e["code"])])
+cancel_ok = verify(cres[2] == "E_CANCELLED", "cancel under stress")
+# ---------- large text ----------
+parts = map(range(40000), fn(i) => "line-" + str(i) + "-abcdefghijklmnop")
+text = join("\n", parts)
+ls = split(text, "\n")
+hits = filter(ls, fn(l) => contains(l, "999"))
+tlen = verify(len(text) > 900000 and len(ls) == 40000 and len(hits) > 0 and count_lines(text) == 40000 and len(upper(text)) == len(text) and len(replace(text, "line-", "row-")) == len(text) - len(ls), "large text " + str(len(text)) + " " + str(len(ls)) + " " + str(len(hits)))
+nums = range(20000)
+jtxt = json(nums)
+pn = parse_json(jtxt)
+nsum = sum(pn)
+nsum2 = 20000 * 19999 / 2
+big_ok = verify(len(jtxt) > 100000 and nsum == nsum2 and len(pn) == 20000, "large json " + str(len(jtxt)) + " " + str(nsum))
+h = sha256(text)
+hx2 = h
+hok = verify(len(h) == 64 and sha256("") != h and h == sha256(text), "large sha256")
+print("density-ok", pok, dok, vok, vget, cok, cancel_ok, tlen, big_ok, hok, len(hits), int(ssum), hx2)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "density interp stderr: {ierr}");
+    assert!(iout.contains("density-oktruetruetruetruetruetruetruetruetrue"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "density build failed: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "density aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "density interp/AOT parity");
+}
+
 
 #[test]
 fn ffi_v2_structs_callbacks_and_variadics() {

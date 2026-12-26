@@ -40,6 +40,13 @@ fn float_lit(n: f64) -> String {
     else { format!("{n:?}") }
 }
 
+fn ptypes_lit_code(ps: &[Option<TypeExpr>]) -> String {
+    format!("vec![{}]", ps.iter().map(|p| match p {
+        Some(t) => format!("Some({})", type_code(t)),
+        None => "None".into(),
+    }).collect::<Vec<_>>().join(", "))
+}
+
 fn type_code(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Any => "ast::TypeExpr::Any".into(),
@@ -942,8 +949,9 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                     // Rust loop (no per-iteration closure/Value dispatch). Semantics identical to the
                     // builtin: stop(v)/continue(v) markers and nil-as-stop are handled inline.
                     if name == "loop_while" && args.len() == 3 {
-                        if let (Expr::Lambda { params: cparams, body: cbody }, Expr::Lambda { params: bparams, body: bbody }) = (&args[1], &args[2]) {
-                            if cparams.len() == 1 && bparams.len() == 1 {
+                        if let (Expr::Lambda { params: cparams, ptypes: cpt, body: cbody }, Expr::Lambda { params: bparams, ptypes: bpt, body: bbody }) = (&args[1], &args[2]) {
+                            if cparams.len() == 1 && bparams.len() == 1
+                                && cpt.iter().all(|t| t.is_none()) && bpt.iter().all(|t| t.is_none()) {
                                 let initc = expr_code(g, &args[0], scope, node)?;
                                 let sp1 = g.fresh("lw_s");
                                 let mut cscope = scope.clone();
@@ -1184,14 +1192,14 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                         }
                     }
                     if name == "map" && args.len() == 2 {
-                        if let Expr::Lambda { params, body } = &args[1] {
-                            if params.len() == 1 {
+                        if let Expr::Lambda { params, ptypes, body } = &args[1] {
+                            if params.len() == 1 && ptypes.iter().all(|t| t.is_none()) {
                                 // Fusion: map(filter(src, pred), f) over ints in one loop, no intermediate list.
                                 if let Expr::Call(ic, iargs) = &args[0] {
                                     if let Expr::Ident(iname) = &**ic {
                                         if iname == "filter" && iargs.len() == 2 && !scope.contains_key("filter") {
-                                            if let Expr::Lambda { params: fparams, body: fbody } = &iargs[1] {
-                                                if fparams.len() == 1 {
+                                            if let Expr::Lambda { params: fparams, ptypes: fpt, body: fbody } = &iargs[1] {
+                                                if fparams.len() == 1 && fpt.iter().all(|t| t.is_none()) {
                                                     if let (Some(be), Some(ne)) = (
                                                         compile_bool2(fbody, fparams, &["__p"]),
                                                         compile_num2(body, params, &["__p"]),
@@ -1292,8 +1300,8 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                         }
                     }
                     if name == "filter" && args.len() == 2 {
-                        if let Expr::Lambda { params, body } = &args[1] {
-                            if params.len() == 1 {
+                        if let Expr::Lambda { params, ptypes, body } = &args[1] {
+                            if params.len() == 1 && ptypes.iter().all(|t| t.is_none()) {
                                 let mut inner = scope.clone();
                                 let item = g.fresh("item");
                                 let param = g.fresh("p");
@@ -1340,8 +1348,8 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                     ];
                     for (fname, sig, _tmpl) in ho_inline {
                         if name == *fname && args.len() == 2 {
-                            if let Expr::Lambda { params, body } = &args[1] {
-                                if params.len() == 1 {
+                            if let Expr::Lambda { params, ptypes, body } = &args[1] {
+                                if params.len() == 1 && ptypes.iter().all(|t| t.is_none()) {
                                     let xs = expr_code(g, &args[0], scope, node)?;
                                     let mut inner = scope.clone();
                                     let param = g.fresh("p");
@@ -1359,8 +1367,8 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                         }
                     }
                     if (name == "find" || name == "find_index") && args.len() == 2 {
-                        if let Expr::Lambda { params, body } = &args[1] {
-                            if params.len() == 1 {
+                        if let Expr::Lambda { params, ptypes, body } = &args[1] {
+                            if params.len() == 1 && ptypes.iter().all(|t| t.is_none()) {
                                 let xs = expr_code(g, &args[0], scope, node)?;
                                 let mut inner = scope.clone();
                                 let param = g.fresh("p");
@@ -1380,8 +1388,8 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                         }
                     }
                     if name == "flat_map" && args.len() == 2 {
-                        if let Expr::Lambda { params, body } = &args[1] {
-                            if params.len() == 1 {
+                        if let Expr::Lambda { params, ptypes, body } = &args[1] {
+                            if params.len() == 1 && ptypes.iter().all(|t| t.is_none()) {
                                 let xs = expr_code(g, &args[0], scope, node)?;
                                 let mut inner = scope.clone();
                                 let param = g.fresh("p");
@@ -1395,8 +1403,8 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                         }
                     }
                     if name == "fold" && args.len() == 3 {
-                        if let Expr::Lambda { params, body } = &args[2] {
-                            if params.len() == 2 {
+                        if let Expr::Lambda { params, ptypes, body } = &args[2] {
+                            if params.len() == 2 && ptypes.iter().all(|t| t.is_none()) {
                                 let init = expr_code(g, &args[1], scope, node)?;
                                 let nl = rust_str(node);
                                 let int_body = compile_int_expr(body, &params[0], &params[1], "__acc_in", "__x_i");
@@ -1519,7 +1527,7 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                 }
             }
         }
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, ptypes, body } => {
             let mut free = BTreeSet::new();
             let mut bound: Vec<String> = params.to_vec();
             collect_refs(body, &mut bound, &mut free);
@@ -1550,8 +1558,15 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
             let body_code = expr_code(g, body, &inner_scope, node)?;
             let n = params.len();
             let bindings: Vec<String> = param_vars.iter().map(|(pv, src)| format!("let {pv}: Value = {src};")).collect();
+            let mut checks = String::new();
+            for (i, p) in params.iter().enumerate() {
+                if let Some(pt) = ptypes.get(i).and_then(|t| t.as_ref()) {
+                    let tc = type_code(pt);
+                    checks.push_str(&format!(" if !({tc}).matches(&args[{i}]) {{ return Err(eval::AilError::new(\"E_TYPE\", format!(\"lambda parameter `{p}` expects {{}} (got {{}})\", ({tc}).show(), args[{i}].display()))); }}"));
+                }
+            }
             format!(
-                "{{ {} Ok(Value::native(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} {} {body_code} }})) }}",
+                "{{ {} Ok(Value::native(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }}{checks} {} {body_code} }})) }}",
                 cap_lets.join(" "), bindings.join(" ")
             )
         }
@@ -1647,7 +1662,7 @@ fn expr_mentions(e: &Expr, name: &str) -> bool {
         Expr::Index(a, b) => expr_mentions(a, name) || expr_mentions(b, name),
         Expr::Unary(_, a) => expr_mentions(a, name),
         Expr::Binary(_, a, b) => expr_mentions(a, name) || expr_mentions(b, name),
-        Expr::Lambda { params, body } => !params.iter().any(|p| p == name) && expr_mentions(body, name),
+        Expr::Lambda { params, body, .. } => !params.iter().any(|p| p == name) && expr_mentions(body, name),
         Expr::When { subject, arms } => expr_mentions(subject, name) || arms.iter().any(|arm| {
             let mut bound = Vec::new();
             fn binds(p: &Pattern, out: &mut Vec<String>) {
@@ -1718,7 +1733,7 @@ fn string_loop_shape<'a>(
 }
 
 fn is_recursive_lambda(node: &crate::ast::Node) -> bool {
-    if let Expr::Lambda { params, body } = &node.expr {
+    if let Expr::Lambda { params, body, .. } = &node.expr {
         let mut refs = BTreeSet::new();
         collect_refs(body, &mut params.to_vec(), &mut refs);
         return refs.contains(&node.name);
@@ -1753,7 +1768,7 @@ fn expr_lit_code(e: &Expr) -> String {
         Expr::Index(a, b) => format!("ast::Expr::Index(Box::new({}), Box::new({}))", expr_lit_code(a), expr_lit_code(b)),
         Expr::Unary(op, x) => format!("ast::Expr::Unary({}.to_string(), Box::new({}))", rust_str(op), expr_lit_code(x)),
         Expr::Binary(op, a, b) => format!("ast::Expr::Binary({}.to_string(), Box::new({}), Box::new({}))", rust_str(op), expr_lit_code(a), expr_lit_code(b)),
-        Expr::Lambda { params, body } => format!("ast::Expr::Lambda {{ params: vec![{}], body: Box::new({}) }}", params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "), expr_lit_code(body)),
+        Expr::Lambda { params, ptypes, body } => format!("ast::Expr::Lambda {{ params: vec![{}], ptypes: {}, body: Box::new({}) }}", params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "), ptypes_lit_code(ptypes), expr_lit_code(body)),
         Expr::Hole { contract, hint, must } => format!("ast::Expr::Hole {{ contract: {}, hint: {}, must: {} }}", type_code(contract), match hint { Some(h) => format!("Some({}.to_string())", rust_str(h)), None => "None".into() }, match must { Some(m) => format!("Some(Box::new({}))", expr_lit_code(m)), None => "None".into() }),
         Expr::When { subject, arms } => format!("ast::Expr::When {{ subject: Box::new({}), arms: vec![{}] }}", expr_lit_code(subject), arms.iter().map(|a| format!("ast::Arm {{ pattern: {}, guard: {}, body: {} }}", pattern_lit_code(&a.pattern), match &a.guard { Some(g) => format!("Some({})", expr_lit_code(g)), None => "None".into() }, expr_lit_code(&a.body))).collect::<Vec<_>>().join(", ")),
         Expr::Let(n, v, b) => format!("ast::Expr::Let({}.to_string(), Box::new({}), Box::new({}))", rust_str(n), expr_lit_code(v), expr_lit_code(b)),
@@ -1771,10 +1786,11 @@ fn scope_globals_code(scope: &HashMap<String, String>) -> String {
 
 fn node_expr_code(g: &mut Gen, node: &crate::ast::Node, scope: &HashMap<String, String>) -> Result<String, AilError> {
     if is_recursive_lambda(node) {
-        if let Expr::Lambda { params, body } = &node.expr {
+        if let Expr::Lambda { params, ptypes, body } = &node.expr {
             // recursive lambda node -> VM lambda (same Proto/TCO/depth guard as the interpreter)
-            return Ok(format!("Ok::<Value, eval::AilError>(eval::rt::make_rec_lambda(vec![{}], {}, {}, Some({}.to_string())))",
+            return Ok(format!("Ok::<Value, eval::AilError>(eval::rt::make_rec_lambda(vec![{}], {}, {}, {}, Some({}.to_string())))",
                 params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "),
+                ptypes_lit_code(ptypes),
                 expr_lit_code(body),
                 scope_globals_code(scope),
                 rust_str(&node.name)));
@@ -1922,11 +1938,11 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
             for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
             let members_code: Vec<String> = layer.iter().map(|&idx| {
                 let node = &plan.nodes[idx];
-                let (params, body) = match &node.expr {
-                    Expr::Lambda { params, body } => (params, body),
+                let (params, ptypes, body) = match &node.expr {
+                    Expr::Lambda { params, ptypes, body } => (params, ptypes, body),
                     _ => unreachable!(),
                 };
-                format!("({}.to_string(), vec![{}], {})", rust_str(&node.name), params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "), expr_lit_code(body))
+                format!("({}.to_string(), vec![{}], {}, {})", rust_str(&node.name), params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "), ptypes_lit_code(ptypes), expr_lit_code(body))
             }).collect();
             body_code.push_str(&format!("    let __grp = eval::rt::make_lambda_group(vec![{}], {})?;\n", members_code.join(", "), scope_globals_code(&scope)));
             for &idx in layer {

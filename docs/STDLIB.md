@@ -467,8 +467,13 @@ entities decoded) both return a document node:
   `max_connections` is reached when set). opts: `{host: "127.0.0.1",
   max_connections: 0, max_messages: 0, timeout_ms: 30000, tls_cert?, tls_key?,
   tls_client_ca?, subprotocols?: [string], subprotocol?: string,
-  permessage_deflate?: bool}` (TLS/mTLS uses the same dynamic OpenSSL server
-  backend as `http_serve`). With `subprotocols`, the first client-requested
+  permessage_deflate?: bool, rate_limit?, bearer_token?, auth?}` (TLS/mTLS uses the same dynamic OpenSSL server
+  backend as `http_serve`). Security policy is the same as `http_serve`: `rate_limit` (requests/sec number or
+  `{rate, burst}`) is a per-client-IP token bucket (429 + `Retry-After`), `bearer_token` checks
+  `Authorization: Bearer <token>` in constant time (401 + `WWW-Authenticate`), and
+  `auth: fn(req) => bool | {allow, status?, body?, headers?}` may deny the request (the request map has
+  `method`, `path`, `query`, `headers` (lowercase names), `remote` and `client_ip`). Rejections are written as
+  HTTP JSON error responses before the 101 upgrade (the client sees `E_WS`). With `subprotocols`, the first client-requested
   protocol also allowed by the list is echoed; no acceptable match returns 400.
   With `permessage_deflate: true`, a client offering `permessage-deflate` is
   accepted with `server_no_context_takeover; client_no_context_takeover`; data
@@ -697,6 +702,9 @@ reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
 - `net_read(h, n, opts) -> bytes` (empty = EOF, short reads allowed), `net_read_exact(h, n, opts) -> bytes`
   (`E_NET` on early EOF), `net_read_all(h, opts) -> bytes` (until EOF), `net_write(h, bytes|text, opts) -> n`
   (writes all bytes; on a UDP handle the 3rd argument is a `"host:port"` string destination instead of opts).
+- **Cooperative cancellation**: blocking `net_accept`, `net_read`, `net_read_exact`, `net_read_all` and
+  `net_write` wait in ~20 ms slices and check `task_cancelled()` between slices, so a `task` blocked on a
+  socket raises catchable `E_CANCELLED` promptly (timeout semantics unchanged: per call, default 30000 ms).
 - `net_close(h) -> bool` (false if already closed), `net_peer(h) -> {ip, port, family}`,
   `net_local(h) -> {ip, port, family}` (works on listeners and UDP sockets after `bind`).
 - `net_udp_bind(host, port) -> h`, `net_udp_send(h, host, port, data, opts) -> n`,
@@ -750,6 +758,20 @@ SQLite — no build-time dependency); mixed argument kinds, structs by value and
   caller receives a zero return value and the error is stored on the callback —
   `ffi_callback_error(cb) -> nil | {code, msg, calls}` (takes and clears it). `ffi_callback_free(cb) ->
   bool` releases the closure (and its interned strings). Variadic callbacks are not supported.
+- **C header parsing**: `ffi_parse_header(source_text) -> parsed` and `ffi_load_header(path) -> parsed`
+  parse a C header into a map `{structs, typedefs, enums, constants, functions, warnings}`:
+  - `structs: {Name: {fields: [{name, ctype, array}]}}` (fields normalized to `ffi_call` type names;
+    bitfields are laid out as their declared base type, nested struct/union bodies are skipped with a warning);
+  - `typedefs: {Alias: ctype}` and `enums: {Name: {MEMBER: int}}`; `constants` merges enum members with
+    numeric `#define NAME <const-expr>` macros (simple constant expressions with `+ - * / % << >> & | ^ ~ ()`);
+  - `functions: {name: {ret, args: [{name?|nil, ctype}], variadic, sig}}` where `sig` can be passed straight
+    to `ffi_call`; `static inline` function bodies and function-like macros are skipped; opaque pointer
+    targets (`FILE*`) become `void*`, defined struct pointers keep `Struct*`, function-pointer params
+    become `ptr`; unresolved array lengths degrade to a pointer with a warning; export macros (`API_EXPORT int`)
+    and `__attribute__((...))` noise are stripped.
+  `ffi_define_structs(parsed) -> [registered names]` registers every struct from the parsed map (dependency
+  order; pointer cycles are broken by using `void*` for still-pending struct pointers). Typical use:
+  `h = ffi_load_header("foo.h"); ffi_define_structs(h); lib = ffi_open("libfoo.so"); ffi_call(lib, "foo", h["functions"]["foo"]["sig"], [...])`.
 - Errors: bad signature/unknown type/missing symbol/missing library/unknown or closed handle `E_FFI`;
   missing struct field / wrong field list length / array length `E_ARGS`; wrong value type `E_TYPE`.
   Handles are small integers; double-close or use after close is `E_FFI`. `ffi_call`/`ffi_struct` etc.
@@ -824,6 +846,14 @@ r = await(t)
 ## System integration (`signal_*`, `watch_*`, `pid`)
 
 - `pid() -> int` (current process id), `pid_alive(pid) -> bool` (`kill(pid, 0)`; EPERM counts as alive).
+- `daemonize(opts?) -> {pid, forked, respawned, setsid, stdout, stderr, pid_file}` (Unix): detaches the
+  process. opts: `{pid_file?, chdir?, stdin?: "/dev/null", stdout?: "/dev/null", stderr?: stdout, fork?: true,
+  setsid?: true}` — `stdout`/`stderr` default to `/dev/null`, `fork: false` detaches in-process
+  (`setsid` + `chdir` + `dup2` stdio + pid file). With the default `fork: true` the runtime re-execs itself
+  as a detached child running the same plan with `AIL2_DAEMON_CHILD=1` (forking a threaded evaluator is
+  unsafe) and the parent exits 0 immediately; the child's `daemonize()` returns the PID without respawning.
+  Call it first and make later nodes depend on it (`d = daemonize(...); work = when d { info => ... }`) —
+  nodes evaluated before it also run once in the parent.
 - Signals (Unix; plain handles + builtins, no callbacks in signal context):
   `signal_subscribe(names) -> handle` installs handlers for the given signals — names like `"int"`,
   `"SIGTERM"`, `"hup"`, `"usr1"`, `"usr2"`, `"alrm"`, `"chld"`, `"pipe"`, `"winch"` or numbers 1..=64,

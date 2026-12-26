@@ -50,8 +50,8 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M2b | **Mutable containers** | O(n) incremental build of big lists/maps (`vec_*` / `dict_*` handles, like `cell`); immutable append/`put` cost O(n) per step | **Done (v1)** — interp + AOT, `put` is copy-on-write |
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH`; tail calls reuse the frame | **Done (v1)** — self + mutual tail recursion, interp + AOT |
 | M3b | **Mutual recursion** | lambda nodes that reference each other form a group and are evaluated together | **Done (v1)** — interp + AOT |
-| M3c | **Thicker static checks** | lambda-call and builtin arity, builtin strict arg kinds, builtin return kind vs contract, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v2)** — types beyond primitive kinds still runtime |
-| M4 | **Concurrency primitives** | `task`/`await`/`cancel`/`cancelled`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v2)** — cooperative task cancellation: checkpoints in `loop_while`/`fold_while`/`fold`, `sleep_ms`, `recv`, blocking `send`, `await` (propagates to the awaited task), `E_CANCELLED`; `std/async::timeout` now cancels on expiry |
+| M3c | **Thicker static checks** | lambda-call and builtin arity, builtin strict arg kinds, builtin return kind vs contract, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v6)** — typed lambda params `(x: number)`, `get`/`get_or` map value kinds, `map` callback body kinds, list/record/map shape compatibility; unknown sources stay runtime |
+| M4 | **Concurrency primitives** | `task`/`await`/`cancel`/`cancelled`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v3)** — cooperative task cancellation: checkpoints in `loop_while`/`fold_while`/`fold`, `sleep_ms`, `recv`, blocking `send`, `await` (propagates to the awaited task), blocking socket ops (`net_accept`/`net_read*`/`net_write`, ~20 ms slices), `E_CANCELLED`; `std/async::timeout` now cancels on expiry |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
 | M7 | **Raw sockets + DNS** | TCP/UDP/Unix/IPv6 handles, own DNS client (A/AAAA/CNAME, TCP fallback) | **Done (v1)** — `net_*` builtins, interp + AOT |
 | M9 | **Protocol modules (AIL-source)** | Redis RESP2, SMTP (plain/STARTTLS/TLS, AUTH PLAIN, dot-stuffing), MQTT 3.1.1 (connect/publish/subscribe/ping), PostgreSQL v3 (MD5/SCRAM-SHA-256/TLS, simple + extended queries) on top of `net_*` + `net_tls_connect` | **Done (v1)** — `std/redis`, `std/smtp`, `std/mqtt`, `std/postgres` |
@@ -148,7 +148,8 @@ r = await(t)                        # joins the task; errors raised inside a tas
   value (a task error propagates with its original code; awaiting twice/unknown handle is `E_CHANNEL`).
   A task never awaited is simply detached. `cancel(h) -> bool` requests cooperative cancellation and
   `cancelled() -> bool` queries the current task; cancel checkpoints (in `loop_while`, `fold_while`,
-  `fold`, `sleep_ms`, blocking `recv`/`send`, `await`) raise the catchable `E_CANCELLED`. Cancelling a
+  `fold`, `sleep_ms`, blocking `recv`/`send`, `await`, and blocking socket calls `net_accept`/`net_read`/
+  `net_read_exact`/`net_read_all`/`net_write`, which wait in ~20 ms slices) raise the catchable `E_CANCELLED`. Cancelling a
   task blocked in `await` forwards the request to the awaited task and returns its handle to the table. `fn` must be zero-arg (`fn() => ...`); closures capture values
   at creation, so pass handles (channel/cell/buffer ids) rather than expecting mutation of outer nodes.
 - `channel([capacity])`: `send(ch, v)` (blocks when a bounded channel is full; `E_CHANNEL` after close),
@@ -202,17 +203,27 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 | `when` over bool not exhaustive | `b: bool = …; when b { true => 1 }` | `when over bool is not exhaustive: missing false arm` |
 | `when` over nil without `nil =>`/catch-all | `when nil { 1 => 2 }` | `when over nil needs a nil => or catch-all arm` |
 | file effect conflict | write then read same literal path, unordered | `effect conflict: …` |
-| builtin argument count | `len()`, `get(m)`, `vec_push(v)`, `merge({a: 1})` | `builtin `len` expects 1 arg, got 0` / `builtin `merge` expects at least 2 args, got 1` (table derived from runtime `need`/`need_args`, 323 names, variadic `print`/`merge` handled) |
+| builtin argument count | `len()`, `get(m)`, `vec_push(v)`, `merge({a: 1})` | `builtin `len` expects 1 arg, got 0` / `builtin `merge` expects at least 2 args, got 1` (table derived from runtime `need`/`need_args`, 327 names, variadic `print`/`merge` handled) |
+| lambda parameter type | `f = fn(x: number) => x; f("s")`; `map(["a"], (x: number) => x)`; `loop_while("x", (v: number) => true, ...)` | `lambda `f` parameter 1 expects number, got string` / `lambda parameter `x` expects number, but `map` yields list elements of string` / `loop_while state is string` — annotations become local contracts for the body (`when x { "a" => ... }` dead-arm check fires) and are re-checked at runtime (`E_TYPE`) |
 | builtin argument kind (strict builtins) | `upper(5)`, `keys([1,2])`, `map(fn(y) => y, xs)`, `join("-", "ab")`, `range("a")`, `int(true)` | `builtin `upper` argument 1 expects string, got number` (`map` swapped-args gives `argument 1 expects list, got fn`) |
 | contract vs builtin return kind | `x: number = upper("a")`, `y: string = len("a")` | `contract number wants number, expression is string` (`str/json/upper/...` → string, `len/sum/int/...` → number, `split/keys/map/...` → list, `put/merge` → map) |
 | contract vs literal list/map/record shape | `p: record{x: number, y: string} = {x: 1, y: 2}` | `contract record{x: number, y: string} at field `y`: contract string wants string, expression is number` (`missing field`, `at item 2`, `at key `b``, `map keys must be strings`, `matches none of the union alternatives`, recursive through aliases) |
 | contract vs node reference with a declared contract | `a: list<number> = [1]; b: list<string> = a`; `p: record{x: number} = {x: 1}; q: record{x: number, y: string} = p`; `m: map<string, number> = p` | `contract list<string> element: …` / `at field `x`: …` / `missing field `y`` / `at key `x`: …` — structural compatibility (list element, map key/value, record fields, optional, union: compatible when any alternative matches; optional/unknown stay conservative) |
 
+Lambda parameters may carry type annotations: `(x: number, y: string) => ...`, `x: number => ...` or
+`fn(x: number) => ...` (type expressions include records, lists, maps, unions). Annotations are checked at
+every call site the checker can see (direct lambda calls, node lambda calls, `map`/`filter`/`flat_map`/
+`any`/`all`/`find`/`find_index`/`sort_by`/`count` element kinds, `fold`/`fold_while` element and
+`loop_while` state kinds) and enforced at runtime in `call_lambda` / generated AOT closures (`E_TYPE`).
+Annotated parameters act as local contracts inside the body, so `when` dead arms and `map` result kinds
+inside the lambda are inferred. Untyped parameters stay unknown.
+
 Deliberately still runtime (not inferred statically): contracts on expressions whose shape is not
 literal or a declared-contract node reference (computed lists/maps from builtins such as `split` /
-`keys`), lambda parameter types (there is no fn type annotation), `when` over values of unknown kind
-(a dynamic subject still raises catchable `E_MATCH` via `attempt`), argument kinds of builtins called with
-unknown-kind values or lexically shadowed names (node contracts do not leak into lambda params/`let` binds).
+`keys`), unannotated lambda parameter types, `get(m, k)` when `k` is not a simple string literal or `m`
+has no `map<K, V>` contract, `when` over values of unknown kind (a dynamic subject still raises catchable
+`E_MATCH` via `attempt`), argument kinds of builtins called with unknown-kind values or lexically
+shadowed names.
 
 ## M3d: Tail-call elimination (interp + AOT)
 

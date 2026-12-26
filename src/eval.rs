@@ -89,6 +89,7 @@ pub const BUILTINS: &[&str] = &[
     // stdlib (src/stdlib.rs)
     "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit",
     "ffi_open", "ffi_call", "ffi_close", "ffi_struct", "ffi_alloc", "ffi_free", "ffi_get", "ffi_set", "ffi_callback", "ffi_callback_free", "ffi_callback_error",
+    "ffi_parse_header", "ffi_load_header", "ffi_define_structs", "daemonize",
     "buf_new", "buf_from_bytes", "buf_to_bytes", "buf_len", "buf_get", "buf_set", "buf_push", "buf_fill", "buf_slice", "buf_copy",
     "task", "await", "cancel", "cancelled", "channel", "send", "recv", "try_recv", "close", "cell", "cell_get", "cell_set", "cell_update",
     "vec_new", "vec_from", "vec_push", "vec_get", "vec_set", "vec_len", "vec_pop", "vec_to_list", "vec_slice", "vec_extend", "vec_clear",
@@ -272,6 +273,10 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "ffi_callback" => (2, 2),
         "ffi_callback_free" => (1, 1),
         "ffi_callback_error" => (1, 1),
+        "ffi_parse_header" => (1, 1),
+        "ffi_load_header" => (1, 1),
+        "ffi_define_structs" => (1, 2),
+        "daemonize" => (0, 1),
         "buf_new" => (1, 2),
         "buf_from_bytes" => (1, 1),
         "buf_to_bytes" => (1, 1),
@@ -517,7 +522,7 @@ pub fn collect_refs(expr: &Expr, bound: &mut Vec<String>, out: &mut BTreeSet<Str
         Expr::Index(a, b) => { collect_refs(a, bound, out); collect_refs(b, bound, out); }
         Expr::Unary(_, e) => collect_refs(e, bound, out),
         Expr::Binary(_, a, b) => { collect_refs(a, bound, out); collect_refs(b, bound, out); }
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, body, .. } => {
             let added: Vec<String> = params.iter().filter(|p| !bound.contains(p)).cloned().collect();
             for p in &added { bound.push(p.clone()); }
             collect_refs(body, bound, out);
@@ -729,14 +734,60 @@ fn check_when_static(subject: &Expr, arms: &[crate::ast::Arm], node: &str, line:
     }
 }
 
-fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<String, usize>, contracts: &BTreeMap<String, Option<TypeExpr>>, bound: &mut Vec<String>, errors: &mut Vec<AilError>) {
+/// Static check of typed lambda parameters passed to builtins whose callback input kind is known
+/// (`map/filter/...` element kind, `fold`/`fold_while` element, `loop_while` state).
+fn check_builtin_lambda_arg(name: &str, args: &[Expr], node: &str, line: usize, contracts: &BTreeMap<String, Option<TypeExpr>>, errors: &mut Vec<AilError>) {
+    let elem_spec: Option<(usize, usize, usize)> = match name {
+        "map" | "filter" | "flat_map" | "any" | "all" | "find" | "find_index" | "sort_by" | "count" => Some((1, 0, 0)),
+        "fold" | "fold_while" => Some((2, 0, 1)),
+        _ => None,
+    };
+    if let Some((lidx, srcidx, pidx)) = elem_spec {
+        if let (Some(Expr::Lambda { params, ptypes, .. }), Some(src)) = (args.get(lidx), args.get(srcidx)) {
+            if let (Some(Some(pt)), Some(pname)) = (ptypes.get(pidx), params.get(pidx)) {
+                if let (Some(want), Some(got)) = (simple_kind(pt), infer_elem_kind(src, contracts)) {
+                    if want != got {
+                        errors.push(AilError::new("E_STATIC", format!("node `{node}`: lambda parameter `{pname}` expects {want}, but `{name}` yields list elements of {got}")).with_node(node).with_line(line));
+                    }
+                }
+            }
+        }
+    }
+    if name == "loop_while" && args.len() == 3 {
+        if let Some(init_ty) = infer_type_of(&args[0], contracts) {
+            let got = simple_kind(&init_ty);
+            for lidx in [1usize, 2usize] {
+                if let Expr::Lambda { params, ptypes, .. } = &args[lidx] {
+                    if let (Some(Some(pt)), Some(pname)) = (ptypes.first(), params.first()) {
+                        if let (Some(want), Some(g)) = (simple_kind(pt), got) {
+                            if want != g {
+                                errors.push(AilError::new("E_STATIC", format!("node `{node}`: lambda parameter `{pname}` expects {want}, but loop_while state is {g}")).with_node(node).with_line(line));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<String, (usize, Vec<Option<TypeExpr>>)>, contracts: &BTreeMap<String, Option<TypeExpr>>, bound: &mut Vec<String>, errors: &mut Vec<AilError>) {
     match e {
         Expr::Call(callee, args) => {
             if let Expr::Ident(n) = &**callee {
                 if !bound.iter().any(|b| b == n) {
-                    if let Some(ar) = fn_arity.get(n) {
+                    if let Some((ar, ptys)) = fn_arity.get(n) {
                         if args.len() != *ar {
                             errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to lambda `{n}` expects {ar} args, got {}", args.len())).with_node(node).with_line(line));
+                        }
+                        for (i, pt) in ptys.iter().enumerate() {
+                            if let (Some(t), Some(a)) = (pt, args.get(i)) {
+                                if let (Some(want), Some(got)) = (simple_kind(t), infer_kind(a, contracts)) {
+                                    if want != got {
+                                        errors.push(AilError::new("E_STATIC", format!("node `{node}`: lambda `{n}` parameter {} expects {want}, got {got}", i + 1)).with_node(node).with_line(line));
+                                    }
+                                }
+                            }
                         }
                     } else if is_builtin(n) {
                         if let Some((lo, hi)) = builtin_arity(n) {
@@ -768,6 +819,22 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
                     }
                 }
             }
+            if let Expr::Lambda { params, ptypes, .. } = &**callee {
+                for (i, pt) in ptypes.iter().enumerate() {
+                    if let (Some(t), Some(a), Some(p)) = (pt, args.get(i), params.get(i)) {
+                        if let (Some(want), Some(got)) = (simple_kind(t), infer_kind(a, contracts)) {
+                            if want != got {
+                                errors.push(AilError::new("E_STATIC", format!("node `{node}`: lambda parameter `{p}` expects {want}, got {got}")).with_node(node).with_line(line));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Expr::Ident(n) = &**callee {
+                if !bound.iter().any(|b| b == n) && is_builtin(n) {
+                    check_builtin_lambda_arg(n, args, node, line, contracts, errors);
+                }
+            }
             check_expr_static(callee, node, line, fn_arity, contracts, bound, errors);
             for a in args { check_expr_static(a, node, line, fn_arity, contracts, bound, errors); }
         }
@@ -781,10 +848,15 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
                 check_expr_static(&arm.body, node, line, fn_arity, contracts, &mut b2, errors);
             }
         }
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, ptypes, body } => {
             let mut b2 = bound.clone();
             b2.extend(params.iter().cloned());
-            check_expr_static(body, node, line, fn_arity, contracts, &mut b2, errors);
+            // Annotated parameters become locally typed for body checks (e.g. `when x { ... }`).
+            let mut lc = contracts.clone();
+            for (i, p) in params.iter().enumerate() {
+                if let Some(Some(t)) = ptypes.get(i) { lc.insert(p.clone(), Some(t.clone())); }
+            }
+            check_expr_static(body, node, line, fn_arity, &lc, &mut b2, errors);
         }
         Expr::Let(n, v, body) => {
             check_expr_static(v, node, line, fn_arity, contracts, bound, errors);
@@ -853,8 +925,8 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         }
     }
     // Lambda-call arity and `when` exhaustiveness / no-match checks.
-    let fn_arity: BTreeMap<String, usize> = plan.nodes.iter().filter_map(|n| match &n.expr {
-        Expr::Lambda { params, .. } => Some((n.name.clone(), params.len())),
+    let fn_arity: BTreeMap<String, (usize, Vec<Option<TypeExpr>>)> = plan.nodes.iter().filter_map(|n| match &n.expr {
+        Expr::Lambda { params, ptypes, .. } => Some((n.name.clone(), (params.len(), ptypes.clone()))),
         _ => None,
     }).collect();
     for n in &plan.nodes {
@@ -1213,15 +1285,33 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::Hole { contract, .. } => simple_kind(contract),
         Expr::Unary(op, _) if op == "!" => Some("bool"),
         Expr::Unary(op, _) if op == "-" => Some("number"),
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") => {
+            let ka = infer_kind(a, contracts);
+            let kb = infer_kind(b, contracts);
+            if ka == Some("number") && kb == Some("number") { Some("number") }
+            else if op == "+" && ka == Some("string") && kb == Some("string") { Some("string") }
+            else { None }
+        }
         Expr::Binary(op, _, _) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||") => Some("bool"),
         Expr::Ident(name) => contracts.get(name).and_then(|c| c.as_ref()).and_then(simple_kind),
         Expr::Let(_, _, body) => infer_kind(body, contracts),
-        Expr::Call(f, _) => match &**f {
+        Expr::Call(f, args) => match &**f {
             Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "read_bytes_range" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "bytes_from_f64" | "bytes_from_f32" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "chacha20_xor" | "chacha20_poly1305_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes") => Some("bytes"),
             Expr::Ident(n) if matches!(n.as_str(), "str" | "json" | "type" | "upper" | "lower" | "trim" | "replace" | "join" | "read_file" | "b64_encode" | "hex_encode" | "url_encode") => Some("string"),
             Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines") => Some("number"),
-            Expr::Ident(n) if matches!(n.as_str(), "split" | "lines" | "keys" | "entries" | "values" | "range" | "sort" | "map" | "filter" | "glob" | "args" | "uniq" | "rev" | "flat_map") => Some("list"),
-            Expr::Ident(n) if matches!(n.as_str(), "put" | "merge" | "parse_query" | "parse_url" | "date_parts" | "dict_to_map") => Some("map"),
+            Expr::Ident(n) if matches!(n.as_str(), "split" | "lines" | "keys" | "entries" | "values" | "range" | "sort" | "map" | "filter" | "glob" | "args" | "uniq" | "rev" | "flat_map" | "ffi_define_structs") => Some("list"),
+            Expr::Ident(n) if matches!(n.as_str(), "put" | "merge" | "parse_query" | "parse_url" | "date_parts" | "dict_to_map" | "ffi_parse_header" | "ffi_load_header" | "daemonize") => Some("map"),
+            Expr::Ident(n) if matches!(n.as_str(), "get" | "get_or") => {
+                match (args.first(), args.get(1)) {
+                    (Some(Expr::Ident(m)), Some(Expr::Str(k))) if !k.contains('.') && !k.contains(':') => {
+                        match contracts.get(m).and_then(|c| c.as_ref()) {
+                            Some(TypeExpr::Map(Some((_, vt)))) => simple_kind(vt),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         },
         _ => None,
@@ -1253,7 +1343,17 @@ fn infer_elem_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) 
                 match f.as_str() {
                     "split" | "lines" | "keys" | "args" | "glob" => Some("string"),
                     "range" | "bytes_to_ints" => Some("number"),
-                    "filter" | "sort" | "uniq" | "rev" | "slice" => infer_elem_kind(args.first()?, contracts),
+                    "filter" | "sort" | "sort_by" | "uniq" | "rev" | "slice" => infer_elem_kind(args.first()?, contracts),
+                    "map" => match args.get(1) {
+                        Some(Expr::Lambda { params, ptypes, body }) => {
+                            let mut lc = contracts.clone();
+                            if let (Some(p), Some(Some(t))) = (params.first(), ptypes.first()) {
+                                lc.insert(p.clone(), Some(t.clone()));
+                            }
+                            infer_kind(body, &lc)
+                        }
+                        _ => None,
+                    },
                     "values" => match args.first() {
                         Some(Expr::Ident(n)) => match contracts.get(n).and_then(|c| c.as_ref()) {
                             Some(TypeExpr::Map(Some((_, vt)))) => simple_kind(vt),
@@ -1614,7 +1714,7 @@ fn rewrite_range_refs(e: &Expr, ranges: &HashMap<String, Vec<Expr>>, hit: &mut B
         Expr::Index(a, b) => Expr::Index(Box::new(rewrite_range_refs(a, ranges, hit)), Box::new(rewrite_range_refs(b, ranges, hit))),
         Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(rewrite_range_refs(x, ranges, hit))),
         Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(rewrite_range_refs(a, ranges, hit)), Box::new(rewrite_range_refs(b, ranges, hit))),
-        Expr::Lambda { params, body } => Expr::Lambda { params: params.clone(), body: Box::new(rewrite_range_refs(body, ranges, hit)) },
+        Expr::Lambda { params, ptypes, body } => Expr::Lambda { params: params.clone(), ptypes: ptypes.clone(), body: Box::new(rewrite_range_refs(body, ranges, hit)) },
         Expr::When { subject, arms } => Expr::When {
             subject: Box::new(rewrite_range_refs(subject, ranges, hit)),
             arms: arms.iter().map(|a| crate::ast::Arm {
@@ -1692,7 +1792,7 @@ fn collect_free_occ(expr: &Expr, bound: &mut Vec<String>, out: &mut Vec<String>)
         Expr::Index(a, b) => { collect_free_occ(a, bound, out); collect_free_occ(b, bound, out); }
         Expr::Unary(_, e) => collect_free_occ(e, bound, out),
         Expr::Binary(_, a, b) => { collect_free_occ(a, bound, out); collect_free_occ(b, bound, out); }
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, body, .. } => {
             let added: Vec<String> = params.iter().filter(|p| !bound.contains(p)).cloned().collect();
             for p in &added { bound.push(p.clone()); }
             collect_free_occ(body, bound, out);
@@ -1735,9 +1835,9 @@ fn subst_var(e: &Expr, from: &str, to: &Expr) -> Expr {
         Expr::Index(a, b) => Expr::Index(Box::new(subst_var(a, from, to)), Box::new(subst_var(b, from, to))),
         Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(subst_var(x, from, to))),
         Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(subst_var(a, from, to)), Box::new(subst_var(b, from, to))),
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, ptypes, body } => {
             if params.iter().any(|p| p == from) { e.clone() }
-            else { Expr::Lambda { params: params.clone(), body: Box::new(subst_var(body, from, to)) } }
+            else { Expr::Lambda { params: params.clone(), ptypes: ptypes.clone(), body: Box::new(subst_var(body, from, to)) } }
         }
         Expr::Let(name, val, body) => {
             let val2 = subst_var(val, from, to);
@@ -1774,7 +1874,7 @@ fn simplify_projection(e: &Expr) -> Expr {
         Expr::Call(f, args) => Expr::Call(Box::new(rec(f)), args.iter().map(rec).collect()),
         Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(rec(x))),
         Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(rec(a)), Box::new(rec(b))),
-        Expr::Lambda { params, body } => Expr::Lambda { params: params.clone(), body: Box::new(rec(body)) },
+        Expr::Lambda { params, ptypes, body } => Expr::Lambda { params: params.clone(), ptypes: ptypes.clone(), body: Box::new(rec(body)) },
         Expr::Let(n, v, b) => Expr::Let(n.clone(), Box::new(rec(v)), Box::new(rec(b))),
         Expr::Index(a, b) => {
             let sa = rec(a); let sb = rec(b);
@@ -1803,7 +1903,7 @@ fn fuse_fold_map(e: &Expr, counter: &mut usize) -> Expr {
         Expr::Index(a, b) => Expr::Index(Box::new(fuse_fold_map(a, counter)), Box::new(fuse_fold_map(b, counter))),
         Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(fuse_fold_map(x, counter))),
         Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(fuse_fold_map(a, counter)), Box::new(fuse_fold_map(b, counter))),
-        Expr::Lambda { params, body } => Expr::Lambda { params: params.clone(), body: Box::new(fuse_fold_map(body, counter)) },
+        Expr::Lambda { params, ptypes, body } => Expr::Lambda { params: params.clone(), ptypes: ptypes.clone(), body: Box::new(fuse_fold_map(body, counter)) },
         Expr::Let(n, v, b) => Expr::Let(n.clone(), Box::new(fuse_fold_map(v, counter)), Box::new(fuse_fold_map(b, counter))),
         Expr::When { subject, arms } => Expr::When {
             subject: Box::new(fuse_fold_map(subject, counter)),
@@ -1819,8 +1919,9 @@ fn fuse_fold_map(e: &Expr, counter: &mut usize) -> Expr {
         if matches!(&**callee, Expr::Ident(n) if n == "fold") && args.len() == 3 {
             if let Expr::Call(mc, margs) = &args[0] {
                 if matches!(&**mc, Expr::Ident(n) if n == "map") && margs.len() == 2 {
-                    if let (Expr::Lambda { params: fp, body: fb }, Expr::Lambda { params: gp, body: gb }) = (&margs[1], &args[2]) {
-                        if fp.len() == 1 && gp.len() == 2 && expr_is_pure_arith(fb, false) && expr_is_pure_arith(gb, true) {
+                    if let (Expr::Lambda { params: fp, ptypes: fpt, body: fb }, Expr::Lambda { params: gp, ptypes: gpt, body: gb }) = (&margs[1], &args[2]) {
+                        if fpt.iter().all(|t| t.is_none()) && gpt.iter().all(|t| t.is_none())
+                            && fp.len() == 1 && gp.len() == 2 && expr_is_pure_arith(fb, false) && expr_is_pure_arith(gb, true) {
                             let mut free = free_var_set(fb);
                             for v in free_var_set(gb) { free.insert(v); }
                             let mut fx;
@@ -1838,7 +1939,7 @@ fn fuse_fold_map(e: &Expr, counter: &mut usize) -> Expr {
                             let new_fold = Expr::Call(callee.clone(), vec![
                                 margs[0].clone(),
                                 args[1].clone(),
-                                Expr::Lambda { params: vec![fa, fx], body: Box::new(body) },
+                                Expr::Lambda { params: vec![fa, fx], ptypes: vec![None, None], body: Box::new(body) },
                             ]);
                             return fuse_fold_map(&new_fold, counter);
                         }
@@ -1861,8 +1962,8 @@ pub fn optimize_plan(plan: &Plan) -> Plan {
         if n.contract.is_some() || expr_has_hole(&n.expr) { continue; }
         if let Expr::Call(c, args) = &n.expr {
             if matches!(&**c, Expr::Ident(nm) if nm == "map") && args.len() == 2 {
-                if let Expr::Lambda { params, body } = &args[1] {
-                    if params.len() == 1 && expr_is_pure_arith(body, false) {
+                if let Expr::Lambda { params, ptypes, body } = &args[1] {
+                    if ptypes.iter().all(|t| t.is_none()) && params.len() == 1 && expr_is_pure_arith(body, false) {
                         all_maps.insert(n.name.clone(), n.expr.clone());
                         let count = occ.iter().filter(|x| *x == &n.name).count();
                         if count == 1 { candidate.insert(n.name.clone(), n.expr.clone()); }
@@ -1907,10 +2008,10 @@ fn replace_idents(e: &Expr, subs: &HashMap<String, Expr>) -> Expr {
         Expr::Index(a, b) => Expr::Index(Box::new(replace_idents(a, subs)), Box::new(replace_idents(b, subs))),
         Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(replace_idents(x, subs))),
         Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(replace_idents(a, subs)), Box::new(replace_idents(b, subs))),
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, ptypes, body } => {
             let mut sub2 = subs.clone();
             for p in params { sub2.remove(p); }
-            Expr::Lambda { params: params.clone(), body: Box::new(replace_idents(body, &sub2)) }
+            Expr::Lambda { params: params.clone(), ptypes: ptypes.clone(), body: Box::new(replace_idents(body, &sub2)) }
         }
         Expr::Let(name, val, body) => {
             let v2 = replace_idents(val, subs);
@@ -1950,10 +2051,10 @@ fn inline_map_in_fold(e: &Expr, maps: &HashMap<String, Expr>) -> Expr {
         Expr::Index(a, b) => Expr::Index(Box::new(inline_map_in_fold(a, maps)), Box::new(inline_map_in_fold(b, maps))),
         Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(inline_map_in_fold(x, maps))),
         Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(inline_map_in_fold(a, maps)), Box::new(inline_map_in_fold(b, maps))),
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, ptypes, body } => {
             let mut sub = maps.clone();
             for p in params { sub.remove(p); }
-            Expr::Lambda { params: params.clone(), body: Box::new(inline_map_in_fold(body, &sub)) }
+            Expr::Lambda { params: params.clone(), ptypes: ptypes.clone(), body: Box::new(inline_map_in_fold(body, &sub)) }
         }
         Expr::Let(name, val, body) => {
             let v2 = inline_map_in_fold(val, maps);
@@ -1992,7 +2093,7 @@ pub fn lambda_groups(plan: &Plan) -> HashMap<String, Vec<String>> {
     for (i, n) in names.iter().enumerate() {
         let node = lams[n];
         let mut refs = BTreeSet::new();
-        if let Expr::Lambda { params, body } = &node.expr {
+        if let Expr::Lambda { params, body, .. } = &node.expr {
             collect_refs(body, &mut params.clone(), &mut refs);
         }
         for r in refs {
@@ -2038,8 +2139,8 @@ pub fn eval_lambda_group(nodes: &[Node], globals: &Arc<BTreeMap<String, Value>>,
     let cell: Arc<std::sync::OnceLock<Vec<(String, Arc<crate::value::Lambda>)>>> = Arc::new(std::sync::OnceLock::new());
     let mut lams: Vec<(String, Arc<crate::value::Lambda>)> = Vec::new();
     for n in nodes {
-        let (params, body) = match &n.expr {
-            Expr::Lambda { params, body } => (params, body),
+        let (params, ptypes, body) = match &n.expr {
+            Expr::Lambda { params, ptypes, body } => (params, ptypes, body),
             _ => return Err(AilError::new("E_CYCLE", format!("node `{}` is not a lambda and cannot join a mutually recursive group", n.name)).with_node(&n.name).with_line(n.line)),
         };
         let mut refs = BTreeSet::new();
@@ -2048,6 +2149,7 @@ pub fn eval_lambda_group(nodes: &[Node], globals: &Arc<BTreeMap<String, Value>>,
         let proto = compile_lambda(params, &[], body, globals, self_name.as_deref(), &names).map(Arc::new);
         lams.push((n.name.clone(), Arc::new(crate::value::Lambda {
             params: params.clone(),
+            ptypes: ptypes.clone(),
             body: (**body).clone(),
             globals: Arc::clone(globals),
             locals: Vec::new(),
@@ -2235,6 +2337,15 @@ fn call_lambda(l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes:
     if args.len() != l.params.len() {
         return Err(err("E_ARITY", format!("lambda expects {} args, got {}", l.params.len(), args.len()), node));
     }
+    for (i, pt) in l.ptypes.iter().enumerate() {
+        if let Some(t) = pt {
+            if let (Some(p), Some(v)) = (l.params.get(i), args.get(i)) {
+                if !t.matches(v) {
+                    return Err(err("E_TYPE", format!("lambda parameter `{p}` expects {} (got {})", t.show(), v.display()), node));
+                }
+            }
+        }
+    }
     if let Some(proto) = &l.proto {
         return run_proto(proto, l, args, node, holes);
     }
@@ -2318,7 +2429,7 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
             frame.push((name.as_str(), v));
             eval_expr_impl(body, globals, &frame, node, holes, false)
         }
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, ptypes, body } => {
             let mut self_name: Option<String> = None;
             if top {
                 let mut refs = BTreeSet::new();
@@ -2328,6 +2439,7 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
             let proto = compile_lambda(params, locals, body, globals, self_name.as_deref(), &[]).map(Arc::new);
             Ok(Value::Lambda(Arc::new(crate::value::Lambda {
                 params: params.clone(),
+                ptypes: ptypes.clone(),
                 body: (**body).clone(),
                 globals: Arc::clone(globals),
                 locals: locals.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
@@ -6900,16 +7012,16 @@ pub mod rt {
     use super::*;
 
     /// AOT: build a recursive lambda node as a VM lambda (shares Proto/TCO/depth guard with the interpreter).
-    pub fn make_rec_lambda(params: Vec<String>, body: crate::ast::Expr, globals: Vec<(String, Value)>, self_name: Option<String>) -> Value {
+    pub fn make_rec_lambda(params: Vec<String>, ptypes: Vec<Option<crate::ast::TypeExpr>>, body: crate::ast::Expr, globals: Vec<(String, Value)>, self_name: Option<String>) -> Value {
         let g: Arc<BTreeMap<String, Value>> = Arc::new(globals.into_iter().collect());
         let proto = compile_lambda(&params, &[], &body, &g, self_name.as_deref(), &[]).map(Arc::new);
-        Value::Lambda(Arc::new(crate::value::Lambda { params, body, globals: g, locals: Vec::new(), proto, self_name, group: None }))
+        Value::Lambda(Arc::new(crate::value::Lambda { params, ptypes, body, globals: g, locals: Vec::new(), proto, self_name, group: None }))
     }
 
     /// AOT: build a mutually recursive lambda group as VM lambdas sharing one group cell.
-    pub fn make_lambda_group(members: Vec<(String, Vec<String>, crate::ast::Expr)>, globals: Vec<(String, Value)>) -> Result<Vec<(String, Value)>, AilError> {
+    pub fn make_lambda_group(members: Vec<(String, Vec<String>, Vec<Option<crate::ast::TypeExpr>>, crate::ast::Expr)>, globals: Vec<(String, Value)>) -> Result<Vec<(String, Value)>, AilError> {
         let g: Arc<BTreeMap<String, Value>> = Arc::new(globals.into_iter().collect());
-        let nodes: Vec<Node> = members.into_iter().map(|(name, params, body)| Node { name, contract: None, expr: Expr::Lambda { params, body: Box::new(body) }, line: 0 }).collect();
+        let nodes: Vec<Node> = members.into_iter().map(|(name, params, ptypes, body)| Node { name, contract: None, expr: Expr::Lambda { params, ptypes, body: Box::new(body) }, line: 0 }).collect();
         let empty: HashMap<String, Value> = HashMap::new();
         eval_lambda_group(&nodes, &g, &empty)
     }

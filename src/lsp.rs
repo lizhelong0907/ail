@@ -351,7 +351,7 @@ fn expr_idents(e: &Expr, out: &mut Vec<String>) {
         Expr::Index(a, b) => { expr_idents(a, out); expr_idents(b, out); }
         Expr::Unary(_, a) => expr_idents(a, out),
         Expr::Binary(_, a, b) => { expr_idents(a, out); expr_idents(b, out); }
-        Expr::Lambda { params, body } => {
+        Expr::Lambda { params, body, .. } => {
             let mut inner = Vec::new();
             expr_idents(body, &mut inner);
             for n in inner { if !params.contains(&n) { out.push(n); } }

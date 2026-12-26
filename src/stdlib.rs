@@ -3,7 +3,7 @@
 //! exposed in both interpreter and AOT (this file is embedded by codegen).
 #![allow(dead_code, unused_variables)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use crate::eval::AilError;
 use crate::value::Value;
@@ -348,6 +348,10 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "ffi_callback" => Some(b_ffi_callback(args, node)),
         "ffi_callback_free" => Some(b_ffi_callback_free(args, node)),
         "ffi_callback_error" => Some(b_ffi_callback_error(args, node)),
+        "ffi_parse_header" => Some(b_ffi_parse_header(args, node)),
+        "ffi_load_header" => Some(b_ffi_load_header(args, node)),
+        "ffi_define_structs" => Some(b_ffi_define_structs(args, node)),
+        "daemonize" => Some(b_daemonize(args, node)),
         _ => None,
     }
 }
@@ -4619,11 +4623,12 @@ fn ws_send_reply<W: std::io::Write + ?Sized>(w: &mut W, reply: &Value, deflate: 
     Err(format!("invalid handler reply type {}", reply.type_name()))
 }
 
-fn ws_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, max_messages: i64, counter: Arc<std::sync::atomic::AtomicI64>, tls_ctx: Option<Arc<TlsServerCtx>>, allow_deflate: bool, allowed_subprotocols: Vec<String>) {
+fn ws_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, max_messages: i64, counter: Arc<std::sync::atomic::AtomicI64>, tls_ctx: Option<Arc<TlsServerCtx>>, allow_deflate: bool, allowed_subprotocols: Vec<String>, policy: Option<Arc<HttpPolicy>>) {
     use std::io::Write;
     use std::sync::atomic::Ordering;
     // Windows accept() from a nonblocking listener can leave the accepted socket nonblocking.
     let _ = raw_stream.set_nonblocking(false);
+    let peer_ip = raw_stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
     let tmo = timeout_ms.max(1);
     let mut stream = if let Some(ctx) = tls_ctx {
         let _ = raw_stream.set_read_timeout(Some(std::time::Duration::from_millis(tmo as u64)));
@@ -4643,6 +4648,32 @@ fn ws_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: Stri
     if req_parts.len() < 3 || req_parts[0] != "GET" {
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
+    }
+    // Same policy as http_serve: per-IP token-bucket rate limit, bearer token, AIL auth callback.
+    if let Some(p) = policy.as_deref() {
+        let (path, query) = match req_parts[1].find('?') {
+            Some(q) => (&req_parts[1][..q], &req_parts[1][q + 1..]),
+            None => (req_parts[1], ""),
+        };
+        let mut hm: BTreeMap<String, Value> = BTreeMap::new();
+        for (k, v) in &headers { hm.insert(k.to_ascii_lowercase(), Value::str(v.as_str())); }
+        let req = map_of(vec![
+            ("method", Value::str(req_parts[0])),
+            ("path", Value::str(path)),
+            ("query", Value::str(query)),
+            ("headers", Value::map(hm)),
+            ("remote", Value::str(peer_ip.as_str())),
+            ("client_ip", Value::str(peer_ip.as_str())),
+        ]);
+        if let Some((st, hs, body)) = p.check(&req, &peer_ip, &node, holes.as_ref()) {
+            let reason = match st { 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 429 => "Too Many Requests", 500 => "Internal Server Error", _ => "Error" };
+            let mut resp = format!("HTTP/1.1 {st} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+            for (k, v) in &hs { resp.push_str(&format!("{k}: {v}\r\n")); }
+            resp.push_str("\r\n");
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+            return;
+        }
     }
     let upgrade_ok = headers.get("upgrade").map(|v| v.to_ascii_lowercase().contains("websocket")).unwrap_or(false);
     let conn_ok = headers.get("connection").map(|v| v.to_ascii_lowercase().contains("upgrade")).unwrap_or(false);
@@ -4764,6 +4795,7 @@ fn b_ws_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Res
         Some(Arc::new(tls_server_ctx_create(cert_path, tls_key.as_deref().unwrap_or(""), tls_client_ca.as_deref()).map_err(|e| err("E_TLS", e, node))?))
     } else { None };
     let tls_enabled = tls_ctx.is_some();
+    let policy = http_policy_from_opts("ws_serve", args.get(2), node)?;
     let listener = std::net::TcpListener::bind((host.as_str(), port as u16)).map_err(|e| err("E_WS", format!("ws_serve: bind {host}:{port}: {e}"), node))?;
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
     listener.set_nonblocking(max_connections > 0).map_err(|e| err("E_WS", format!("ws_serve: set_nonblocking: {e}"), node))?;
@@ -4784,8 +4816,9 @@ fn b_ws_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Res
                 let tc = tls_ctx.clone();
                 let ad = allow_deflate;
                 let aps = allowed_subprotocols.clone();
+                let pol = policy.clone();
                 match std::thread::Builder::new().name("ail2-ws".to_string()).spawn(move || {
-                    ws_serve_conn(stream, h, n, hs, timeout_ms, max_messages, mc, tc, ad, aps);
+                    ws_serve_conn(stream, h, n, hs, timeout_ms, max_messages, mc, tc, ad, aps, pol);
                 }) {
                     Ok(jh) => handles.push(jh),
                     Err(e) => {
@@ -14344,6 +14377,43 @@ fn http_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: St
     }
 }
 
+/// Build the `http_serve`/`ws_serve` security policy from the options map:
+/// `rate_limit` (number or {rate, burst}), `bearer_token`, `auth: fn(req) -> bool | {allow, status?, body?, headers?}`.
+fn http_policy_from_opts(server: &str, opts_val: Option<&Value>, node: &str) -> Result<Option<Arc<HttpPolicy>>, AilError> {
+    let ecode = if server == "ws_serve" { "E_WS" } else { "E_HTTP" };
+    let opts_map = opts_val.and_then(|v| v.as_map_ref());
+    let mut policy_rate: Option<(f64, f64)> = None;
+    if let Some(rl) = opts_map.and_then(|m| m.get("rate_limit")) {
+        if let Some(n) = rl.as_int().map(|i| i as f64).or_else(|| rl.as_num()) {
+            if !(n > 0.0) { return Err(err(ecode, format!("{server}: rate_limit must be > 0"), node)); }
+            policy_rate = Some((n, n.max(1.0)));
+        } else if let Some(rm) = rl.as_map_ref() {
+            let rate = rm.get("rate").or_else(|| rm.get("rate_per_sec"))
+                .and_then(|v| v.as_int().map(|i| i as f64).or_else(|| v.as_num()))
+                .ok_or_else(|| err(ecode, format!("{server}: rate_limit.rate must be a positive number"), node))?;
+            if !(rate > 0.0) { return Err(err(ecode, format!("{server}: rate_limit.rate must be > 0"), node)); }
+            let burst = rm.get("burst").and_then(|v| v.as_int().map(|i| i as f64).or_else(|| v.as_num())).unwrap_or(rate.max(1.0));
+            if !(burst >= 1.0) { return Err(err(ecode, format!("{server}: rate_limit.burst must be >= 1"), node)); }
+            policy_rate = Some((rate, burst));
+        } else {
+            return Err(err(ecode, format!("{server}: rate_limit must be a number (requests/sec) or {{rate, burst}}"), node));
+        }
+    }
+    let bearer_token = opts_map.and_then(|m| m.get("bearer_token")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let auth_fn = match opts_map.and_then(|m| m.get("auth")) {
+        Some(v) if v.as_lambda().is_some() || v.as_native().is_some() || v.as_builtin().is_some() => Some(v.clone()),
+        Some(_) => return Err(err("E_TYPE", format!("{server}: auth must be a function (req) => bool | {{allow, status?, body?, headers?}}"), node)),
+        None => None,
+    };
+    Ok(if policy_rate.is_some() || bearer_token.is_some() || auth_fn.is_some() {
+        Some(Arc::new(HttpPolicy {
+            rate: policy_rate.map(|(r, b)| (r, b, std::sync::Mutex::new(std::collections::HashMap::new()))),
+            bearer: bearer_token.clone(),
+            auth: auth_fn.clone(),
+        }))
+    } else { None })
+}
+
 fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     use std::sync::atomic::{AtomicI64, Ordering};
     need("http_serve", args, 2, 3, node)?;
@@ -14370,37 +14440,7 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
         Some(Arc::new(tls_server_ctx_create_mode(cert_path, tls_key.as_deref().unwrap_or(""), tls_client_ca.as_deref(), true).map_err(|e| err("E_TLS", e, node))?))
     } else { None };
     let tls_enabled = tls_ctx.is_some();
-    // ---- policy: rate_limit / bearer_token / auth ----
-    let mut policy_rate: Option<(f64, f64)> = None;
-    if let Some(rl) = opts_map.and_then(|m| m.get("rate_limit")) {
-        if let Some(n) = rl.as_int().map(|i| i as f64).or_else(|| rl.as_num()) {
-            if !(n > 0.0) { return Err(err("E_HTTP", "http_serve: rate_limit must be > 0", node)); }
-            policy_rate = Some((n, n.max(1.0)));
-        } else if let Some(rm) = rl.as_map_ref() {
-            let rate = rm.get("rate").or_else(|| rm.get("rate_per_sec"))
-                .and_then(|v| v.as_int().map(|i| i as f64).or_else(|| v.as_num()))
-                .ok_or_else(|| err("E_HTTP", "http_serve: rate_limit.rate must be a positive number", node))?;
-            if !(rate > 0.0) { return Err(err("E_HTTP", "http_serve: rate_limit.rate must be > 0", node)); }
-            let burst = rm.get("burst").and_then(|v| v.as_int().map(|i| i as f64).or_else(|| v.as_num())).unwrap_or(rate.max(1.0));
-            if !(burst >= 1.0) { return Err(err("E_HTTP", "http_serve: rate_limit.burst must be >= 1", node)); }
-            policy_rate = Some((rate, burst));
-        } else {
-            return Err(err("E_HTTP", "http_serve: rate_limit must be a number (requests/sec) or {rate, burst}", node));
-        }
-    }
-    let bearer_token = opts_map.and_then(|m| m.get("bearer_token")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
-    let auth_fn = match opts_map.and_then(|m| m.get("auth")) {
-        Some(v) if v.as_lambda().is_some() || v.as_native().is_some() || v.as_builtin().is_some() => Some(v.clone()),
-        Some(_) => return Err(err("E_TYPE", "http_serve: auth must be a function (req) => bool | {allow, status?, body?, headers?}", node)),
-        None => None,
-    };
-    let policy: Option<Arc<HttpPolicy>> = if policy_rate.is_some() || bearer_token.is_some() || auth_fn.is_some() {
-        Some(Arc::new(HttpPolicy {
-            rate: policy_rate.map(|(r, b)| (r, b, std::sync::Mutex::new(std::collections::HashMap::new()))),
-            bearer: bearer_token.clone(),
-            auth: auth_fn.clone(),
-        }))
-    } else { None };
+    let policy = http_policy_from_opts("http_serve", args.get(2), node)?;
     let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
         .map_err(|e| err("E_HTTP", format!("http_serve: bind {host}:{port}: {e}"), node))?;
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
@@ -15133,13 +15173,13 @@ fn ffi_encode_field(f: &FfiField, fv: &Value, buf: &mut [u8], off: usize, regs: 
     match f.count {
         None => ffi_encode(&f.ty, fv, buf, off, regs, ctx, fname, node),
         Some(n) => {
-            let xs = fv.as_list_ref().ok_or_else(|| err("E_TYPE", format!("{fname}: struct field {:?} needs a list of {n} elements, got {}", f.name, fv.type_name()), node))?;
+            let xs = list_of(fv).ok_or_else(|| err("E_TYPE", format!("{fname}: struct field {:?} needs a list of {n} elements, got {}", f.name, fv.type_name()), node))?;
             if xs.len() != n {
                 return Err(err("E_ARGS", format!("{fname}: struct field {:?} needs {n} elements, got {}", f.name, xs.len()), node));
             }
             let (es, _) = ffi_ty_size_align(&f.ty, regs).map_err(|e| err("E_FFI", e, node))?;
             for (i, x) in xs.iter().enumerate() {
-                ffi_encode(&f.ty, &x, buf, off + i * es, regs, ctx, fname, node)?;
+                ffi_encode(&f.ty, x, buf, off + i * es, regs, ctx, fname, node)?;
             }
             Ok(())
         }
@@ -15270,6 +15310,937 @@ fn b_ffi_struct(args: &[Value], node: &str) -> Result<Value, AilError> {
     let fields = ffi_fields_from_value(&args[1], node)?;
     ffi_register_struct(&name, fields).map_err(|e| err("E_FFI", format!("ffi_struct {name}: {e}"), node))?;
     Ok(Value::str(name))
+}
+
+// ---------------- daemonize ----------------
+
+#[cfg(unix)]
+extern "C" {
+    fn fork() -> i32;
+    fn setsid() -> i32;
+    fn dup2(oldfd: i32, newfd: i32) -> i32;
+}
+
+/// `daemonize(opts?) -> {pid, forked, setsid, stdout, stderr, pid_file}`.
+/// Forks, starts a new session, chdirs, redirects stdin/stdout/stderr and optionally writes a pid file.
+/// Returns only in the daemon child (the parent exits 0 when `fork` is true).
+fn b_daemonize(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("daemonize", args, 0, 1, node)?;
+    if let Some(v) = args.first() {
+        if !v.is_nil() && v.as_map_ref().is_none() {
+            return Err(err("E_TYPE", "daemonize: options must be a map", node));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        return Err(err("E_NOTIMPL", "daemonize is only supported on unix", node));
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        let opts_map = args.first().and_then(|v| v.as_map_ref());
+        let do_fork = opts_map.and_then(|m| m.get("fork")).and_then(|v| v.as_bool()).unwrap_or(true);
+        let want_setsid = opts_map.and_then(|m| m.get("setsid")).and_then(|v| v.as_bool()).unwrap_or(true);
+        let chdir = opts_map.and_then(|m| m.get("chdir")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+        let pid_file = opts_map.and_then(|m| m.get("pid_file")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+        let stdin_path = opts_map.and_then(|m| m.get("stdin")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| "/dev/null".to_string());
+        let stdout_path = opts_map.and_then(|m| m.get("stdout")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| "/dev/null".to_string());
+        let stderr_path = opts_map.and_then(|m| m.get("stderr")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| stdout_path.clone());
+        // Open all files before detaching so errors surface in the caller.
+        let open_out = |p: &str| -> Result<std::fs::File, AilError> {
+            std::fs::OpenOptions::new().create(true).append(true).open(p)
+                .map_err(|e| err("E_IO", format!("daemonize: open {p}: {e}"), node))
+        };
+        let out_f = open_out(&stdout_path)?;
+        let err_f = if stderr_path == stdout_path {
+            out_f.try_clone().map_err(|e| err("E_IO", format!("daemonize: {e}"), node))?
+        } else {
+            open_out(&stderr_path)?
+        };
+        let in_f = std::fs::File::open(&stdin_path).map_err(|e| err("E_IO", format!("daemonize: open {stdin_path}: {e}"), node))?;
+        let is_child = std::env::var("AIL2_DAEMON_CHILD").map(|v| v == "1").unwrap_or(false);
+        if do_fork && !is_child {
+            // Re-exec ourselves detached: forking a threaded runtime is unsafe, so spawn a fresh
+            // process running the same plan with AIL2_DAEMON_CHILD=1 (its `daemonize()` is a no-op).
+            // Call `daemonize()` first in the plan: earlier nodes run again in the daemon.
+            let exe = std::env::current_exe().map_err(|e| err("E_OS", format!("daemonize: current_exe: {e}"), node))?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(std::env::args_os().skip(1));
+            cmd.env("AIL2_DAEMON_CHILD", "1");
+            cmd.stdin(std::process::Stdio::from(in_f));
+            cmd.stdout(std::process::Stdio::from(out_f));
+            cmd.stderr(std::process::Stdio::from(err_f));
+            if let Some(dir) = &chdir { cmd.current_dir(dir); }
+            {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if want_setsid { setsid(); }
+                        Ok(())
+                    });
+                }
+            }
+            let child = cmd.spawn().map_err(|e| err("E_OS", format!("daemonize: spawn: {e}"), node))?;
+            let cpid = child.id() as i64;
+            if let Some(pf) = &pid_file {
+                let mut f = std::fs::File::create(pf).map_err(|e| err("E_IO", format!("daemonize: pid_file {pf}: {e}"), node))?;
+                writeln!(f, "{cpid}").map_err(|e| err("E_IO", format!("daemonize: pid_file {pf}: {e}"), node))?;
+            }
+            std::process::exit(0);
+        }
+        if is_child {
+            // Already detached by the parent: stdio/session/cwd are set up.
+            let me = std::process::id();
+            return Ok(map_of(vec![
+                ("pid", Value::Int(me as i64)),
+                ("forked", Value::Bool(true)),
+                ("respawned", Value::Bool(true)),
+                ("setsid", Value::Bool(want_setsid)),
+                ("stdout", Value::str(stdout_path.as_str())),
+                ("stderr", Value::str(stderr_path.as_str())),
+                ("pid_file", match &pid_file { Some(p) => Value::str(p.as_str()), None => Value::Nil }),
+            ]));
+        }
+        // fork: false -> in-process detach: setsid, chdir, redirect stdio, pid file.
+        if want_setsid { let _ = unsafe { setsid() }; }
+        if let Some(dir) = &chdir {
+            std::env::set_current_dir(dir).map_err(|e| err("E_IO", format!("daemonize: chdir {dir}: {e}"), node))?;
+        }
+        {
+            use std::os::unix::io::AsRawFd;
+            let (i0, o1, e2) = (in_f.as_raw_fd(), out_f.as_raw_fd(), err_f.as_raw_fd());
+            unsafe { dup2(i0, 0); dup2(o1, 1); dup2(e2, 2); }
+        }
+        drop(in_f); drop(out_f); drop(err_f);
+        let me = std::process::id();
+        if let Some(pf) = &pid_file {
+            let mut f = std::fs::File::create(pf).map_err(|e| err("E_IO", format!("daemonize: pid_file {pf}: {e}"), node))?;
+            writeln!(f, "{me}").map_err(|e| err("E_IO", format!("daemonize: pid_file {pf}: {e}"), node))?;
+        }
+        Ok(map_of(vec![
+            ("pid", Value::Int(me as i64)),
+            ("forked", Value::Bool(false)),
+            ("respawned", Value::Bool(false)),
+            ("setsid", Value::Bool(want_setsid)),
+            ("stdout", Value::str(stdout_path.as_str())),
+            ("stderr", Value::str(stderr_path.as_str())),
+            ("pid_file", match &pid_file { Some(p) => Value::str(p.as_str()), None => Value::Nil }),
+        ]))
+    }
+}
+
+// ---------------- C header parsing (FFI) ----------------
+//
+// A small, dependency-free C header parser: `ffi_parse_header(src)` / `ffi_load_header(path)`
+// return a structured map of structs, typedefs, enums, constants and function signatures that can be
+// fed straight to `ffi_call` (via each function's `sig`) and `ffi_define_structs(parsed)`.
+
+const FFI_TYPE_KEYWORDS: &[&str] = &[
+    "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned",
+    "const", "volatile", "register", "restrict", "struct", "union", "enum", "size_t",
+    "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "bool", "_Bool", "__restrict", "__restrict__",
+];
+
+struct ConstEval<'a> {
+    b: &'a [u8],
+    i: usize,
+    vars: &'a BTreeMap<String, i64>,
+}
+
+impl<'a> ConstEval<'a> {
+    fn skip_ws(&mut self) { while self.i < self.b.len() && (self.b[self.i] as char).is_whitespace() { self.i += 1; } }
+    fn peek(&mut self) -> Option<u8> { self.skip_ws(); self.b.get(self.i).copied() }
+    fn eat(&mut self, s: &str) -> bool {
+        self.skip_ws();
+        if self.b[self.i..].starts_with(s.as_bytes()) {
+            let last = s.as_bytes()[s.len() - 1];
+            // avoid matching a single-char operator that is a prefix of a two-char operator
+            if s.len() == 1 && self.i + 1 < self.b.len() {
+                let n = self.b[self.i + 1];
+                if (last == b'<' && n == b'<') || (last == b'>' && n == b'>') || (last == b'&' && n == b'&') || (last == b'|' && n == b'|') { return false; }
+            }
+            self.i += s.len();
+            true
+        } else { false }
+    }
+    fn primary(&mut self) -> Option<i64> {
+        match self.peek()? {
+            b'(' => { self.i += 1; let v = self.or_expr()?; if self.peek()? != b')' { return None; } self.i += 1; Some(v) }
+            b'-' => { self.i += 1; Some(-self.unary()?) }
+            b'+' => { self.i += 1; self.unary() }
+            b'~' => { self.i += 1; Some(!self.unary()?) }
+            c if c.is_ascii_digit() => {
+                self.skip_ws();
+                let start = self.i;
+                while self.i < self.b.len() {
+                    let d = self.b[self.i] as char;
+                    if d.is_ascii_alphanumeric() || d == '_' { self.i += 1; } else { break; }
+                }
+                let tok: String = String::from_utf8_lossy(&self.b[start..self.i]).to_string();
+                let t = tok.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
+                if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) { i64::from_str_radix(hex, 16).ok() }
+                else if t.len() > 1 && t.starts_with('0') && t.chars().all(|c| ('0'..='7').contains(&c)) { i64::from_str_radix(&t[1..], 8).ok() }
+                else { t.parse::<i64>().ok() }
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                self.skip_ws();
+                let start = self.i;
+                while self.i < self.b.len() && { let d = self.b[self.i] as char; d.is_ascii_alphanumeric() || d == '_' } { self.i += 1; }
+                let name = String::from_utf8_lossy(&self.b[start..self.i]).to_string();
+                match name.as_str() { "true" => Some(1), "false" => Some(0), _ => self.vars.get(&name).copied() }
+            }
+            _ => None,
+        }
+    }
+    fn unary(&mut self) -> Option<i64> { self.primary() }
+    fn mul(&mut self) -> Option<i64> {
+        let mut v = self.unary()?;
+        loop {
+            if self.eat("*") { v = v.checked_mul(self.unary()?)?; }
+            else if self.eat("/") { let d = self.unary()?; if d == 0 { return None; } v = v.checked_div(d)?; }
+            else if self.eat("%") { let d = self.unary()?; if d == 0 { return None; } v = v.checked_rem(d)?; }
+            else { break; }
+        }
+        Some(v)
+    }
+    fn add(&mut self) -> Option<i64> {
+        let mut v = self.mul()?;
+        loop {
+            if self.eat("+") { v = v.checked_add(self.mul()?)?; }
+            else if self.eat("-") { v = v.checked_sub(self.mul()?)?; }
+            else { break; }
+        }
+        Some(v)
+    }
+    fn shift(&mut self) -> Option<i64> {
+        let mut v = self.add()?;
+        loop {
+            if self.eat("<<") { let n = self.add()?; if !(0..64).contains(&n) { return None; } v = v.wrapping_shl(n as u32); }
+            else if self.eat(">>") { let n = self.add()?; if !(0..64).contains(&n) { return None; } v = v.wrapping_shr(n as u32); }
+            else { break; }
+        }
+        Some(v)
+    }
+    fn and(&mut self) -> Option<i64> {
+        let mut v = self.shift()?;
+        while self.eat("&") { v &= self.shift()?; }
+        Some(v)
+    }
+    fn xor(&mut self) -> Option<i64> {
+        let mut v = self.and()?;
+        while self.eat("^") { v ^= self.and()?; }
+        Some(v)
+    }
+    fn or_expr(&mut self) -> Option<i64> {
+        let mut v = self.xor()?;
+        while self.eat("|") { v |= self.xor()?; }
+        Some(v)
+    }
+}
+
+fn ffi_eval_const(expr: &str, vars: &BTreeMap<String, i64>) -> Option<i64> {
+    let mut p = ConstEval { b: expr.as_bytes(), i: 0, vars };
+    let v = p.or_expr()?;
+    p.skip_ws();
+    if p.i == p.b.len() { Some(v) } else { None }
+}
+
+/// Strip `/* */` and `//` comments while preserving string/char literals.
+fn ffi_strip_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            let q = c; out.push(c as char); i += 1;
+            while i < b.len() {
+                let d = b[i]; out.push(d as char); i += 1;
+                if d == b'\\' && i < b.len() { out.push(b[i] as char); i += 1; continue; }
+                if d == q { break; }
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                if b[i] == b'\n' { out.push('\n'); }
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        out.push(c as char);
+        i += 1;
+    }
+    out
+}
+
+/// Remove `__attribute__((...))`, `__declspec(...)`, `__packed`-style noise.
+fn ffi_strip_attributes(src: &str) -> String {
+    let mut s = src.to_string();
+    for kw in ["__attribute__", "__declspec"] {
+        loop {
+            let Some(pos) = s.find(kw) else { break; };
+            let rest = &s[pos + kw.len()..];
+            // skip optional whitespace then balanced parens
+            let rtrim = rest.trim_start();
+            let skipped_ws = rest.len() - rtrim.len();
+            if rtrim.starts_with('(') {
+                let mut depth = 0i32;
+                let mut end = 0usize;
+                for (k, ch) in rtrim.char_indices() {
+                    if ch == '(' { depth += 1; }
+                    else if ch == ')' { depth -= 1; if depth == 0 { end = k + 1; break; } }
+                }
+                let cut_end = pos + kw.len() + skipped_ws + end;
+                s.replace_range(pos..cut_end, " ");
+            } else {
+                s.replace_range(pos..pos + kw.len(), " ");
+            }
+        }
+    }
+    for kw in ["__packed", "__BEGIN_DECLS", "__END_DECLS", "extern \"C\""] {
+        s = s.replace(kw, " ");
+    }
+    s
+}
+
+/// Preprocess: comments, preprocessor lines, `#define NAME <const>` constants.
+fn ffi_preprocess(src: &str) -> (String, BTreeMap<String, i64>) {
+    let cleaned = ffi_strip_attributes(&ffi_strip_comments(src));
+    let mut out = String::with_capacity(cleaned.len());
+    let mut consts: BTreeMap<String, i64> = BTreeMap::new();
+    let mut lines = cleaned.lines().peekable();
+    while let Some(ln) = lines.next() {
+        let t = ln.trim_start();
+        if t.starts_with('#') {
+            let mut full = t.to_string();
+            while full.trim_end().ends_with('\\') {
+                let trimmed_len = full.trim_end().len() - 1;
+                full.truncate(trimmed_len);
+                full.push(' ');
+                if let Some(nl) = lines.next() { full.push_str(nl.trim()); } else { break; }
+            }
+            let ft = full.trim();
+            if let Some(rest) = ft.strip_prefix("#define") {
+                let rest = rest.trim_start();
+                let name_end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+                let name = &rest[..name_end];
+                let after = &rest[name_end..];
+                if !name.is_empty() && !after.starts_with('(') {
+                    let body = after.trim();
+                    if let Some(v) = ffi_eval_const(body, &consts) { consts.insert(name.to_string(), v); }
+                }
+            }
+            out.push('\n');
+            continue;
+        }
+        out.push_str(ln);
+        out.push('\n');
+    }
+    (out, consts)
+}
+
+/// Split top-level C declarations; transparent `{ ... }` blocks (extern wrappers, inline function bodies)
+/// are skipped.
+fn ffi_split_decls(src: &str) -> Vec<String> {
+    let b = src.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth_paren = 0i32;
+    let mut depth_brace = 0i32;
+    let mut skip_depth = 0i32;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i] as char;
+        if skip_depth > 0 {
+            if c == '{' { skip_depth += 1; }
+            else if c == '}' { skip_depth -= 1; if skip_depth == 0 { cur.clear(); } }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            let q = c; cur.push(c); i += 1;
+            while i < b.len() {
+                let d = b[i] as char; cur.push(d); i += 1;
+                if d == '\\' && i < b.len() { cur.push(b[i] as char); i += 1; continue; }
+                if d == q { break; }
+            }
+            continue;
+        }
+        if depth_brace == 0 && c == '{' {
+            let t = cur.trim();
+            let toks: Vec<&str> = t.split_whitespace().collect();
+            let starts_type = toks.first().map(|w| matches!(*w, "typedef" | "struct" | "union" | "enum")).unwrap_or(false);
+            let has_type_kw = toks.iter().any(|w| matches!(*w, "struct" | "union" | "enum"));
+            let plain_idents = toks.iter().filter(|w| !matches!(**w, "typedef" | "struct" | "union" | "enum")).all(|w| w.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
+            if starts_type && has_type_kw && plain_idents && !t.contains('(') && !t.contains(')') {
+                depth_brace += 1; cur.push(c); i += 1; continue;
+            }
+            skip_depth = 1; cur.clear(); i += 1; continue;
+        }
+        if c == '{' { depth_brace += 1; cur.push(c); i += 1; continue; }
+        if c == '}' {
+            if depth_brace > 0 { depth_brace -= 1; }
+            cur.push(c); i += 1; continue;
+        }
+        if c == '(' { depth_paren += 1; cur.push(c); i += 1; continue; }
+        if c == ')' {
+            if depth_paren > 0 { depth_paren -= 1; }
+            cur.push(c); i += 1; continue;
+        }
+        if c == ';' && depth_paren == 0 && depth_brace == 0 {
+            let t = cur.trim().to_string();
+            if !t.is_empty() { out.push(t); }
+            cur.clear(); i += 1; continue;
+        }
+        cur.push(c); i += 1;
+    }
+    let t = cur.trim();
+    if !t.is_empty() { out.push(t.to_string()); }
+    out
+}
+
+fn ffi_is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() { Some(c) if c.is_ascii_alphabetic() || c == '_' => {} _ => return false }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Split by `sep` at paren/brace depth 0.
+fn ffi_split_top(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut dp = 0i32;
+    let mut db = 0i32;
+    for ch in s.chars() {
+        if ch == '(' { dp += 1; } else if ch == ')' { dp -= 1; } else if ch == '{' { db += 1; } else if ch == '}' { db -= 1; }
+        if ch == sep && dp == 0 && db == 0 { out.push(cur.trim().to_string()); cur.clear(); continue; }
+        cur.push(ch);
+    }
+    let t = cur.trim().to_string();
+    if !t.is_empty() || !out.is_empty() { out.push(t); }
+    out
+}
+
+fn ffi_strip_leading_kw(s: &str, kws: &[&str]) -> String {
+    let mut toks: Vec<&str> = s.split_whitespace().collect();
+    while let Some(first) = toks.first() {
+        if kws.contains(first) { toks.remove(0); } else { break; }
+    }
+    toks.join(" ")
+}
+
+/// Canonicalize a C base type word sequence to an FFI-friendly base name.
+fn ffi_canon_base(base: &str) -> Option<&'static str> {
+    let lc = base.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    Some(match lc.as_str() {
+        "void" => "void",
+        "char" | "signed char" => "char",
+        "unsigned char" | "uchar" | "byte" => "uint8",
+        "short" | "short int" | "signed short" | "signed short int" => "short",
+        "unsigned short" | "unsigned short int" | "ushort" => "ushort",
+        "int" | "signed" | "signed int" => "int",
+        "unsigned" | "unsigned int" | "uint" => "uint",
+        "long" | "long int" | "signed long" | "signed long int" => "long",
+        "unsigned long" | "unsigned long int" | "ulong" => "ulong",
+        "long long" | "long long int" | "signed long long" | "signed long long int" | "int64_t" | "i64" => "i64",
+        "unsigned long long" | "unsigned long long int" | "uint64_t" | "u64" => "u64",
+        "int8_t" | "i8" => "int8",
+        "uint8_t" | "u8" | "bool" | "_bool" => "uint8",
+        "int16_t" | "i16" => "int16",
+        "uint16_t" | "u16" => "uint16",
+        "int32_t" | "i32" => "int32",
+        "uint32_t" | "u32" => "uint32",
+        "float" | "f32" => "float",
+        "double" | "f64" | "long double" => "double",
+        "size_t" => "size_t",
+        "ssize_t" | "ptrdiff_t" | "intptr_t" => "i64",
+        "uintptr_t" => "u64",
+        "ptr" | "handle" => "ptr",
+        "buffer" | "buf" => "buf",
+        "string" | "str" | "cstr" => "char*",
+        _ => return None,
+    })
+}
+
+fn ffi_clean_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalize a raw C type (typedefs expanded, struct tags resolved) into an `ffi_parse_sig` type name.
+fn ffi_norm_type(raw: &str, typedefs: &BTreeMap<String, String>, structs: &BTreeSet<String>, warnings: &mut Vec<String>) -> String {
+    let mut cur = ffi_clean_ws(raw);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..16 {
+        let stars = cur.matches('*').count();
+        let no_star = cur.replace('*', " ");
+        let raw_words: Vec<&str> = no_star.split_whitespace().filter(|w| !matches!(*w, "const" | "volatile" | "register" | "restrict" | "struct" | "union" | "enum")).collect();
+        // Drop export-macro noise (`API_EXPORT int`) but keep single-word uppercase typedefs like `FILE`.
+        let words: Vec<&str> = if raw_words.len() > 1 {
+            raw_words.iter().copied().filter(|w| !(w.len() > 1 && w.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))).collect()
+        } else { raw_words.clone() };
+        let words: Vec<&str> = if words.is_empty() { raw_words } else { words };
+        let base = words.join(" ");
+        if words.len() == 1 {
+            if let Some(alias) = typedefs.get(&base) {
+                let alias_clean = alias.replace('*', " ");
+                let alias_words: Vec<&str> = alias_clean.split_whitespace().filter(|w| !matches!(*w, "const" | "volatile" | "struct" | "union" | "enum" | "register")).collect();
+                let alias_base = alias_words.join(" ");
+                if alias_base != base && seen.insert(base.clone()) {
+                    let alias_stars = alias.matches('*').count();
+                    cur = format!("{} {}", alias.replace('*', " "), "*".repeat(stars + alias_stars));
+                    continue;
+                }
+            }
+        }
+        let canon = ffi_canon_base(&base);
+        let is_struct = structs.contains(&base);
+        let out = if stars > 0 {
+            if base == "char" { "char*".to_string() }
+            else if is_struct { format!("{base}*") }
+            else { "void*".to_string() }
+        } else if let Some(c) = canon {
+            c.to_string()
+        } else if is_struct {
+            base.clone()
+        } else {
+            warnings.push(format!("unknown C type `{raw}` (passed through as `{base}`)"));
+            base.clone()
+        };
+        return out;
+    }
+    warnings.push(format!("typedef expansion too deep for `{raw}`"));
+    cur
+}
+
+fn ffi_parse_struct_body(body: &str, warnings: &mut Vec<String>) -> Vec<(String, String, Option<String>)> {
+    let mut fields: Vec<(String, String, Option<String>)> = Vec::new();
+    for stmt in ffi_split_top(body, ';') {
+        let s = stmt.trim();
+        if s.is_empty() { continue; }
+        if s.contains('{') {
+            warnings.push(format!("skipped nested struct/union field `{}`", ffi_clean_ws(s)));
+            continue;
+        }
+        // drop bitfield width
+        let s = match s.find(':') { Some(i) => s[..i].trim(), None => s };
+        let decls = ffi_split_top(s, ',');
+        let mut base_ty = String::new();
+        for (di, d) in decls.iter().enumerate() {
+            let mut d = d.trim().to_string();
+            if d.is_empty() { continue; }
+            // array dimensions
+            let mut dims: Vec<String> = Vec::new();
+            loop {
+                let t = d.trim_end();
+                if t.ends_with(']') {
+                    if let Some(lb) = t.rfind('[') {
+                        dims.insert(0, t[lb + 1..t.len() - 1].trim().to_string());
+                        d = t[..lb].trim_end().to_string();
+                        continue;
+                    }
+                }
+                break;
+            }
+            let toks: Vec<&str> = d.split_whitespace().collect();
+            if toks.is_empty() { continue; }
+            // last token may be `name`, `*name`, `**name`
+            let last_raw = *toks.last().unwrap();
+            let stars_here = last_raw.chars().take_while(|c| *c == '*').count();
+            let maybe_name = &last_raw[stars_here..];
+            let (fname, ty_prefix) = if toks.len() >= 2 && ffi_is_ident(maybe_name) && !FFI_TYPE_KEYWORDS.contains(&maybe_name) {
+                let prefix = toks[..toks.len() - 1].join(" ");
+                let base = if di == 0 { prefix.clone() } else { base_ty.clone() };
+                if di == 0 { base_ty = base.clone(); }
+                (maybe_name.to_string(), format!("{}{}", base, "*".repeat(stars_here)))
+            } else if toks.len() == 1 && stars_here > 0 && ffi_is_ident(maybe_name) {
+                let base = if di == 0 { String::new() } else { base_ty.clone() };
+                if di == 0 { base_ty = String::new(); }
+                (maybe_name.to_string(), format!("{}{}", base, "*".repeat(stars_here)))
+            } else {
+                warnings.push(format!("skipped unrecognised struct field `{}`", ffi_clean_ws(s)));
+                continue;
+            };
+            let array = if dims.is_empty() {
+                None
+            } else {
+                let mut prod: Option<i64> = Some(1);
+                for dm in &dims {
+                    match ffi_eval_const(dm, &BTreeMap::new()) {
+                        Some(v) if v >= 0 => prod = prod.map(|p| p * v),
+                        _ => { prod = None; break; }
+                    }
+                }
+                if prod.is_some() { Some(dims.join("][")) } else {
+                    warnings.push(format!("unresolved array length `[{dims:?}]` on field `{fname}`; treated as pointer"));
+                    Some(String::new()) // marker: unresolved
+                }
+            };
+            // marker for unresolved array: empty string -> caller turns type into pointer
+            let ty_raw = if array.as_deref() == Some("") {
+                format!("{}*", ty_prefix)
+            } else {
+                ty_prefix
+            };
+            let arr_val = match array { Some(ref a) if !a.is_empty() => Some(a.clone()), _ => None };
+            fields.push((fname, ty_raw, arr_val));
+        }
+    }
+    fields
+}
+
+struct RawFn {
+    name: String,
+    ret: String,
+    args: Vec<(Option<String>, String)>,
+    variadic: bool,
+}
+
+fn ffi_parse_fn_decl(decl: &str, warnings: &mut Vec<String>) -> Option<RawFn> {
+    let d = decl.trim();
+    // must end with ')'
+    if !d.ends_with(')') { return None; }
+    // first '(' at depth 0
+    let lp = d.find('(')?;
+    // ensure this isn't a function-pointer variable: `int (*fp)(int)` -> prefix ends before '(' is `int`
+    let prefix = d[..lp].trim();
+    let toks: Vec<&str> = prefix.split_whitespace().collect();
+    if toks.len() < 2 { return None; }
+    let last = *toks.last().unwrap();
+    let ret_stars = last.chars().take_while(|c| *c == '*').count();
+    let name = &last[ret_stars..];
+    if !ffi_is_ident(name) || FFI_TYPE_KEYWORDS.contains(&name) { return None; }
+    let ret_raw = format!("{} {}", toks[..toks.len() - 1].join(" "), "*".repeat(ret_stars));
+    // find matching close paren
+    let inner_start = lp + 1;
+    let mut depth = 0i32;
+    let mut rp = None;
+    for (k, ch) in d[inner_start..].char_indices() {
+        if ch == '(' { depth += 1; }
+        else if ch == ')' {
+            if depth == 0 { rp = Some(inner_start + k); break; }
+            depth -= 1;
+        }
+    }
+    let rp = rp?;
+    if !d[rp + 1..].trim().is_empty() { return None; }
+    let inner = d[inner_start..rp].trim();
+    let mut args: Vec<(Option<String>, String)> = Vec::new();
+    let mut variadic = false;
+    if !inner.is_empty() && inner != "void" {
+        let parts = ffi_split_top(inner, ',');
+        for part in parts {
+            let p = part.trim();
+            if p.is_empty() { continue; }
+            if p == "..." { variadic = true; continue; }
+            if p.contains('(') {
+                // function-pointer parameter: pass as raw pointer
+                warnings.push(format!("function-pointer parameter `{p}` in `{name}` treated as ptr"));
+                let cbname = p.split('(').nth(1).and_then(|rest| rest.split(')').next()).map(|s| s.trim().trim_start_matches('*').to_string());
+                args.push((cbname.filter(|s| ffi_is_ident(s)), "ptr".to_string()));
+                continue;
+            }
+            // strip array suffix -> pointer
+            let mut p2 = p.to_string();
+            let mut is_array = false;
+            while let Some(lb) = p2.rfind('[') { is_array = true; p2 = p2[..lb].trim_end().to_string(); }
+            let ptoks: Vec<&str> = p2.split_whitespace().collect();
+            if ptoks.is_empty() { continue; }
+            let last = *ptoks.last().unwrap();
+            let stars_here = last.chars().take_while(|c| *c == '*').count();
+            let maybe_name = &last[stars_here..];
+            let (aname, aty) = if ptoks.len() >= 2 && ffi_is_ident(maybe_name) && !FFI_TYPE_KEYWORDS.contains(&maybe_name) {
+                (Some(maybe_name.to_string()), format!("{} {}", ptoks[..ptoks.len() - 1].join(" "), "*".repeat(stars_here)))
+            } else if ptoks.len() == 1 && stars_here > 0 && ffi_is_ident(maybe_name) {
+                (Some(maybe_name.to_string()), format!("{}", "*".repeat(stars_here)))
+            } else {
+                (None, p2.clone())
+            };
+            let mut aty = aty.trim().to_string();
+            if is_array { aty.push('*'); }
+            args.push((aname, aty));
+        }
+    }
+    Some(RawFn { name: name.to_string(), ret: ret_raw, args, variadic })
+}
+
+fn ffi_parse_header_raw(src: &str, node: &str) -> Result<Value, AilError> {
+    let (text, mut consts) = ffi_preprocess(src);
+    let decls = ffi_split_decls(&text);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut raw_structs: Vec<(String, Vec<(String, String, Option<String>)>)> = Vec::new();
+    let mut typedefs: BTreeMap<String, String> = BTreeMap::new();
+    let mut enums: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    let mut raw_fns: Vec<RawFn> = Vec::new();
+    let mut anon_n = 0usize;
+
+    for decl in &decls {
+        let d = ffi_clean_ws(decl);
+        if d.is_empty() { continue; }
+        // struct / union / enum with a body
+        if let Some(lb) = d.find('{') {
+            if d.ends_with('}') || d.contains("} ") {
+                let rb = d.rfind('}').unwrap_or(d.len());
+                let head = d[..lb].trim();
+                let body = &d[lb + 1..rb];
+                let tail = d[rb + 1..].trim();
+                let is_enum = head.split_whitespace().any(|w| w == "enum") && !head.split_whitespace().any(|w| w == "struct" || w == "union");
+                if is_enum {
+                    let mut vals: BTreeMap<String, i64> = BTreeMap::new();
+                    let mut next = 0i64;
+                    for item in ffi_split_top(body, ',') {
+                        let it = item.trim();
+                        if it.is_empty() { continue; }
+                        let (ename, expr) = match it.find('=') { Some(i) => (it[..i].trim().to_string(), Some(it[i + 1..].trim().to_string())), None => (it.to_string(), None) };
+                        if !ffi_is_ident(&ename) { continue; }
+                        let v = match expr { Some(e) => ffi_eval_const(&e, &consts).unwrap_or(next), None => next };
+                        vals.insert(ename.clone(), v);
+                        consts.insert(ename, v);
+                        next = v + 1;
+                    }
+                    let head_idents: Vec<&str> = head.split_whitespace().filter(|w| !matches!(*w, "typedef" | "enum")).collect();
+                    let mut ename = head_idents.last().map(|s| s.to_string()).unwrap_or_default();
+                    if ename.is_empty() { ename = tail.to_string(); }
+                    if ename.is_empty() || !ffi_is_ident(&ename) { anon_n += 1; ename = format!("anon_enum_{anon_n}"); }
+                    if !tail.is_empty() && ffi_is_ident(tail) { typedefs.insert(tail.to_string(), format!("enum {ename}")); }
+                    enums.insert(ename, vals);
+                    continue;
+                }
+                // struct / union body
+                let head_idents: Vec<&str> = head.split_whitespace().filter(|w| !matches!(*w, "typedef" | "struct" | "union" | "enum")).collect();
+                let mut sname = head_idents.last().map(|s| s.to_string()).unwrap_or_default();
+                let mut alias = String::new();
+                if !tail.is_empty() && ffi_is_ident(tail) {
+                    if sname.is_empty() { sname = tail.to_string(); } else { alias = tail.to_string(); }
+                }
+                if sname.is_empty() || !ffi_is_ident(&sname) { anon_n += 1; sname = format!("anon_struct_{anon_n}"); }
+                let fields = ffi_parse_struct_body(body, &mut warnings);
+                if !alias.is_empty() { typedefs.insert(alias, format!("struct {sname}")); }
+                raw_structs.push((sname, fields));
+                continue;
+            }
+        }
+        // typedef without body
+        if let Some(rest) = d.strip_prefix("typedef ") {
+            let rest = rest.trim();
+            if rest.contains('(') {
+                // function pointer typedef: typedef int (*cb)(int);
+                let name = rest.split('(').nth(1).and_then(|x| x.split(')').next()).map(|x| x.trim().trim_start_matches('*').to_string());
+                if let Some(n) = name { if ffi_is_ident(&n) { typedefs.insert(n, "ptr".to_string()); } }
+                continue;
+            }
+            let parts = ffi_split_top(rest, ',');
+            let mut base_base = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                let p = part.trim();
+                if p.is_empty() { continue; }
+                let toks: Vec<&str> = p.split_whitespace().collect();
+                if toks.is_empty() { continue; }
+                let last = *toks.last().unwrap();
+                let stars = last.chars().take_while(|c| *c == '*').count();
+                let nm = &last[stars..];
+                if !ffi_is_ident(nm) || FFI_TYPE_KEYWORDS.contains(&nm) { continue; }
+                let core = if i == 0 {
+                    let c = toks[..toks.len() - 1].join(" ");
+                    base_base = c.clone();
+                    c
+                } else {
+                    base_base.clone()
+                };
+                let tystr = format!("{}{}", core, "*".repeat(stars));
+                if !core.is_empty() {
+                    typedefs.insert(nm.to_string(), tystr);
+                } else {
+                    warnings.push(format!("skipped unrecognised typedef `{d}`"));
+                }
+            }
+            continue;
+        }
+        // function declaration
+        if d.contains('(') && d.ends_with(')') {
+            if let Some(f) = ffi_parse_fn_decl(&d, &mut warnings) {
+                raw_fns.push(f);
+            }
+            continue;
+        }
+        // ignore variables and other statements
+    }
+
+    let struct_names: BTreeSet<String> = raw_structs.iter().map(|(n, _)| n.clone()).collect();
+
+    // Normalize typedef targets first so aliases point at clean types.
+    let mut norm_typedefs: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in &typedefs {
+        let nv = ffi_norm_type(v, &typedefs, &struct_names, &mut warnings);
+        norm_typedefs.insert(k.clone(), nv);
+    }
+    let ntd = |raw: &str, w: &mut Vec<String>| ffi_norm_type(raw, &norm_typedefs, &struct_names, w);
+
+    let mut structs_out: BTreeMap<String, Value> = BTreeMap::new();
+    for (sname, fields) in &raw_structs {
+        let mut fvals: Vec<Value> = Vec::new();
+        for (fname, raw_ty, arr) in fields {
+            let cty = ntd(raw_ty, &mut warnings);
+            let array_val = match arr {
+                Some(dims) => {
+                    let mut prod: Option<i64> = Some(1);
+                    for dm in dims.split("][") {
+                        match ffi_eval_const(dm, &consts) { Some(v) if v >= 0 => prod = prod.map(|p| p * v), _ => { prod = None; break; } }
+                    }
+                    match prod { Some(n) => Value::Int(n), None => { warnings.push(format!("unresolved array length on {sname}.{fname}")); Value::Nil } }
+                }
+                None => Value::Nil,
+            };
+            fvals.push(map_of(vec![
+                ("name", Value::str(fname.as_str())),
+                ("ctype", Value::str(cty.as_str())),
+                ("array", array_val),
+            ]));
+        }
+        structs_out.insert(sname.clone(), map_of(vec![("fields", Value::list(fvals))]));
+    }
+    let mut typedefs_out: BTreeMap<String, Value> = BTreeMap::new();
+    for (k, v) in &norm_typedefs { typedefs_out.insert(k.clone(), Value::str(v.as_str())); }
+    let mut enums_out: BTreeMap<String, Value> = BTreeMap::new();
+    for (ename, vals) in &enums {
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        for (k, v) in vals { m.insert(k.clone(), Value::Int(*v)); }
+        enums_out.insert(ename.clone(), Value::map(m));
+    }
+    let mut consts_out: BTreeMap<String, Value> = BTreeMap::new();
+    for (k, v) in &consts { consts_out.insert(k.clone(), Value::Int(*v)); }
+    let mut fns_out: BTreeMap<String, Value> = BTreeMap::new();
+    for f in &raw_fns {
+        let ret = ntd(&f.ret, &mut warnings);
+        let mut arg_vals: Vec<Value> = Vec::new();
+        let mut tys: Vec<String> = Vec::new();
+        for (aname, raw_ty) in &f.args {
+            let cty = ntd(raw_ty, &mut warnings);
+            tys.push(cty.clone());
+            arg_vals.push(map_of(vec![
+                ("name", match aname { Some(n) => Value::str(n.as_str()), None => Value::Nil }),
+                ("ctype", Value::str(cty.as_str())),
+            ]));
+        }
+        if f.variadic { tys.push("...".to_string()); }
+        let sig = format!("{ret}({})", tys.join(", "));
+        fns_out.insert(f.name.clone(), map_of(vec![
+            ("ret", Value::str(ret.as_str())),
+            ("args", Value::list(arg_vals)),
+            ("variadic", Value::Bool(f.variadic)),
+            ("sig", Value::str(sig.as_str())),
+        ]));
+    }
+    let _ = node;
+    Ok(map_of(vec![
+        ("structs", Value::map(structs_out)),
+        ("typedefs", Value::map(typedefs_out)),
+        ("enums", Value::map(enums_out)),
+        ("constants", Value::map(consts_out)),
+        ("functions", Value::map(fns_out)),
+        ("warnings", Value::list(warnings.iter().map(|w| Value::str(w.as_str())).collect())),
+    ]))
+}
+
+fn b_ffi_parse_header(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_parse_header", args, 1, 1, node)?;
+    let src = sarg("ffi_parse_header", args, 0, node)?;
+    ffi_parse_header_raw(src, node)
+}
+
+fn b_ffi_load_header(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_load_header", args, 1, 1, node)?;
+    let path = sarg("ffi_load_header", args, 0, node)?;
+    let src = std::fs::read_to_string(path).map_err(|e| err("E_IO", format!("ffi_load_header: {path}: {e}"), node))?;
+    ffi_parse_header_raw(&src, node)
+}
+
+/// Register every struct declared in a parsed header map into the FFI struct registry.
+/// Returns the list of registered struct names (dependency order).
+fn b_ffi_define_structs(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ffi_define_structs", args, 1, 2, node)?;
+    let parsed = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "ffi_define_structs: argument must be a map from ffi_parse_header/ffi_load_header", node))?;
+    let structs_m = parsed.get("structs").and_then(|v| v.as_map_ref()).ok_or_else(|| err("E_TYPE", "ffi_define_structs: parsed header has no `structs` map", node))?;
+    struct RawS { name: String, fields: Vec<(String, String, Option<usize>)> }
+    let mut pending: Vec<RawS> = Vec::new();
+    for (name, sv) in structs_m.iter() {
+        let sm = sv.as_map_ref().ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: struct {name} entry must be a map"), node))?;
+        let fvals = sm.get("fields").and_then(|v| v.as_list_ref()).ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: struct {name} missing fields list"), node))?;
+        let mut fields: Vec<(String, String, Option<usize>)> = Vec::new();
+        for fv in fvals.iter() {
+            let fm = fv.as_map_ref().ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: struct {name} field must be a map"), node))?;
+            let fname = fm.get("name").and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: struct {name} field missing name"), node))?.to_string();
+            let ctype = fm.get("ctype").and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: field {name}.{fname} missing ctype"), node))?.to_string();
+            let arr = fm.get("array").and_then(|v| v.as_int()).filter(|n| *n >= 0).map(|n| n as usize);
+            fields.push((fname, ctype, arr));
+        }
+        pending.push(RawS { name: name.to_string(), fields });
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut pending_names: BTreeSet<String> = pending.iter().map(|s| s.name.clone()).collect();
+    let mut last_err = String::new();
+    let mut voided = false;
+    loop {
+        if pending.is_empty() { break; }
+        let mut progress = false;
+        let mut next_pending: Vec<RawS> = Vec::new();
+        for s in pending {
+            let mut fields_parsed: Vec<(String, Fty, Option<usize>)> = Vec::new();
+            let mut ok = true;
+            for (fname, ctype, arr) in &s.fields {
+                match ffi_parse_ty(ctype, false, node) {
+                    Ok(t) => fields_parsed.push((fname.clone(), t, *arr)),
+                    Err(e) => {
+                        let msg = e.msg.clone();
+                        if msg.contains("unknown C type") || msg.contains("unknown pointer type") {
+                            last_err = msg;
+                            ok = false;
+                            break;
+                        }
+                        return Err(err("E_FFI", format!("ffi_define_structs: struct {} field {}: {}", s.name, fname, msg), node));
+                    }
+                }
+            }
+            if ok {
+                match ffi_register_struct(&s.name, fields_parsed) {
+                    Ok(_) => {
+                        pending_names.remove(&s.name);
+                        order.push(s.name.clone());
+                        progress = true;
+                    }
+                    Err(e) => {
+                        if e.contains("unknown") { last_err = e; next_pending.push(s); }
+                        else { return Err(err("E_FFI", format!("ffi_define_structs: struct {}: {e}", s.name), node)); }
+                    }
+                }
+            } else {
+                next_pending.push(s);
+            }
+        }
+        pending = next_pending;
+        if !progress && !pending.is_empty() {
+            if !voided {
+                // Break pointer cycles: pointer fields to still-pending structs become void*.
+                voided = true;
+                for s in pending.iter_mut() {
+                    for f in s.fields.iter_mut() {
+                        if let Some(base) = f.1.strip_suffix('*') {
+                            if pending_names.contains(base) { f.1 = "void*".to_string(); }
+                        }
+                    }
+                }
+                continue;
+            }
+            return Err(err("E_FFI", format!("ffi_define_structs: cannot resolve struct layout: {last_err}"), node));
+        }
+    }
+    Ok(Value::list(order.into_iter().map(|n| Value::str(n.as_str())).collect()))
 }
 
 fn ffi_infer_variadic(v: &Value, idx: usize, node: &str) -> Result<Fty, AilError> {
@@ -16448,6 +17419,11 @@ fn net_is_timeout(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
 }
 
+/// Slice for blocking socket waits: short enough that `task_cancelled()` is noticed promptly.
+fn net_slice(to: std::time::Duration) -> std::time::Duration {
+    to.min(std::time::Duration::from_millis(20))
+}
+
 fn net_addr_map(addr: std::net::SocketAddr) -> Value {
     let ip = match addr.ip() { std::net::IpAddr::V4(a) => a.to_string(), std::net::IpAddr::V6(a) => a.to_string() };
     Value::record(vec![
@@ -16990,6 +17966,7 @@ fn b_net_accept(args: &[Value], node: &str) -> Result<Value, AilError> {
         match r {
             Ok(Some(h)) => return Ok(net_push(h)),
             Ok(None) => {
+                check_cancel(node)?;
                 if std::time::Instant::now() >= deadline { return Ok(Value::Nil); }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -17024,21 +18001,29 @@ fn b_net_read(args: &[Value], node: &str) -> Result<Value, AilError> {
         };
     }
     let to = net_opt_timeout(args, 2);
+    let deadline = std::time::Instant::now() + to;
     let mut buf = vec![0u8; (n as usize).min(64 * 1024 * 1024)];
-    let res = {
-        let mut g = e.lock().map_err(|_| err("E_NET", "net_read: handle lock poisoned", node))?;
-        match &mut *g {
-            NetHandle::Tcp(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf) }
-            NetHandle::Tls(t) => { t.set_poll_timeout(to); t.read(&mut buf) }
-            #[cfg(unix)]
-            NetHandle::Unix(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf) }
-            _ => return Err(err("E_NET", "net_read: handle is not a connected stream (from net_tcp_connect/net_accept/net_unix_connect)", node)),
+    // Blocking read in short slices so `task` cancellation is observed even mid-wait.
+    loop {
+        check_cancel(node)?;
+        let now = std::time::Instant::now();
+        if now >= deadline { return Err(net_timeout_err("net_read", node)); }
+        let slice = net_slice(deadline - now);
+        let res = {
+            let mut g = e.lock().map_err(|_| err("E_NET", "net_read: handle lock poisoned", node))?;
+            match &mut *g {
+                NetHandle::Tcp(s) => { let _ = s.set_read_timeout(Some(slice)); s.read(&mut buf) }
+                NetHandle::Tls(t) => { t.set_poll_timeout(slice); t.read(&mut buf) }
+                #[cfg(unix)]
+                NetHandle::Unix(s) => { let _ = s.set_read_timeout(Some(slice)); s.read(&mut buf) }
+                _ => return Err(err("E_NET", "net_read: handle is not a connected stream (from net_tcp_connect/net_accept/net_unix_connect)", node)),
+            }
+        };
+        match res {
+            Ok(k) => { buf.truncate(k); return Ok(Value::bytes(buf)); }
+            Err(ioe) if net_is_timeout(&ioe) => continue,
+            Err(ioe) => return Err(err("E_NET", format!("net_read: {ioe}"), node)),
         }
-    };
-    match res {
-        Ok(k) => { buf.truncate(k); Ok(Value::bytes(buf)) }
-        Err(ioe) if net_is_timeout(&ioe) => Err(net_timeout_err("net_read", node)),
-        Err(ioe) => Err(err("E_NET", format!("net_read: {ioe}"), node)),
     }
 }
 
@@ -17055,12 +18040,23 @@ fn net_read_fold(args: &[Value], node: &str, name: &str, exact: bool, all: bool)
         loop {
             let cap = if all { buf.len() } else { (want - out.len()).min(buf.len()) };
             if cap == 0 { break; }
-            let r = match &mut *g {
-                NetHandle::Tcp(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf[..cap]) }
-                NetHandle::Tls(t) => { t.set_poll_timeout(to); t.read(&mut buf[..cap]) }
-                #[cfg(unix)]
-                NetHandle::Unix(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf[..cap]) }
-                _ => return Err(err("E_NET", format!("{name}: handle is not a connected stream"), node)),
+            let deadline = std::time::Instant::now() + to;
+            let r = loop {
+                check_cancel(node)?;
+                let now = std::time::Instant::now();
+                if now >= deadline { return Err(net_timeout_err(name, node)); }
+                let slice = net_slice(deadline - now);
+                let rr = match &mut *g {
+                    NetHandle::Tcp(s) => { let _ = s.set_read_timeout(Some(slice)); s.read(&mut buf[..cap]) }
+                    NetHandle::Tls(t) => { t.set_poll_timeout(slice); t.read(&mut buf[..cap]) }
+                    #[cfg(unix)]
+                    NetHandle::Unix(s) => { let _ = s.set_read_timeout(Some(slice)); s.read(&mut buf[..cap]) }
+                    _ => return Err(err("E_NET", format!("{name}: handle is not a connected stream"), node)),
+                };
+                match rr {
+                    Err(ioe) if net_is_timeout(&ioe) => continue,
+                    other => break other,
+                }
             };
             match r {
                 Ok(0) => {
@@ -17068,7 +18064,6 @@ fn net_read_fold(args: &[Value], node: &str, name: &str, exact: bool, all: bool)
                     break;
                 }
                 Ok(k) => { out.extend_from_slice(&buf[..k]); if !all && !exact && out.len() >= want { break; } }
-                Err(ioe) if net_is_timeout(&ioe) => return Err(net_timeout_err(name, node)),
                 Err(ioe) => return Err(err("E_NET", format!("{name}: {ioe}"), node)),
             }
         }
@@ -17103,25 +18098,64 @@ fn b_net_write(args: &[Value], node: &str) -> Result<Value, AilError> {
     }
     let data = net_bytes("net_write", &args[1], node)?.to_vec();
     let to = net_opt_timeout(args, 2);
-    let res = {
-        let mut g = e.lock().map_err(|_| err("E_NET", "net_write: handle lock poisoned", node))?;
-        match &mut *g {
-            NetHandle::Tcp(s) => { let _ = s.set_write_timeout(Some(to)); s.write_all(&data).map(|_| data.len()) }
-            NetHandle::Tls(t) => { t.set_poll_timeout(to); t.write(&data) }
-            #[cfg(unix)]
-            NetHandle::Unix(s) => { let _ = s.set_write_timeout(Some(to)); s.write_all(&data).map(|_| data.len()) }
-            NetHandle::Udp(u) => {
-                let addr = args.get(2).and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_NET", "net_write on a udp handle needs a \"host:port\" string as 3rd argument (or use net_udp_send)", node))?;
-                let sa: std::net::SocketAddr = addr.parse().map_err(|_| err("E_NET", format!("net_write: bad udp destination {addr:?}"), node))?;
-                u.send_to(&data, sa).map(|n| n)
+    let mut g = e.lock().map_err(|_| err("E_NET", "net_write: handle lock poisoned", node))?;
+    let deadline = std::time::Instant::now() + to;
+    match &mut *g {
+        NetHandle::Tcp(s) => {
+            let mut done = 0usize;
+            while done < data.len() {
+                check_cancel(node)?;
+                let now = std::time::Instant::now();
+                if now >= deadline { return Err(net_timeout_err("net_write", node)); }
+                let _ = s.set_write_timeout(Some(net_slice(deadline - now)));
+                match s.write(&data[done..]) {
+                    Ok(k) => done += k,
+                    Err(ioe) if net_is_timeout(&ioe) => continue,
+                    Err(ioe) => return Err(err("E_NET", format!("net_write: {ioe}"), node)),
+                }
             }
-            _ => return Err(err("E_NET", "net_write: handle is not a connected stream or udp socket", node)),
+            Ok(Value::Int(done as i64))
         }
-    };
-    match res {
-        Ok(k) => Ok(Value::Int(k as i64)),
-        Err(ioe) if net_is_timeout(&ioe) => Err(net_timeout_err("net_write", node)),
-        Err(ioe) => Err(err("E_NET", format!("net_write: {ioe}"), node)),
+        NetHandle::Tls(t) => {
+            let mut done = 0usize;
+            loop {
+                check_cancel(node)?;
+                let now = std::time::Instant::now();
+                if now >= deadline { return Err(net_timeout_err("net_write", node)); }
+                t.set_poll_timeout(net_slice(deadline - now));
+                match t.write(&data[done..]) {
+                    Ok(k) => { done += k; if done >= data.len() { return Ok(Value::Int(done as i64)); } }
+                    Err(ioe) if net_is_timeout(&ioe) => continue,
+                    Err(ioe) => return Err(err("E_NET", format!("net_write: {ioe}"), node)),
+                }
+            }
+        }
+        #[cfg(unix)]
+        NetHandle::Unix(s) => {
+            let mut done = 0usize;
+            while done < data.len() {
+                check_cancel(node)?;
+                let now = std::time::Instant::now();
+                if now >= deadline { return Err(net_timeout_err("net_write", node)); }
+                let _ = s.set_write_timeout(Some(net_slice(deadline - now)));
+                match s.write(&data[done..]) {
+                    Ok(k) => done += k,
+                    Err(ioe) if net_is_timeout(&ioe) => continue,
+                    Err(ioe) => return Err(err("E_NET", format!("net_write: {ioe}"), node)),
+                }
+            }
+            Ok(Value::Int(done as i64))
+        }
+        NetHandle::Udp(u) => {
+            let addr = args.get(2).and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_NET", "net_write on a udp handle needs a \"host:port\" string as 3rd argument (or use net_udp_send)", node))?;
+            let sa: std::net::SocketAddr = addr.parse().map_err(|_| err("E_NET", format!("net_write: bad udp destination {addr:?}"), node))?;
+            match u.send_to(&data, sa) {
+                Ok(k) => Ok(Value::Int(k as i64)),
+                Err(ioe) if net_is_timeout(&ioe) => Err(net_timeout_err("net_write", node)),
+                Err(ioe) => Err(err("E_NET", format!("net_write: {ioe}"), node)),
+            }
+        }
+        _ => Err(err("E_NET", "net_write: handle is not a connected stream or udp socket", node)),
     }
 }
 

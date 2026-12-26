@@ -2,6 +2,39 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Small items batch: typed lambda params, wider `when` inference, cancellable sockets, `ws_serve` policy, `daemonize`, FFI header parsing, density tests
+- **Typed lambda parameters**: `(x: number, y: string) => ...`, `x: number => ...`, `fn(x: number) => ...`
+  (`ast::Expr::Lambda` gains `ptypes: Vec<Option<TypeExpr>>`, carried through parser/formatter/rewriters/codegen).
+  Static checks at direct calls, node lambda calls, and callback sites of `map`/`filter`/`flat_map`/`any`/
+  `all`/`find`/`find_index`/`sort_by`/`count`/`fold`/`fold_while`/`loop_while` (`E_STATIC`); runtime
+  enforcement in `eval::call_lambda` and generated AOT closures (`E_TYPE`); annotated params become local
+  contracts for body checks (e.g. `when` dead-arm detection) and feed `infer_elem_kind` for `map`.
+- **Static inference (v6)**: `infer_kind` handles arithmetic (`+ - * / %` on numbers, `+` on strings) and
+  `get`/`get_or` with a simple string key over a `map<string, V>` contract → `V`'s kind; `map(xs, lambda)`
+  element kind inferred from the lambda body (`upper`, `len`, arithmetic, annotated params); `sort_by` inherits.
+- **Cancellable blocking sockets**: `net_accept`, `net_read`, `net_read_exact`/`net_read_all`, `net_write`
+  wait in ~20 ms slices, check `task_cancelled()` between slices and raise `E_CANCELLED` promptly with
+  unchanged timeout semantics.
+- **`ws_serve` security policy**: same `rate_limit` / `bearer_token` / `auth: fn(req)` options as
+  `http_serve` (shared `http_policy_from_opts`/`HttpPolicy`; req map carries method/path/query/headers/
+  remote/client_ip); rejections are HTTP 429/401/custom JSON before the 101 upgrade.
+- **New builtins (count 323 → 327)**:
+  - `daemonize(opts?) -> {pid, forked, respawned, setsid, stdout, stderr, pid_file}` — Unix detach;
+    default `fork: true` re-execs the plan detached with `AIL2_DAEMON_CHILD=1` (parent exits 0),
+    `fork: false` does setsid/chdir/dup2/pid_file in-process.
+  - `ffi_parse_header(src)` / `ffi_load_header(path) -> {structs, typedefs, enums, constants, functions, warnings}` —
+    dependency-free C header parser (comments, preprocessor `#define` constant expressions, enums, typedefs,
+    struct fields incl. arrays/bitfields, function signatures with variadic + pointer returns, inline
+    function bodies skipped, export/attribute noise stripped).
+  - `ffi_define_structs(parsed) -> [names]` registers all parsed structs in dependency order (pointer cycles
+    fall back to `void*`). `ffi_encode_field` now accepts any list representation (`list_of`) for array fields.
+- **Tests**: seven new integration tests — `typed_lambda_parameter_annotations`,
+  `when_inference_map_values_and_typed_map_callback`, `blocking_net_ops_cancellable_promptly`,
+  `ws_serve_policy_rate_limit_bearer_and_auth`, `daemonize_detaches_with_pidfile_interp_and_aot`,
+  `ffi_header_parsing_and_define_structs`, `stateful_properties_concurrency_and_large_text` (120-state LCG
+  codec/json/sort/dict/vec property checks, 24-task + channel + cancellation concurrency stress, ~1.1 MB
+  text + 20k-number JSON + SHA-256; all with interp/AOT parity).
+
 ### TLS cipher suite `TLS_CHACHA20_POLY1305_SHA256` (TLS 1.3 `0x1303`, TLS 1.2 `0xCCA8`/`0xCCA9`)
 - `TlsSuite::ChaCha20Poly1305Sha256` (id 0x1303, SHA-256, 32-byte key); TLS 1.3 record layer
   dispatches to `chacha20_poly1305_encrypt_raw`/`decrypt_raw` with the same iv⊕seq nonce and
