@@ -300,6 +300,8 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "net_udp_recv" => Some(b_net_udp_recv(args, node)),
         "net_unix_connect" => Some(b_net_unix_connect(args, node)),
         "net_unix_listen" => Some(b_net_unix_listen(args, node)),
+        "net_tls_connect" => Some(b_net_tls_connect(args, node)),
+        "net_tls_accept" => Some(b_net_tls_accept(args, node)),
         "buf_new" => Some(b_buf_new(args, node)),
         "buf_from_bytes" => Some(b_buf_from_bytes(args, node)),
         "buf_to_bytes" => Some(b_buf_to_bytes(args, node)),
@@ -956,6 +958,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some("io") => "E_IO", Some("type") => "E_TYPE", Some("user") | None => "E_USER",
         Some("args") => "E_ARGS", Some("db") => "E_DB", Some("http") => "E_HTTP",
         Some("csv") => "E_CSV", Some("ini") => "E_INI", Some("date") => "E_DATE", Some("regex") => "E_REGEX",
+        Some("smtp") => "E_SMTP", Some("redis") => "E_REDIS", Some("mqtt") => "E_MQTT", Some("net") => "E_NET",
         Some(_) => "E_USER",
     };
     Err(err(code, msg, node))
@@ -14997,6 +15000,8 @@ pub enum NetHandle {
     Tcp(std::net::TcpStream),
     TcpListener(std::net::TcpListener),
     Udp(std::net::UdpSocket),
+    Tls(Box<TlsStream>),
+    Closed,
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
     #[cfg(unix)]
@@ -15407,6 +15412,7 @@ fn b_net_read(args: &[Value], node: &str) -> Result<Value, AilError> {
         let mut g = e.lock().map_err(|_| err("E_NET", "net_read: handle lock poisoned", node))?;
         match &mut *g {
             NetHandle::Tcp(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf) }
+            NetHandle::Tls(t) => { t.set_poll_timeout(to); t.read(&mut buf) }
             #[cfg(unix)]
             NetHandle::Unix(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf) }
             _ => return Err(err("E_NET", "net_read: handle is not a connected stream (from net_tcp_connect/net_accept/net_unix_connect)", node)),
@@ -15433,6 +15439,7 @@ fn net_read_fold(args: &[Value], node: &str, name: &str, exact: bool, all: bool)
             if cap == 0 { break; }
             let r = match &mut *g {
                 NetHandle::Tcp(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf[..cap]) }
+                NetHandle::Tls(t) => { t.set_poll_timeout(to); t.read(&mut buf[..cap]) }
                 #[cfg(unix)]
                 NetHandle::Unix(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf[..cap]) }
                 _ => return Err(err("E_NET", format!("{name}: handle is not a connected stream"), node)),
@@ -15464,6 +15471,7 @@ fn b_net_write(args: &[Value], node: &str) -> Result<Value, AilError> {
         let mut g = e.lock().map_err(|_| err("E_NET", "net_write: handle lock poisoned", node))?;
         match &mut *g {
             NetHandle::Tcp(s) => { let _ = s.set_write_timeout(Some(to)); s.write_all(&data).map(|_| data.len()) }
+            NetHandle::Tls(t) => { t.set_poll_timeout(to); t.write(&data) }
             #[cfg(unix)]
             NetHandle::Unix(s) => { let _ = s.set_write_timeout(Some(to)); s.write_all(&data).map(|_| data.len()) }
             NetHandle::Udp(u) => {
@@ -15487,9 +15495,10 @@ fn b_net_close(args: &[Value], node: &str) -> Result<Value, AilError> {
     let entry = { let mut t = net_table().lock().unwrap(); t.get_mut(id).and_then(|e| e.take()) };
     match entry {
         Some(e) => {
-            let g = e.lock().map_err(|_| err("E_NET", "net_close: handle lock poisoned", node))?;
-            match &*g {
+            let mut g = e.lock().map_err(|_| err("E_NET", "net_close: handle lock poisoned", node))?;
+            match &mut *g {
                 NetHandle::Tcp(s) => { let _ = s.shutdown(std::net::Shutdown::Both); }
+                NetHandle::Tls(t) => { t.conn.send_close(&t.tcp, t.timeout); let _ = t.tcp.shutdown(std::net::Shutdown::Both); }
                 #[cfg(unix)]
                 NetHandle::Unix(s) => { let _ = s.shutdown(std::net::Shutdown::Both); }
                 _ => {}
@@ -15506,6 +15515,7 @@ fn b_net_peer(args: &[Value], node: &str) -> Result<Value, AilError> {
     let g = e.lock().map_err(|_| err("E_NET", "net_peer: handle lock poisoned", node))?;
     let r = match &*g {
         NetHandle::Tcp(s) => s.peer_addr().ok().map(net_addr_map),
+        NetHandle::Tls(t) => t.tcp.peer_addr().ok().map(net_addr_map),
         NetHandle::Udp(u) => u.peer_addr().ok().map(net_addr_map),
         #[cfg(unix)]
         NetHandle::Unix(s) => s.peer_addr().ok().map(|_| Value::record(vec![(Arc::new("path".to_string()), Value::str(""))])),
@@ -15520,7 +15530,9 @@ fn b_net_local(args: &[Value], node: &str) -> Result<Value, AilError> {
     let g = e.lock().map_err(|_| err("E_NET", "net_local: handle lock poisoned", node))?;
     let r = match &*g {
         NetHandle::Tcp(s) => s.local_addr().ok().map(net_addr_map),
+        NetHandle::Tls(t) => t.tcp.local_addr().ok().map(net_addr_map),
         NetHandle::TcpListener(l) => l.local_addr().ok().map(net_addr_map),
+        NetHandle::Closed => None,
         NetHandle::Udp(u) => u.local_addr().ok().map(net_addr_map),
         #[cfg(unix)]
         NetHandle::Unix(s) => s.local_addr().ok().map(|_| Value::record(vec![(Arc::new("path".to_string()), Value::str(""))])),
@@ -15528,6 +15540,51 @@ fn b_net_local(args: &[Value], node: &str) -> Result<Value, AilError> {
         NetHandle::UnixListener(l) => l.local_addr().ok().map(|_| Value::record(vec![(Arc::new("path".to_string()), Value::str(""))])),
     };
     Ok(r.unwrap_or(Value::Nil))
+}
+
+fn net_take_stream(name: &str, args: &[Value], node: &str) -> Result<(NetEntry, std::net::TcpStream), AilError> {
+    let e = net_entry(name, args, node)?;
+    let mut g = e.lock().map_err(|_| err("E_NET", format!("{name}: handle lock poisoned"), node))?;
+    match std::mem::replace(&mut *g, NetHandle::Closed) {
+        NetHandle::Tcp(s) => Ok((Arc::clone(&e), s)),
+        other => { *g = other; Err(err("E_NET", format!("{name}: handle must be an accepted TCP connection (from net_tcp_connect/net_accept)"), node)) }
+    }
+}
+
+fn net_tls_opts(args: &[Value], opts_i: usize) -> (TlsOptions, i64) {
+    let m = args.get(opts_i).and_then(|v| v.as_map_ref());
+    let tls = tls_opts_from(m);
+    let timeout_s = m.and_then(|m| m.get("timeout_s")).and_then(|v| v.as_int()).unwrap_or(30).max(1);
+    (tls, timeout_s)
+}
+
+/// net_tls_connect(tcp_handle, host, {verify_tls, ca_file, ca_path, cert_file, key_file, timeout_s})
+/// — upgrades a connected TCP handle to TLS 1.3 in place; the handle keeps working for net_read/net_write.
+fn b_net_tls_connect(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_tls_connect", args, 2, 3, node)?;
+    let host = sarg("net_tls_connect", args, 1, node)?.to_string();
+    let (tls, timeout_s) = net_tls_opts(args, 2);
+    let (e, tcp) = net_take_stream("net_tls_connect", args, node)?;
+    let ts = tls_connect(tcp, &host, &tls, timeout_s).map_err(|e| err("E_TLS", format!("net_tls_connect {host}: {e}"), node))?;
+    let mut g = e.lock().map_err(|_| err("E_NET", "net_tls_connect: handle lock poisoned", node))?;
+    *g = NetHandle::Tls(Box::new(ts));
+    Ok(args[0].clone())
+}
+
+/// net_tls_accept(tcp_handle, cert_file, key_file, {client_ca, timeout_ms}) — server-side TLS 1.3 upgrade.
+fn b_net_tls_accept(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_tls_accept", args, 3, 4, node)?;
+    let cert = sarg("net_tls_accept", args, 1, node)?.to_string();
+    let key = sarg("net_tls_accept", args, 2, node)?.to_string();
+    let m = args.get(3).and_then(|v| v.as_map_ref());
+    let client_ca = m.and_then(|m| m.get("client_ca")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+    let timeout_ms = m.and_then(|m| m.get("timeout_ms")).and_then(|v| v.as_int()).unwrap_or(30_000).max(1);
+    let (e, tcp) = net_take_stream("net_tls_accept", args, node)?;
+    let ctx = tls_server_ctx_create(&cert, &key, client_ca.as_deref()).map_err(|er| err("E_TLS", format!("net_tls_accept: {er}"), node))?;
+    let ts = tls_accept(&ctx, tcp, timeout_ms).map_err(|er| err("E_TLS", format!("net_tls_accept: {er}"), node))?;
+    let mut g = e.lock().map_err(|_| err("E_NET", "net_tls_accept: handle lock poisoned", node))?;
+    *g = NetHandle::Tls(Box::new(ts));
+    Ok(args[0].clone())
 }
 
 fn b_net_udp_bind(args: &[Value], node: &str) -> Result<Value, AilError> {

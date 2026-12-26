@@ -2,6 +2,24 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Ecosystem (v1, part 3) — TLS over raw sockets, self-hosted Redis/SMTP/MQTT, property+fuzz tests
+- `net_tls_connect(h, host, opts)` / `net_tls_accept(h, cert, key, {client_ca})`: upgrade an existing TCP
+  `net_*` handle to pure-Rust TLS 1.3 in place (new `NetHandle::Tls` variant; read/write/read_exact/
+  read_all/peer/local/close work unchanged on the handle).
+- New AIL-source std modules (embedded via `include_str!`, `use "std/x"`):
+  `std/redis.ail2` (RESP2 client: simple/error/int/bulk/array replies, binary-safe bulks, `redis_connect`/
+  `redis_connect_tls`/`redis_cmd`/`redis_close`), `std/smtp.ail2` (`smtp_send`: EHLO multiline, STARTTLS +
+  implicit TLS, AUTH PLAIN with NUL bytes, MAIL/RCPT/DATA, CRLF normalization + dot-stuffing, QUIT),
+  `std/mqtt.ail2` (MQTT 3.1.1: CONNECT with optional user/pass, QoS0 PUBLISH with retain, SUBSCRIBE/
+  SUBACK, PACKET read -> `{topic, payload}` or `nil` on timeout, PINGREQ, DISCONNECT). New fail kinds
+  `E_SMTP`, `E_REDIS`, `E_MQTT`, `E_NET`.
+- Tests: `self_hosted_redis_smtp_mqtt_modules_interoperate` (fake python RESP/SMTP/MQTT servers, TLS paths
+  via the pure-Rust TLS stack, interp + AOT, smtp transcript checked for dot-stuffing and `tls=1`),
+  `property_random_program_equivalence_interp_vs_aot` (seeded random arithmetic/list/string/when/json
+  programs: identical output in interp and AOT), `fuzz_std_parsers_return_structured_results_never_panic`
+  (random byte strings through 12 std parsers: every failure is a structured `E_*` error map, no panics,
+  interp == AOT). Total **7 unit + 83 integration**.
+
 ### Ecosystem (v1, part 2) — pure-Rust TLS 1.3 (client + server), OpenSSL removed
 - New TLS 1.3 stack in `src/stdlib.rs` with zero dependencies: SHA-384, generic HMAC/HKDF (SHA-256 /
   SHA-384, HKDF-Expand-Label), X25519 (RFC 7748 ladder), a generic Montgomery bignum, ECDSA P-256

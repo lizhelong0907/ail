@@ -93,7 +93,7 @@ pub const BUILTINS: &[&str] = &[
     "vec_new", "vec_from", "vec_push", "vec_get", "vec_set", "vec_len", "vec_pop", "vec_to_list", "vec_slice", "vec_extend", "vec_clear",
     "dict_new", "dict_from", "dict_set", "dict_get", "dict_has", "dict_del", "dict_len", "dict_keys", "dict_to_map", "dict_extend", "dict_clear",
     "net_resolve", "net_tcp_connect", "net_tcp_listen", "net_accept", "net_read", "net_read_exact", "net_read_all", "net_write", "net_close", "net_peer", "net_local",
-    "net_udp_bind", "net_udp_send", "net_udp_recv", "net_unix_connect", "net_unix_listen",
+    "net_udp_bind", "net_udp_send", "net_udp_recv", "net_unix_connect", "net_unix_listen", "net_tls_connect", "net_tls_accept",
     "append_file", "list_dir", "remove_file", "remove_dir_all", "rename", "copy_file", "copy_tree", "temp_dir", "file_size",
     "bytes_from_text", "bytes_to_text", "bytes_to_text_lossy", "bytes_from_ints", "bytes_to_ints",
     "bytes_slice", "bytes_concat", "read_bytes", "write_bytes", "append_bytes", "read_stdin_bytes",

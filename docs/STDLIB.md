@@ -43,6 +43,9 @@ Embedded AIL-source modules (AI CORE M6) — loaded like any module, no files ne
 | `use "std/date"` | `date_parse(iso)`, `date_format(ms)`, `date_format_fmt(ms, fmt)`, `date_format_tz(ms, fmt, tz_offset_min)`, `date_parts(ms)`, `date_parts_tz(ms, tz_offset_min)`, `date_from_parts(map)`, `date_add(ms, n, unit)`, `date_diff(a, b, unit)` | AIL-written date/time (UTC + fixed offsets): ISO 8601 + RFC 2822 parsing, civil-day math, all `%` format specifiers, parts/from_parts, arithmetic. Matches builtin `date_*` on the corpus; **IANA zone names are not in AIL** (use `tz_offset_min`, or the builtin for IANA zones); errors `fail(..., "date")` → `E_DATE`. Flat import shadows builtins (optional-arg forms become `_fmt`/`_tz`). |
 | `use "std/ini"` | `ini_parse(text)`, `ini_write(map)` | AIL-written INI codec; matches builtin `ini_parse`/`ini_write` (sections as nested maps, `;`/`#` comments, indented continuations, duplicate key/section errors → catchable `E_INI`). Flat import shadows the builtins. |
 | `use "std/csv"` | `csv_parse(text)`, `csv_parse_opts(text, opts)`, `csv_records(text)`, `csv_records_opts(text, opts)`, `csv_write(rows)`, `csv_write_opts(rows, opts)` | AIL-written CSV codec; matches builtin `csv_parse`/`csv_records`/`csv_write` (opts `{header, delimiter, types, trim}`); errors `fail(..., "csv")` → catchable `E_CSV`. Importing flat (`use "std/csv"`) shadows the builtins with the AIL versions. |
+| `use "std/redis"` | `redis_connect(host, port)`, `redis_connect_tls(host, port, opts)`, `redis_cmd(h, args)`, `redis_close(h)` | AIL-written RESP2 client over `net_*` (+ `net_tls_connect`): replies simple string / error / integer / bulk (binary-safe, CRLF inside values fine) / array (recursive); `redis_cmd(h, ["SET", "k", "v"])` -> `"OK"`, `["GET", "x"]` -> string or `nil`; server `-ERR` replies -> `fail(..., "redis")` → `E_REDIS`. |
+| `use "std/smtp"` | `smtp_send(cfg)` | AIL-written SMTP client: `cfg = {host, port?, tls?: "none"|"tls"|"starttls", user?, pass?, from, to: "a@b"|["a@b",...], subject?, body, headers?: {...}, helo?, ca_file?, ca_path?, verify_tls?, timeout_ms?}`; EHLO multiline replies, `AUTH PLAIN`, `MAIL FROM`/`RCPT TO`, `DATA` with CRLF normalization and dot-stuffing, `QUIT`; returns `{ok, accepted, code, lines}`; errors → `E_SMTP` (TLS errors `E_TLS`). |
+| `use "std/mqtt"` | `mqtt_connect(cfg)`, `mqtt_publish(h, topic, payload, opts?)`, `mqtt_subscribe(h, topic, pid)`, `mqtt_read(h, timeout_ms)`, `mqtt_ping(h)`, `mqtt_disconnect(h)` | AIL-written MQTT 3.1.1 client: CONNECT (client id, optional user/pass, `tls: true` + `ca_file` for 8883), QoS 0 PUBLISH with `{retain}`, SUBSCRIBE -> SUBACK, `mqtt_read` -> `{topic, payload}` or `nil` on timeout, PINGREQ/PINGRESP, DISCONNECT; errors → `E_MQTT`. |
 | `use "std/json"` | `json_encode(v)`, `json_decode(s)` | AIL-written JSON codec; `json_encode` matches builtin `json(x)`, `json_decode` matches `parse_json(s)` (numbers Int unless fraction/exponent). Bad input: catchable `E_USER` via `fail(..., "json")`. `use "std/json" as j` → `j::json_encode`. |
 | `use "std/<unknown>"` | — | `E_IMPORT` (`unknown stdlib module: std/<name>`) |
 
@@ -594,6 +597,11 @@ reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
   `net_udp_recv(h, {max: 65535, timeout_ms}) -> {data, ip, port} | nil` (nil on timeout).
 - Unix domain sockets (Unix only; `E_NET` elsewhere): `net_unix_listen(path) -> h`,
   `net_unix_connect(path, opts) -> h`, accepted with the same `net_accept`.
+- TLS 1.3 upgrade in place (pure Rust stack, see the HTTP section): `net_tls_connect(h, host, opts) -> h`
+  upgrades a connected TCP handle (client side; opts `{verify_tls, ca_file, ca_path, cert_file, key_file,
+  timeout_s}`) and `net_tls_accept(h, cert_file, key_file, {client_ca, timeout_ms}) -> h` upgrades an
+  accepted TCP connection (server side). The same handle id keeps working with `net_read`/`net_write`/
+  `net_read_exact`/`net_read_all`/`net_peer`/`net_local`/`net_close`; TLS failures raise `E_TLS`.
 
 Errors: unknown/closed handle -> `E_NET` (`unknown net handle N`), wrong handle kind -> `E_NET`,
 non-integer handle -> `E_TYPE`. Note: with `task`, put `await` behind a data dependency on the client work

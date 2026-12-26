@@ -1,0 +1,65 @@
+# std/smtp.ail2 — self-hosted SMTP client (pure AIL on net_* + net_tls_connect).
+#   use "std/smtp" as m
+#   m::smtp_send({host, port?: 25, tls?: "none"|"tls"|"starttls", user?, pass?,
+#                 from, to: "a@b" | ["a@b", ...], subject?, body, headers?: {...},
+#                 helo?: "ail", ca_file?, ca_path?, verify_tls?, timeout_ms?})
+#   -> {ok: true, accepted: [rcpt...], code: 250}
+# Errors: fail(..., "smtp") -> E_SMTP.
+
+smtp_line = h => when loop_while(buf_new(0), fn(b) => true, fn(b) => when net_read(h, 1, {timeout_ms: 30000}) {
+  raw => when len(raw) {
+    0 => stop("eof"),
+    _ => when bytes_to_ints(raw) {
+      [c] => when c {
+        10 => stop(bytes_to_text(buf_slice(b, 0, len(buf_to_bytes(b)) - 1))),
+        _ => continue(buf_push(b, c))
+      }
+    }
+  }
+}) { line => line }
+
+smtp_reply_loop = (h, lines) => when smtp_line(h) {
+  "eof" => fail("smtp: connection closed by server", "smtp"),
+  line => let b = bytes_from_text(line) in let sep = bytes_to_text(bytes_slice(b, 3, 4)) in when sep {
+    "-" => smtp_reply_loop(h, flat_map([lines, [line]], fn(x) => x)),
+    " " => {code: int(bytes_to_text(bytes_slice(b, 0, 3))), lines: flat_map([lines, [line]], fn(x) => x)},
+    _ => fail("smtp: malformed reply " + line, "smtp")
+  }
+}
+
+smtp_reply = h => smtp_reply_loop(h, [])
+
+smtp_expect = (h, want) => when smtp_reply(h) {
+  r => when r["code"] == want {
+    true => r,
+    _ => fail("smtp: expected " + str(want) + ", got " + str(r["code"]) + ": " + join(" | ", r["lines"]), "smtp")
+  }
+}
+
+smtp_write = (h, text) => when net_write(h, text, {timeout_ms: 30000}) { _ => true }
+
+smtp_cmd = (h, text, want) => when smtp_write(h, text + "\r\n") { _ => smtp_expect(h, want) }
+
+smtp_ehlo = (h, cfg) => when cfg["helo"] {
+  name => smtp_cmd(h, "EHLO " + name, 250)
+}
+
+smtp_upgrade = (h, cfg) => when smtp_cmd(h, "STARTTLS", 220) {
+  _ => when net_tls_connect(h, cfg["host"], cfg) { _ => smtp_ehlo(h, cfg) }
+}
+
+smtp_auth = (h, cfg) => when has(cfg, "user") {
+  true => let cred = b64_encode(bytes_concat(bytes_concat(bytes_concat(bytes_from_ints([0]), bytes_from_text(cfg["user"])), bytes_from_ints([0])), bytes_from_text(get_or(cfg, "pass", "")))) in smtp_cmd(h, "AUTH PLAIN " + cred, 235),
+  _ => true
+}
+
+smtp_crlf = text => replace(replace(text, "\r\n", "\n"), "\n", "\r\n")
+
+smtp_dotstuff = text => join("\r\n", map(split(text, "\r\n"), fn(line) => when bytes_to_text(bytes_slice(bytes_from_text(line), 0, 1)) {
+  "." => "." + line,
+  _ => line
+}))
+
+smtp_headers = cfg => let extra = get_or(cfg, "headers", {}) in let base = "From: " + cfg["from"] + "\r\nTo: " + join(", ", cfg["to_list"]) + "\r\nSubject: " + get_or(cfg, "subject", "") + "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n" in base + fold(keys(extra), "", fn(acc, k) => acc + k + ": " + str(extra[k]) + "\r\n")
+
+smtp_send = cfg => let host = cfg["host"] in let port = get_or(cfg, "port", 25) in let mode = get_or(cfg, "tls", "none") in let tmo = get_or(cfg, "timeout_ms", 15000) in let rcpts = when type(cfg["to"]) { "list" => cfg["to"], list => [list] } in let cfg2 = merge(cfg, {to_list: rcpts, helo: get_or(cfg, "helo", "ail")}) in let tcp = net_tcp_connect(host, port, {timeout_ms: tmo}) in let h = when mode { "tls" => net_tls_connect(tcp, host, cfg2), _ => tcp } in let greet = smtp_expect(h, 220) in let ehlo1 = smtp_ehlo(h, cfg2) in let up = when mode { "starttls" => smtp_upgrade(h, cfg2), _ => true } in let auth = smtp_auth(h, cfg2) in let mail = smtp_cmd(h, "MAIL FROM:<" + cfg["from"] + ">", 250) in let acc = map(rcpts, fn(rcp) => when smtp_cmd(h, "RCPT TO:<" + rcp + ">", 250) { _ => rcp }) in let data = smtp_cmd(h, "DATA", 354) in let msg = smtp_headers(cfg2) + "\r\n" + smtp_crlf(get_or(cfg, "body", "")) + "\r\n" in let sent = smtp_cmd(h, smtp_dotstuff(msg) + ".", 250) in let quit = attempt(fn() => smtp_cmd(h, "QUIT", 221), e => true) in let closed = net_close(h) in {ok: true, accepted: acc, code: sent["code"], lines: sent["lines"]}

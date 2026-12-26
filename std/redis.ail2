@@ -1,0 +1,54 @@
+# Self-hosted Redis (RESP2) client, pure AIL on top of the net_* socket builtins.
+# use "std/redis" as r
+#   h = r::redis_connect(host, port)                 plain TCP
+#   h = r::redis_connect_tls(host, port, {ca_file?, verify_tls?})   TLS 1.3 via net_tls_connect
+#   r::redis_cmd(h, ["SET", "k", "v"])  -> "OK" | int | str | nil | [replies]
+#   r::redis_close(h)
+# Errors: fail(..., "redis") -> E_REDIS (server error replies included as `redis: <message>`).
+
+redis_line = h => when loop_while(buf_new(0), fn(b) => true, fn(b) => when net_read(h, 1, {timeout_ms: 30000}) {
+  raw => when len(raw) {
+    0 => stop("eof"),
+    _ => when bytes_to_ints(raw) {
+      [c] => when c {
+        10 => stop("L" + bytes_to_text(buf_slice(b, 0, len(buf_to_bytes(b)) - 1))),
+        _ => continue(buf_push(b, c))
+      }
+    }
+  }
+}) { line => line }
+
+redis_bulk = (h, n) => when net_read_exact(h, n + 2, {timeout_ms: 30000}) {
+  raw => bytes_to_text(bytes_slice(raw, 0, n))
+}
+
+redis_reply = h => when redis_line(h) {
+  "eof" => fail("redis: connection closed", "redis"),
+  line => let lb = bytes_from_text(line) in when bytes_to_text(bytes_slice(lb, 0, 1)) {
+    "L" => let b = bytes_slice(lb, 1, len(lb)) in let body = bytes_to_text(bytes_slice(b, 1, len(b))) in when bytes_to_text(bytes_slice(b, 0, 1)) {
+      "+" => body,
+      "-" => fail("redis: " + body, "redis"),
+      ":" => int(body),
+      "$" => when int(body) {
+        n => when n < 0 { true => nil, _ => redis_bulk(h, n) }
+      },
+      "*" => when int(body) {
+        n => when n < 0 { true => nil, _ => map(range(n), fn(_) => redis_reply(h)) }
+      },
+      _ => fail("redis: unexpected reply " + body, "redis")
+    },
+    _ => fail("redis: unexpected reply " + line, "redis")
+  }
+}
+
+redis_encode = args => "*" + str(len(args)) + "\r\n" + fold(args, "", fn(acc, a) => let bs = bytes_from_text(a) in acc + "$" + str(len(bs)) + "\r\n" + a + "\r\n")
+
+redis_cmd = (h, args) => when net_write(h, redis_encode(args), {timeout_ms: 30000}) { _ => redis_reply(h) }
+
+redis_connect = (host, port) => net_tcp_connect(host, port, {timeout_ms: 10000})
+
+redis_connect_tls = (host, port, opts) => when net_tcp_connect(host, port, {timeout_ms: 10000}) {
+  h => net_tls_connect(h, host, opts)
+}
+
+redis_close = h => net_close(h)

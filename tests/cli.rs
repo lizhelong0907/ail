@@ -1914,7 +1914,7 @@ fn builtin_tls_server_and_mutual_tls_work() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cert = manifest.join("tests/fixtures/tls_cert.pem");
     let key = manifest.join("tests/fixtures/tls_key.pem");
-    let port: u16 = 33000 + (std::process::id() % 10000) as u16;
+    let port: u16 = 61000 + (std::process::id() % 1000) as u16;
     let port2 = port + 1;
     let src = r#"cert = "__CERT__"
 key = "__KEY__"
@@ -2207,7 +2207,7 @@ fn websocket_client_server_and_tls_work_in_interp_and_aot() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cert = manifest.join("tests/fixtures/tls_cert.pem");
     let key = manifest.join("tests/fixtures/tls_key.pem");
-    let port: u16 = 35000 + (std::process::id() % 10000) as u16;
+    let port: u16 = 63000 + (std::process::id() % 1000) as u16;
     let port2 = port + 1;
     let src = r#"
 srv = ws_serve(__PORT__, msg => when msg["type"] {
@@ -3280,4 +3280,281 @@ v6 = verify(contains(pc["out"], "ail ecdsa tls") and sd["served"] == 1, "openssl
     let _ = s1.kill(); let _ = s1.wait();
     let _ = s2.kill(); let _ = s2.wait();
     assert_eq!(code, 0, "pure tls interp stderr: {err}");
+}
+
+#[test]
+fn self_hosted_redis_smtp_mqtt_modules_interoperate() {
+    let dir = tmp_dir("proto");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let (ca, srvpem, srvkey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"));
+    let base: u16 = 47000 + (std::process::id() % 500) as u16;
+    let (p1, p2, p3, p4, p5, p6, p7) = (base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6);
+    let smtp_out = dir.join("smtp_out.txt");
+    let smtp_out_s = smtp_out.to_str().unwrap().to_string();
+    let mut children: Vec<std::process::Child> = Vec::new();
+    let mut spawn = |args: Vec<String>| {
+        let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        children.push(c);
+    };
+    spawn(vec![fx("redis_fake.py"), p1.to_string()]);
+    spawn(vec![fx("redis_fake.py"), p2.to_string(), srvpem.clone(), srvkey.clone()]);
+    spawn(vec![fx("smtp_fake.py"), p3.to_string(), smtp_out_s.clone(), "plain".into()]);
+    spawn(vec![fx("smtp_fake.py"), p4.to_string(), smtp_out_s.clone(), "starttls".into(), srvpem.clone(), srvkey.clone()]);
+    spawn(vec![fx("smtp_fake.py"), p5.to_string(), smtp_out_s.clone(), "tls".into(), srvpem.clone(), srvkey.clone()]);
+    spawn(vec![fx("mqtt_fake.py"), p6.to_string(), "plain".into()]);
+    spawn(vec![fx("mqtt_fake.py"), p7.to_string(), "tls".into(), srvpem.clone(), srvkey.clone()]);
+    for p in [p1, p2, p3, p4, p5, p6, p7] {
+        let mut ok = false;
+        for _ in 0..120 {
+            if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() { ok = true; break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ok, "protocol fixture server on {p} did not start");
+    }
+    let src = r#"use "std/redis" as r
+use "std/smtp" as m
+use "std/mqtt" as q
+ca = "__CA__"
+# ---- redis (plain + TLS) ----
+rh = r::redis_connect("127.0.0.1", __P1__)
+rs = seq([
+  fn() => r::redis_cmd(rh, ["PING"]),
+  fn() => r::redis_cmd(rh, ["SET", "k1", "value one"]),
+  fn() => r::redis_cmd(rh, ["GET", "k1"]),
+  fn() => r::redis_cmd(rh, ["GET", "missing"]),
+  fn() => r::redis_cmd(rh, ["INCR", "ctr"]),
+  fn() => r::redis_cmd(rh, ["ECHO", "hi there"]),
+  fn() => r::redis_cmd(rh, ["BIN"]),
+  fn() => attempt(fn() => r::redis_cmd(rh, ["FAIL"]), e => e["code"]),
+  fn() => r::redis_cmd(rh, ["LPUSH", "L", "a"]),
+  fn() => r::redis_cmd(rh, ["LPUSH", "L", "b"]),
+  fn() => r::redis_cmd(rh, ["LRANGE", "L", "0", "-1"]),
+  fn() => r::redis_cmd(rh, ["QUIT"])
+])
+rcl = when rs { _ => r::redis_close(rh) }
+v1 = verify(rs[0] == "PONG" and rs[1] == "OK" and rs[2] == "value one" and rs[3] == nil and rs[4] == 1 and rs[5] == "hi there" and rs[6] == "a\r\nb" and rs[7] == "E_REDIS" and rs[10] == ["b", "a"] and rs[11] == "OK" and rcl, "redis plain")
+rht = r::redis_connect_tls("localhost", __P2__, {ca_file: ca})
+ts = seq([fn() => r::redis_cmd(rht, ["PING"]), fn() => r::redis_cmd(rht, ["SET", "tls", "yes"]), fn() => r::redis_cmd(rht, ["GET", "tls"])])
+tcl = when ts { _ => r::redis_close(rht) }
+v2 = verify(ts[0] == "PONG" and ts[2] == "yes" and tcl, "redis over TLS 1.3")
+# ---- smtp (plain / STARTTLS / implicit TLS) ----
+s1 = m::smtp_send({host: "127.0.0.1", port: __P3__, from: "a@x.test", to: ["b@x.test", "c@x.test"], subject: "Hello", body: "line one\n.dot line\nlast", headers: {"X-Test": "yes"}})
+s2 = m::smtp_send({host: "localhost", port: __P4__, tls: "starttls", user: "u", pass: "p", from: "a@x.test", to: "b@x.test", subject: "STARTTLS", body: "secret body", ca_file: ca})
+s3 = m::smtp_send({host: "localhost", port: __P5__, tls: "tls", user: "u", pass: "p", from: "a@x.test", to: "b@x.test", subject: "Implicit", body: "hi", ca_file: ca})
+v3 = verify(s1["ok"] and len(s1["accepted"]) == 2 and s1["code"] == 250 and s2["ok"] and s2["code"] == 250 and s3["ok"] and s3["code"] == 250, "smtp plain + starttls + implicit tls")
+e1 = attempt(fn() => m::smtp_send({host: "localhost", port: __P4__, tls: "starttls", from: "a@x.test", to: "b@x.test", body: "x"}), e => e["code"])
+v4 = verify(e1 == "E_TLS", "smtp starttls without trusted CA rejected")
+# ---- mqtt (plain + TLS) ----
+mh = q::mqtt_connect({host: "127.0.0.1", port: __P6__, client_id: "ail-test", user: "u", pass: "p"})
+mrs = seq([
+  fn() => q::mqtt_publish(mh, "demo/topic", "hello mqtt", {retain: false}),
+  fn() => q::mqtt_read(mh, 3000),
+  fn() => q::mqtt_publish(mh, "demo/ret", "kept", {retain: true}),
+  fn() => q::mqtt_read(mh, 3000),
+  fn() => q::mqtt_subscribe(mh, "demo/#", 7),
+  fn() => q::mqtt_ping(mh),
+  fn() => q::mqtt_read(mh, 400),
+  fn() => q::mqtt_disconnect(mh)
+])
+v5 = verify(mrs[0] == 24 and mrs[1]["topic"] == "echo/demo/topic" and mrs[1]["payload"] == "hello mqtt" and mrs[3]["payload"] == "[retained]kept" and mrs[4]["type"] == 9 and len(mrs[4]["body"]) == 3 and mrs[5] and mrs[6] == nil and mrs[7], "mqtt plain")
+mht = q::mqtt_connect({host: "localhost", port: __P7__, tls: true, ca_file: ca, client_id: "ail-tls"})
+mtrs = seq([
+  fn() => q::mqtt_publish(mht, "t/1", "secure", {}),
+  fn() => q::mqtt_read(mht, 3000),
+  fn() => q::mqtt_disconnect(mht)
+])
+v6 = verify(mtrs[1]["topic"] == "echo/t/1" and mtrs[1]["payload"] == "secure" and mtrs[2], "mqtt over TLS 1.3")
+"#.replace("__CA__", &ca)
+   .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
+   .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string()).replace("__P6__", &p6.to_string()).replace("__P7__", &p7.to_string());
+    let plan = dir.join("proto.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    for c in children.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(code, 0, "protocol modules interp stderr: {err}");
+    let body = fs::read_to_string(&smtp_out).unwrap();
+    assert!(body.contains("X-Test: yes") && body.contains("..dot line") && body.contains("secret body") && body.contains("Subject: Implicit"), "smtp transcript missing pieces: {body}");
+    assert_eq!(body.matches("=== tls=1 ===").count(), 2, "starttls + implicit tls should both be encrypted: {body}");
+    // AOT run against fresh fixture servers
+    let mut children2: Vec<std::process::Child> = Vec::new();
+    let _ = fs::remove_file(&smtp_out);
+    let mut spawn2 = |args: Vec<String>| {
+        let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        children2.push(c);
+    };
+    spawn2(vec![fx("redis_fake.py"), p1.to_string()]);
+    spawn2(vec![fx("redis_fake.py"), p2.to_string(), srvpem.clone(), srvkey.clone()]);
+    spawn2(vec![fx("smtp_fake.py"), p3.to_string(), smtp_out_s.clone(), "plain".into()]);
+    spawn2(vec![fx("smtp_fake.py"), p4.to_string(), smtp_out_s.clone(), "starttls".into(), srvpem.clone(), srvkey.clone()]);
+    spawn2(vec![fx("smtp_fake.py"), p5.to_string(), smtp_out_s.clone(), "tls".into(), srvpem.clone(), srvkey.clone()]);
+    spawn2(vec![fx("mqtt_fake.py"), p6.to_string(), "plain".into()]);
+    spawn2(vec![fx("mqtt_fake.py"), p7.to_string(), "tls".into(), srvpem.clone(), srvkey.clone()]);
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let bin = dir.join("proto_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "protocol modules build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    for c in children2.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "protocol modules aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+fn fuzz_rng(seed: u64) -> impl FnMut() -> u64 {
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1;
+    move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s }
+}
+
+fn ail_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[test]
+fn property_random_program_equivalence_interp_vs_aot() {
+    let dir = tmp_dir("prop_prog");
+    let mut rng = fuzz_rng(0xC0FFEE_1234);
+    // random integer arithmetic trees
+    fn rand_int_expr(rng: &mut impl FnMut() -> u64, depth: u32) -> String {
+        if depth == 0 || (rng() % 3) == 0 {
+            let v = (rng() % 41) as i64 - 20;
+            return if v < 0 { format!("({v})") } else { format!("{v}") };
+        }
+        let op = ["+", "-", "*", "%"][(rng() % 4) as usize];
+        let a = rand_int_expr(rng, depth - 1);
+        let b = rand_int_expr(rng, depth - 1);
+        if op == "%" { format!("({a} % (1 + abs({b})))") } else { format!("({a} {op} {b})") }
+    }
+    let mut src = String::new();
+    let mut results: Vec<String> = Vec::new();
+    let mut vars: Vec<String> = Vec::new();
+    for i in 0..30 {
+        let e = rand_int_expr(&mut rng, 4);
+        src.push_str(&format!("p{i} = {e}\n"));
+        vars.push(format!("p{i}"));
+    }
+    // random list programs: literal list of ints -> map/filter/fold/sort/uniq/rev/slice/join
+    for i in 0..15 {
+        let n = (rng() % 6) as usize + 1;
+        let xs: Vec<String> = (0..n).map(|_| ((rng() % 21) as i64 - 10).to_string()).collect();
+        let k = ((rng() % 7) + 1) as i64;
+        let m = ((rng() % 7) + 2) as i64;
+        src.push_str(&format!("q{i} = fold(map(filter([{xs}], fn(x) => x % {m} == 0), fn(x) => x * {k}), 0, fn(a, x) => a + x) + len(sort([{xs}])) * 1000 + sum(rev([{xs}])) * 7\n", xs = xs.join(", ")));
+        vars.push(format!("q{i}"));
+    }
+    // random string operations
+    let alphabet = ["ab", "cd", "ef", "x", "hello", "A B", ""];
+    for i in 0..10 {
+        let a = alphabet[(rng() % alphabet.len() as u64) as usize];
+        let b = alphabet[(rng() % alphabet.len() as u64) as usize];
+        let c = alphabet[(rng() % alphabet.len() as u64) as usize];
+        src.push_str(&format!("t{i} = len(upper(trim(\"  \" + {a} + {b}))) * 100 + len(join(\"-\", split({a} + \".\" + {b} + \".\" + {c}, \".\"))) + len(replace({q}, {a}, {b}))\n", a = ail_quote(a), b = ail_quote(b), c = ail_quote(c), q = ail_quote(alphabet[(rng() % 3) as usize])));
+        vars.push(format!("t{i}"));
+    }
+    // random bool/when chains
+    for i in 0..10 {
+        let a = (rng() % 100) as i64;
+        let b = (rng() % 100) as i64;
+        src.push_str(&format!("b{i} = when ({a} % 3 == 0 and ({b} < 50 or {a} > {b})) {{ true => {a} * 2, _ => {b} - 1 }}\n"));
+        vars.push(format!("b{i}"));
+    }
+    // json roundtrip over random structures (nested maps/lists/scalars)
+    fn rand_val(rng: &mut impl FnMut() -> u64, depth: u32) -> String {
+        if depth == 0 {
+            return match rng() % 4 {
+                0 => format!("{}", (rng() % 201) as i64 - 100),
+                1 => ail_quote(["alpha", "b c", "", "x\"y", "line\nbreak"][(rng() % 5) as usize]),
+                2 => if rng() % 2 == 0 { "true".to_string() } else { "false".to_string() },
+                _ => "nil".to_string(),
+            };
+        }
+        match rng() % 3 {
+            0 => format!("[{}, {}]", rand_val(rng, depth - 1), rand_val(rng, depth - 1)),
+            1 => format!("{{a: {}, b: {}}}", rand_val(rng, depth - 1), rand_val(rng, depth - 1)),
+            _ => rand_val(rng, 0),
+        }
+    }
+    for i in 0..12 {
+        let v = rand_val(&mut rng, 2);
+        src.push_str(&format!("j{i} = json({v}) == json(parse_json(json({v})))\n"));
+        vars.push(format!("j{i}"));
+    }
+    src.push_str(&format!("print(json([{}]))\n", vars.join(", ")));
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "property interp stderr: {ierr}");
+    let bin = dir.join("prop_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "property build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "property aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert_eq!(iout.trim(), aout, "random program must produce identical results in interp and AOT");
+    // sanity: json roundtrip checks are all true
+    let parsed = &aout;
+    let booleans = parsed.matches("true").count();
+    assert!(booleans >= 12, "expected >= 12 json roundtrip trues in {parsed}");
+}
+
+#[test]
+fn fuzz_std_parsers_return_structured_results_never_panic() {
+    let dir = tmp_dir("fuzz_parse");
+    let mut rng = fuzz_rng(0x5EED_9876);
+    let alphabet: Vec<char> = "[]{}\":,\\ \n\t\rabcdef019<>/.-_+*?#&%$@!|~^=;()'`".chars().collect();
+    let mut inputs: Vec<String> = vec![
+        "".into(), "{}".into(), "[]".into(), "[1,2,".into(), "{\"a\":".into(), "\"unterminated".into(),
+        "nul".into(), "1e9999".into(), "-0".into(), "99999999999999999999999999".into(),
+        "a,b\n1,2".into(), "\"a\"\"b\",c".into(), "a=1\n[sec\nk=v".into(),
+        "([a-z+".into(), "*invalid".into(), "(?P<n>a)".into(), "\\".into(), ".*.*.*.*.*.*.*=!".into(),
+        "1970-13-45".into(), "2020-02-30T25:61:61Z".into(), "====".into(), "zzzz".into(),
+        "<a><b></a>".into(), "---\n- a\n - b".into(), "a = [".into(), "PK\x03\x04".into(),
+    ];
+    for _ in 0..6 {
+        let n = (rng() % 40) as usize;
+        inputs.push((0..n).map(|_| alphabet[(rng() % alphabet.len() as u64) as usize]).collect());
+    }
+    let arr: Vec<String> = inputs.iter().map(|s| ail_quote(s)).collect();
+    let src = format!(r#"inputs = [{arr}]
+safe = (f, x) => attempt(fn() => {{ok: true, v: f(x)}}, fn(e) => {{ok: false, code: e["code"]}})
+checks = seq([
+  fn() => map(inputs, fn(x) => safe(parse_json, x)),
+  fn() => map(inputs, fn(x) => safe(csv_parse, x)),
+  fn() => map(inputs, fn(x) => safe(csv_records, x)),
+  fn() => map(inputs, fn(x) => safe(ini_parse, x)),
+  fn() => map(inputs, fn(x) => safe(date_parse, x)),
+  fn() => map(inputs, fn(x) => safe(b64_decode, x)),
+  fn() => map(inputs, fn(x) => safe(hex_decode, x)),
+  fn() => map(inputs, fn(x) => safe(url_decode, x)),
+  fn() => map(inputs, fn(x) => safe(xml_parse, x)),
+  fn() => map(inputs, fn(x) => safe(yaml_parse, x)),
+  fn() => map(inputs, fn(x) => safe(toml_parse, x)),
+  fn() => map(inputs, fn(x) => safe(re_test, fn(_) => x))
+])
+flat = flat_map(checks, fn(row) => row)
+verify(len(flat) == len(inputs) * 12, "all checks run")
+verify(all(flat, fn(r) => r["ok"] == true or (type(r["code"]) == "string" and len(r["code"]) > 1)), "every failure is a structured error map with a code")
+verify(all(flat, fn(r) => r["ok"] == true or contains(r["code"], "E_")), "error codes are E_* codes")
+print("fuzz ok", len(flat), len(filter(flat, fn(r) => r["ok"] == false)))
+"#, arr = arr.join(", "));
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "fuzz interp stderr: {ierr}");
+    assert!(iout.contains("fuzz ok"), "fuzz output: {iout}");
+    let bin = dir.join("fuzz_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "fuzz build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "fuzz aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(iout.trim(), String::from_utf8_lossy(&o.stdout).trim(), "fuzz counts must match between interp and AOT");
 }

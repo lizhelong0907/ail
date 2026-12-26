@@ -87,6 +87,9 @@ const STD_CSV: &str = include_str!("../std/csv.ail2");
 const STD_INI: &str = include_str!("../std/ini.ail2");
 const STD_DATE: &str = include_str!("../std/date.ail2");
 const STD_REGEX: &str = include_str!("../std/regex.ail2");
+const STD_REDIS: &str = include_str!("../std/redis.ail2");
+const STD_SMTP: &str = include_str!("../std/smtp.ail2");
+const STD_MQTT: &str = include_str!("../std/mqtt.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -95,6 +98,9 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "ini" => Some(STD_INI),
         "date" => Some(STD_DATE),
         "regex" => Some(STD_REGEX),
+        "redis" => Some(STD_REDIS),
+        "smtp" => Some(STD_SMTP),
+        "mqtt" => Some(STD_MQTT),
         _ => None,
     }
 }
