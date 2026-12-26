@@ -20042,14 +20042,33 @@ mod tls_crypto_tests {
 // ---- TLS 1.3 protocol: record layer + client/server handshake ----
 
 #[derive(Clone, Copy, PartialEq)]
-enum TlsSuite { Aes128GcmSha256, Aes256GcmSha384 }
+enum TlsSuite { Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256 }
 
 impl TlsSuite {
-    fn id(self) -> u16 { match self { TlsSuite::Aes128GcmSha256 => 0x1301, TlsSuite::Aes256GcmSha384 => 0x1302 } }
-    fn hash(self) -> TlsHash { match self { TlsSuite::Aes128GcmSha256 => TlsHash::Sha256, TlsSuite::Aes256GcmSha384 => TlsHash::Sha384 } }
-    fn key_len(self) -> usize { match self { TlsSuite::Aes128GcmSha256 => 16, TlsSuite::Aes256GcmSha384 => 32 } }
+    fn id(self) -> u16 {
+        match self {
+            TlsSuite::Aes128GcmSha256 => 0x1301,
+            TlsSuite::Aes256GcmSha384 => 0x1302,
+            TlsSuite::ChaCha20Poly1305Sha256 => 0x1303,
+        }
+    }
+    fn hash(self) -> TlsHash {
+        match self {
+            TlsSuite::Aes128GcmSha256 | TlsSuite::ChaCha20Poly1305Sha256 => TlsHash::Sha256,
+            TlsSuite::Aes256GcmSha384 => TlsHash::Sha384,
+        }
+    }
+    fn key_len(self) -> usize {
+        match self { TlsSuite::Aes128GcmSha256 => 16, TlsSuite::Aes256GcmSha384 | TlsSuite::ChaCha20Poly1305Sha256 => 32 }
+    }
+    fn is_chacha(self) -> bool { matches!(self, TlsSuite::ChaCha20Poly1305Sha256) }
     fn from_id(id: u16) -> Option<TlsSuite> {
-        match id { 0x1301 => Some(TlsSuite::Aes128GcmSha256), 0x1302 => Some(TlsSuite::Aes256GcmSha384), _ => None }
+        match id {
+            0x1301 => Some(TlsSuite::Aes128GcmSha256),
+            0x1302 => Some(TlsSuite::Aes256GcmSha384),
+            0x1303 => Some(TlsSuite::ChaCha20Poly1305Sha256),
+            _ => None,
+        }
     }
 }
 
@@ -20080,7 +20099,11 @@ fn tls_encrypt_record(k: &mut TlsTrafficKeys, content: &[u8], inner_type: u8) ->
     if total > 0x4400 { return Err("tls: record too large".into()); }
     let hdr = [0x17u8, 0x03, 0x03, (total >> 8) as u8, total as u8];
     let nonce = tls_nonce(&k.iv, k.seq);
-    let (ct, tag) = aes_gcm_encrypt_raw(&k.key, &pt, &hdr, &nonce)?;
+    let (ct, tag) = if k.suite.is_chacha() {
+        chacha20_poly1305_encrypt_raw(&k.key, &pt, &hdr, &nonce)?
+    } else {
+        aes_gcm_encrypt_raw(&k.key, &pt, &hdr, &nonce)?
+    };
     k.seq += 1;
     let mut out = Vec::with_capacity(5 + ct.len() + 16);
     out.extend_from_slice(&hdr);
@@ -20094,7 +20117,11 @@ fn tls_decrypt_record(k: &mut TlsTrafficKeys, hdr: &[u8; 5], body: &[u8]) -> Res
     let ct = &body[..body.len() - 16];
     let tag = &body[body.len() - 16..];
     let nonce = tls_nonce(&k.iv, k.seq);
-    let pt = aes_gcm_decrypt_raw(&k.key, &nonce, ct, tag, hdr)?;
+    let pt = if k.suite.is_chacha() {
+        chacha20_poly1305_decrypt_raw(&k.key, &nonce, ct, tag, hdr)?
+    } else {
+        aes_gcm_decrypt_raw(&k.key, &nonce, ct, tag, hdr)?
+    };
     k.seq += 1;
     let mut end = pt.len();
     while end > 0 && pt[end - 1] == 0 { end -= 1; }
@@ -20275,10 +20302,15 @@ fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> 
     let sid = random_bytes_raw(32)?;
     body.push(sid.len() as u8);
     body.extend_from_slice(&sid);
-    // TLS 1.3 AES-128/256-GCM, then TLS 1.2 ECDHE_RSA/ECDSA AES-128/256-GCM
-    let suites: [u16; 6] = [0x1301, 0x1302, 0xC02F, 0xC02B, 0xC030, 0xC02C];
+    // TLS 1.3 AES-128/256-GCM + ChaCha20-Poly1305, then TLS 1.2 ECDHE RSA/ECDSA AES-GCM +
+    // ChaCha20-Poly1305. Without AES-NI ChaCha is preferred first (it is much faster in software).
+    let suites: Vec<u16> = if crate::aesni::available() {
+        vec![0x1301, 0x1302, 0x1303, 0xC02F, 0xC02B, 0xC030, 0xC02C, 0xCCA8, 0xCCA9]
+    } else {
+        vec![0x1303, 0x1301, 0x1302, 0xCCA8, 0xCCA9, 0xC02F, 0xC02B, 0xC030, 0xC02C]
+    };
     tls_put_u16(&mut body, (suites.len() * 2) as u16);
-    for cs in suites { tls_put_u16(&mut body, cs); }
+    for cs in &suites { tls_put_u16(&mut body, *cs); }
     body.extend_from_slice(&[1, 0]);
     tls_put_u16(&mut body, exts.len() as u16);
     body.extend_from_slice(&exts);
@@ -20288,10 +20320,35 @@ fn tls_build_client_hello(host: &str, alpn: Option<&[u8]>, x_pub: &[u8; 32]) -> 
 // ---- TLS 1.2 record protection (AES-GCM with 4-byte salt + 8-byte explicit nonce) ----
 
 #[derive(Clone)]
-struct Tls12Traffic { suite: TlsSuite, key: Vec<u8>, salt: [u8; 4], seq: u64 }
+struct Tls12Traffic { suite: TlsSuite, key: Vec<u8>, iv: [u8; 12], seq: u64 }
 
 fn tls12_suite_from_id(id: u16) -> Option<TlsSuite> {
-    match id { 0xC02F | 0xC02B => Some(TlsSuite::Aes128GcmSha256), 0xC030 | 0xC02C => Some(TlsSuite::Aes256GcmSha384), _ => None }
+    match id {
+        0xC02F | 0xC02B => Some(TlsSuite::Aes128GcmSha256),
+        0xC030 | 0xC02C => Some(TlsSuite::Aes256GcmSha384),
+        0xCCA8 | 0xCCA9 => Some(TlsSuite::ChaCha20Poly1305Sha256),
+        _ => None,
+    }
+}
+
+/// Derive the TLS 1.2 client/server write keys and IVs from the master secret.
+/// AES-GCM uses a 4-byte salt (plus the 8-byte explicit nonce on the wire); ChaCha20-Poly1305
+/// (RFC 7905) uses a 12-byte fixed IV and no explicit nonce.
+fn tls12_traffic_pair(suite: TlsSuite, h: TlsHash, master: &[u8], server_random: &[u8], client_random: &[u8]) -> (Tls12Traffic, Tls12Traffic) {
+    let mut kseed = Vec::with_capacity(64);
+    kseed.extend_from_slice(server_random);
+    kseed.extend_from_slice(client_random);
+    let key_len = suite.key_len();
+    let iv_len = if suite.is_chacha() { 12 } else { 4 };
+    let kb = tls12_prf(h, master, "key expansion", &kseed, 2 * (key_len + iv_len));
+    let mut civ = [0u8; 12];
+    civ[..iv_len].copy_from_slice(&kb[2 * key_len..2 * key_len + iv_len]);
+    let mut siv = [0u8; 12];
+    siv[..iv_len].copy_from_slice(&kb[2 * key_len + iv_len..2 * (key_len + iv_len)]);
+    (
+        Tls12Traffic { suite, key: kb[0..key_len].to_vec(), iv: civ, seq: 0 },
+        Tls12Traffic { suite, key: kb[key_len..2 * key_len].to_vec(), iv: siv, seq: 0 },
+    )
 }
 
 fn tls12_prf(h: TlsHash, secret: &[u8], label: &str, seed: &[u8], out_len: usize) -> Vec<u8> {
@@ -20312,15 +20369,30 @@ fn tls12_prf(h: TlsHash, secret: &[u8], label: &str, seed: &[u8], out_len: usize
 
 fn tls12_encrypt_record(k: &mut Tls12Traffic, content_type: u8, plaintext: &[u8]) -> Result<Vec<u8>, String> {
     if plaintext.is_empty() || plaintext.len() > 16384 { return Err("tls: bad plaintext length".into()); }
-    let explicit = k.seq.to_be_bytes();
-    let mut nonce = [0u8; 12];
-    nonce[..4].copy_from_slice(&k.salt);
-    nonce[4..].copy_from_slice(&explicit);
+    let seq = k.seq.to_be_bytes();
     let mut aad = Vec::with_capacity(13);
-    aad.extend_from_slice(&explicit);
+    aad.extend_from_slice(&seq);
     aad.push(content_type);
     aad.extend_from_slice(&[0x03, 0x03]);
     aad.extend_from_slice(&(plaintext.len() as u16).to_be_bytes());
+    if k.suite.is_chacha() {
+        // RFC 7905: nonce = fixed_iv XOR seq_num, no explicit nonce on the wire.
+        let mut nonce = k.iv;
+        for i in 0..8 { nonce[4 + i] ^= seq[i]; }
+        let (ct, tag) = chacha20_poly1305_encrypt_raw(&k.key, plaintext, &aad, &nonce)?;
+        k.seq += 1;
+        let total = ct.len() + 16;
+        let mut out = Vec::with_capacity(5 + total);
+        out.push(content_type);
+        out.extend_from_slice(&[0x03, 0x03]);
+        out.extend_from_slice(&(total as u16).to_be_bytes());
+        out.extend_from_slice(&ct);
+        out.extend_from_slice(&tag);
+        return Ok(out);
+    }
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(&k.iv[..4]);
+    nonce[4..].copy_from_slice(&seq);
     let (ct, tag) = aes_gcm_encrypt_raw(&k.key, plaintext, &aad, &nonce)?;
     k.seq += 1;
     let total = 8 + ct.len() + 16;
@@ -20328,19 +20400,35 @@ fn tls12_encrypt_record(k: &mut Tls12Traffic, content_type: u8, plaintext: &[u8]
     out.push(content_type);
     out.extend_from_slice(&[0x03, 0x03]);
     out.extend_from_slice(&(total as u16).to_be_bytes());
-    out.extend_from_slice(&explicit);
+    out.extend_from_slice(&seq);
     out.extend_from_slice(&ct);
     out.extend_from_slice(&tag);
     Ok(out)
 }
 
 fn tls12_decrypt_record(k: &mut Tls12Traffic, hdr: &[u8; 5], body: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    if k.suite.is_chacha() {
+        if body.len() < 17 { return Err("tls: TLS 1.2 ChaCha20-Poly1305 record too short".into()); }
+        let ct = &body[..body.len() - 16];
+        let tag = &body[body.len() - 16..];
+        let seq = k.seq.to_be_bytes();
+        let mut aad = Vec::with_capacity(13);
+        aad.extend_from_slice(&seq);
+        aad.push(hdr[0]);
+        aad.extend_from_slice(&[hdr[1], hdr[2]]);
+        aad.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+        let mut nonce = k.iv;
+        for i in 0..8 { nonce[4 + i] ^= seq[i]; }
+        let pt = chacha20_poly1305_decrypt_raw(&k.key, &nonce, ct, tag, &aad)?;
+        k.seq += 1;
+        return Ok((hdr[0], pt));
+    }
     if body.len() < 8 + 17 { return Err("tls: TLS 1.2 encrypted record too short".into()); }
     let explicit = &body[..8];
     let ct = &body[8..body.len() - 16];
     let tag = &body[body.len() - 16..];
     let mut nonce = [0u8; 12];
-    nonce[..4].copy_from_slice(&k.salt);
+    nonce[..4].copy_from_slice(&k.iv[..4]);
     nonce[4..].copy_from_slice(explicit);
     let mut aad = Vec::with_capacity(13);
     aad.extend_from_slice(&k.seq.to_be_bytes());
@@ -20668,7 +20756,7 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
         if legacy != 0x0303 || matches!(ver_ext, Some(v) if v != 0x0303) {
             return Err("tls: server did not negotiate TLS 1.3 or TLS 1.2".into());
         }
-        let suite12 = tls12_suite_from_id(suite_id).ok_or_else(|| format!("tls: server chose unsupported TLS 1.2 cipher suite 0x{suite_id:04x} (only ECDHE_RSA/ECDSA AES-GCM suites are supported)"))?;
+        let suite12 = tls12_suite_from_id(suite_id).ok_or_else(|| format!("tls: server chose unsupported TLS 1.2 cipher suite 0x{suite_id:04x} (only ECDHE_RSA/ECDSA AES-GCM and ChaCha20-Poly1305 suites are supported)"))?;
         let mut srand = [0u8; 32];
         srand.copy_from_slice(&sh_body[2..34]);
         transcript.extend_from_slice(&sh_frame);
@@ -20676,7 +20764,7 @@ fn tls13_client_handshake(tcp: &std::net::TcpStream, host: &str, verify_tls: boo
     }
     if ks_bad { return Err("tls: server picked an unsupported key exchange group".into()); }
     let server_pub = server_pub.ok_or_else(|| "tls: server sent no x25519 key share".to_string())?;
-    let suite = TlsSuite::from_id(suite_id).ok_or_else(|| format!("tls: server chose unsupported cipher suite 0x{suite_id:04x} (only AES-128-GCM-SHA256 and AES-256-GCM-SHA384 are supported)"))?;
+    let suite = TlsSuite::from_id(suite_id).ok_or_else(|| format!("tls: server chose unsupported cipher suite 0x{suite_id:04x} (only AES-128-GCM-SHA256, AES-256-GCM-SHA384 and CHACHA20-POLY1305-SHA256 are supported)"))?;
     transcript.extend_from_slice(&sh_frame);
     let shared = x25519_scalarmult(&priv_bytes, &server_pub);
     if shared.iter().all(|&b| b == 0) { return Err("tls: key exchange produced an all-zero shared secret".into()); }
@@ -20906,19 +20994,7 @@ fn tls12_client_continue(
     seed.extend_from_slice(client_random);
     seed.extend_from_slice(server_random);
     let master = tls12_prf(h, &pre_master, "master secret", &seed, 48);
-    let mut kseed = Vec::with_capacity(64);
-    kseed.extend_from_slice(server_random);
-    kseed.extend_from_slice(client_random);
-    let key_len = suite.key_len();
-    let kb = tls12_prf(h, &master, "key expansion", &kseed, 2 * key_len + 8);
-    let mut c_write = Tls12Traffic {
-        suite, key: kb[0..key_len].to_vec(),
-        salt: [kb[2 * key_len], kb[2 * key_len + 1], kb[2 * key_len + 2], kb[2 * key_len + 3]], seq: 0,
-    };
-    let mut s_write = Tls12Traffic {
-        suite, key: kb[key_len..2 * key_len].to_vec(),
-        salt: [kb[2 * key_len + 4], kb[2 * key_len + 5], kb[2 * key_len + 6], kb[2 * key_len + 7]], seq: 0,
-    };
+    let (mut c_write, mut s_write) = tls12_traffic_pair(suite, h, &master, server_random, client_random);
     // TLS 1.2 client flight order: [Certificate] -> ClientKeyExchange -> [CertificateVerify]
     let mut hsout: Vec<u8> = Vec::new();
     let mut cli_sign: Option<(TlsPrivKey, TlsSigAlg)> = None;
@@ -21017,9 +21093,14 @@ fn tls_send_alert_enc(keys: &mut TlsTrafficKeys, tcp: &std::net::TcpStream, time
 
 fn tls12_server_pick_suite(key: &TlsPrivKey, offered: &[u16]) -> Option<(u16, TlsSuite)> {
     let prefs: &[(u16, TlsSuite)] = match key {
-        TlsPrivKey::Rsa { .. } => &[(0xC02F, TlsSuite::Aes128GcmSha256), (0xC030, TlsSuite::Aes256GcmSha384)],
-        TlsPrivKey::EcP256 { .. } | TlsPrivKey::EcP384 { .. } | TlsPrivKey::Ed25519 { .. } =>
-            &[(0xC02B, TlsSuite::Aes128GcmSha256), (0xC02C, TlsSuite::Aes256GcmSha384)],
+        TlsPrivKey::Rsa { .. } => &[
+            (0xC02F, TlsSuite::Aes128GcmSha256), (0xC030, TlsSuite::Aes256GcmSha384),
+            (0xCCA8, TlsSuite::ChaCha20Poly1305Sha256),
+        ],
+        TlsPrivKey::EcP256 { .. } | TlsPrivKey::EcP384 { .. } | TlsPrivKey::Ed25519 { .. } => &[
+            (0xC02B, TlsSuite::Aes128GcmSha256), (0xC02C, TlsSuite::Aes256GcmSha384),
+            (0xCCA9, TlsSuite::ChaCha20Poly1305Sha256),
+        ],
     };
     for (id, su) in prefs { if offered.contains(id) { return Some((*id, *su)); } }
     None
@@ -21070,7 +21151,7 @@ fn tls12_server_handshake(
     let mut client_random = [0u8; 32];
     client_random.copy_from_slice(&ch[2..34]);
     let (suite_id, suite) = tls12_server_pick_suite(&cfg.key, offered)
-        .ok_or_else(|| "tls: no shared TLS 1.2 cipher suite (need ECDHE_RSA/ECDSA with AES-128/256-GCM)".to_string())?;
+        .ok_or_else(|| "tls: no shared TLS 1.2 cipher suite (need ECDHE_RSA/ECDSA with AES-128/256-GCM or ChaCha20-Poly1305)".to_string())?;
     let (sigalg_code, sigalg) = tls12_server_pick_sigalg(&cfg.key, client_sigalgs)
         .ok_or_else(|| "tls: no TLS 1.2 signature algorithm offered by the client matches the server key".to_string())?;
     if !client_groups.is_empty() && !client_groups.contains(&0x001d) {
@@ -21232,19 +21313,7 @@ fn tls12_server_handshake(
         seed.extend_from_slice(&server_random);
         tls12_prf(h, &shared, "master secret", &seed, 48)
     };
-    let mut kseed = Vec::with_capacity(64);
-    kseed.extend_from_slice(&server_random);
-    kseed.extend_from_slice(&client_random);
-    let key_len = suite.key_len();
-    let kb = tls12_prf(h, &master, "key expansion", &kseed, 2 * key_len + 8);
-    let mut c_read = Tls12Traffic {
-        suite, key: kb[0..key_len].to_vec(),
-        salt: [kb[2 * key_len], kb[2 * key_len + 1], kb[2 * key_len + 2], kb[2 * key_len + 3]], seq: 0,
-    };
-    let mut s_write = Tls12Traffic {
-        suite, key: kb[key_len..2 * key_len].to_vec(),
-        salt: [kb[2 * key_len + 4], kb[2 * key_len + 5], kb[2 * key_len + 6], kb[2 * key_len + 7]], seq: 0,
-    };
+    let (mut c_read, mut s_write) = tls12_traffic_pair(suite, h, &master, &server_random, &client_random);
 
     // Encrypted client Finished
     let mut got_finished = false;
@@ -21419,10 +21488,11 @@ fn tls13_server_handshake(tcp: &std::net::TcpStream, cfg: &TlsServerConfig, time
         return tls12_server_handshake(tcp, cfg, timeout, &ch_frame, &offered, &client_alpn, &client_sigalgs, &client_groups, client_ems, client_reneg, inbuf);
     }
     let client_pub = client_pub.ok_or_else(|| "tls: client sent no x25519 key share".to_string())?;
-    // choose suite: prefer 0x1301
+    // choose suite: prefer AES-128-GCM, then AES-256-GCM, then ChaCha20-Poly1305
     let suite = if offered.contains(&0x1301) { TlsSuite::Aes128GcmSha256 }
         else if offered.contains(&0x1302) { TlsSuite::Aes256GcmSha384 }
-        else { return Err("tls: client offered no supported cipher suite (need TLS_AES_128_GCM_SHA256 or TLS_AES_256_GCM_SHA384)".into()); };
+        else if offered.contains(&0x1303) { TlsSuite::ChaCha20Poly1305Sha256 }
+        else { return Err("tls: client offered no supported cipher suite (need TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256)".into()); };
     let alpn_sel = tls13_select_alpn(&client_alpn, cfg);
     // server key share
     let spriv_v = random_bytes_raw(32)?;

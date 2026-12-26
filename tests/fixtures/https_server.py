@@ -57,5 +57,9 @@ if MODE == "tls12-p256":
     ctx.set_ecdh_curve("prime256v1")
 if MODE == "tls12-aes256":
     ctx.set_ciphers("ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384")
+if MODE == "chacha12":
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_ciphers("ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-CHACHA20-POLY1305")
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()

@@ -2,6 +2,22 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### TLS cipher suite `TLS_CHACHA20_POLY1305_SHA256` (TLS 1.3 `0x1303`, TLS 1.2 `0xCCA8`/`0xCCA9`)
+- `TlsSuite::ChaCha20Poly1305Sha256` (id 0x1303, SHA-256, 32-byte key); TLS 1.3 record layer
+  dispatches to `chacha20_poly1305_encrypt_raw`/`decrypt_raw` with the same iv⊕seq nonce and
+  record-header AAD as AES-GCM.
+- ClientHello offers 0x1303 and TLS 1.2 0xCCA8 (ECDHE_RSA) / 0xCCA9 (ECDHE_ECDSA); when the CPU
+  lacks AES-NI the ChaCha suites are listed first. TLS 1.3 server accepts 0x1303 after AES-128/256;
+  TLS 1.2 server picks 0xCCA8/0xCCA9 from its preference list.
+- TLS 1.2 record protection: `Tls12Traffic` now stores a 12-byte `iv`; new helper
+  `tls12_traffic_pair` derives keys + IVs (4-byte salt for AES-GCM, 12-byte fixed IV for RFC 7905
+  ChaCha with no explicit nonce on the wire, AAD = seq||type||0303||len, nonce = iv ⊕ seq).
+- Tests: integration `tls_chacha20_poly1305_suites_interoperate` — our client vs Python ssl
+  pinned to TLS 1.2 `ECDHE-RSA-CHACHA20-POLY1305`, vs `openssl s_server -tls1_3 -ciphersuites
+  TLS_CHACHA20_POLY1305_SHA256` (guarded on openssl availability); our TLS server vs Python ssl
+  pinned TLS 1.2 ChaCha client and `openssl s_client -tls1_3 ... -brief` (asserts
+  `Ciphersuite: TLS_CHACHA20_POLY1305_SHA256`). `https_server.py` gained mode `chacha12`.
+
 ### ChaCha20 + Poly1305 (RFC 8439) with AVX2 ChaCha20; new builtins `chacha20_xor`, `chacha20_poly1305_encrypt`, `chacha20_poly1305_decrypt`
 - New module `src/chacha.rs` (AOT-embedded via `codegen::runtime_source()` as `pub mod chacha`):
   scalar ChaCha20 block/XOR, AVX2 8-block-parallel XOR (`is_x86_feature_detected!("avx2")`,

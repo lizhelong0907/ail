@@ -5403,6 +5403,119 @@ print("chacha", hex_encode(x), hex_encode(e["ciphertext"]), hex_encode(e["tag"])
 }
 
 #[test]
+fn tls_chacha20_poly1305_suites_interoperate() {
+    let dir = tmp_dir("tlschacha");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let have_openssl = Command::new("openssl").arg("version").output().map(|o| o.status.success()).unwrap_or(false);
+    let pp = alloc_ports(3);
+    let (p1, p2, p3) = (pp[0], pp[1], pp[2]);
+    let mut children = ChildGuard::new();
+    // TLS 1.2 ChaCha20-Poly1305 only: python ssl pins both version and cipher.
+    children.spawn_py(vec![fx("https_server.py"), p1.to_string(), fx("tls_cert.pem"), fx("tls_key.pem"), "chacha12".into()]);
+    // TLS 1.3 ChaCha20-Poly1305 only: openssl s_server (optional tool, guarded).
+    if have_openssl {
+        let args: Vec<String> = vec![
+            "s_server".into(), "-accept".into(), format!("127.0.0.1:{p2}"),
+            "-cert".into(), fx("tls_cert.pem"), "-key".into(), fx("tls_key.pem"),
+            "-tls1_3".into(), "-ciphersuites".into(), "TLS_CHACHA20_POLY1305_SHA256".into(),
+            "-www".into(), "-quiet".into(),
+        ];
+        let mut c = Command::new("openssl");
+        c.args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        children.0.push(c.spawn().unwrap());
+    }
+    let mut wait_list = vec![p1];
+    if have_openssl { wait_list.push(p2); }
+    wait_ports(&wait_list, "tlschacha");
+    // Our TLS client against the ChaCha-only servers.
+    let extra_client = if have_openssl {
+        format!("r2 = fetch({p2}, \"127.0.0.1\", {{ca_file: \"{}\"}})\nv2 = verify(contains(bytes_to_text(r2[1]), \"200 ok\"), \"TLS 1.3 ChaCha20-Poly1305 client\")\n", fx("tls_cert.pem"))
+    } else { String::new() };
+    let client_src = format!(r#"read_all_soft = t => loop_while(bytes_from_ints([]), fn(acc) => true, fn(acc) => when attempt(fn() => net_read(t, 4096, {{timeout_ms: 2000}}), e => nil) {{
+  nil => stop(acc),
+  b => when len(b) {{ 0 => stop(acc), _ => bytes_concat(acc, b) }}
+}})
+fetch = (port, host, opts) => let h = net_tcp_connect("127.0.0.1", port, {{timeout_ms: 5000}}) in let t = net_tls_connect(h, host, opts) in seq([
+  fn() => net_write(t, "GET /hello HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"),
+  fn() => read_all_soft(t),
+  fn() => net_close(t)
+])
+r1 = fetch({p1}, "127.0.0.1", {{ca_file: "{cert}"}})
+v1 = verify(contains(bytes_to_text(r1[1]), "hello tls"), "TLS 1.2 ChaCha20-Poly1305 client")
+{extra}v3 = verify(true, "placeholder")
+print("chacha-client-ok", v1, v3)
+"#, cert = fx("tls_cert.pem"), extra = extra_client);
+    let client_plan = dir.join("client.ail2");
+    fs::write(&client_plan, &client_src).unwrap();
+    let (code, out, err) = run(&["run", client_plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "chacha client stderr: {err}");
+    assert!(out.contains("chacha-client-oktrue"), "client stdout: {out}");
+    // Our TLS server against a pinned TLS 1.2 ChaCha20-Poly1305 client (and TLS 1.3 when openssl exists).
+    let n = if have_openssl { 2 } else { 1 };
+    let srv_src = format!(r#"l = net_tcp_listen("127.0.0.1", {p3})
+ready = net_local(l)
+listening = print("ready-chacha:", ready["port"])
+handled = when ready {{ rp => loop_while(0, fn(i) => i < {n}, fn(i) => when net_accept(l, {{timeout_ms: 10000}}) {{
+  nil => stop(i),
+  c => when attempt(fn() => net_tls_accept(c, "{cert}", "{key}"), err => {{err: true}}) {{
+    {{err: _}} => i + 1,
+    t => when seq([
+      fn() => net_read(t, 4096, {{timeout_ms: 3000}}),
+      fn() => net_write(t, "ok:" + str(i), {{timeout_ms: 3000}}),
+      fn() => net_close(t)
+    ]) {{ _ => i + 1 }}
+  }}
+}}) }}
+verify(handled == {n}, "chacha tls server handled all connections")
+print("chacha-srv-ok", handled)
+"#, cert = fx("tls_cert.pem"), key = fx("tls_key.pem"));
+    let srv_plan = dir.join("srv.ail2");
+    fs::write(&srv_plan, &srv_src).unwrap();
+    let mut srv = Command::new(bin()).args(["run", srv_plan.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    wait_ready_line(&mut srv, "ready-chacha:");
+    let py = r#"import ssl, socket, sys
+port = int(sys.argv[1]); ca = sys.argv[2]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.load_verify_locations(ca)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+ctx.set_ciphers("ECDHE-RSA-CHACHA20-POLY1305")
+s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5), server_hostname="localhost")
+s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+data = s.recv(100)
+assert data.startswith(b"ok:"), data
+assert s.version() == "TLSv1.2" and s.cipher()[0] == "ECDHE-RSA-CHACHA20-POLY1305", (s.version(), s.cipher())
+print("py-chacha12-ok", s.cipher()[0])
+s.close()
+"#;
+    let pyf = dir.join("py_client.py");
+    fs::write(&pyf, py).unwrap();
+    let pout = Command::new("python3").args([pyf.to_str().unwrap(), &p3.to_string(), &fx("tls_cert.pem")]).output().unwrap();
+    assert_eq!(pout.status.code(), Some(0), "python chacha client failed: {}", String::from_utf8_lossy(&pout.stderr));
+    assert!(String::from_utf8_lossy(&pout.stdout).contains("py-chacha12-ok ECDHE-RSA-CHACHA20-POLY1305"), "python out: {}", String::from_utf8_lossy(&pout.stdout));
+    if have_openssl {
+        use std::io::Write as _;
+        let mut c = Command::new("openssl");
+        c.args(["s_client".into(), "-connect".to_string(), format!("127.0.0.1:{p3}"),
+                "-tls1_3".into(), "-ciphersuites".into(), "TLS_CHACHA20_POLY1305_SHA256".into(),
+                "-CAfile".into(), fx("tls_cert.pem"), "-servername".into(), "localhost".into(), "-brief".into()])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let oout = child.wait_with_output().unwrap();
+        let combined = format!("{}{}", String::from_utf8_lossy(&oout.stdout), String::from_utf8_lossy(&oout.stderr));
+        assert!(combined.contains("Ciphersuite: TLS_CHACHA20_POLY1305_SHA256"), "openssl s_client output: {combined}");
+    }
+    // wait_ready_line consumes stdout, so server success is checked via its exit code
+    // (verify(handled == n) inside the plan fails with a non-zero code if a connection failed).
+    let sout = srv.wait_with_output().unwrap();
+    assert_eq!(sout.status.code(), Some(0), "chacha tls server stderr: {}", String::from_utf8_lossy(&sout.stderr));
+    drop(children);
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

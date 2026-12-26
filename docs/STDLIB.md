@@ -303,7 +303,8 @@ entities decoded) both return a document node:
   and `https://` use the native client.
 - **Built-in TLS 1.3 (pure Rust)**: `https://`, `wss://` and TLS servers use our own TLS 1.3
   implementation — no OpenSSL, no `dlopen`, no C library, no external crate, no curl. Suites
-  `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`, X25519 key exchange, RSA (PKCS#1 v1.5 /
+  `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`
+  (ChaCha preferred when the CPU lacks AES-NI), X25519 key exchange, RSA (PKCS#1 v1.5 /
   PSS), ECDSA P-256/P-384 and Ed25519 certificates, SHA-256/SHA-384/SHA-512/HMAC/HKDF, AES-GCM.
   Client-side verification
   checks the certificate chain against `ca_file` / `ca_path` or the system bundle
@@ -313,7 +314,8 @@ entities decoded) both return a document node:
   `cert_file` + `key_file` present a client certificate (mTLS; PKCS#8, PKCS#1 RSA, SEC1 EC keys).
   ALPN (`h2` / `http/1.1`) negotiates HTTP/2 automatically. Failures return `E_TLS`.
   **TLS 1.2 client fallback**: the client offers TLS 1.3 (preferred) and TLS 1.2; when a legacy server
-  selects TLS 1.2 it negotiates ECDHE_RSA / ECDHE_ECDSA with `AES_128_GCM_SHA256` / `AES_256_GCM_SHA384`,
+  selects TLS 1.2 it negotiates ECDHE_RSA / ECDHE_ECDSA with `AES_128_GCM_SHA256` / `AES_256_GCM_SHA384`
+  or `CHACHA20_POLY1305_SHA256` (RFC 7905: 12-byte fixed IV, no explicit nonce on the wire),
   ECDHE on x25519 or secp256r1, TLS 1.2 PRF (SHA-256 / SHA-384) and the RFC 5288 AES-GCM record format
   (4-byte salt + 8-byte explicit nonce), with the same certificate-chain / hostname verification,
   ServerKeyExchange signature check, server Finished verification and mTLS (`cert_file`/`key_file`).
@@ -323,7 +325,8 @@ entities decoded) both return a document node:
   signatures themselves may be Ed25519, ECDSA P-256/P-384 or RSA).
   **TLS 1.2 server side**: a TLS 1.3-capable client negotiates TLS 1.3; clients that only offer
   TLS 1.2 (legacy curl/OpenSSL/Python) are served over TLS 1.2 ECDHE (x25519) with
-  `ECDHE_RSA_AES_128/256_GCM` / `ECDHE_ECDSA_AES_128/256_GCM`, ServerHello with ALPN and
+  `ECDHE_RSA_AES_128/256_GCM` / `ECDHE_ECDSA_AES_128/256_GCM` (plus `ECDHE_*_CHACHA20_POLY1305_SHA256`),
+  ServerHello with ALPN and
   extended_master_secret (when offered), TLS 1.2 Certificate + ServerKeyExchange (RSA-PSS,
   ECDSA P-256/P-384 or Ed25519 signature chosen from the client's signature_algorithms),
   optional `CertificateRequest` / client-certificate chain + CertificateVerify verification
