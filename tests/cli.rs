@@ -3509,6 +3509,106 @@ v6 = verify(mtrs[1]["topic"] == "echo/t/1" and mtrs[1]["payload"] == "secure" an
     assert_eq!(o.status.code().unwrap_or(-1), 0, "protocol modules aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
 
+#[test]
+fn self_hosted_postgres_module_interoperates() {
+    let dir = tmp_dir("postgres");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let (ca, srvpem, srvkey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"));
+    let base: u16 = 47500 + (std::process::id() % 400) as u16;
+    let (p_scram, p_md5, p_clear, p_trust, p_tls) = (base, base + 1, base + 2, base + 3, base + 4);
+    let spawn_servers = |children: &mut Vec<std::process::Child>| {
+        let spawn = |args: Vec<String>, children: &mut Vec<std::process::Child>| {
+            let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+            children.push(c);
+        };
+        spawn(vec![fx("postgres_fake.py"), p_scram.to_string(), "scram".into()], children);
+        spawn(vec![fx("postgres_fake.py"), p_md5.to_string(), "md5".into()], children);
+        spawn(vec![fx("postgres_fake.py"), p_clear.to_string(), "cleartext".into()], children);
+        spawn(vec![fx("postgres_fake.py"), p_trust.to_string(), "trust".into()], children);
+        spawn(vec![fx("postgres_fake.py"), p_tls.to_string(), "scram".into(), srvpem.clone(), srvkey.clone()], children);
+        for p in [p_scram, p_md5, p_clear, p_trust, p_tls] {
+            let mut ok = false;
+            for _ in 0..120 {
+                if std::net::TcpStream::connect(("127.0.0.1", p)).is_ok() { ok = true; break; }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(ok, "postgres fixture server on {p} did not start");
+        }
+    };
+    let src = r#"use "std/postgres" as pg
+ca = "__CA__"
+h1 = pg::pg_connect({host: "127.0.0.1", port: __P1__, user: "u", password: "secret", database: "db"})
+r1 = seq([
+  fn() => pg::pg_query(h1, "SELECT id, name FROM t ORDER BY id"),
+  fn() => pg::pg_query(h1, "INSERT INTO t VALUES (3)"),
+  fn() => pg::pg_exec(h1, "SELECT $1 AS a, $2 AS b", ["hi there", 42]),
+  fn() => pg::pg_exec(h1, "SELECT $1 AS a", [nil]),
+  fn() => attempt(fn() => pg::pg_query(h1, "ERROR nope"), e => e["code"]),
+  fn() => pg::pg_close(h1)
+])
+bad1 = attempt(fn() => pg::pg_connect({host: "127.0.0.1", port: __P1__, user: "u", password: "wrong"}), e => e["code"])
+v1 = verify(r1[0]["columns"] == ["id", "name"] and r1[0]["rows"] == [["1", "alice"], ["2", nil]] and r1[0]["tag"] == "SELECT 2" and r1[1]["rows"] == [] and r1[1]["tag"] == "INSERT 0 1" and r1[2]["rows"] == [["hi there", "42"]] and r1[2]["columns"] == ["a", "b"] and r1[3]["rows"] == [[nil]] and r1[4] == "E_POSTGRES" and bad1 == "E_POSTGRES" and r1[5], "postgres simple + extended + error + scram")
+h2 = pg::pg_connect({host: "127.0.0.1", port: __P2__, user: "u", password: "secret"})
+r2 = seq([fn() => pg::pg_query(h2, "SELECT 1"), fn() => pg::pg_close(h2)])
+v2 = verify(r2[0]["rows"] == [["1"]] and r2[1], "postgres md5 auth")
+h3 = pg::pg_connect({host: "127.0.0.1", port: __P3__, user: "u", password: "secret"})
+r3 = seq([fn() => pg::pg_query(h3, "SELECT 1"), fn() => pg::pg_close(h3)])
+v3 = verify(r3[0]["rows"] == [["1"]], "postgres cleartext auth")
+h4 = pg::pg_connect({host: "127.0.0.1", port: __P4__, user: "u"})
+r4 = seq([fn() => pg::pg_query(h4, "SELECT 1"), fn() => pg::pg_close(h4)])
+v4 = verify(r4[0]["rows"] == [["1"]], "postgres trust auth")
+h5 = pg::pg_connect({host: "localhost", port: __P5__, user: "u", password: "secret", tls: true, ca_file: ca})
+r5 = seq([fn() => pg::pg_query(h5, "SELECT 1"), fn() => pg::pg_close(h5)])
+v5 = verify(r5[0]["rows"] == [["1"]] and r5[1], "postgres TLS + SCRAM")
+print("pg-ok", r1[0], r1[2], r1[3], r1[4], r5[0])
+"#.replace("__CA__", &ca)
+   .replace("__P1__", &p_scram.to_string()).replace("__P2__", &p_md5.to_string())
+   .replace("__P3__", &p_clear.to_string()).replace("__P4__", &p_trust.to_string()).replace("__P5__", &p_tls.to_string());
+    let plan = write_plan(&dir, &src);
+    let mut children: Vec<std::process::Child> = Vec::new();
+    spawn_servers(&mut children);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    for c in children.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(code, 0, "postgres module interp stderr: {ierr}");
+    assert!(iout.contains("pg-ok"), "stdout: {iout}");
+    // AOT build + run against fresh servers
+    let mut children2: Vec<std::process::Child> = Vec::new();
+    spawn_servers(&mut children2);
+    let bin = dir.join("postgres_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "postgres module build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    for c in children2.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "postgres module aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let aout = String::from_utf8_lossy(&o.stdout).to_string();
+    assert_eq!(iout, aout, "AOT postgres output must match interp");
+
+    // Real PostgreSQL over the local unix socket (peer auth) when available on this machine.
+    let psql_ok = Command::new("psql").args(["-h", "/var/run/postgresql", "-d", "postgres", "-c", "select 1"]).output().map(|o| o.status.success()).unwrap_or(false);
+    if psql_ok {
+        let user = std::env::var("USER").unwrap_or_else(|_| "postgres".into());
+        let real_src = format!(r#"use "std/postgres" as pg
+h = pg::pg_connect_unix("/var/run/postgresql/.s.PGSQL.5432", {{user: "{user}", database: "postgres"}})
+rs = seq([
+  fn() => pg::pg_query(h, "SELECT 1 AS one, 'hi' AS two, NULL AS three"),
+  fn() => pg::pg_query(h, "CREATE TEMP TABLE ail_pg_real (id int, name text)"),
+  fn() => pg::pg_exec(h, "INSERT INTO ail_pg_real VALUES ($1, $2), ($3, $4)", [1, "alice", 2, nil]),
+  fn() => pg::pg_query(h, "SELECT id, name FROM ail_pg_real ORDER BY id"),
+  fn() => attempt(fn() => pg::pg_query(h, "SELECT 1/0"), e => e["code"]),
+  fn() => pg::pg_close(h)
+])
+v = verify(rs[0]["rows"] == [["1", "hi", nil]] and rs[2]["tag"] == "INSERT 0 2" and rs[3]["rows"] == [["1", "alice"], ["2", nil]] and rs[4] == "E_POSTGRES" and rs[5], "real postgres")
+print("pg-real-ok")
+"#);
+        let real_plan = dir.join("pg_real.ail2");
+        fs::write(&real_plan, real_src).unwrap();
+        let (code, out, err) = run(&["run", real_plan.to_str().unwrap()]);
+        assert_eq!(code, 0, "real postgres stdout: {out} stderr: {err}");
+        assert!(out.contains("pg-real-ok"), "stdout: {out}");
+    }
+}
+
 fn fuzz_rng(seed: u64) -> impl FnMut() -> u64 {
     let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1;
     move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s }

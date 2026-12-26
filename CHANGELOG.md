@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Ecosystem — self-hosted PostgreSQL wire-protocol client (`std/postgres`)
+- `use "std/postgres" as pg`: `pg_connect({host, port?, user, password?, database?, tls?, ca_file?, ca_path?, verify_tls?, timeout_ms?})`,
+  `pg_connect_unix(socket_path, cfg)`, `pg_query(h, sql)`, `pg_exec(h, sql, params)`, `pg_close(h)`.
+- Pure AIL on `net_*` + crypto builtins: StartupMessage, AuthenticationOk / cleartext / MD5 /
+  SCRAM-SHA-256 (PBKDF2-HMAC-SHA256, ClientProof, constant-time ServerSignature check), TLS via
+  SSLRequest + `net_tls_connect`; simple Query and extended Parse/Bind/Describe/Execute/Sync with text
+  params (`nil` -> NULL). Results `{columns, rows, tag}` (text format); server errors -> `E_POSTGRES`
+  with SQLSTATE in the message.
+- Test `self_hosted_postgres_module_interoperates`: fake PostgreSQL server fixture
+  (`tests/fixtures/postgres_fake.py`) covering trust/cleartext/MD5/SCRAM/TLS auth, simple + extended
+  queries, NULLs, error replies and bad password, interp + AOT parity; plus a real local PostgreSQL
+  16 check over the unix socket (peer auth) when available.
+
 ### Static checks (v3) — contract shapes for literal list/map expressions
 - `contract_shape_check` replaces the primitive-kind-only contract check: contracts with nested
   `record` / `list<T>` / `map<K, V>` / union / optional shapes are checked statically against literal
