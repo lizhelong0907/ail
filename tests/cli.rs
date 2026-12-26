@@ -264,6 +264,55 @@ fn profile_summarizes_trace_and_flags_bad_lines() {
 }
 
 #[test]
+fn dns_resolve_mx_srv_txt_records_and_tcp_fallback() {
+    let dir = tmp_dir("dnsrec");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fake = manifest.join("tests/fixtures/dns_fake.py");
+    let port: u16 = 48200 + (std::process::id() % 400) as u16;
+    let mut spawn_srv = || Command::new("python3").args([fake.to_str().unwrap(), &port.to_string()])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut c1 = spawn_srv();
+    let mut ok = false;
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { ok = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ok, "dns fixture did not start");
+    let src = r#"# --- dns MX/SRV/TXT + CNAME following + TCP truncation fallback ---
+a = net_resolve("example.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "A"})
+aaaa = net_resolve("example.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "AAAA"})
+mx = net_resolve("example.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "MX"})
+srv = net_resolve("_sip._tcp.example.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "SRV"})
+txt = net_resolve("example.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "TXT"})
+txt2 = net_resolve("long.example.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "TXT"})
+alias = net_resolve("alias.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "A"})
+alias2 = net_resolve("alias2.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "A"})
+alias2mx = net_resolve("alias2mx.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "MX"})
+big = net_resolve("big.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "A"})
+miss = attempt(fn() => net_resolve("missing.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "MX"}), e => e["code"])
+ipl = attempt(fn() => net_resolve("203.0.113.9", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "MX"}), e => e["code"])
+v = verify(a == ["203.0.113.7"] and aaaa == ["2001:db8::7"] and mx == [{preference: 10, exchange: "mail1.example.test"}, {preference: 20, exchange: "mail2.example.test"}] and srv == [{priority: 5, weight: 10, port: 5060, target: "sip.example.test"}, {priority: 10, weight: 0, port: 5061, target: "sip2.example.test"}] and txt == ["v=spf1 -all"] and txt2 == ["part1part2"] and alias == ["203.0.113.7"] and alias2 == ["203.0.113.7"] and alias2mx == [{preference: 10, exchange: "mail1.example.test"}, {preference: 20, exchange: "mail2.example.test"}] and big == ["198.51.100.9"] and miss == "E_NET" and ipl == "E_NET", "dns MX/SRV/TXT + CNAME + TCP fallback")
+print("dns-ok", v)
+"#.replace("__P__", &port.to_string());
+    let plan = dir.join("dnsrec.ail2");
+    fs::write(&plan, src).unwrap();
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    let _ = c1.kill(); let _ = c1.wait();
+    assert_eq!(code, 0, "dns records interp stderr: {err}");
+    assert!(out.contains("dns-oktrue"), "interp stdout: {out}");
+    // AOT parity
+    let mut c2 = spawn_srv();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let bin = dir.join("dnsrec_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "dns records build stderr: {err}");
+    let o = Command::new(&bin).output().unwrap();
+    let _ = c2.kill(); let _ = c2.wait();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), out, "interp and AOT output differ");
+}
+
+#[test]
 fn parse_and_runtime_errors_are_json() {
     let dir = tmp_dir("errors");
     let p = write_plan(&dir, "x = = 1\n");

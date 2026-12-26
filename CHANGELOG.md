@@ -2,6 +2,13 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Networking — DNS MX / SRV / TXT records
+- `net_resolve(host, {type: "MX"|"SRV"|"TXT", server, port, timeout_ms})`: structured MX
+  `{preference, exchange}`, SRV `{priority, weight, port, target}` (sorted), TXT strings (multi-string
+  records concatenated); CNAME followed for all types; truncation still falls back to TCP. Fixture
+  `tests/fixtures/dns_fake.py` (UDP+TCP), test `dns_resolve_mx_srv_txt_records_and_tcp_fallback` with
+  interp/AOT parity.
+
 ### Tooling — `ail2 profile` + `docs/BNF.md`
 - `ail2 profile <trace.jsonl> [-n N] [--json]`: per-node aggregation of `--trace` / `AIL2_TRACE` JSONL
   (total/max/avg ms, calls, contract failures), sorted by total time; JSON mode for tools. Test

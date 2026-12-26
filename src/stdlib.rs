@@ -15152,14 +15152,24 @@ fn dns_build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
     Ok(q)
 }
 
-fn dns_parse_response(msg: &[u8], id: u16, qtype: u16) -> Result<(Vec<String>, Option<String>, bool), String> {
+#[derive(Default)]
+struct DnsReply {
+    addrs: Vec<String>,
+    mxs: Vec<(u16, String)>,
+    srvs: Vec<(u16, u16, u16, String)>,
+    txts: Vec<String>,
+    cname: Option<String>,
+    tc: bool,
+}
+
+fn dns_parse_response(msg: &[u8], id: u16, qtype: u16) -> Result<DnsReply, String> {
     if msg.len() < 12 { return Err("short response".into()); }
     if u16::from_be_bytes([msg[0], msg[1]]) != id { return Err("id mismatch".into()); }
     let flags = u16::from_be_bytes([msg[2], msg[3]]);
     if flags & 0x8000 == 0 { return Err("not a response".into()); }
     let rcode = flags & 0x000F;
     let tc = flags & 0x0200 != 0;
-    if rcode == 3 { return Ok((Vec::new(), None, tc)); }
+    if rcode == 3 { return Ok(DnsReply { tc, ..Default::default() }); }
     if rcode != 0 { return Err(format!("rcode {rcode}")); }
     let qd = u16::from_be_bytes([msg[4], msg[5]]) as usize;
     let an = u16::from_be_bytes([msg[6], msg[7]]) as usize;
@@ -15168,8 +15178,7 @@ fn dns_parse_response(msg: &[u8], id: u16, qtype: u16) -> Result<(Vec<String>, O
         off = dns_skip_name(msg, off).ok_or("bad question name")?;
         off += 4;
     }
-    let mut ips = Vec::new();
-    let mut cname: Option<String> = None;
+    let mut out = DnsReply { tc, ..Default::default() };
     for _ in 0..an {
         let (_, noff) = dns_read_name(msg, off).ok_or("bad answer name")?;
         off = noff;
@@ -15181,22 +15190,49 @@ fn dns_parse_response(msg: &[u8], id: u16, qtype: u16) -> Result<(Vec<String>, O
         if off + rdlen > msg.len() { return Err("truncated rdata".into()); }
         let rdata = &msg[off..off + rdlen];
         if rclass == 1 {
-            if rtype == 1 && rdlen == 4 && qtype == 1 {
-                ips.push(std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string());
-            } else if rtype == 28 && rdlen == 16 && qtype == 28 {
-                let mut a = [0u8; 16];
-                a.copy_from_slice(rdata);
-                ips.push(std::net::Ipv6Addr::from(a).to_string());
-            } else if rtype == 5 && cname.is_none() {
-                if let Some((cn, _)) = dns_read_name(msg, off) { cname = Some(cn); }
+            match rtype {
+                1 if rdlen == 4 && qtype == 1 => {
+                    out.addrs.push(std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string());
+                }
+                28 if rdlen == 16 && qtype == 28 => {
+                    let mut a = [0u8; 16];
+                    a.copy_from_slice(rdata);
+                    out.addrs.push(std::net::Ipv6Addr::from(a).to_string());
+                }
+                5 if out.cname.is_none() => {
+                    if let Some((cn, _)) = dns_read_name(msg, off) { out.cname = Some(cn); }
+                }
+                15 if qtype == 15 && rdlen >= 3 => {
+                    let pref = u16::from_be_bytes([rdata[0], rdata[1]]);
+                    if let Some((ex, _)) = dns_read_name(msg, off + 2) { out.mxs.push((pref, ex)); }
+                }
+                33 if qtype == 33 && rdlen >= 7 => {
+                    let prio = u16::from_be_bytes([rdata[0], rdata[1]]);
+                    let weight = u16::from_be_bytes([rdata[2], rdata[3]]);
+                    let port = u16::from_be_bytes([rdata[4], rdata[5]]);
+                    if let Some((tgt, _)) = dns_read_name(msg, off + 6) { out.srvs.push((prio, weight, port, tgt)); }
+                }
+                16 if qtype == 16 => {
+                    let mut txt = String::new();
+                    let mut p = 0usize;
+                    let mut good = true;
+                    while p < rdata.len() {
+                        let l = rdata[p] as usize;
+                        if p + 1 + l > rdata.len() { good = false; break; }
+                        txt.push_str(&String::from_utf8_lossy(&rdata[p + 1..p + 1 + l]));
+                        p += 1 + l;
+                    }
+                    if good { out.txts.push(txt); }
+                }
+                _ => {}
             }
         }
         off += rdlen;
     }
-    Ok((ips, cname, tc))
+    Ok(out)
 }
 
-fn dns_query(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i64) -> Result<(Vec<String>, Option<String>), String> {
+fn dns_query(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i64) -> Result<DnsReply, String> {
     let id = ((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1) ^ (std::process::id() << 8)) & 0xFFFF) as u16;
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {e}"))?;
     let q = dns_build_query(id, name, qtype)?;
@@ -15214,11 +15250,11 @@ fn dns_query(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i64) -
             if let Err(e) = sock.send(&q) { last = format!("send: {e}"); continue; }
             match sock.recv(&mut buf) {
                 Ok(n) => {
-                    let (ips, cn, tc) = dns_parse_response(&buf[..n], id, qtype)?;
-                    if tc {
+                    let r = dns_parse_response(&buf[..n], id, qtype)?;
+                    if r.tc {
                         return dns_query_tcp(server, port, name, qtype, timeout_ms);
                     }
-                    return Ok((ips, cn));
+                    return Ok(r);
                 }
                 Err(e) => { last = format!("{e}"); }
             }
@@ -15229,9 +15265,9 @@ fn dns_query(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i64) -
     let _ = sock.set_read_timeout(Some(to));
     let mut buf = vec![0u8; 4096];
     let (n, _) = sock.recv_from(&mut buf).map_err(|e| format!("{e}"))?;
-    let (ips, cn, tc) = dns_parse_response(&buf[..n], id, qtype)?;
-    if tc { return dns_query_tcp(server, port, name, qtype, timeout_ms); }
-    Ok((ips, cn))
+    let r = dns_parse_response(&buf[..n], id, qtype)?;
+    if r.tc { return dns_query_tcp(server, port, name, qtype, timeout_ms); }
+    Ok(r)
 }
 
 trait ToSocketAddrsCompat {
@@ -15244,7 +15280,7 @@ impl ToSocketAddrsCompat for String {
     }
 }
 
-fn dns_query_tcp(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i64) -> Result<(Vec<String>, Option<String>), String> {
+fn dns_query_tcp(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i64) -> Result<DnsReply, String> {
     use std::io::{Read, Write};
     let id = ((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(7) ^ 0x5A5A) & 0xFFFF) as u16;
     let q = dns_build_query(id, name, qtype)?;
@@ -15258,8 +15294,7 @@ fn dns_query_tcp(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i6
     s.read_exact(&mut lenb).map_err(|e| format!("tcp read: {e}"))?;
     let mut resp = vec![0u8; u16::from_be_bytes(lenb) as usize];
     s.read_exact(&mut resp).map_err(|e| format!("tcp read: {e}"))?;
-    let (ips, cn, _) = dns_parse_response(&resp, id, qtype)?;
-    Ok((ips, cn))
+    dns_parse_response(&resp, id, qtype)
 }
 
 fn dns_hosts_lookup(host: &str) -> Vec<String> {
@@ -15304,15 +15339,15 @@ fn dns_resolve_name(host: &str, server: Option<(String, u16)>, timeout_ms: i64, 
     for qt in qtypes {
         let mut cur = host.to_string();
         for _ in 0..6 {
-            let (ips, cname) = match dns_query(&server, port, &cur, qt, timeout_ms) {
+            let r = match dns_query(&server, port, &cur, qt, timeout_ms) {
                 Ok(r) => r,
                 Err(e) => { last_err = format!("{cur}: {e}"); break; }
             };
-            if !ips.is_empty() {
-                for ip in ips { if !out.contains(&ip) { out.push(ip); } }
+            if !r.addrs.is_empty() {
+                for ip in r.addrs { if !out.contains(&ip) { out.push(ip); } }
                 break;
             }
-            match cname {
+            match r.cname {
                 Some(cn) if !cn.eq_ignore_ascii_case(&cur) => { cur = cn; }
                 _ => break,
             }
@@ -15324,12 +15359,35 @@ fn dns_resolve_name(host: &str, server: Option<(String, u16)>, timeout_ms: i64, 
     Ok(out)
 }
 
+fn dns_resolve_special(host: &str, server: Option<(String, u16)>, timeout_ms: i64, qtype: u16) -> Result<DnsReply, String> {
+    let kind = match qtype { 15 => "MX", 33 => "SRV", 16 => "TXT", _ => "DNS" };
+    if host.is_empty() { return Err("empty host".into()); }
+    if host.parse::<std::net::IpAddr>().is_ok() { return Err(format!("{host} is an IP literal, not a {kind} name")); }
+    let (server, port) = server.unwrap_or_else(dns_system_server);
+    let mut cur = host.to_string();
+    let mut last_err = String::new();
+    for _ in 0..6 {
+        let r = match dns_query(&server, port, &cur, qtype, timeout_ms) {
+            Ok(r) => r,
+            Err(e) => { last_err = format!("{cur}: {e}"); break; }
+        };
+        let has = match qtype { 15 => !r.mxs.is_empty(), 33 => !r.srvs.is_empty(), 16 => !r.txts.is_empty(), _ => !r.addrs.is_empty() };
+        if has { return Ok(r); }
+        match &r.cname {
+            Some(cn) if !cn.eq_ignore_ascii_case(&cur) => cur = cn.clone(),
+            _ => break,
+        }
+    }
+    Err(if last_err.is_empty() { format!("no {kind} records for {host}") } else { last_err })
+}
+
 fn b_net_resolve(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("net_resolve", args, 1, 2, node)?;
     let host = sarg("net_resolve", args, 0, node)?.to_string();
     let mut server: Option<(String, u16)> = None;
     let mut timeout = 2000i64;
     let mut want = 3u8;
+    let mut rec_type: Option<String> = None;
     if let Some(m) = args.get(1).and_then(|v| v.as_map_ref()) {
         if let Some(s) = m.get("server").and_then(|v| v.as_str_ref()) {
             let port = m.get("port").and_then(|v| v.as_int()).unwrap_or(53).max(1) as u16;
@@ -15337,11 +15395,45 @@ fn b_net_resolve(args: &[Value], node: &str) -> Result<Value, AilError> {
         }
         timeout = m.get("timeout_ms").and_then(|v| v.as_int()).unwrap_or(2000);
         if let Some(t) = m.get("type").and_then(|v| v.as_str_ref()) {
-            want = if t.eq_ignore_ascii_case("A") { 1 } else if t.eq_ignore_ascii_case("AAAA") { 2 } else { 3 };
+            let u = t.to_ascii_uppercase();
+            match u.as_str() {
+                "A" => want = 1,
+                "AAAA" => want = 2,
+                "MX" | "SRV" | "TXT" => rec_type = Some(u),
+                _ => want = 3,
+            }
         }
     }
-    let ips = dns_resolve_name(&host, server, timeout, want).map_err(|e| err("E_NET", format!("net_resolve {host}: {e}"), node))?;
-    Ok(Value::strs_from_strings(ips))
+    match rec_type.as_deref() {
+        Some("MX") => {
+            let mut r = dns_resolve_special(&host, server, timeout, 15).map_err(|e| err("E_NET", format!("net_resolve {host} MX: {e}"), node))?;
+            r.mxs.sort();
+            let items: Vec<Value> = r.mxs.into_iter().map(|(pref, ex)| Value::record(vec![
+                (Arc::new("preference".to_string()), Value::Int(pref as i64)),
+                (Arc::new("exchange".to_string()), Value::str(ex)),
+            ])).collect();
+            Ok(Value::list(items))
+        }
+        Some("SRV") => {
+            let mut r = dns_resolve_special(&host, server, timeout, 33).map_err(|e| err("E_NET", format!("net_resolve {host} SRV: {e}"), node))?;
+            r.srvs.sort();
+            let items: Vec<Value> = r.srvs.into_iter().map(|(prio, weight, port, tgt)| Value::record(vec![
+                (Arc::new("priority".to_string()), Value::Int(prio as i64)),
+                (Arc::new("weight".to_string()), Value::Int(weight as i64)),
+                (Arc::new("port".to_string()), Value::Int(port as i64)),
+                (Arc::new("target".to_string()), Value::str(tgt)),
+            ])).collect();
+            Ok(Value::list(items))
+        }
+        Some("TXT") => {
+            let r = dns_resolve_special(&host, server, timeout, 16).map_err(|e| err("E_NET", format!("net_resolve {host} TXT: {e}"), node))?;
+            Ok(Value::strs_from_strings(r.txts))
+        }
+        _ => {
+            let ips = dns_resolve_name(&host, server, timeout, want).map_err(|e| err("E_NET", format!("net_resolve {host}: {e}"), node))?;
+            Ok(Value::strs_from_strings(ips))
+        }
+    }
 }
 
 fn net_opt_server(args: &[Value], opts_i: usize) -> Option<(String, u16)> {

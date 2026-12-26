@@ -590,10 +590,16 @@ Integer handles (same pattern as `cell`/`vec`/`dict`), one table for TCP, UDP an
 blocking call takes `timeout_ms` in its options map (default 30000) and raises `E_NET` on timeout; EOF is
 reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
 
-- `net_resolve(host, {server, port, timeout_ms, type}) -> list` — IP literal passthrough, else `/etc/hosts`
+- `net_resolve(host, {server, port, timeout_ms, type})` — IP literal passthrough, else `/etc/hosts`
   first, then our own DNS client: UDP query to the first `nameserver` in `/etc/resolv.conf` (overridable
-  with `{server: "ip", port: n, dns_port: n}`), A and AAAA (or `type: "A"` / `"AAAA"`), CNAME following,
-  TCP fallback on truncation (TC bit). A family failure is tolerated when the other family answered.
+  with `{server: "ip", port: n, dns_port: n}`), CNAME following, TCP fallback on truncation (TC bit).
+  Result shape depends on `type`:
+  - `"A"` / `"AAAA"` (default: both) → `list<string>` of addresses. A family failure is tolerated when the
+    other family answered. `/etc/hosts` applies to addresses only.
+  - `"MX"` → `list<{preference, exchange}>` sorted by preference.
+  - `"SRV"` → `list<{priority, weight, port, target}>` sorted by priority/weight/port/target.
+  - `"TXT"` → `list<string>`, character-strings inside one record concatenated.
+  Empty answer sets and NXDOMAIN raise `E_NET`; IP literals are rejected for MX/SRV/TXT.
 - `net_tcp_connect(host, port, opts) -> h`, `net_tcp_listen(host, port) -> h` (port 0 = ephemeral; `""`
   means `0.0.0.0`, `"::"` binds IPv6), `net_accept(h, opts) -> conn | nil` (nil on timeout).
 - `net_read(h, n, opts) -> bytes` (empty = EOF, short reads allowed), `net_read_exact(h, n, opts) -> bytes`
