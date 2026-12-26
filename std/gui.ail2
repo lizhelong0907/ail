@@ -1,0 +1,222 @@
+# std/gui.ail2 — declarative GUI toolkit for directory-rich desktop-style apps.
+#
+#   A GUI app is a value produced by `gui_app(title, initial_state, view_fn, update_fn)`:
+#     - `view_fn(state) -> node` renders the widget tree for the current state.
+#     - `update_fn(state, event) -> new_state` handles events: event = {action, payload}.
+#   Nodes are plain maps `{type, ..., style?}` built with the helpers below.
+#   Built-in widgets: window, vbox, hbox, panel, label, button, input, checkbox, slider,
+#   progress, image, canvas (inline SVG), table, list, spacer, divider, html.
+#
+#   Headless/server API:
+#     gui_state(app) -> state
+#     gui_dispatch(app, action, payload) -> new app   (runs update_fn, returns updated app)
+#     gui_render(app) -> HTML fragment for `#app`
+#     gui_render_html(app) -> complete HTML document (CSS + JS event runtime)
+#     gui_render_text(app) -> plain-text snapshot (terminal/headless)
+#     gui_serve(app, opts) -> starts an HTTP server (default 127.0.0.1:8080):
+#         GET  /         full HTML app
+#         GET  /state    HTML fragment
+#         POST /event    JSON {action, payload} -> {ok, html} (or {ok:false, error})
+#       opts: {host?, port?, max_requests?, timeout_ms?} (forwarded to http_serve)
+#   `gui_serve` blocks until max_requests/timeout/cancel; launch it in `task(...)` or in its own plan.
+#   Errors: fail(..., "gui") -> E_GUI.
+
+_g_esc = s => (
+  replace(replace(replace(replace(replace(str(s), "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;"), "'", "&#39;")
+)
+
+_g_css_key = k => replace(k, "_", "-")
+
+_g_style = node => (
+  let st = get_or(node, "style", {}) in
+  when st {
+    m: map => join("", map(keys(m), k => _g_css_key(k) + ":" + str(m[k]) + ";")),
+    _ => ""
+  }
+)
+
+_g_style_attr = node => (let s = _g_style(node) in when s == "" { true => "", _ => " style=\"" + s + "\"" })
+
+_g_id_attr = node => (let id = get_or(node, "id", "") in when id == "" or id == nil { true => "", _ => " id=\"" + _g_esc(id) + "\"" })
+
+_g_common = node => _g_id_attr(node) + _g_style_attr(node)
+
+_g_children = node => join("", map(get_or(node, "children", []), _g_render))
+
+_g_disabled = node => when get_or(node, "disabled", false) { true => " disabled", _ => "" }
+
+# ---- widget constructors ----
+
+gui_window = (title, children, opts) => merge({type: "window", title: str(title), children: children}, opts)
+gui_vbox = (children, opts) => merge({type: "vbox", children: children}, opts)
+gui_hbox = (children, opts) => merge({type: "hbox", children: children}, opts)
+gui_panel = (title, children, opts) => merge({type: "panel", title: str(title), children: children}, opts)
+gui_label = (text, opts) => merge({type: "label", text: str(text)}, opts)
+gui_heading = (text, opts) => merge({type: "heading", text: str(text)}, opts)
+gui_button = (label, action, opts) => merge({type: "button", label: str(label), action: str(action)}, opts)
+gui_input = (name, value, action, opts) => merge({type: "input", name: str(name), value: str(value), action: str(action)}, opts)
+gui_checkbox = (name, checked, action, opts) => merge({type: "checkbox", name: str(name), checked: checked, action: str(action)}, opts)
+gui_slider = (name, value, min, max, step, action, opts) => merge({type: "slider", name: str(name), value: value, min: min, max: max, step: step, action: str(action)}, opts)
+gui_progress = (value, max, opts) => merge({type: "progress", value: value, max: max}, opts)
+gui_image = (src, opts) => merge({type: "image", src: str(src)}, opts)
+gui_canvas = (shapes, width, height, opts) => merge({type: "canvas", shapes: shapes, width: width, height: height}, opts)
+gui_table = (headers, rows, opts) => merge({type: "table", headers: headers, rows: rows}, opts)
+gui_list = (items, opts) => merge({type: "list", children: items}, opts)
+gui_spacer = opts => merge({type: "spacer"}, opts)
+gui_divider = opts => merge({type: "divider"}, opts)
+gui_html = (raw, opts) => merge({type: "html", html: raw}, opts)
+
+# ---- HTML rendering ----
+
+_g_shape = s => when s {
+  m: map => when get_or(m, "kind", "") {
+    "rect" => "<rect x=\"" + _g_esc(get_or(m, "x", 0)) + "\" y=\"" + _g_esc(get_or(m, "y", 0)) + "\" width=\"" + _g_esc(get_or(m, "w", 10)) + "\" height=\"" + _g_esc(get_or(m, "h", 10)) + "\" fill=\"" + _g_esc(get_or(m, "fill", "#4f8cff")) + "\" stroke=\"" + _g_esc(get_or(m, "stroke", "none")) + "\" stroke-width=\"" + _g_esc(get_or(m, "stroke_width", 1)) + "\"/>",
+    "circle" => "<circle cx=\"" + _g_esc(get_or(m, "cx", 0)) + "\" cy=\"" + _g_esc(get_or(m, "cy", 0)) + "\" r=\"" + _g_esc(get_or(m, "r", 5)) + "\" fill=\"" + _g_esc(get_or(m, "fill", "#4f8cff")) + "\" stroke=\"" + _g_esc(get_or(m, "stroke", "none")) + "\"/>",
+    "line" => "<line x1=\"" + _g_esc(get_or(m, "x1", 0)) + "\" y1=\"" + _g_esc(get_or(m, "y1", 0)) + "\" x2=\"" + _g_esc(get_or(m, "x2", 0)) + "\" y2=\"" + _g_esc(get_or(m, "y2", 0)) + "\" stroke=\"" + _g_esc(get_or(m, "stroke", "#fff")) + "\" stroke-width=\"" + _g_esc(get_or(m, "stroke_width", 1)) + "\"/>",
+    "text" => "<text x=\"" + _g_esc(get_or(m, "x", 0)) + "\" y=\"" + _g_esc(get_or(m, "y", 0)) + "\" fill=\"" + _g_esc(get_or(m, "fill", "#fff")) + "\" font-size=\"" + _g_esc(get_or(m, "size", 14)) + "\" text-anchor=\"" + _g_esc(get_or(m, "anchor", "start")) + "\">" + _g_esc(get_or(m, "text", "")) + "</text>",
+    "polyline" => "<polyline points=\"" + _g_esc(join(" ", map(get_or(m, "points", []), p => when p { [x, y] => str(x) + "," + str(y), _ => str(p) }))) + "\" fill=\"none\" stroke=\"" + _g_esc(get_or(m, "stroke", "#fff")) + "\" stroke-width=\"" + _g_esc(get_or(m, "stroke_width", 1)) + "\"/>",
+    other => "<!-- unknown shape " + _g_esc(other) + " -->"
+  },
+  _ => ""
+}
+
+_g_cell = c => when c {
+  m: map => when has(m, "html") { true => str(m["html"]), false => _g_esc(get_or(m, "text", "")) },
+  _ => _g_esc(c)
+}
+
+_g_render = node => when node {
+  m: map => when get_or(m, "type", "") {
+    "window" => "<div class=\"gui-window\"" + _g_common(m) + "><div class=\"gui-titlebar\">" + _g_esc(get_or(m, "title", "")) + "</div><div class=\"gui-body\">" + _g_children(m) + "</div></div>",
+    "panel" => "<div class=\"gui-panel\"" + _g_common(m) + "><div class=\"gui-panel-title\">" + _g_esc(get_or(m, "title", "")) + "</div><div class=\"gui-panel-body\">" + _g_children(m) + "</div></div>",
+    "vbox" => "<div class=\"gui-vbox\"" + _g_common(m) + ">" + _g_children(m) + "</div>",
+    "hbox" => "<div class=\"gui-hbox\"" + _g_common(m) + ">" + _g_children(m) + "</div>",
+    "list" => "<div class=\"gui-list\"" + _g_common(m) + ">" + _g_children(m) + "</div>",
+    "label" => "<span class=\"gui-label\"" + _g_common(m) + ">" + _g_esc(get_or(m, "text", "")) + "</span>",
+    "heading" => "<h3 class=\"gui-heading\"" + _g_common(m) + ">" + _g_esc(get_or(m, "text", "")) + "</h3>",
+    "button" => "<button class=\"gui-button\"" + _g_common(m) + " data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + ">" + _g_esc(get_or(m, "label", "Button")) + "</button>",
+    "input" => "<input class=\"gui-input\"" + _g_common(m) + " type=\"" + _g_esc(get_or(m, "input_type", "text")) + "\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" value=\"" + _g_esc(get_or(m, "value", "")) + "\" placeholder=\"" + _g_esc(get_or(m, "placeholder", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + "/>",
+    "checkbox" => "<label class=\"gui-checkbox\"" + _g_common(m) + "><input type=\"checkbox\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + (when get_or(m, "checked", false) { true => " checked", _ => "" }) + _g_disabled(m) + "/> " + _g_esc(get_or(m, "text", get_or(m, "name", ""))) + "</label>",
+    "slider" => "<span class=\"gui-slider\"" + _g_common(m) + "><input type=\"range\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" min=\"" + _g_esc(get_or(m, "min", 0)) + "\" max=\"" + _g_esc(get_or(m, "max", 100)) + "\" step=\"" + _g_esc(get_or(m, "step", 1)) + "\" value=\"" + _g_esc(get_or(m, "value", 0)) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + "/> <span class=\"gui-slider-val\">" + _g_esc(get_or(m, "value", 0)) + "</span></span>",
+    "progress" => (
+      let v = get_or(m, "value", 0) in
+      let mx = get_or(m, "max", 100) in
+      let pct = when mx <= 0 { true => 0, _ => when v < 0 { true => 0, _ => when v > mx { true => 100, _ => v / mx * 100 } } } in
+      "<div class=\"gui-progress\"" + _g_common(m) + "><div class=\"gui-progress-fill\" style=\"width:" + str(pct) + "%\"></div></div>"
+    ),
+    "image" => "<img class=\"gui-image\"" + _g_common(m) + " src=\"" + _g_esc(get_or(m, "src", "")) + "\" alt=\"" + _g_esc(get_or(m, "alt", "")) + "\"/>",
+    "canvas" => (
+      let shapes = get_or(m, "shapes", []) in
+      "<svg class=\"gui-canvas\"" + _g_common(m) + " width=\"" + _g_esc(get_or(m, "width", 200)) + "\" height=\"" + _g_esc(get_or(m, "height", 100)) + "\" viewBox=\"0 0 " + _g_esc(get_or(m, "width", 200)) + " " + _g_esc(get_or(m, "height", 100)) + "\">" + join("", map(shapes, _g_shape)) + "</svg>"
+    ),
+    "table" => (
+      let hs = get_or(m, "headers", []) in
+      let rs = get_or(m, "rows", []) in
+      let thead = when len(hs) == 0 { true => "", _ => "<thead><tr>" + join("", map(hs, h => "<th>" + _g_cell(h) + "</th>")) + "</tr></thead>" } in
+      let tbody = "<tbody>" + join("", map(rs, r => "<tr>" + join("", map(r, c => "<td>" + _g_cell(c) + "</td>")) + "</tr>")) + "</tbody>" in
+      "<table class=\"gui-table\"" + _g_common(m) + ">" + thead + tbody + "</table>"
+    ),
+    "spacer" => "<div class=\"gui-spacer\"" + _g_common(m) + "></div>",
+    "divider" => "<hr class=\"gui-divider\"" + _g_common(m) + "/>",
+    "html" => str(get_or(m, "html", "")),
+    other => "<div class=\"gui-unknown\">unknown widget: " + _g_esc(other) + "</div>"
+  },
+  s: string => _g_esc(s),
+  n: number => str(n),
+  _ => ""
+}
+
+# ---- app model ----
+
+gui_app = (title, initial_state, view_fn, update_fn) => (
+  when view_fn == nil or update_fn == nil { true => fail("gui_app: view_fn and update_fn are required", "gui"), _ => {
+    title: str(title),
+    state: initial_state,
+    view: view_fn,
+    update: update_fn
+  } }
+)
+
+gui_state = app => (
+  when app { m: map => when has(m, "state") and has(m, "view") and has(m, "update") { true => m["state"], false => fail("gui_state: not a gui app (use gui_app)", "gui") }, _ => fail("gui_state: not a gui app (use gui_app)", "gui") }
+)
+
+gui_tree = app => (
+  let st = gui_state(app) in
+  app["view"](st)
+)
+
+gui_dispatch = (app, action, payload) => (
+  let _ = gui_state(app) in
+  let ev = {action: action, payload: payload} in
+  let ns = app["update"](app["state"], ev) in
+  merge(app, {state: ns})
+)
+
+gui_render = app => _g_render(gui_tree(app))
+
+gui_render_text = app => _g_render_text(gui_tree(app), 0)
+
+_g_indent = n => fold(range(n), "", fn(acc, _) => acc + "  ")
+
+_g_render_text = (node, depth) => when node {
+  m: map => when get_or(m, "type", "") {
+    "window" => _g_indent(depth) + "[window] " + str(get_or(m, "title", "")) + "\n" + join("", map(get_or(m, "children", []), c => _g_render_text(c, depth + 1))),
+    "panel" => _g_indent(depth) + "[panel] " + str(get_or(m, "title", "")) + "\n" + join("", map(get_or(m, "children", []), c => _g_render_text(c, depth + 1))),
+    "vbox" => join("", map(get_or(m, "children", []), c => _g_render_text(c, depth))),
+    "hbox" => join("", map(get_or(m, "children", []), c => _g_render_text(c, depth))),
+    "list" => join("", map(get_or(m, "children", []), c => _g_render_text(c, depth))),
+    "label" => _g_indent(depth) + str(get_or(m, "text", "")) + "\n",
+    "heading" => _g_indent(depth) + "# " + str(get_or(m, "text", "")) + "\n",
+    "button" => _g_indent(depth) + "[" + str(get_or(m, "label", "Button")) + "] -> " + str(get_or(m, "action", "")) + "\n",
+    "input" => _g_indent(depth) + "input " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "value", "")) + "\n",
+    "checkbox" => _g_indent(depth) + "check " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "checked", false)) + "\n",
+    "slider" => _g_indent(depth) + "slider " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "value", 0)) + "\n",
+    "progress" => _g_indent(depth) + "progress " + str(get_or(m, "value", 0)) + "/" + str(get_or(m, "max", 100)) + "\n",
+    "image" => _g_indent(depth) + "image " + str(get_or(m, "src", "")) + "\n",
+    "canvas" => _g_indent(depth) + "canvas " + str(get_or(m, "width", 200)) + "x" + str(get_or(m, "height", 100)) + " (" + str(len(get_or(m, "shapes", []))) + " shapes)\n",
+    "table" => _g_indent(depth) + "table\n" + join("", map(get_or(m, "rows", []), r => _g_indent(depth + 1) + join(" | ", map(r, c => str(c))) + "\n")),
+    "divider" => _g_indent(depth) + "---\n",
+    "spacer" => "",
+    "html" => _g_indent(depth) + "(raw html)\n",
+    other => _g_indent(depth) + "[" + str(other) + "]\n"
+  },
+  _ => _g_indent(depth) + str(node) + "\n"
+}
+
+_g_css = "body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#1e1f26;color:#e6e8ef} #app{padding:18px;max-width:1100px;margin:0 auto} .gui-window{background:#282a36;border:1px solid #3b3e4f;border-radius:10px;overflow:hidden;box-shadow:0 12px 32px rgba(0,0,0,.35)} .gui-titlebar{padding:9px 14px;background:#343746;color:#fff;font-weight:600;border-bottom:1px solid #3b3e4f} .gui-body{padding:14px;display:flex;flex-direction:column;gap:10px} .gui-vbox{display:flex;flex-direction:column;gap:8px} .gui-hbox{display:flex;flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap} .gui-list{display:flex;flex-direction:column;gap:6px} .gui-panel{border:1px solid #3b3e4f;border-radius:8px;padding:10px;background:#252733} .gui-panel-title{font-weight:600;margin-bottom:8px;color:#9fb4ff} .gui-panel-body{display:flex;flex-direction:column;gap:8px} .gui-label{display:inline-block} .gui-heading{margin:0;font-size:17px} .gui-button{background:#4f8cff;color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font-weight:600} .gui-button:hover{background:#6b9dff} .gui-button:disabled{opacity:.5;cursor:default} .gui-input{background:#1b1c22;border:1px solid #454858;border-radius:6px;color:#e6e8ef;padding:7px 9px;min-width:180px} .gui-checkbox{display:inline-flex;align-items:center;gap:6px} .gui-slider{display:inline-flex;align-items:center;gap:8px} .gui-progress{height:14px;background:#1b1c22;border-radius:7px;overflow:hidden;border:1px solid #3b3e4f} .gui-progress-fill{height:100%;background:linear-gradient(90deg,#4f8cff,#7bd3ff)} .gui-image{max-width:100%;border-radius:6px} .gui-canvas{background:#17181e;border:1px solid #3b3e4f;border-radius:6px;display:block} .gui-table{border-collapse:collapse;width:100%} .gui-table th,.gui-table td{border:1px solid #3b3e4f;padding:6px 9px;text-align:left} .gui-table th{background:#343746} .gui-divider{border:0;border-top:1px solid #3b3e4f;margin:6px 0} .gui-spacer{flex:1} .gui-unknown{color:#ff8f8f}"
+
+_g_js = "async function guiSend(action,payload){try{const r=await fetch('/event',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:action,payload:payload})});const j=await r.json();const app=document.getElementById('app');if(j.ok){app.innerHTML=j.html;guiBind();}else{console.error('gui event error',j.error||j);}}catch(e){console.error('gui fetch failed',e);}} function guiBind(){document.querySelectorAll('[data-action]').forEach(el=>{const act=el.getAttribute('data-action');const tag=el.tagName.toLowerCase();if(tag==='button'){el.onclick=()=>guiSend(act,null);}else if(el.type==='checkbox'){el.onchange=()=>guiSend(act,el.checked);}else if(el.type==='range'||el.type==='number'){el.onchange=()=>guiSend(act,Number(el.value));}else{el.onchange=()=>guiSend(act,el.value);}});} guiBind();"
+
+gui_render_html = app => (
+  let title = get_or(app, "title", "AIL-2 GUI") in
+  "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + _g_esc(title) + "</title><style>" + _g_css + "</style></head><body><div id=\"app\">" + gui_render(app) + "</div><script>" + _g_js + "</script></body></html>"
+)
+
+# ---- HTTP server ----
+
+_g_html_response = html => {status: 200, headers: {"Content-Type": "text/html; charset=utf-8"}, body: html}
+
+_g_event_response = (st, body) => attempt(
+  fn() => (
+    let ev = parse_json(body) in
+    let action = get_or(ev, "action", "") in
+    let payload = get_or(ev, "payload", nil) in
+    let updated = cell_update(st, old => gui_dispatch(old, action, payload)) in
+    {status: 200, headers: {"Content-Type": "application/json"}, body: json({ok: true, html: gui_render(updated)})}
+  ),
+  e => {status: 400, headers: {"Content-Type": "application/json"}, body: json({ok: false, error: e["msg"]})}
+)
+
+gui_serve = (app, opts) => (
+  let _ = gui_state(app) in
+  let port = get_or(opts, "port", 8080) in
+  let st = cell(app) in
+  let handler = req => when get_or(req, "path", "/") {
+    path if path == "/" => _g_html_response(gui_render_html(cell_get(st))),
+    path if path == "/state" => _g_html_response(gui_render(cell_get(st))),
+    path if path == "/event" or startswith(path, "/event?") => _g_event_response(st, str(get_or(req, "body", "{}"))),
+    _ => {status: 404, headers: {"Content-Type": "text/plain"}, body: "not found"}
+  } in
+  http_serve(port, handler, {host: get_or(opts, "host", "127.0.0.1"), max_requests: get_or(opts, "max_requests", 0), timeout_ms: get_or(opts, "timeout_ms", 30000)})
+)

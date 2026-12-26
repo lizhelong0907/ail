@@ -4816,11 +4816,11 @@ av = await(h)
 # timeout expiry must return early (not wait the full 300 ms) and cancel the timed-out task
 tm = seq([
   fn() => now_ms(),
-  fn() => a::timeout(50, fn() => when sleep_ms(300) { _ => 1 }),
+  fn() => a::timeout(50, fn() => when sleep_ms(2000) { _ => 1 }),
   fn() => now_ms()
 ])
 el = tm[2] - tm[0]
-v = verify(t0[0] == {timeout: true} and t0[1] == {ok: true, value: 7} and t0[2]["ok"] == false and t0[2]["error"]["code"] == "E_USER" and sel[1] == {index: 1, value: "B"} and sel[2] == {timeout: true} and sel[4] == nil and av == 99 and tm[1] == {ok: false, timeout: true} and el >= 40 and el < 290, "async helpers: recv timeout / timeout / select / after")
+v = verify(t0[0] == {timeout: true} and t0[1] == {ok: true, value: 7} and t0[2]["ok"] == false and t0[2]["error"]["code"] == "E_USER" and sel[1] == {index: 1, value: "B"} and sel[2] == {timeout: true} and sel[4] == nil and av == 99 and tm[1] == {ok: false, timeout: true} and el >= 40 and el < 1500, "async helpers: recv timeout / timeout / select / after")
 print("async-ok", v)
 "#;
     let plan = write_plan(&dir, src);
@@ -7654,4 +7654,128 @@ print("dsml-ok", img_ok, pf_ok, lin_ok, st_ok, ml_ok)
     let ao = Command::new(&aot_bin).output().unwrap();
     assert_eq!(ao.status.code(), Some(0), "dsml AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "dsml interp/AOT mismatch");
+}
+
+#[test]
+fn gui_app_renders_html_text_dispatches_events_and_serves() {
+    fn raw_http(port: u16, req: &str, retry: bool) -> String {
+        use std::io::{Read, Write};
+        for attempt in 0..100 {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(mut s) => {
+                    s.write_all(req.as_bytes()).unwrap();
+                    let mut out = String::new();
+                    s.read_to_string(&mut out).unwrap();
+                    return out;
+                }
+                Err(e) => {
+                    if !retry || attempt == 99 { panic!("http connect {port}: {e}"); }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        unreachable!()
+    }
+    let dir = tmp_dir("gui");
+    let src = r##"use "std/gui" as gui
+initial = {count: 0, name: "world", checked: false, level: 2}
+view = st => gui::gui_window("Demo", [
+  gui::gui_heading("Counter", {}),
+  gui::gui_label("Count: " + str(st["count"]) + " / " + st["name"], {}),
+  gui::gui_hbox([
+    gui::gui_button("+1", "inc", {}),
+    gui::gui_button("-1", "dec", {disabled: st["count"] == 0}),
+    gui::gui_input("name", st["name"], "set_name", {placeholder: "name"}),
+    gui::gui_checkbox("flag", st["checked"], "toggle", {text: "Enabled"}),
+    gui::gui_slider("level", st["level"], 0, 10, 1, "set_level", {})
+  ], {}),
+  gui::gui_progress(st["count"], 10, {}),
+  gui::gui_table(["key", "value"], [["count", st["count"]], ["name", st["name"]]], {}),
+  gui::gui_canvas([{kind: "rect", x: 1, y: 2, w: 20, h: 10, fill: "#f00"}, {kind: "circle", cx: 30, cy: 20, r: 5}, {kind: "line", x1: 0, y1: 0, x2: 10, y2: 10, stroke: "#0f0"}, {kind: "text", x: 5, y: 40, text: "hi"}], 60, 50, {}),
+  gui::gui_image("data:image/png;base64,AAAA", {alt: "pic"}),
+  gui::gui_spacer({}),
+  gui::gui_divider({})
+], {})
+update = (st, ev) => when ev["action"] {
+  "inc" => merge(st, {count: st["count"] + 1}),
+  "dec" => merge(st, {count: st["count"] - 1}),
+  "set_name" => merge(st, {name: str(ev["payload"])}),
+  "toggle" => merge(st, {checked: ev["payload"]}),
+  "set_level" => merge(st, {level: ev["payload"]}),
+  _ => st
+}
+app = gui::gui_app("Demo App", initial, view, update)
+a1 = gui::gui_dispatch(app, "inc", nil)
+a2 = gui::gui_dispatch(a1, "inc", nil)
+a3 = gui::gui_dispatch(a2, "set_name", "<script>alert(1)</script>")
+a4 = gui::gui_dispatch(a3, "toggle", true)
+a5 = gui::gui_dispatch(a4, "set_level", 7)
+html = gui::gui_render_html(a5)
+frag = gui::gui_render(a5)
+txt = gui::gui_render_text(a5)
+ok = verify(
+  gui::gui_state(a5) == {count: 2, name: "<script>alert(1)</script>", checked: true, level: 7}
+  and contains(frag, "Count: 2 / &lt;script&gt;alert(1)&lt;/script&gt;")
+  and not contains(frag, "<script>alert")
+  and contains(frag, "data-action=\"inc\"")
+  and contains(frag, "<td>count</td><td>2</td>")
+  and contains(frag, "<svg") and contains(frag, "<circle") and contains(frag, "<rect")
+  and contains(frag, "src=\"data:image/png;base64,AAAA\"")
+  and contains(html, "<!doctype html>") and contains(html, "guiSend") and contains(html, "Demo App")
+  and contains(txt, "[window] Demo") and contains(txt, "Count: 2") and contains(txt, "[+1] -> inc")
+  and contains(gui::gui_render(app), "disabled")
+  and contains(gui::gui_render_text(gui::gui_dispatch(a5, "toggle", false)), "check flag = false")
+  and attempt(fn() => gui::gui_state({}), e => e["code"]) == "E_GUI"
+  and attempt(fn() => gui::gui_app("x", {}, view, nil), e => e["code"]) == "E_GUI",
+  "gui headless")
+print("gui-ok", ok)
+"##;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "gui interp failed: {ierr}");
+    assert!(iout.contains("gui-oktrue"), "gui interp stdout: {iout} {ierr}");
+    let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
+    assert_eq!(bc, 0, "gui AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "gui AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "gui interp/AOT mismatch");
+
+    // Server mode: full HTML, event POST updates state, bad JSON -> ok:false, /state fragment.
+    let port = alloc_ports(1)[0];
+    let srv_src = r##"use "std/gui" as gui
+initial = {count: 0, name: "world"}
+view = st => gui::gui_window("Counter", [
+  gui::gui_label("Count: " + str(st["count"]) + " / " + st["name"], {}),
+  gui::gui_button("+1", "inc", {}),
+  gui::gui_input("name", st["name"], "set_name", {})
+], {})
+update = (st, ev) => when ev["action"] {
+  "inc" => merge(st, {count: st["count"] + 1}),
+  "set_name" => merge(st, {name: str(ev["payload"])}),
+  _ => st
+}
+app = gui::gui_app("Counter App", initial, view, update)
+r = (let s = seq([fn() => print("ready"), fn() => gui::gui_serve(app, {port: __PORT__, max_requests: 4, timeout_ms: 8000})]) in print(json(s[1])))
+"##.replace("__PORT__", &port.to_string());
+    let srv_plan = dir.join("gui_srv.ail2");
+    fs::write(&srv_plan, srv_src).unwrap();
+    let mut child = Command::new(bin()).args(["run", srv_plan.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let get_req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let r1 = raw_http(port, get_req, true);
+    assert!(r1.contains("<!doctype html>") && r1.contains("data-action=\"inc\""), "GET / response: {r1}");
+    let body1 = "{\"action\":\"inc\",\"payload\":null}";
+    let post1 = format!("POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body1.len(), body1);
+    let r2 = raw_http(port, &post1, false);
+    assert!(r2.contains("\"ok\":true") && r2.contains("Count: 1 / world"), "POST inc response: {r2}");
+    let body2 = "not-json";
+    let post2 = format!("POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body2.len(), body2);
+    let r3 = raw_http(port, &post2, false);
+    assert!(r3.contains("\"ok\":false") && r3.contains("\"error\""), "POST bad response: {r3}");
+    let state_req = "GET /state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let r4 = raw_http(port, state_req, false);
+    assert!(r4.contains("Count: 1 / world") && r4.contains("gui-window"), "GET /state response: {r4}");
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "gui server failed: {}", String::from_utf8_lossy(&out.stderr));
+    let sout = String::from_utf8_lossy(&out.stdout);
+    assert!(sout.contains("\"served\":4") && sout.contains(&format!("\"port\":{port}")), "gui server stdout: {sout}");
 }

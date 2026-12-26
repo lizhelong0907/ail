@@ -2,6 +2,28 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### GUI/desktop: `std/gui` declarative widget + event runtime (`gui_app`, `gui_serve`)
+- New pure-AIL module `std/gui.ail2`: app = `gui_app(title, initial_state, view_fn, update_fn)`
+  where `view_fn(state) -> node` renders a widget tree and `update_fn(state, {action, payload}) ->
+  new_state` handles events; `gui_dispatch`, `gui_state`, `gui_tree`.
+- Widget helpers: `gui_window`, `gui_vbox`, `gui_hbox`, `gui_panel`, `gui_label`, `gui_heading`,
+  `gui_button`, `gui_input`, `gui_checkbox`, `gui_slider`, `gui_progress`, `gui_image`,
+  `gui_canvas` (inline SVG rect/circle/line/polyline/text), `gui_table`, `gui_list`,
+  `gui_spacer`, `gui_divider`, `gui_html`; node map options `id`, `style` (CSS map, `_`→`-`),
+  `disabled`, `placeholder`, `input_type`, `alt`. HTML renderer escapes text/attrs
+  (`<`/`>`/`&`/quotes).
+- `gui_render(app)` fragment, `gui_render_html(app)` full document (desktop-style CSS + JS
+  event runtime with `guiSend`/`guiBind` POSTing `/event` and swapping `#app`), `gui_render_text(app)`
+  plain-text snapshot for headless/terminal.
+- `gui_serve(app, opts)` -> `http_serve` wrapper: GET `/` full HTML, GET `/state` fragment,
+  POST `/event` JSON `{action, payload}` returns `{ok: true, html}` (bad JSON → 400
+  `{ok: false, error}`); `opts {host?, port?, max_requests?, timeout_ms?}`; state stored in a `cell`.
+- Registered embedded module `STD_GUI` (`use "std/gui" as gui` in interp + AOT); `fail(...,
+  "gui")` maps to `E_GUI` (builtin count unchanged 357).
+- Test `gui_app_renders_html_text_dispatches_events_and_serves` (interp + AOT parity; headless
+  render/escape/dispatch/text/disabled/error checks; HTTP server GET `/`, POST `/event` inc + bad
+  JSON, GET `/state`, `served: 4` shutdown) → integration 138.
+
 ### Multimedia + data-science/ML: `std/image`, `std/linalg`, `std/stats`, `std/ml` (pure AIL)
 - `std/image.ail2`: 8-bit RGBA image toolkit (`{w, h, pix}`), pixel get/set/fill/crop/flip/rotate90/
   resize_nearest/grayscale/blend/diff; PNG encode/decode (non-interlaced 8-bit gray/RGB/RGBA, row

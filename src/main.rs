@@ -118,6 +118,7 @@ const STD_IMAGE: &str = include_str!("../std/image.ail2");
 const STD_LINALG: &str = include_str!("../std/linalg.ail2");
 const STD_STATS: &str = include_str!("../std/stats.ail2");
 const STD_ML: &str = include_str!("../std/ml.ail2");
+const STD_GUI: &str = include_str!("../std/gui.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -146,6 +147,7 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "linalg" => Some(STD_LINALG),
         "stats" => Some(STD_STATS),
         "ml" => Some(STD_ML),
+        "gui" => Some(STD_GUI),
         _ => None,
     }
 }
