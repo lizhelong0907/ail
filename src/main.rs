@@ -12,14 +12,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 
-use eval::{run_plan, static_check, AilError, RunOptions};
+use eval::{run_plan, static_check, AilError, DebugOpts, RunOptions};
 use value::{parse_json, Value};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> ! {
     eprintln!("usage: ail2 <command> [args]");
-    eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--trace trace.jsonl] [--show] [-- script-args...]");
+    eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]");
     eprintln!("  ail2 check <file.ail2>");
     eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json]   (AOT: generate Rust and compile with rustc)");
     eprintln!("  ail2 test <file-or-dir>...            run plans, print JSON summary");
@@ -523,6 +523,10 @@ fn main() {
             let mut trace_path: Option<String> = None;
             let mut resolve_cmd: Option<String> = None;
             let mut show = false;
+            let mut debug_mode = false;
+            let mut debug_step = false;
+            let mut debug_breaks: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut debug_boe = true;
             let mut i = 3;
             let mut script_args: Vec<String> = Vec::new();
             while i < args.len() {
@@ -531,6 +535,16 @@ fn main() {
                     "--trace" => { i += 1; if i >= args.len() { usage(); } trace_path = Some(args[i].clone()); }
                     "--resolve-cmd" => { i += 1; if i >= args.len() { usage(); } resolve_cmd = Some(args[i].clone()); }
                     "--show" => show = true,
+                    "--debug" => { debug_mode = true; debug_step = true; }
+                    "--step" => { debug_mode = true; debug_step = true; }
+                    "--break" => {
+                        i += 1;
+                        if i >= args.len() { usage(); }
+                        debug_mode = true;
+                        for b in args[i].split(',') { let b = b.trim(); if !b.is_empty() { debug_breaks.insert(b.to_string()); } }
+                    }
+                    "--break-on-error" => { debug_mode = true; debug_boe = true; }
+                    "--no-break-on-error" => debug_boe = false,
                     "--" => { script_args = args[i + 1..].to_vec(); break; }
                     other if other.starts_with('-') => { eprintln!("unknown option: {other}"); usage(); }
                     _ => { script_args = args[i..].to_vec(); break; }
@@ -627,7 +641,10 @@ fn main() {
                 }
             }
             let started = std::time::Instant::now();
-            match run_plan(&plan, &RunOptions { holes, hole_meta }) {
+            let debug = if debug_mode {
+                Some(DebugOpts { breaks: debug_breaks, step: debug_step, break_on_error: debug_boe })
+            } else { None };
+            match run_plan(&plan, &RunOptions { holes, hole_meta, debug }) {
                 Ok(res) => {
                     if let Some(tp) = &trace_path {
                         if let Ok(mut f) = std::fs::File::create(tp) {
@@ -732,7 +749,7 @@ fn main() {
                     let plan = load_plan(f, &mut Vec::new(), &mut std::collections::HashSet::new())?;
                     let errors = static_check(&plan);
                     if let Some(e) = errors.into_iter().next() { return Err(e); }
-                    run_plan(&plan, &RunOptions { holes: HashMap::new(), hole_meta: HashMap::new() })?;
+                    run_plan(&plan, &RunOptions { holes: HashMap::new(), hole_meta: HashMap::new(), debug: None })?;
                     Ok(plan.nodes.len())
                 })();
                 let ms = t0.elapsed().as_millis();

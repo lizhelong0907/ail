@@ -35,6 +35,7 @@ impl AilError {
         match self.code {
             "E_VERIFY" | "E_CONTRACT" => 10,
             "E_STATIC" | "E_EFFECT" => 15,
+            "E_DEBUG" => 5,
             _ => 13,
         }
     }
@@ -1286,9 +1287,78 @@ pub fn hole_must_error(node: &str, hint: Option<&str>) -> AilError {
 
 
 // ---------- runtime ----------
+#[derive(Clone, Debug, Default)]
+pub struct DebugOpts {
+    pub breaks: std::collections::HashSet<String>,
+    pub step: bool,
+    pub break_on_error: bool,
+}
+
 pub struct RunOptions {
     pub holes: HashMap<String, Value>,
     pub hole_meta: HashMap<String, (f64, String)>,
+    pub debug: Option<DebugOpts>,
+}
+
+/// Interactive plan-graph debugger prompt: reads commands from stdin, prints state.
+/// Returns Ok(true) to continue execution, Ok(false) when the user quits.
+fn debug_prompt(d: &mut DebugOpts, values: &BTreeMap<String, Value>, layer_nodes: &[String]) -> Result<bool, AilError> {
+    use std::io::{BufRead, Write};
+    loop {
+        eprint!("(ail2) ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        let n = std::io::stdin().lock().read_line(&mut line).unwrap_or(0);
+        if n == 0 {
+            eprintln!("[debug] stdin closed — continuing");
+            d.step = false;
+            return Ok(true);
+        }
+        let cmd = line.trim();
+        let (op, rest) = match cmd.find(char::is_whitespace) {
+            Some(i) => (&cmd[..i], cmd[i..].trim()),
+            None => (cmd, ""),
+        };
+        match op {
+            "" | "c" | "continue" | "r" | "run" => { d.step = false; return Ok(true); }
+            "s" | "step" | "n" | "next" => { d.step = true; return Ok(true); }
+            "q" | "quit" | "exit" => return Ok(false),
+            "p" | "print" => {
+                if rest.is_empty() { eprintln!("[debug] usage: p <node>"); }
+                else if let Some(v) = values.get(rest) { println!("{rest} = {}", v.display()); }
+                else { eprintln!("[debug] unknown node `{rest}`"); }
+            }
+            "w" | "where" => {
+                for m in layer_nodes {
+                    match values.get(m) {
+                        Some(v) => println!("{m} = {}", v.display()),
+                        None => println!("{m} = <not evaluated>"),
+                    }
+                }
+            }
+            "v" | "values" => {
+                for (k, v) in values { println!("{k} = {}", v.display()); }
+            }
+            "b" | "break" => {
+                if rest.is_empty() {
+                    let mut bs: Vec<String> = d.breaks.iter().cloned().collect();
+                    bs.sort();
+                    eprintln!("[debug] breaks: {}", if bs.is_empty() { "(none)".to_string() } else { bs.join(", ") });
+                } else {
+                    d.breaks.insert(rest.to_string());
+                    eprintln!("[debug] break at {rest}");
+                }
+            }
+            "d" | "delete" => {
+                if d.breaks.remove(rest) { eprintln!("[debug] removed break {rest}"); }
+                else { eprintln!("[debug] no break at {rest}"); }
+            }
+            "h" | "help" | "?" => {
+                eprintln!("[debug] commands: (enter)/c continue · s step · n next · p <node> print · w where (current layer) · v values · b <node> break · d <node> delete break · b list breaks · q quit");
+            }
+            other => eprintln!("[debug] unknown command `{other}` (try h)"),
+        }
+    }
 }
 
 pub struct TraceEntry {
@@ -1864,6 +1934,8 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
     let mut done_units: BTreeSet<String> = BTreeSet::new();
     let mut values: BTreeMap<String, Value> = BTreeMap::new();
     let mut trace: Vec<TraceEntry> = Vec::new();
+    let mut dbg: Option<DebugOpts> = opts.debug.clone();
+    let mut layer_no: usize = 0;
 
     while !remaining.is_empty() {
         let layer: Vec<String> = remaining.iter()
@@ -1936,7 +2008,34 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
                             if let Some(ds) = deps.get(&d) { for x in ds { stack.push(x.clone()); } }
                         }
                     }
-                    return Err(e.with_deps(seen.into_iter().collect()));
+                    let e = e.with_deps(seen.into_iter().collect());
+                    if let Some(d) = dbg.as_mut() {
+                        if d.break_on_error {
+                            eprintln!("[debug] error in `{failed_node}`: {}", e.to_json());
+                            match debug_prompt(d, &values, &[]) {
+                                Ok(true) => {}
+                                Ok(false) => return Err(AilError::new("E_DEBUG", "debugger quit")),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        layer_no += 1;
+        if let Some(d) = dbg.as_mut() {
+            let layer_nodes: Vec<String> = layer.iter().flat_map(|u| unit_members[u].iter().cloned()).collect();
+            let hit_break = layer_nodes.iter().any(|m| d.breaks.contains(m));
+            if d.step || hit_break {
+                for m in &layer_nodes {
+                    let mark = if d.breaks.contains(m) { "* " } else { "" };
+                    eprintln!("[debug] layer {layer_no}: {mark}{m} = {}", values[m].display());
+                }
+                match debug_prompt(d, &values, &layer_nodes) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(AilError::new("E_DEBUG", "debugger quit")),
+                    Err(e) => return Err(e),
                 }
             }
         }

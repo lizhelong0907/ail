@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Plan-graph debugger: `ail2 run <file> --debug [--step] [--break a,b] [--no-break-on-error]`
+- `DebugOpts { breaks, step, break_on_error }` added to `RunOptions`; `run_plan` stops **after each
+  layer** (the parallel batch of independent units) so every node of the layer is available. Stops on:
+  breakpoint hit, step mode (`--debug`/`--step`), or runtime error (`break_on_error`, default on).
+- Prompt `(ail2) ` on stderr, commands: enter/c continue (clears step, keeps breaks), s/step/n next
+  layer, p <node> (prints `name = value` to stdout), w current layer, v all values, b/d/`b` empty =
+  list breaks, q quit → `E_DEBUG` (new exit code 5), h help. Closed stdin (`< /dev/null`)
+  auto-continues so non-interactive runs never hang.
+- Layer output `[debug] layer N: [* ]node = value` (Value::display); errors print
+  `[debug] error in `<node>`: <json>` before the prompt, then the normal error JSON on resume.
+- Flags: `--debug` implies step; `--break a,b` alone stops only at breakpoints; `--no-break-on-error`.
+- Test `plan_graph_debugger_steps_breaks_and_inspects`: 3-layer plan stepping, p/b/c commands and
+  breakpoint marker, break-only mode, `--step` with closed stdin, break-on-error inspection (exit 13),
+  `q` → exit 5. Interpreter-only; AOT binaries are for production and are not debuggable.
+
 ### Tooling: `ail2 lsp` language server and `ail2 doc` markdown generator
 - `src/lsp.rs` (new module, zero dependencies): Content-Length JSON-RPC framing over stdio,
   `initialize` capabilities (full text sync, completion with `:` trigger char, hover, documentSymbol).

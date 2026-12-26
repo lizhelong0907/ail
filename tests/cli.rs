@@ -4820,6 +4820,58 @@ fn json_str(s: &str) -> String {
     out
 }
 
+fn run_with_stdin(args: &[&str], input: &str) -> (i32, String, String) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(bin()).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn ail2");
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+#[test]
+fn plan_graph_debugger_steps_breaks_and_inspects() {
+    let dir = tmp_dir("debugger");
+    let plan_src = "a = 2\nb = a * 3\nc = b + 1\nd = a + 10\nprint(\"out\", c, d)\n";
+    let plan = write_plan(&dir, plan_src);
+    let pf = plan.to_str().unwrap();
+
+    // --debug: stops after every layer; p prints values, s steps, b adds a break, c continues
+    let (code, out, err) = run_with_stdin(&["run", pf, "--debug"], "p a\ns\np b\nb c\nc\nc\n");
+    assert_eq!(code, 0, "debug run failed: {err}");
+    assert!(out.contains("a = 2") && out.contains("b = 6") && out.contains("out712"), "stdout: {out}");
+    assert!(err.contains("[debug] layer 1: a = 2"), "stderr: {err}");
+    assert!(err.contains("[debug] layer 2: b = 6") && err.contains("[debug] layer 2: d = 12"), "stderr: {err}");
+    assert!(err.contains("[debug] layer 3: * c = 7"), "breakpoint marker missing: {err}");
+    assert!(err.contains("(ail2) "), "prompt missing: {err}");
+
+    // --break only: stops at breakpoints, not at every layer
+    let (code2, out2, err2) = run_with_stdin(&["run", pf, "--break", "d"], "c\n");
+    assert_eq!(code2, 0, "break run failed: {err2}");
+    assert!(out2.contains("out712"), "stdout: {out2}");
+    assert!(!err2.contains("[debug] layer 1:"), "should not stop at layer 1: {err2}");
+    assert!(err2.contains("[debug] layer 2: * d = 12"), "stderr: {err2}");
+
+    // --step with closed stdin: auto-continues instead of hanging
+    let (code3, out3, err3) = run_with_stdin(&["run", pf, "--step"], "");
+    assert_eq!(code3, 0, "step EOF failed: {err3}");
+    assert!(out3.contains("out712"), "stdout: {out3}");
+    assert!(err3.contains("stdin closed — continuing"), "stderr: {err3}");
+
+    // runtime error pauses the debugger (break-on-error); p inspects completed nodes, c resumes to the error
+    let err_plan = write_plan(&dir, "a = 2\nbad = int(\"abc\")\n");
+    let (code4, out4, err4) = run_with_stdin(&["run", err_plan.to_str().unwrap(), "--debug"], "p a\np c\nc\n");
+    assert_eq!(code4, 13, "E_TYPE exit code: {err4}");
+    assert!(out4.contains("a = 2"), "stdout: {out4}");
+    assert!(err4.contains("[debug] error in `bad`") && err4.contains("unknown node `c`"), "stderr: {err4}");
+    assert!(err4.contains("\"code\":\"E_TYPE\""), "stderr: {err4}");
+
+    // q quits the debugger with E_DEBUG (exit code 5)
+    let (code5, _out5, err5) = run_with_stdin(&["run", pf, "--debug"], "q\n");
+    assert_eq!(code5, 5, "quit exit code: {err5}");
+    assert!(err5.contains("E_DEBUG") || err5.contains("debugger quit"), "stderr: {err5}");
+}
+
 #[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");

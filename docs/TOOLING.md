@@ -61,6 +61,24 @@ per executed node: `{"node":"a","deps":[],"ms":0}`. Interpreter tracing remains
 `ail2 run plan --trace trace.jsonl`. Generated AOT errors carry `deps` just like
 the interpreter.
 
+## `ail2 run <file> --debug [--step] [--break a,b] [--no-break-on-error]`
+
+Interactive plan-graph debugger (interpreter only; user input from stdin, prompts/debug output on
+stderr so program stdout stays clean). The graph is executed layer by layer (layers are the maximal
+sets of independent nodes); the debugger stops **after** a whole layer finishes, so parallel nodes in
+the same layer are all available when it pauses.
+
+- stops when: a layer contains a breakpoint (`--break a,b`), or step mode is on (`--debug` / `--step`
+  stop after every layer), or a runtime error occurs (break-on-error, default on; disable with `--no-break-on-error`).
+- pause output: `[debug] layer N: name = value`, prefix `* ` for nodes matching a breakpoint.
+- commands: empty/`c`/`continue` resume (clears step, keeps breaks), `s`/`step`/`n` stop after the next
+  layer, `p <node>` print a computed node value (`name = value` on stdout), `w`/`where` print the
+  current layer, `v`/`values` print all values, `b <node>` add breakpoint (no arg: list), `d <node>`
+  delete breakpoint, `q` quit (raises `E_DEBUG`, exit code 5), `h` help.
+- if stdin is closed (`< /dev/null`) the debugger auto-continues; an unknown node prints
+  `[debug] unknown node ...` and stays at the prompt.
+- `E_DEBUG` exit code is 5.
+
 ## `ail2 lsp` — Language Server (stdio JSON-RPC 2.0)
 
 Speaks LSP over stdin/stdout (Content-Length framing, no external crates):
