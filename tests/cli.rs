@@ -2584,3 +2584,35 @@ verify(e1 == "E_INDEX" && e2 == "E_ARGS" && e3 == "E_ARGS" && e4 == "E_TYPE", "e
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "buffer aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn loop_while_and_depth_guard_work_in_interp_and_aot() {
+    let dir = tmp_dir("loop");
+    let src = r#"
+# 1+2+...+n via loop_while: state is any value, no recursion → no depth limit
+sum_loop = n => loop_while([0, 0], fn(s) => s[1] < n, fn(s) => [s[0] + s[1] + 1, s[1] + 1])
+r1 = sum_loop(100000)[0]
+# early exit: body returns stop(v) to leave the loop with v
+found = loop_while([0, 1], fn(s) => s[0] < 1000, fn(s) => when s[1] * s[1] { q if q > 500 => stop(s[1]), _ => [s[1] + 1, s[1] + 1] })
+# mutable buffer inside the loop body
+b = buf_new(10, 0)
+fill_b = loop_while(0, fn(i) => i < 10, fn(i) => when i { k => when buf_set(b, k, 48 + k) { buf => k + 1 } })
+txt = bytes_to_text(buf_to_bytes(when fill_b { _ => b }))
+# deep recursion is a catchable E_DEPTH error instead of a process abort
+bomb = n => when n { 0 => 0, _ => n + bomb(n - 1) }
+shallow = bomb(200)
+deep = attempt(fn() => bomb(5000), e => e["code"])
+verify(r1 == 5000050000 && shallow == 20100, "loop sum + shallow recursion")
+verify(found == 23, "stop() early exit")
+verify(txt == "0123456789", "buffer mutation inside loop_while")
+verify(deep == "E_DEPTH", "deep recursion -> E_DEPTH")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "loop interp stderr: {err}");
+    let out = dir.join("loop_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "loop build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "loop aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

@@ -49,11 +49,40 @@ impl AilError {
     }
 }
 
+thread_local! {
+    static CALL_DEPTH: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+/// Maximum nested calls (interpreter + AOT). Deep recursion used to abort the process with a stack
+/// overflow; beyond this depth it is a catchable `E_DEPTH` error. Use `loop_while` for long iterations.
+pub const MAX_CALL_DEPTH: usize = 1000;
+
+pub struct DepthGuard;
+impl DepthGuard {
+    #[inline]
+    pub fn enter(node: &str) -> Result<DepthGuard, AilError> {
+        CALL_DEPTH.with(|d| {
+            let n = d.get() + 1;
+            if n > MAX_CALL_DEPTH {
+                Err(err("E_DEPTH", format!("call depth limit {MAX_CALL_DEPTH} exceeded — use loop_while for long iterations instead of deep recursion"), node))
+            } else { d.set(n); Ok(DepthGuard) }
+        })
+    }
+}
+impl Drop for DepthGuard {
+    fn drop(&mut self) { CALL_DEPTH.with(|d| d.set(d.get().saturating_sub(1))); }
+}
+
+#[inline]
+fn native_call(nf: &crate::value::NativeFn, args: &[Value], node: &str) -> Result<Value, AilError> {
+    let _g = DepthGuard::enter(node)?;
+    nf.call(args)
+}
+
 pub const BUILTINS: &[&str] = &[
     "len", "str", "int", "type", "read_file", "write_file", "file_exists", "glob", "lines",
     "split", "join", "json", "parse_json", "map", "filter", "fold", "range", "get", "keys",
     "has", "put", "merge", "entries", "values", "get_or", "update", "stop", "continue", "fold_while", "verify", "verify_eq", "validate", "gather", "transaction", "attempt", "print", "join_path", "sh", "exec", "sleep_ms", "trim", "contains", "all", "any",
-    "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "parent", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
+    "loop_while", "sum", "min", "max", "sort", "sort_by", "find", "find_index", "flat_map", "zip", "uniq", "slice", "replace", "count", "rev", "count_lines", "mkdir", "parent", "read_json", "write_json", "env", "cwd", "http_get", "http_post",
     "startswith", "endswith", "upper", "lower", "now",
     "abs", "sqrt", "pow", "floor", "ceil", "round", "ln", "log_base", "log2", "log10", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "is_nan", "is_inf", "random_float", "pi", "e", "basename", "extension",
     // stdlib (src/stdlib.rs)
@@ -1066,6 +1095,7 @@ fn lookup<'a>(name: &str, globals: &'a Arc<BTreeMap<String, Value>>, locals: &'a
 }
 
 fn call_lambda(l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    let _depth = DepthGuard::enter(node)?;
     if args.len() != l.params.len() {
         return Err(err("E_ARITY", format!("lambda expects {} args, got {}", l.params.len(), args.len()), node));
     }
@@ -1232,7 +1262,7 @@ fn eval_expr_impl<'a>(expr: &Expr, globals: &Arc<BTreeMap<String, Value>>, local
     let __v = f;
     '__m: {
         if let Some(l) = __v.as_lambda() { break '__m (call_lambda(&l, &vals, node, holes)); }
-        if let Some(f) = __v.as_native() { break '__m (f.call(&vals)); }
+        if let Some(f) = __v.as_native() { break '__m (native_call(&f, &vals, node)); }
         if let Some(name) = __v.as_builtin() { break '__m (call_builtin(name.as_str(), vals, node, holes)); }
         { let other = __v; break '__m (Err(err("E_RUNTIME", format!("{} is not callable", other.display()), node))); }
     }
@@ -1958,7 +1988,7 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
     '__m: {
         if let Some(name) = __v.as_builtin() { break '__m (stack.push(call_builtin(name.as_str(), args, node, holes)?)); }
         if let Some(inner) = __v.as_lambda() { break '__m (stack.push(call_lambda(&inner, &args, node, holes)?)); }
-        if let Some(f) = __v.as_native() { break '__m (stack.push(f.call(&args)?)); }
+        if let Some(f) = __v.as_native() { break '__m (stack.push(native_call(&f, &args, node)?)); }
         { let other = __v; break '__m (return Err(err("E_RUNTIME", format!("{} is not callable", other.display()), node))); }
     }
 }
@@ -1975,7 +2005,7 @@ fn call_value(f: &Value, args: &[Value], node: &str, holes: &HashMap<String, Val
     let __v = f;
     '__m: {
         if let Some(l) = __v.as_lambda() { break '__m (call_lambda(&l, args, node, holes)); }
-        if let Some(nf) = __v.as_native() { break '__m (nf.call(args)); }
+        if let Some(nf) = __v.as_native() { break '__m (native_call(&nf, args, node)); }
         if let Some(name) = __v.as_builtin() { break '__m (call_builtin(name.as_str(), args.to_vec(), node, holes)); }
         { let other = __v; break '__m (Err(err("E_TYPE", format!("expected a function, got {}", other.type_name()), node))); }
     }
@@ -1987,7 +2017,7 @@ fn apply_fn(f: &Value, arg: Value, node: &str, holes: &HashMap<String, Value>) -
     let __v = f;
     '__m: {
         if let Some(l) = __v.as_lambda() { break '__m (call_lambda(&l, &[arg], node, holes)); }
-        if let Some(f) = __v.as_native() { break '__m (f.call(&[arg])); }
+        if let Some(f) = __v.as_native() { break '__m (native_call(&f, &[arg], node)); }
         if let Some(name) = __v.as_builtin() { break '__m (call_builtin(name.as_str(), vec![arg], node, holes)); }
         { let other = __v; break '__m (Err(err("E_TYPE", format!("expected a function, got {}", other.type_name()), node))); }
     }
@@ -4009,7 +4039,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                     }); }
         if let Some(f) = __v.as_native() { break '__m ({
                         let a = std::mem::replace(&mut acc, Value::Nil);
-                        acc = f.call(&[a, x.clone()])?;
+                        acc = native_call(&f, &[a, x.clone()], node)?;
                     }); }
         if let Some(b) = __v.as_builtin() { break '__m (acc = call_builtin(b.as_str(), vec![acc, x.clone()], node, holes)?); }
         { let other = __v; break '__m (return Err(err("E_TYPE", format!("fold: expected a function, got {}", other.type_name()), node))); }
@@ -4253,6 +4283,24 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                 }
             }
             Ok(acc)
+        }
+        "loop_while" => {
+            need_args("loop_while", &args, 3, 3, node)?;
+            let mut state = args[0].clone();
+            let cond = &args[1];
+            let body = &args[2];
+            loop {
+                let c = call_value(cond, &[state.clone()], node, holes)?;
+                if !c.truthy() { break; }
+                let next = call_value(body, &[state.clone()], node, holes)?;
+                if let Some(m) = next.as_map_ref() {
+                    if m.len() == 1 && m.contains_key("__ail2_stop__") { return Ok(m["__ail2_stop__"].clone()); }
+                    if m.len() == 1 && m.contains_key("__ail2_continue__") { state = m["__ail2_continue__"].clone(); continue; }
+                }
+                if next.is_nil() { break; }
+                state = next;
+            }
+            Ok(state)
         }
         "print" => {
             println!("{}", args.iter().map(|v| v.display()).collect::<Vec<_>>().join(""));
@@ -4521,7 +4569,7 @@ pub mod rt {
     pub fn index(a: Value, b: Value, node: &str) -> Result<Value, AilError> { index_value(a, b, node) }
 
     pub fn apply_holes(f: &Value, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
-        if let Some(nf) = f.as_native() { return nf.call(args); }
+        if let Some(nf) = f.as_native() { return native_call(&nf, args, node); }
         if let Some(l) = f.as_lambda() { return call_lambda(&l, args, node, holes); }
         if let Some(name) = f.as_builtin() { return call_builtin(name.as_str(), args.to_vec(), node, holes); }
         Err(AilError::new("E_TYPE", format!("expected a function, got {}", f.type_name())).with_node(node))
@@ -4531,7 +4579,7 @@ pub mod rt {
         {
     let __v = f;
     '__m: {
-        if let Some(nf) = __v.as_native() { break '__m (nf.call(args)); }
+        if let Some(nf) = __v.as_native() { break '__m (native_call(&nf, args, node)); }
         if let Some(l) = __v.as_lambda() { break '__m (call_lambda(&l, args, node, &HashMap::new())); }
         if let Some(name) = __v.as_builtin() { break '__m (call_builtin(name.as_str(), args.to_vec(), node, &HashMap::new())); }
         { let other = __v; break '__m (Err(AilError::new("E_RUNTIME", format!("{} is not callable", other.display())).with_node(node))); }
@@ -4543,7 +4591,7 @@ pub mod rt {
         {
     let __v = f;
     '__m: {
-        if let Some(nf) = __v.as_native() { break '__m (nf.call(&args)); }
+        if let Some(nf) = __v.as_native() { break '__m (native_call(&nf, &args, node)); }
         if let Some(l) = __v.as_lambda() { break '__m (call_lambda(&l, &args, node, &HashMap::new())); }
         if let Some(name) = __v.as_builtin() { break '__m (call_builtin(&name, args, node, &HashMap::new())); }
         { let other = __v; break '__m (Err(AilError::new("E_RUNTIME", format!("{} is not callable", other.display())).with_node(node))); }

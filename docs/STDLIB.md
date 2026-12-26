@@ -556,6 +556,22 @@ n = ffi_call(h, "strlen", "long(char*)", ["hello"])
 ffi_close(h)
 ```
 
+## Loops (`loop_while`)
+
+`loop_while(init, cond_fn, body_fn) -> value`: while `cond_fn(state)` is truthy, `state = body_fn(state)`;
+returns the final state. State may be any value — a `[acc, i]` pair, a record/map, or a `buffer` mutated in
+the body. `body_fn` can return `stop(v)` to break out with `v` immediately, `continue(v)` (= returning
+`v`), or `nil` to stop and return the current state (the `fold_while` convention). It is a runtime loop:
+iteration count is not limited by the call stack.
+
+```
+total = loop_while([0, 0], fn(s) => s[1] < 100000, fn(s) => [s[0] + s[1] + 1, s[1] + 1])[0]
+found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => stop(i), _ => i + 1 })
+```
+
+Nested calls are capped at 1000 (`E_DEPTH`, catchable with `attempt`) — deep recursion is an error, not a
+crash; use `loop_while` for long iterations.
+
 ## Testing
 
 AIL-2 plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`

@@ -20,7 +20,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 |---|---|---|---|
 | M1 | **FFI (C ABI)** | call any shared library: libc, syscalls, system & third-party APIs | **Done (v1)** — `ffi_open`/`ffi_call`/`ffi_close`, interp + AOT |
 | M2 | **Mutable buffer** | in-place work: parsers, state machines, hash maps, encoders | **Done (v1)** — `buffer` type + `buf_*` builtins, FFI `buffer` arg |
-| M3 | **Loops + recursion safety** | `while`/`break`/`continue`; TCO or depth guard (today `s(100000)` stack-overflows) | todo |
+| M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH` | **Done (v1)** — TCO not done (`loop_while` is the loop) |
 | M4 | **Concurrency primitives** | threads, mutex/atomic, channels; stateful servers | todo |
 | M5 | **User-defined types** | struct with layout, interfaces, generics | todo |
 | M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | todo |
@@ -72,6 +72,25 @@ buf_slice(b, 1, 3) | buf_len(b) | bytes_from_text -> buf_from_bytes(bytes_)
 - FFI interop: a `buffer` parameter in a `ffi_call` signature passes the buffer's data pointer (the lock
   is held for the duration of the call), e.g. `ffi_call(h, "memcpy", "ptr(buffer, buffer, ulong)", [dst, src, 5])`
   or libc `read(fd, buffer, n)`. `buf_to_bytes` is the snapshot boundary for passing data into pure code.
+
+## M3: Loops + recursion safety — implemented (v1)
+
+```
+total = loop_while([0, 0], fn(s) => s[1] < 100000, fn(s) => [s[0] + s[1] + 1, s[1] + 1])
+found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => stop(i), _ => i + 1 })
+```
+
+- `loop_while(init, cond_fn, body_fn)`: while `cond_fn(state)` is truthy, `state = body_fn(state)`; returns
+  the final state. State can be any value (list/record/map/Int/buffer) — e.g. `[acc, i]`, or mutate a
+  `buffer` in the body. `body_fn` may return `stop(v)` to exit with `v` immediately, `continue(v)` (same as
+  returning `v`), or `nil` to stop and return the current state (same convention as `fold_while`).
+- Implemented as a runtime loop (no recursion), so iteration count is unbounded by the stack.
+- **Depth guard**: nested calls are limited to `MAX_CALL_DEPTH = 1000` (interpreter and AOT); beyond that
+  the error is `E_DEPTH` (catchable with `attempt`) instead of a process abort (previously `s(3000)`
+  stack-overflowed with exit 134). Tail-call optimization is NOT implemented — long loops should use
+  `loop_while`, recursion is for trees/parsers.
+- Raw `while`/`break` syntax was deliberately not added: dataflow + `loop_while` keeps the language
+  expression-only and parallel-layer friendly.
 
 ## Acceptance for the program
 

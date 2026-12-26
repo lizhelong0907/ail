@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M3 — loops (`loop_while`) + recursion depth guard
+- New builtin `loop_while(init, cond_fn, body_fn)`: runtime loop (no recursion) over any state value; the
+  body mutates a `buffer` or returns the next `[acc, i]`/record state; `stop(v)` breaks with `v`
+  immediately, `continue(v)`/plain value continues, `nil` stops with the current state (same markers as
+  `fold_while`). Works in interpreter and AOT.
+- **Depth guard** (`MAX_CALL_DEPTH = 1000`, `DepthGuard` around interpreter `call_lambda` and every native
+  closure call): deep recursion is now a catchable `E_DEPTH` JSON error instead of a stack-overflow abort
+  (`s(3000)` used to die with exit 134 / core dump). Tail-call optimization is not implemented — long
+  iterations use `loop_while`.
+- Test: `loop_while_and_depth_guard_work_in_interp_and_aot` (100k-iteration sum, `stop()` early exit,
+  buffer mutation inside the loop body, shallow recursion, `bomb(5000) -> E_DEPTH`; interp + AOT).
+  Total **2 unit + 65 integration**.
+
 ### AI CORE M2 — mutable byte buffer (`buffer`)
 - New first-class contract type `buffer` (parse/type/validate/equality by handle identity; `type(b) == "buffer"`,
   `json(b)` is a base64 snapshot, `str(b)` is `buf<len>`). Implemented inside the existing 0xFFF0 matrix/bytes
