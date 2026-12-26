@@ -759,17 +759,16 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
             }
         }
     }
-    // Conservative static contract check for primitive kinds.
+    // Conservative static contract check: primitive kinds plus literal list/map shapes against
+    // nested record / list / map / union / optional contracts.
     let contract_map: BTreeMap<String, Option<TypeExpr>> = plan.nodes.iter().map(|n| (n.name.clone(), n.contract.clone())).collect();
     for n in &plan.nodes {
         if let Some(ct) = &n.contract {
-            if let (Some(want), Some(got)) = (simple_kind(ct), infer_kind(&n.expr, &contract_map)) {
-                if want != got {
-                    errors.push(AilError::new(
-                        "E_STATIC",
-                        format!("node `{}`: contract {} wants {want}, expression is {got}", n.name, ct.show()),
-                    ).with_node(&n.name).with_line(n.line));
-                }
+            if let ShapeRes::Bad(msg) = contract_shape_check(ct, &n.expr, &contract_map) {
+                errors.push(AilError::new(
+                    "E_STATIC",
+                    format!("node `{}`: {msg}", n.name),
+                ).with_node(&n.name).with_line(n.line));
             }
         }
     }
@@ -868,6 +867,104 @@ fn suggest_name<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Op
         .filter(|(d, c)| *d <= max_d && *d < name.chars().count().max(c.chars().count()))
         .min_by_key(|(d, _)| *d)
         .map(|(_, c)| c)
+}
+
+enum ShapeRes { Ok, Unknown, Bad(String) }
+
+/// Conservative static shape check of a literal expression against a contract.
+/// Ok = definitely satisfies; Bad(msg) = definitely violates (always E_CONTRACT at runtime);
+/// Unknown = needs runtime values, never reported.
+fn contract_shape_check(ct: &TypeExpr, expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> ShapeRes {
+    match ct {
+        TypeExpr::Any => ShapeRes::Ok,
+        TypeExpr::Named(_) => ShapeRes::Unknown,
+        TypeExpr::Number | TypeExpr::String | TypeExpr::Bytes | TypeExpr::Buffer | TypeExpr::Bool | TypeExpr::Nil => {
+            match (simple_kind(ct), infer_kind(expr, contracts)) {
+                (Some(want), Some(got)) if want == got => ShapeRes::Ok,
+                (Some(want), Some(got)) => ShapeRes::Bad(format!("contract {} wants {want}, expression is {got}", ct.show())),
+                _ => ShapeRes::Unknown,
+            }
+        }
+        TypeExpr::Optional(inner) => {
+            if matches!(expr, Expr::Nil) { return ShapeRes::Ok; }
+            contract_shape_check(inner, expr, contracts)
+        }
+        TypeExpr::Union(parts) => {
+            let mut unknown = false;
+            let mut bads: Vec<String> = Vec::new();
+            for p in parts {
+                match contract_shape_check(p, expr, contracts) {
+                    ShapeRes::Ok => return ShapeRes::Ok,
+                    ShapeRes::Unknown => unknown = true,
+                    ShapeRes::Bad(m) => bads.push(m),
+                }
+            }
+            if unknown || bads.is_empty() { ShapeRes::Unknown }
+            else { ShapeRes::Bad(format!("contract {} matches none of the union alternatives ({})", ct.show(), bads.join("; "))) }
+        }
+        TypeExpr::List(elem) => {
+            if let Expr::List(items) = expr {
+                if let Some(et) = elem.as_deref() {
+                    for (i, it) in items.iter().enumerate() {
+                        if let ShapeRes::Bad(m) = contract_shape_check(et, it, contracts) {
+                            return ShapeRes::Bad(format!("contract {} at item {}: {m}", ct.show(), i + 1));
+                        }
+                    }
+                }
+                return ShapeRes::Ok;
+            }
+            match infer_kind(expr, contracts) {
+                Some("list") => ShapeRes::Ok,
+                Some(got) => ShapeRes::Bad(format!("contract {} wants list, expression is {got}", ct.show())),
+                None => ShapeRes::Unknown,
+            }
+        }
+        TypeExpr::Map(kv) => {
+            if let Expr::Map(fields) = expr {
+                if let Some((kt, vt)) = kv {
+                    if !kt.matches(&Value::str("k")) {
+                        return ShapeRes::Bad(format!("contract {}: map keys must be strings (loses key contract {})", ct.show(), kt.show()));
+                    }
+                    for (k, v) in fields {
+                        if let ShapeRes::Bad(m) = contract_shape_check(vt, v, contracts) {
+                            return ShapeRes::Bad(format!("contract {} at key `{}`: {m}", ct.show(), k));
+                        }
+                    }
+                }
+                return ShapeRes::Ok;
+            }
+            match infer_kind(expr, contracts) {
+                Some("map") => ShapeRes::Ok,
+                Some(got) => ShapeRes::Bad(format!("contract {} wants map, expression is {got}", ct.show())),
+                None => ShapeRes::Unknown,
+            }
+        }
+        TypeExpr::Record(fields) => {
+            if let Expr::Map(ps) = expr {
+                for (f, fty) in fields {
+                    match ps.iter().find(|(k, _)| k.as_str() == f.as_str()) {
+                        None => return ShapeRes::Bad(format!("contract {}: record literal is missing field `{}`", ct.show(), f)),
+                        Some((_, fv)) => {
+                            if let ShapeRes::Bad(m) = contract_shape_check(fty, fv, contracts) {
+                                return ShapeRes::Bad(format!("contract {} at field `{}`: {m}", ct.show(), f));
+                            }
+                        }
+                    }
+                }
+                return ShapeRes::Ok;
+            }
+            if let Expr::Ident(n) = expr {
+                if let Some(Some(ct2)) = contracts.get(n) {
+                    if ct2 == ct { return ShapeRes::Ok; }
+                }
+            }
+            match infer_kind(expr, contracts) {
+                Some("map") => ShapeRes::Ok,
+                Some(got) => ShapeRes::Bad(format!("contract {} wants map, expression is {got}", ct.show())),
+                None => ShapeRes::Unknown,
+            }
+        }
+    }
 }
 
 fn simple_kind(t: &TypeExpr) -> Option<&'static str> {

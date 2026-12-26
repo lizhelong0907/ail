@@ -78,7 +78,46 @@ fn record_and_optional_contracts() {
     let bad = dir.join("bad.ail2");
     fs::write(&bad, "p: record{x: number} = {x: \"s\"}\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
-    assert_eq!(code, 10, "stderr: {err}");
+    assert_eq!(code, 15, "literal record field mismatch is now E_STATIC, stderr: {err}");
+    assert!(err.contains("E_STATIC") && err.contains("at field `x`"), "stderr: {err}");
+}
+
+#[test]
+fn static_checks_contract_shapes() {
+    let dir = tmp_dir("shapes");
+    let ok = write_plan(&dir, r#"
+type Point = record{x: number, y: number}
+type Shape = record{kind: string, at: Point} | record{kind: string, r: number}
+p: record{x: number} = {x: 1, extra: 2}
+ps: list<record{x: number}> = [{x: 1}, {x: 2}]
+s1: Shape = {kind: "dot", at: {x: 1, y: 2}}
+s2: Shape = {kind: "circle", r: 5}
+m: map<string, number> = {a: 1, b: 2}
+maybe: number? = nil
+maybe2: number? = 3
+mixed: list<number | string> = [1, "a"]
+"#);
+    let (code, _, err) = run(&["check", ok.to_str().unwrap()]);
+    assert_eq!(code, 0, "valid shapes must pass: {err}");
+
+    let cases: Vec<(&str, &str)> = vec![
+        ("p: record{x: number, y: string} = {x: 1, y: 2}\n", "at field `y`"),
+        ("p: record{x: number, y: number} = {x: 1}\n", "missing field `y`"),
+        ("xs: list<number> = [1, \"a\"]\n", "at item 2"),
+        ("ps: list<record{x: number}> = [{x: 1}, {x: \"s\"}]\n", "at item 2"),
+        ("s: string | number = true\n", "union"),
+        ("o: number? = \"s\"\n", "contract number wants number"),
+        ("m: map<string, number> = {a: 1, b: \"s\"}\n", "at key `b`"),
+        ("m: map<number, number> = {a: 1}\n", "map keys must be strings"),
+        ("type Point = record{x: number, y: number}\ntype Line = record{a: Point, b: Point}\nl: Line = {a: {x: 1, y: 2}, b: {x: 3, y: \"z\"}}\n", "at field `b`"),
+    ];
+    for (i, (src, want)) in cases.iter().enumerate() {
+        let f = dir.join(format!("bad{i}.ail2"));
+        fs::write(&f, src).unwrap();
+        let (code, out, _) = run(&["check", f.to_str().unwrap()]);
+        assert_eq!(code, 15, "case {i} should be E_STATIC: {out}");
+        assert!(out.contains("E_STATIC") && out.contains(want), "case {i} want `{want}`, got: {out}");
+    }
 }
 
 #[test]
@@ -2730,12 +2769,12 @@ verify(s1["kind"] == "dot" && s1["at"]["x"] == 1 && s2["r"] == 5 && opt == nil, 
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "types aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 
-    // contract violation through an alias is still E_CONTRACT (exit 10)
+    // literal record missing a field is now caught statically through the alias (E_STATIC, exit 15)
     let bad = dir.join("bad.ail2");
     fs::write(&bad, "type Point = record{x: number, y: number}\np: Point = {x: 1}\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
-    assert_eq!(code, 10, "contract alias violation should be exit 10, stderr: {err}");
-    assert!(err.contains("E_CONTRACT"), "stderr: {err}");
+    assert_eq!(code, 15, "missing literal record field should be exit 15, stderr: {err}");
+    assert!(err.contains("E_STATIC") && err.contains("missing field `y`"), "stderr: {err}");
 
     // unknown type name -> E_STATIC (exit 15)
     let unk = dir.join("unknown.ail2");

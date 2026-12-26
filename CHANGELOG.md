@@ -2,6 +2,18 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Static checks (v3) — contract shapes for literal list/map expressions
+- `contract_shape_check` replaces the primitive-kind-only contract check: contracts with nested
+  `record` / `list<T>` / `map<K, V>` / union / optional shapes are checked statically against literal
+  expressions (recursively, through type aliases). Errors are `E_STATIC` (exit 15) and pinpoint the path:
+  `contract record{x: number, y: string} at field `y`: contract string wants string, expression is number`,
+  `contract record{x: number, y: number}: record literal is missing field `y``,
+  `contract list<number> at item 2: ...`, `contract map<string, number> at key `b`: ...`,
+  `contract ... matches none of the union alternatives (...)`.
+- Conservative: non-literal expressions and unknown kinds stay runtime `E_CONTRACT`; extra record fields are
+  allowed (matches runtime `TypeExpr::matches`). Literal record mismatches that used to fail at runtime now
+  fail in `ail2 check` / before execution. Test `static_checks_contract_shapes`.
+
 ### Performance (v3) — `when` pattern fast paths (VM, interpreter, AOT register loop)
 - VM `Op::Pattern` and interpreter `Expr::When` skip `BTreeMap` allocation for wildcard / untyped bind /
   literal (nil/bool/num/str) arms; AOT emits allocation-free inline pattern tests (`eval::rt::pat_*`).
