@@ -3155,3 +3155,73 @@ print(a[0], a[1], t3, f, o, st, br, nx)
     assert_eq!(iout.trim(), aout, "AOT tuple fast path must match interp");
     assert!(aout.starts_with("29999971000000"), "unexpected output: {aout}");
 }
+
+#[test]
+fn raw_tcp_udp_unix_sockets_and_dns_work_in_interp_and_aot() {
+    let dir = tmp_dir("netraw");
+    let src = r#"# --- TCP echo (IPv4, ephemeral port) ---
+l = net_tcp_listen("127.0.0.1", 0)
+lp = net_local(l)
+srv = when lp { _ => task(fn() => when net_accept(l, {timeout_ms: 5000}) {
+  c => when net_read(c, 64, {timeout_ms: 5000}) {
+    req => when net_write(c, "echo:" + bytes_to_text(req), {timeout_ms: 5000}) {
+      _ => when net_close(c) { _ => net_close(l) }
+    }
+  }
+}) }
+cli = when lp { _ => net_tcp_connect("127.0.0.1", lp["port"], {timeout_ms: 5000}) }
+w = when cli { c => net_write(c, "hello", {timeout_ms: 5000}) }
+resp = when w { _ => net_read_exact(cli, 10, {timeout_ms: 5000}) }
+peer = when resp { _ => net_peer(cli) }
+v1 = verify(w == 5 and bytes_to_text(resp) == "echo:hello" and peer["family"] == "ipv4" and peer["port"] == lp["port"], "tcp echo")
+closed = when v1 { _ => net_close(cli) }
+v2 = verify(closed and not net_close(cli), "net_close")
+done = when v2 { _ => await(srv) }
+# --- UDP ---
+ua = when done { _ => net_udp_bind("127.0.0.1", 0) }
+ub = when done { _ => net_udp_bind("127.0.0.1", 0) }
+ubp = when ub { _ => net_local(ub)["port"] }
+us = when ubp { _ => net_udp_send(ua, "127.0.0.1", ubp, "ping") }
+got = when us { _ => net_udp_recv(ub, {timeout_ms: 2000}) }
+miss = when got { _ => net_udp_recv(ub, {timeout_ms: 60}) }
+v3 = verify(us == 4 and got != nil and bytes_to_text(got["data"]) == "ping" and got["port"] == net_local(ua)["port"] and miss == nil, "udp send/recv + timeout nil")
+# --- fake DNS server on UDP (answers A 1.2.3.4 for any query) ---
+dns = when v3 { _ => net_udp_bind("127.0.0.1", 0) }
+dport = when dns { _ => net_local(dns)["port"] }
+dsrv = when dport { _ => task(fn() => when net_udp_recv(dns, {timeout_ms: 5000}) {
+  q => let d = q["data"] in let qi = bytes_to_ints(d) in
+    let qend = when loop_while(12, fn(i) => i < len(qi), fn(i) => when qi[i] { 0 => stop(i + 5), _ => i + 1 + qi[i] }) { e => e } in
+    let resp = bytes_concat(bytes_concat(bytes_concat(bytes_slice(d, 0, 2), bytes_from_ints([129, 128, 0, 1, 0, 1, 0, 0, 0, 0])), bytes_slice(d, 12, qend)), bytes_from_ints([192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4])) in
+    when net_udp_send(dns, "127.0.0.1", q["port"], resp) { _ => net_close(dns) }
+}) }
+ips = when dport { _ => net_resolve("fake.example", {server: "127.0.0.1", port: dport, timeout_ms: 3000}) }
+ddone = when ips { _ => await(dsrv) }
+v4 = verify(ips == ["1.2.3.4"] and net_resolve("127.0.0.1") == ["127.0.0.1"] and net_resolve("::1") == ["::1"], "dns A record + ip literals")
+# --- unix sockets ---
+sock = "{SOCK}"
+_rm = when v4 { _ => attempt(fn() => remove_file(sock), e => nil) }
+ul = when _rm { _ => net_unix_listen(sock) }
+usrv = when ul { _ => task(fn() => when net_accept(ul, {timeout_ms: 5000}) {
+  c => when net_read_exact(c, 3, {timeout_ms: 5000}) { b => when net_write(c, upper(bytes_to_text(b))) { _ => when net_close(c) { _ => net_close(ul) } } }
+}) }
+uc = when ul { _ => net_unix_connect(sock) }
+uw = when uc { c => net_write(c, "abc") }
+ur = when uw { _ => net_read_exact(uc, 3, {timeout_ms: 5000}) }
+udone = when ur { _ => await(usrv) }
+v5 = verify(bytes_to_text(ur) == "ABC" and uw == 3 and udone, "unix socket echo")
+_rm2 = when v5 { _ => remove_file(sock) }
+print("net ok", _rm2, len(ips), str(dport > 0), str(ddone), str(udone))
+"#.replace("{SOCK}", &dir.join("u.sock").display().to_string());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "net check stderr: {ierr}");
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "net interp stderr: {ierr}");
+    assert!(iout.trim().ends_with("1truetruetrue"), "unexpected net output: {iout}");
+    let out = dir.join("net_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "net build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "net aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(iout.trim(), String::from_utf8_lossy(&o.stdout).trim(), "AOT net output must match interp");
+}

@@ -578,6 +578,33 @@ re-allocating every key string and re-sorting, so occasional updates on large ma
 building a map from scratch use `dict_new`/`dict_set`. The self-hosted `std/json`, `std/csv` and
 `std/regex` modules build their results with `vec_new`/`vec_push`/`dict_new`/`dict_set`.
 
+## Raw sockets and DNS (`net_*`)
+
+Integer handles (same pattern as `cell`/`vec`/`dict`), one table for TCP, UDP and Unix sockets. Every
+blocking call takes `timeout_ms` in its options map (default 30000) and raises `E_NET` on timeout; EOF is
+reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
+
+- `net_resolve(host, {server, port, timeout_ms, type}) -> list` — IP literal passthrough, else `/etc/hosts`
+  first, then our own DNS client: UDP query to the first `nameserver` in `/etc/resolv.conf` (overridable
+  with `{server: "ip", port: n, dns_port: n}`), A and AAAA (or `type: "A"` / `"AAAA"`), CNAME following,
+  TCP fallback on truncation (TC bit). A family failure is tolerated when the other family answered.
+- `net_tcp_connect(host, port, opts) -> h`, `net_tcp_listen(host, port) -> h` (port 0 = ephemeral; `""`
+  means `0.0.0.0`, `"::"` binds IPv6), `net_accept(h, opts) -> conn | nil` (nil on timeout).
+- `net_read(h, n, opts) -> bytes` (empty = EOF, short reads allowed), `net_read_exact(h, n, opts) -> bytes`
+  (`E_NET` on early EOF), `net_read_all(h, opts) -> bytes` (until EOF), `net_write(h, bytes|text, opts) -> n`
+  (writes all bytes; on a UDP handle the 3rd argument is a `"host:port"` string destination instead of opts).
+- `net_close(h) -> bool` (false if already closed), `net_peer(h) -> {ip, port, family}`,
+  `net_local(h) -> {ip, port, family}` (works on listeners and UDP sockets after `bind`).
+- `net_udp_bind(host, port) -> h`, `net_udp_send(h, host, port, data, opts) -> n`,
+  `net_udp_recv(h, {max: 65535, timeout_ms}) -> {data, ip, port} | nil` (nil on timeout).
+- Unix domain sockets (Unix only; `E_NET` elsewhere): `net_unix_listen(path) -> h`,
+  `net_unix_connect(path, opts) -> h`, accepted with the same `net_accept`.
+
+Errors: unknown/closed handle -> `E_NET` (`unknown net handle N`), wrong handle kind -> `E_NET`,
+non-integer handle -> `E_TYPE`. Note: with `task`, put `await` behind a data dependency on the client work
+(`done = when resp { _ => await(srv) }`) — a layer waits for every node in it, so a bare `await(srv)` in
+the same layer as the client steps blocks that layer.
+
 ## FFI (C ABI)
 
 `ffi_open(path?) -> handle`, `ffi_call(handle, symbol, signature, args?) -> value`, `ffi_close(handle)`

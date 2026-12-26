@@ -284,6 +284,22 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "dict_to_map" => Some(b_dict_to_map(args, node)),
         "dict_extend" => Some(b_dict_extend(args, node)),
         "dict_clear" => Some(b_dict_clear(args, node)),
+        "net_resolve" => Some(b_net_resolve(args, node)),
+        "net_tcp_connect" => Some(b_net_tcp_connect(args, node)),
+        "net_tcp_listen" => Some(b_net_tcp_listen(args, node)),
+        "net_accept" => Some(b_net_accept(args, node)),
+        "net_read" => Some(b_net_read(args, node)),
+        "net_read_exact" => Some(b_net_read_exact(args, node)),
+        "net_read_all" => Some(b_net_read_all(args, node)),
+        "net_write" => Some(b_net_write(args, node)),
+        "net_close" => Some(b_net_close(args, node)),
+        "net_peer" => Some(b_net_peer(args, node)),
+        "net_local" => Some(b_net_local(args, node)),
+        "net_udp_bind" => Some(b_net_udp_bind(args, node)),
+        "net_udp_send" => Some(b_net_udp_send(args, node)),
+        "net_udp_recv" => Some(b_net_udp_recv(args, node)),
+        "net_unix_connect" => Some(b_net_unix_connect(args, node)),
+        "net_unix_listen" => Some(b_net_unix_listen(args, node)),
         "buf_new" => Some(b_buf_new(args, node)),
         "buf_from_bytes" => Some(b_buf_from_bytes(args, node)),
         "buf_to_bytes" => Some(b_buf_to_bytes(args, node)),
@@ -15321,3 +15337,624 @@ fn b_cell_update(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> 
     *g = next.clone();
     Ok(next)
 }
+
+// ---------------- raw networking: TCP / UDP / Unix sockets + pure-Rust DNS ----------------
+// Sockets are integer handles into a thread-safe table (like cell/vec/dict); every blocking call
+// takes an optional `timeout_ms` in its options map (default 30_000) and raises E_NET on timeout.
+// Hostnames resolve through our own DNS client (UDP query to the nameserver in /etc/resolv.conf,
+// overridable via {server: "ip", port: n}); /etc/hosts is consulted first; IPv4 and IPv6 both work.
+
+pub enum NetHandle {
+    Tcp(std::net::TcpStream),
+    TcpListener(std::net::TcpListener),
+    Udp(std::net::UdpSocket),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    #[cfg(unix)]
+    UnixListener(std::os::unix::net::UnixListener),
+}
+
+type NetEntry = Arc<std::sync::Mutex<NetHandle>>;
+static NET_TABLE: OnceLock<std::sync::Mutex<Vec<Option<NetEntry>>>> = OnceLock::new();
+fn net_table() -> &'static std::sync::Mutex<Vec<Option<NetEntry>>> { NET_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new())) }
+
+fn net_push(h: NetHandle) -> Value {
+    let mut t = net_table().lock().unwrap();
+    t.push(Some(Arc::new(std::sync::Mutex::new(h))));
+    Value::Int((t.len() - 1) as i64)
+}
+
+fn net_entry(name: &str, args: &[Value], node: &str) -> Result<NetEntry, AilError> {
+    let id = match args.get(0).and_then(|v| v.as_int()) {
+        Some(i) if i >= 0 => i as usize,
+        Some(_) => return Err(err("E_NET", format!("{name}: negative net handle"), node)),
+        None => return Err(err("E_TYPE", format!("{name}: handle must be an integer from net_tcp_connect()/net_tcp_listen()/net_udp_bind()/net_unix_connect()/net_unix_listen()"), node)),
+    };
+    let t = net_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.clone()) {
+        Some(e) => Ok(e),
+        None => Err(err("E_NET", format!("{name}: unknown net handle {id} (closed or already consumed)"), node)),
+    }
+}
+
+fn net_bytes<'a>(name: &str, v: &'a Value, node: &str) -> Result<&'a [u8], AilError> {
+    if let Some(b) = v.as_bytes_ref() { return Ok(b); }
+    if let Some(s) = v.as_str_ref() { return Ok(s.as_bytes()); }
+    Err(err("E_TYPE", format!("{name}: bytes or text expected, got {}", v.type_name()), node))
+}
+
+fn net_opt_timeout(args: &[Value], opts_i: usize) -> std::time::Duration {
+    let ms = args.get(opts_i).and_then(|v| v.as_map_ref()).and_then(|m| m.get("timeout_ms")).and_then(|v| v.as_int()).unwrap_or(30_000);
+    std::time::Duration::from_millis(ms.max(1) as u64)
+}
+
+fn net_timeout_err(name: &str, node: &str) -> AilError {
+    err("E_NET", format!("{name}: timed out"), node)
+}
+
+fn net_is_timeout(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+}
+
+fn net_addr_map(addr: std::net::SocketAddr) -> Value {
+    let ip = match addr.ip() { std::net::IpAddr::V4(a) => a.to_string(), std::net::IpAddr::V6(a) => a.to_string() };
+    Value::record(vec![
+        (Arc::new("ip".to_string()), Value::str(ip)),
+        (Arc::new("port".to_string()), Value::Int(addr.port() as i64)),
+        (Arc::new("family".to_string()), Value::str(if addr.is_ipv6() { "ipv6" } else { "ipv4" })),
+    ])
+}
+
+// ---- DNS client (RFC 1035): A / AAAA, CNAME following, /etc/hosts, TCP fallback on truncation ----
+
+fn dns_encode_name(name: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() { return Err(format!("invalid domain name {name:?}")); }
+        if label.len() > 63 { return Err(format!("label too long in {name:?}")); }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    Ok(out)
+}
+
+fn dns_skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
+    let mut hops = 0;
+    loop {
+        let b = *msg.get(off)?;
+        if b == 0 { return Some(off + 1); }
+        if b & 0xC0 == 0xC0 { return Some(off + 2); }
+        off += 1 + b as usize;
+        hops += 1;
+        if hops > 128 { return None; }
+    }
+}
+
+fn dns_read_name(msg: &[u8], off: usize) -> Option<(String, usize)> {
+    let mut name = String::new();
+    let mut cur = off;
+    let mut end = off;
+    let mut jumped = false;
+    let mut hops = 0;
+    loop {
+        let b = *msg.get(cur)?;
+        if b == 0 { if !jumped { end = cur + 1; } break; }
+        if b & 0xC0 == 0xC0 {
+            let ptr = (((b & 0x3F) as usize) << 8) | (*msg.get(cur + 1)? as usize);
+            if !jumped { end = cur + 2; jumped = true; }
+            cur = ptr;
+            hops += 1;
+            if hops > 20 { return None; }
+            continue;
+        }
+        let len = b as usize;
+        let s = msg.get(cur + 1..cur + 1 + len)?;
+        if !name.is_empty() { name.push('.'); }
+        name.push_str(std::str::from_utf8(s).ok()?);
+        cur += 1 + len;
+        if !jumped { end = cur; }
+    }
+    Some((name, end))
+}
+
+fn dns_build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
+    let mut q = Vec::new();
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00]); // RD
+    q.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    q.extend_from_slice(&dns_encode_name(name)?);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&[0, 1]);
+    Ok(q)
+}
+
+fn dns_parse_response(msg: &[u8], id: u16, qtype: u16) -> Result<(Vec<String>, Option<String>, bool), String> {
+    if msg.len() < 12 { return Err("short response".into()); }
+    if u16::from_be_bytes([msg[0], msg[1]]) != id { return Err("id mismatch".into()); }
+    let flags = u16::from_be_bytes([msg[2], msg[3]]);
+    if flags & 0x8000 == 0 { return Err("not a response".into()); }
+    let rcode = flags & 0x000F;
+    let tc = flags & 0x0200 != 0;
+    if rcode == 3 { return Ok((Vec::new(), None, tc)); }
+    if rcode != 0 { return Err(format!("rcode {rcode}")); }
+    let qd = u16::from_be_bytes([msg[4], msg[5]]) as usize;
+    let an = u16::from_be_bytes([msg[6], msg[7]]) as usize;
+    let mut off = 12;
+    for _ in 0..qd {
+        off = dns_skip_name(msg, off).ok_or("bad question name")?;
+        off += 4;
+    }
+    let mut ips = Vec::new();
+    let mut cname: Option<String> = None;
+    for _ in 0..an {
+        let (_, noff) = dns_read_name(msg, off).ok_or("bad answer name")?;
+        off = noff;
+        if off + 10 > msg.len() { return Err("truncated answer".into()); }
+        let rtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
+        let rclass = u16::from_be_bytes([msg[off + 2], msg[off + 3]]);
+        let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > msg.len() { return Err("truncated rdata".into()); }
+        let rdata = &msg[off..off + rdlen];
+        if rclass == 1 {
+            if rtype == 1 && rdlen == 4 && qtype == 1 {
+                ips.push(std::net::Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string());
+            } else if rtype == 28 && rdlen == 16 && qtype == 28 {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(rdata);
+                ips.push(std::net::Ipv6Addr::from(a).to_string());
+            } else if rtype == 5 && cname.is_none() {
+                if let Some((cn, _)) = dns_read_name(msg, off) { cname = Some(cn); }
+            }
+        }
+        off += rdlen;
+    }
+    Ok((ips, cname, tc))
+}
+
+fn dns_query(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i64) -> Result<(Vec<String>, Option<String>), String> {
+    let id = ((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(1) ^ (std::process::id() << 8)) & 0xFFFF) as u16;
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {e}"))?;
+    let q = dns_build_query(id, name, qtype)?;
+    let to = std::time::Duration::from_millis(timeout_ms.max(50) as u64);
+    let dial = |server: &str, port: u16| -> Result<std::net::SocketAddr, String> {
+        let mut addrs = format!("{server}:{port}").to_socket_addrs_compat()?;
+        addrs.pop().ok_or_else(|| format!("no address for dns server {server}"))
+    };
+    let target = dial(server, port)?;
+    if sock.connect(target).is_ok() {
+        let _ = sock.set_read_timeout(Some(to));
+        let mut buf = vec![0u8; 4096];
+        let mut last = String::from("no response");
+        for _ in 0..2 {
+            if let Err(e) = sock.send(&q) { last = format!("send: {e}"); continue; }
+            match sock.recv(&mut buf) {
+                Ok(n) => {
+                    let (ips, cn, tc) = dns_parse_response(&buf[..n], id, qtype)?;
+                    if tc {
+                        return dns_query_tcp(server, port, name, qtype, timeout_ms);
+                    }
+                    return Ok((ips, cn));
+                }
+                Err(e) => { last = format!("{e}"); }
+            }
+        }
+        return Err(last);
+    }
+    sock.send_to(&q, target).map_err(|e| format!("send: {e}"))?;
+    let _ = sock.set_read_timeout(Some(to));
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = sock.recv_from(&mut buf).map_err(|e| format!("{e}"))?;
+    let (ips, cn, tc) = dns_parse_response(&buf[..n], id, qtype)?;
+    if tc { return dns_query_tcp(server, port, name, qtype, timeout_ms); }
+    Ok((ips, cn))
+}
+
+trait ToSocketAddrsCompat {
+    fn to_socket_addrs_compat(&self) -> Result<Vec<std::net::SocketAddr>, String>;
+}
+impl ToSocketAddrsCompat for String {
+    fn to_socket_addrs_compat(&self) -> Result<Vec<std::net::SocketAddr>, String> {
+        use std::net::ToSocketAddrs;
+        self.as_str().to_socket_addrs().map(|it| it.collect()).map_err(|e| e.to_string())
+    }
+}
+
+fn dns_query_tcp(server: &str, port: u16, name: &str, qtype: u16, timeout_ms: i64) -> Result<(Vec<String>, Option<String>), String> {
+    use std::io::{Read, Write};
+    let id = ((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(7) ^ 0x5A5A) & 0xFFFF) as u16;
+    let q = dns_build_query(id, name, qtype)?;
+    let mut s = std::net::TcpStream::connect(format!("{server}:{port}")).map_err(|e| format!("tcp: {e}"))?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(timeout_ms.max(50) as u64)));
+    let mut framed = Vec::with_capacity(2 + q.len());
+    framed.extend_from_slice(&(q.len() as u16).to_be_bytes());
+    framed.extend_from_slice(&q);
+    s.write_all(&framed).map_err(|e| format!("tcp write: {e}"))?;
+    let mut lenb = [0u8; 2];
+    s.read_exact(&mut lenb).map_err(|e| format!("tcp read: {e}"))?;
+    let mut resp = vec![0u8; u16::from_be_bytes(lenb) as usize];
+    s.read_exact(&mut resp).map_err(|e| format!("tcp read: {e}"))?;
+    let (ips, cn, _) = dns_parse_response(&resp, id, qtype)?;
+    Ok((ips, cn))
+}
+
+fn dns_hosts_lookup(host: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(s) = std::fs::read_to_string("/etc/hosts") else { return out };
+    let want = host.trim_end_matches('.').to_ascii_lowercase();
+    for line in s.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        let mut parts = line.split_whitespace();
+        let Some(ip) = parts.next() else { continue };
+        if ip.parse::<std::net::IpAddr>().is_err() { continue; }
+        if parts.any(|n| n.eq_ignore_ascii_case(&want)) { out.push(ip.to_string()); }
+    }
+    out
+}
+
+fn dns_system_server() -> (String, u16) {
+    if let Ok(s) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in s.lines() {
+            let l = line.trim();
+            if let Some(rest) = l.strip_prefix("nameserver") {
+                if let Some(ip) = rest.trim().split_whitespace().next() {
+                    if ip.parse::<std::net::IpAddr>().is_ok() { return (ip.to_string(), 53); }
+                }
+            }
+        }
+    }
+    ("1.1.1.1".to_string(), 53)
+}
+
+/// `want`: 1 = A only, 2 = AAAA only, 3 = both. `/etc/hosts` wins; then DNS with CNAME following.
+fn dns_resolve_name(host: &str, server: Option<(String, u16)>, timeout_ms: i64, want: u8) -> Result<Vec<String>, String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() { return Ok(vec![ip.to_string()]); }
+    if host.is_empty() { return Err("empty host".into()); }
+    let hosts = dns_hosts_lookup(host);
+    if !hosts.is_empty() { return Ok(hosts); }
+    let (server, port) = server.unwrap_or_else(dns_system_server);
+    let qtypes: Vec<u16> = match want { 1 => vec![1], 2 => vec![28], _ => vec![1, 28] };
+    let mut out: Vec<String> = Vec::new();
+    let mut last_err = String::new();
+    for qt in qtypes {
+        let mut cur = host.to_string();
+        for _ in 0..6 {
+            let (ips, cname) = match dns_query(&server, port, &cur, qt, timeout_ms) {
+                Ok(r) => r,
+                Err(e) => { last_err = format!("{cur}: {e}"); break; }
+            };
+            if !ips.is_empty() {
+                for ip in ips { if !out.contains(&ip) { out.push(ip); } }
+                break;
+            }
+            match cname {
+                Some(cn) if !cn.eq_ignore_ascii_case(&cur) => { cur = cn; }
+                _ => break,
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(if last_err.is_empty() { format!("no addresses for {host}") } else { last_err });
+    }
+    Ok(out)
+}
+
+fn b_net_resolve(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_resolve", args, 1, 2, node)?;
+    let host = sarg("net_resolve", args, 0, node)?.to_string();
+    let mut server: Option<(String, u16)> = None;
+    let mut timeout = 2000i64;
+    let mut want = 3u8;
+    if let Some(m) = args.get(1).and_then(|v| v.as_map_ref()) {
+        if let Some(s) = m.get("server").and_then(|v| v.as_str_ref()) {
+            let port = m.get("port").and_then(|v| v.as_int()).unwrap_or(53).max(1) as u16;
+            server = Some((s.to_string(), port));
+        }
+        timeout = m.get("timeout_ms").and_then(|v| v.as_int()).unwrap_or(2000);
+        if let Some(t) = m.get("type").and_then(|v| v.as_str_ref()) {
+            want = if t.eq_ignore_ascii_case("A") { 1 } else if t.eq_ignore_ascii_case("AAAA") { 2 } else { 3 };
+        }
+    }
+    let ips = dns_resolve_name(&host, server, timeout, want).map_err(|e| err("E_NET", format!("net_resolve {host}: {e}"), node))?;
+    Ok(Value::strs_from_strings(ips))
+}
+
+fn net_opt_server(args: &[Value], opts_i: usize) -> Option<(String, u16)> {
+    let m = args.get(opts_i).and_then(|v| v.as_map_ref())?;
+    let s = m.get("dns_server").or_else(|| m.get("server")).and_then(|v| v.as_str_ref())?;
+    let port = m.get("dns_port").or_else(|| m.get("port")).and_then(|v| v.as_int()).unwrap_or(53).max(1) as u16;
+    Some((s.to_string(), port))
+}
+
+fn net_resolve_host(host: &str, args: &[Value], opts_i: usize) -> Result<Vec<String>, String> {
+    let timeout = args.get(opts_i).and_then(|v| v.as_map_ref()).and_then(|m| m.get("timeout_ms")).and_then(|v| v.as_int()).unwrap_or(5000);
+    dns_resolve_name(host, net_opt_server(args, opts_i), timeout.min(10_000).max(200), 3)
+}
+
+fn b_net_tcp_connect(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_tcp_connect", args, 2, 3, node)?;
+    let host = sarg("net_tcp_connect", args, 0, node)?.to_string();
+    let port = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_tcp_connect: port must be an integer", node))?;
+    if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_tcp_connect: port {port} out of range"), node)); }
+    let to = net_opt_timeout(args, 2);
+    let ips = net_resolve_host(&host, args, 2).map_err(|e| err("E_NET", format!("net_tcp_connect {host}: {e}"), node))?;
+    let mut last = String::new();
+    for ip in ips {
+        let Ok(ipaddr) = ip.parse::<std::net::IpAddr>() else { continue };
+        let addr = std::net::SocketAddr::new(ipaddr, port as u16);
+        match std::net::TcpStream::connect_timeout(&addr, to) {
+            Ok(s) => { let _ = s.set_nodelay(true); return Ok(net_push(NetHandle::Tcp(s))); }
+            Err(e) => last = format!("{addr}: {e}"),
+        }
+    }
+    Err(err("E_NET", format!("net_tcp_connect {host}:{port}: failed ({last})"), node))
+}
+
+fn net_bind_addr(host: &str, port: i64) -> String {
+    let h = if host.is_empty() { "0.0.0.0" } else { host };
+    if h.contains(':') && !h.starts_with('[') { format!("[{h}]:{port}") } else { format!("{h}:{port}") }
+}
+
+fn b_net_tcp_listen(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_tcp_listen", args, 2, 3, node)?;
+    let host = sarg("net_tcp_listen", args, 0, node)?.to_string();
+    let port = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_tcp_listen: port must be an integer", node))?;
+    if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_tcp_listen: port {port} out of range"), node)); }
+    let l = std::net::TcpListener::bind(net_bind_addr(&host, port)).map_err(|e| err("E_NET", format!("net_tcp_listen {host}:{port}: {e}"), node))?;
+    Ok(net_push(NetHandle::TcpListener(l)))
+}
+
+fn b_net_accept(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_accept", args, 1, 2, node)?;
+    let e = net_entry("net_accept", args, node)?;
+    let to = net_opt_timeout(args, 1);
+    let deadline = std::time::Instant::now() + to;
+    loop {
+        let r = {
+            let g = e.lock().map_err(|_| err("E_NET", "net_accept: handle lock poisoned", node))?;
+            match &*g {
+                NetHandle::TcpListener(l) => {
+                    let _ = l.set_nonblocking(true);
+                    match l.accept() {
+                        Ok((s, _a)) => { let _ = s.set_nonblocking(false); Ok(Some(NetHandle::Tcp(s))) }
+                        Err(err_item) if err_item.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                        Err(err_item) => Err(err_item),
+                    }
+                }
+                #[cfg(unix)]
+                NetHandle::UnixListener(l) => {
+                    let _ = l.set_nonblocking(true);
+                    match l.accept() {
+                        Ok((s, _a)) => { let _ = s.set_nonblocking(false); Ok(Some(NetHandle::Unix(s))) }
+                        Err(err_item) if err_item.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                        Err(err_item) => Err(err_item),
+                    }
+                }
+                _ => return Err(err("E_NET", "net_accept: handle is not a listener (from net_tcp_listen/net_unix_listen)", node)),
+            }
+        };
+        match r {
+            Ok(Some(h)) => return Ok(net_push(h)),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline { return Ok(Value::Nil); }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(ioe) => return Err(err("E_NET", format!("net_accept: {ioe}"), node)),
+        }
+    }
+}
+
+fn b_net_read(args: &[Value], node: &str) -> Result<Value, AilError> {
+    use std::io::Read;
+    need("net_read", args, 2, 3, node)?;
+    let e = net_entry("net_read", args, node)?;
+    let n = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_read: count must be an integer", node))?;
+    if n < 0 { return Err(err("E_NET", format!("net_read: negative count {n}"), node)); }
+    let to = net_opt_timeout(args, 2);
+    let mut buf = vec![0u8; (n as usize).min(64 * 1024 * 1024)];
+    let res = {
+        let mut g = e.lock().map_err(|_| err("E_NET", "net_read: handle lock poisoned", node))?;
+        match &mut *g {
+            NetHandle::Tcp(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf) }
+            #[cfg(unix)]
+            NetHandle::Unix(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf) }
+            _ => return Err(err("E_NET", "net_read: handle is not a connected stream (from net_tcp_connect/net_accept/net_unix_connect)", node)),
+        }
+    };
+    match res {
+        Ok(k) => { buf.truncate(k); Ok(Value::bytes(buf)) }
+        Err(ioe) if net_is_timeout(&ioe) => Err(net_timeout_err("net_read", node)),
+        Err(ioe) => Err(err("E_NET", format!("net_read: {ioe}"), node)),
+    }
+}
+
+fn net_read_fold(args: &[Value], node: &str, name: &str, exact: bool, all: bool) -> Result<Value, AilError> {
+    use std::io::Read;
+    let e = net_entry(name, args, node)?;
+    let want = if all { 0usize } else { args.get(1).and_then(|v| v.as_int()).ok_or_else(|| err("E_TYPE", format!("{name}: count must be an integer"), node))?.max(0) as usize };
+    let to = net_opt_timeout(args, 2);
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    {
+        let mut g = e.lock().map_err(|_| err("E_NET", format!("{name}: handle lock poisoned"), node))?;
+        loop {
+            let cap = if all { buf.len() } else { (want - out.len()).min(buf.len()) };
+            if cap == 0 { break; }
+            let r = match &mut *g {
+                NetHandle::Tcp(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf[..cap]) }
+                #[cfg(unix)]
+                NetHandle::Unix(s) => { let _ = s.set_read_timeout(Some(to)); s.read(&mut buf[..cap]) }
+                _ => return Err(err("E_NET", format!("{name}: handle is not a connected stream"), node)),
+            };
+            match r {
+                Ok(0) => {
+                    if exact && !all && out.len() < want { return Err(err("E_NET", format!("{name}: eof after {} of {want} bytes", out.len()), node)); }
+                    break;
+                }
+                Ok(k) => { out.extend_from_slice(&buf[..k]); if !all && !exact && out.len() >= want { break; } }
+                Err(ioe) if net_is_timeout(&ioe) => return Err(net_timeout_err(name, node)),
+                Err(ioe) => return Err(err("E_NET", format!("{name}: {ioe}"), node)),
+            }
+        }
+    }
+    Ok(Value::bytes(out))
+}
+
+fn b_net_read_exact(args: &[Value], node: &str) -> Result<Value, AilError> { need("net_read_exact", args, 2, 3, node)?; net_read_fold(args, node, "net_read_exact", true, false) }
+fn b_net_read_all(args: &[Value], node: &str) -> Result<Value, AilError> { need("net_read_all", args, 1, 2, node)?; net_read_fold(args, node, "net_read_all", false, true) }
+
+fn b_net_write(args: &[Value], node: &str) -> Result<Value, AilError> {
+    use std::io::Write;
+    need("net_write", args, 2, 3, node)?;
+    let e = net_entry("net_write", args, node)?;
+    let data = net_bytes("net_write", &args[1], node)?.to_vec();
+    let to = net_opt_timeout(args, 2);
+    let res = {
+        let mut g = e.lock().map_err(|_| err("E_NET", "net_write: handle lock poisoned", node))?;
+        match &mut *g {
+            NetHandle::Tcp(s) => { let _ = s.set_write_timeout(Some(to)); s.write_all(&data).map(|_| data.len()) }
+            #[cfg(unix)]
+            NetHandle::Unix(s) => { let _ = s.set_write_timeout(Some(to)); s.write_all(&data).map(|_| data.len()) }
+            NetHandle::Udp(u) => {
+                let addr = args.get(2).and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_NET", "net_write on a udp handle needs a \"host:port\" string as 3rd argument (or use net_udp_send)", node))?;
+                let sa: std::net::SocketAddr = addr.parse().map_err(|_| err("E_NET", format!("net_write: bad udp destination {addr:?}"), node))?;
+                u.send_to(&data, sa).map(|n| n)
+            }
+            _ => return Err(err("E_NET", "net_write: handle is not a connected stream or udp socket", node)),
+        }
+    };
+    match res {
+        Ok(k) => Ok(Value::Int(k as i64)),
+        Err(ioe) if net_is_timeout(&ioe) => Err(net_timeout_err("net_write", node)),
+        Err(ioe) => Err(err("E_NET", format!("net_write: {ioe}"), node)),
+    }
+}
+
+fn b_net_close(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_close", args, 1, 1, node)?;
+    let id = match args[0].as_int() { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "net_close: handle must be an integer from net_*", node)) };
+    let entry = { let mut t = net_table().lock().unwrap(); t.get_mut(id).and_then(|e| e.take()) };
+    match entry {
+        Some(e) => {
+            let g = e.lock().map_err(|_| err("E_NET", "net_close: handle lock poisoned", node))?;
+            match &*g {
+                NetHandle::Tcp(s) => { let _ = s.shutdown(std::net::Shutdown::Both); }
+                #[cfg(unix)]
+                NetHandle::Unix(s) => { let _ = s.shutdown(std::net::Shutdown::Both); }
+                _ => {}
+            }
+            Ok(Value::Bool(true))
+        }
+        None => Ok(Value::Bool(false)),
+    }
+}
+
+fn b_net_peer(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_peer", args, 1, 1, node)?;
+    let e = net_entry("net_peer", args, node)?;
+    let g = e.lock().map_err(|_| err("E_NET", "net_peer: handle lock poisoned", node))?;
+    let r = match &*g {
+        NetHandle::Tcp(s) => s.peer_addr().ok().map(net_addr_map),
+        NetHandle::Udp(u) => u.peer_addr().ok().map(net_addr_map),
+        #[cfg(unix)]
+        NetHandle::Unix(s) => s.peer_addr().ok().map(|_| Value::record(vec![(Arc::new("path".to_string()), Value::str(""))])),
+        _ => None,
+    };
+    Ok(r.unwrap_or(Value::Nil))
+}
+
+fn b_net_local(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_local", args, 1, 1, node)?;
+    let e = net_entry("net_local", args, node)?;
+    let g = e.lock().map_err(|_| err("E_NET", "net_local: handle lock poisoned", node))?;
+    let r = match &*g {
+        NetHandle::Tcp(s) => s.local_addr().ok().map(net_addr_map),
+        NetHandle::TcpListener(l) => l.local_addr().ok().map(net_addr_map),
+        NetHandle::Udp(u) => u.local_addr().ok().map(net_addr_map),
+        #[cfg(unix)]
+        NetHandle::Unix(s) => s.local_addr().ok().map(|_| Value::record(vec![(Arc::new("path".to_string()), Value::str(""))])),
+        #[cfg(unix)]
+        NetHandle::UnixListener(l) => l.local_addr().ok().map(|_| Value::record(vec![(Arc::new("path".to_string()), Value::str(""))])),
+    };
+    Ok(r.unwrap_or(Value::Nil))
+}
+
+fn b_net_udp_bind(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_udp_bind", args, 2, 2, node)?;
+    let host = sarg("net_udp_bind", args, 0, node)?.to_string();
+    let port = args[1].as_int().ok_or_else(|| err("E_TYPE", "net_udp_bind: port must be an integer", node))?;
+    if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_udp_bind: port {port} out of range"), node)); }
+    let u = std::net::UdpSocket::bind(net_bind_addr(&host, port)).map_err(|e| err("E_NET", format!("net_udp_bind {host}:{port}: {e}"), node))?;
+    Ok(net_push(NetHandle::Udp(u)))
+}
+
+fn b_net_udp_send(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_udp_send", args, 4, 4, node)?;
+    let e = net_entry("net_udp_send", args, node)?;
+    let host = sarg("net_udp_send", args, 1, node)?.to_string();
+    let port = args[2].as_int().ok_or_else(|| err("E_TYPE", "net_udp_send: port must be an integer", node))?;
+    if !(0..=65535).contains(&port) { return Err(err("E_NET", format!("net_udp_send: port {port} out of range"), node)); }
+    let data = net_bytes("net_udp_send", &args[3], node)?.to_vec();
+    let ips = net_resolve_host(&host, args, 1).map_err(|er| err("E_NET", format!("net_udp_send {host}: {er}"), node))?;
+    let ip = ips.into_iter().next().ok_or_else(|| err("E_NET", format!("net_udp_send {host}: no address"), node))?;
+    let ipaddr: std::net::IpAddr = ip.parse().map_err(|_| err("E_NET", format!("net_udp_send: bad ip {ip}"), node))?;
+    let sa = std::net::SocketAddr::new(ipaddr, port as u16);
+    let g = e.lock().map_err(|_| err("E_NET", "net_udp_send: handle lock poisoned", node))?;
+    match &*g {
+        NetHandle::Udp(u) => u.send_to(&data, sa).map(|n| Value::Int(n as i64)).map_err(|ioe| err("E_NET", format!("net_udp_send: {ioe}"), node)),
+        _ => Err(err("E_NET", "net_udp_send: handle is not a udp socket (from net_udp_bind)", node)),
+    }
+}
+
+fn b_net_udp_recv(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_udp_recv", args, 1, 2, node)?;
+    let e = net_entry("net_udp_recv", args, node)?;
+    let m = args.get(1).and_then(|v| v.as_map_ref());
+    let max = m.and_then(|m| m.get("max")).and_then(|v| v.as_int()).unwrap_or(65535).clamp(1, 65535) as usize;
+    let to = net_opt_timeout(args, 1);
+    let mut buf = vec![0u8; max];
+    let g = e.lock().map_err(|_| err("E_NET", "net_udp_recv: handle lock poisoned", node))?;
+    match &*g {
+        NetHandle::Udp(u) => {
+            let _ = u.set_read_timeout(Some(to));
+            match u.recv_from(&mut buf) {
+                Ok((n, addr)) => {
+                    buf.truncate(n);
+                    let ip = addr.ip().to_string();
+                    Ok(Value::record(vec![
+                        (Arc::new("data".to_string()), Value::bytes(buf)),
+                        (Arc::new("ip".to_string()), Value::str(ip)),
+                        (Arc::new("port".to_string()), Value::Int(addr.port() as i64)),
+                    ]))
+                }
+                Err(ioe) if net_is_timeout(&ioe) => Ok(Value::Nil),
+                Err(ioe) => Err(err("E_NET", format!("net_udp_recv: {ioe}"), node)),
+            }
+        }
+        _ => Err(err("E_NET", "net_udp_recv: handle is not a udp socket (from net_udp_bind)", node)),
+    }
+}
+
+#[cfg(unix)]
+fn b_net_unix_connect(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_unix_connect", args, 1, 2, node)?;
+    let path = sarg("net_unix_connect", args, 0, node)?.to_string();
+    let s = std::os::unix::net::UnixStream::connect(&path).map_err(|e| err("E_NET", format!("net_unix_connect {path}: {e}"), node))?;
+    let to = net_opt_timeout(args, 1);
+    let _ = s.set_read_timeout(Some(to));
+    Ok(net_push(NetHandle::Unix(s)))
+}
+#[cfg(not(unix))]
+fn b_net_unix_connect(_args: &[Value], node: &str) -> Result<Value, AilError> { Err(err("E_NET", "net_unix_connect: unix sockets are not supported on this platform", node)) }
+
+#[cfg(unix)]
+fn b_net_unix_listen(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("net_unix_listen", args, 1, 2, node)?;
+    let path = sarg("net_unix_listen", args, 0, node)?.to_string();
+    let l = std::os::unix::net::UnixListener::bind(&path).map_err(|e| err("E_NET", format!("net_unix_listen {path}: {e}"), node))?;
+    Ok(net_push(NetHandle::UnixListener(l)))
+}
+#[cfg(not(unix))]
+fn b_net_unix_listen(_args: &[Value], node: &str) -> Result<Value, AilError> { Err(err("E_NET", "net_unix_listen: unix sockets are not supported on this platform", node)) }

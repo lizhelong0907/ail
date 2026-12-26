@@ -2,6 +2,22 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Ecosystem (v1) — raw sockets, pure-Rust DNS, CI
+- 16 new `net_*` builtins (stdlib.rs) on an integer handle table: TCP connect/listen/accept, stream
+  read/read_exact/read_all/write/close/peer/local, UDP bind/send/recv, Unix listen/connect; IPv4 + IPv6;
+  per-call `timeout_ms` (default 30s) -> `E_NET` on timeout, `nil` for accept/udp_recv timeouts.
+  `E_NET` is a new error code (bad/closed handle, wrong kind, timeout, DNS failure, out-of-range port).
+- Pure-Rust DNS client (RFC 1035): `/etc/hosts` first, then UDP query to the first nameserver in
+  `/etc/resolv.conf` (override `{server, port}`), A + AAAA, CNAME following (up to 6), name compression,
+  TCP fallback on the TC bit, per-family failure tolerated, IP-literal passthrough. No getaddrinfo/resolv
+  library use.
+- `.github/workflows/ci.yml`: build, `cargo test --release`, CLI smoke on ubuntu-latest.
+- Docs: `docs/STDLIB.md` "Raw sockets and DNS" section, `docs/AI_PROMPT.md` builtin list.
+- Test: `raw_tcp_udp_unix_sockets_and_dns_work_in_interp_and_aot` (TCP echo on an ephemeral port with
+  `task`+`accept`+`net_peer`, UDP send/recv + timeout nil, a fake DNS responder written in AIL proving the
+  A-record parse path, IP literal resolve, Unix socket echo; interp + AOT identical output, 0.07s).
+  Total **2 unit + 79 integration**.
+
 ### Performance (v1, part 2) — AOT `loop_while` tuple-state register fast path
 - `codegen.rs`: new `st_num`/`st_bool` compilers for loop states; literal-lambda `loop_while` whose state is
   a fixed-length int list (`[a, b, ...]`, 1..=8) with `s[k]` indexing is unboxed into i128 registers

@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (release)
+        run: cargo build --release
+      - name: Check formatting of tests compile
+        run: cargo test --release --no-run
+      - name: Unit + integration tests
+        run: cargo test --release -- --test-threads=4
+      - name: Smoke the CLI
+        run: |
+          echo 'a = 1 + 2' > /tmp/smoke.ail2
+          echo 'verify(a == 3, "smoke")' >> /tmp/smoke.ail2
+          ./target/release/ail2 check /tmp/smoke.ail2
+          ./target/release/ail2 run /tmp/smoke.ail2
