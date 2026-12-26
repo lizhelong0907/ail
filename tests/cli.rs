@@ -6190,6 +6190,77 @@ print("kafka-mod-ok", main())
 }
 
 #[test]
+fn package_registry_pack_and_remote_add_work() {
+    let dir = tmp_dir("pkgreg");
+    let pkg = dir.join("pkgproj");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("ail2.json"), r#"{"name": "pkg", "version": "1.0.0"}"#).unwrap();
+    fs::write(pkg.join("lib.ail2"), "pkg_double = x => x * 2\npkg_hello = s => \"hello \" + s\n").unwrap();
+    let reg = dir.join("reg");
+    fs::create_dir_all(reg.join("pkg")).unwrap();
+    let zip_path = reg.join("pkg/pkg-1.0.0.zip");
+    let out = Command::new(bin()).current_dir(&pkg).args(["pack", zip_path.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "pack failed: {}", String::from_utf8_lossy(&out.stderr));
+    let pout = String::from_utf8_lossy(&out.stdout);
+    assert!(pout.contains("\"files\":2"), "pack stdout: {pout}");
+    let sha_plan = write_plan(&dir, &format!("print(sha256(read_bytes({:?})))\n", zip_path.to_str().unwrap()));
+    let (sc, sh_out, sh_err) = run(&["run", sha_plan.to_str().unwrap()]);
+    assert_eq!(sc, 0, "sha plan stderr: {sh_err}");
+    let sha = sh_out.trim().to_string();
+    assert_eq!(sha.len(), 64, "sha: {sha}");
+    let idx = format!(r#"{{"name": "pkg", "version": "1.0.0", "url": "pkg-1.0.0.zip", "sha256": "{sha}"}}"#);
+    fs::write(reg.join("pkg/latest.json"), &idx).unwrap();
+    fs::write(reg.join("pkg/1.0.0.json"), &idx).unwrap();
+    let ports = alloc_ports(1);
+    let port = ports[0];
+    let mut guard = ChildGuard::new();
+    guard.spawn_py(vec!["-m".into(), "http.server".into(), port.to_string(), "--bind".into(), "127.0.0.1".into(), "--directory".into(), reg.to_string_lossy().to_string()]);
+    wait_ports(&[port], "registry");
+    let base = format!("http://127.0.0.1:{port}");
+    let cons = dir.join("cons");
+    fs::create_dir_all(&cons).unwrap();
+    let run_in = |args: &[&str]| -> (i32, String, String) {
+        let o = Command::new(bin()).current_dir(&cons).args(args).output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    let url = format!("{base}/pkg/pkg-1.0.0.zip");
+    let (c1, o1, e1) = run_in(&["add", "pkg", &url, "--sha256", &sha]);
+    assert_eq!(c1, 0, "add url failed: {e1}\n{o1}");
+    assert!(o1.contains("\"alias\":\"pkg\""), "add url out: {o1}");
+    let (c2, o2, e2) = run_in(&["add", "pkg2", "pkg@1.0.0", "--registry", &base]);
+    assert_eq!(c2, 0, "add registry@ver failed: {e2}\n{o2}");
+    let (c3, o3, e3) = run_in(&["add", "pkg3", "pkg", "--registry", &base]);
+    assert_eq!(c3, 0, "add registry latest failed: {e3}\n{o3}");
+    // manifest registry field (no --registry flag needed)
+    let mf = cons.join("ail2.json");
+    let mut m: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (k, v) in [("registry", base.as_str())] { m.insert(k.to_string(), v.to_string()); }
+    // keep existing deps by simple string edit instead of full JSON round-trip
+    let text = fs::read_to_string(&mf).unwrap();
+    let patched = text.replacen('{', &format!("{{\"registry\":\"{}\",", base), 1);
+    let _ = m;
+    fs::write(&mf, patched).unwrap();
+    let (c4, o4, e4) = run_in(&["add", "pkg4", "pkg"]) ;
+    assert_eq!(c4, 0, "add via manifest registry failed: {e4}\n{o4}");
+    let main = "use \"pkg\" as a\nuse \"pkg2\" as b\nuse \"pkg3\" as c\nuse \"pkg4\" as d\nprint(a::pkg_double(21), b::pkg_hello(\"x\"), c::pkg_double(4), d::pkg_hello(\"y\"))\n";
+    fs::write(cons.join("main.ail2"), main).unwrap();
+    let (rc, ro, re) = run_in(&["run", "main.ail2"]);
+    assert_eq!(rc, 0, "consumer run failed: {re}");
+    assert!(ro.contains("42hello x8hello y"), "consumer stdout: {ro}");
+    let (bc, _, be) = run_in(&["add", "bad", &url, "--sha256", "0000"]);
+    assert_ne!(bc, 0, "sha mismatch should fail");
+    assert!(be.contains("sha256 mismatch"), "sha mismatch stderr: {be}");
+    let cons2 = dir.join("cons2");
+    fs::create_dir_all(&cons2).unwrap();
+    let o2res = Command::new(bin()).current_dir(&cons2).args(["add", "noreg", "nosuch@1.0"]).output().unwrap();
+    assert!(!o2res.status.success(), "no registry should fail");
+    let ne = String::from_utf8_lossy(&o2res.stderr);
+    assert!(ne.contains("no registry configured"), "no registry stderr: {ne}");
+    let bad_list = Command::new(bin()).current_dir(&cons).args(["add", "x", &format!("{base}/nope")]).output().unwrap();
+    assert!(!bad_list.status.success(), "404 index/add should fail");
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

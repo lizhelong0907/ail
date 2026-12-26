@@ -17,21 +17,34 @@ available in both the interpreter and AOT binaries (the runtime embeds
   the path it wrote). `transaction([fn() => ...], {rollback: fn})` additionally
   rolls back on failure. SQLite write/read calls are tracked by the effect
   checker; either connect them with a data dependency or wrap them in `seq`.
-- **Modules are local files, not a registry.** `use "lib"` searches relative to
-  the importing file (adding `.ail2` when no extension; directories try
-  `main.ail2`/`mod.ail2`/`lib.ail2`), then `deps` entries in the nearest
-  ancestor `ail2.json`, then directories in `AIL2_PATH` (platform path
-  separator). Diamond imports are loaded once; cycles are `E_IMPORT`.
-  Unaliased imports merge nodes flat into the importing plan. `use "lib" as m`
-  creates a namespace: imported nodes become `m::name`, internal references are
-  rewritten, and expressions reference `m::name`; the same module may be
-  imported under multiple aliases (they are independent copies).
-- **Local vendoring (`ail2.json` + `ail2 add`).** `ail2 add <alias> <file-or-dir>`
-  copies the module into `./vendor/` (`vendor/<alias>.ail2` for files,
-  `vendor/<alias>/` with `main.ail2`/`lib.ail2` for directories) and records
-  `"deps": {"<alias>": "vendor/..."}` in `./ail2.json`. Nearest-ancestor
-  `ail2.json` is consulted during `use` resolution. There is intentionally no
-  central package registry or network fetch.
+- **Modules resolve through local files, `ail2.json` deps, and `AIL2_PATH`.**
+  `use "lib"` searches relative to the importing file (adding `.ail2` when no
+  extension; directories try `main.ail2`/`mod.ail2`/`lib.ail2`), then `deps`
+  entries in the nearest ancestor `ail2.json`, then directories in `AIL2_PATH`
+  (platform path separator). Diamond imports are loaded once; cycles are
+  `E_IMPORT`. Unaliased imports merge nodes flat into the importing plan.
+  `use "lib" as m` creates a namespace: imported nodes become `m::name`,
+  internal references are rewritten, and expressions reference `m::name`; the
+  same module may be imported under multiple aliases (they are independent copies).
+- **Vendoring and packages (`ail2.json` + `ail2 add` + `ail2 pack`).**
+  `ail2 add <alias> <source> [--sha256 HEX] [--registry URL]` copies a module into
+  `./vendor/` (`vendor/<alias>.ail2` for a file, `vendor/<alias>/` with
+  `main.ail2`/`lib.ail2` for a directory/package) and records
+  `"deps": {"<alias>": "vendor/..."}` in `./ail2.json`. `<source>` may be:
+  - a local file or directory (original behavior);
+  - an `http://`/`https://` URL to an archive (`.zip` or `.tar`/`.tar.gz`) or a
+    single `.ail2` file; `--sha256` verifies the download;
+  - a registry name `pkg` or `pkg@1.2.3`: the CLI fetches
+    `<registry>/<pkg>/<latest|version>.json` (registry from `--registry`, the
+    `"registry"` field in `ail2.json`, or `AIL2_REGISTRY`), expecting
+    `{"name", "version", "url", "sha256"?, "entry"?}`; `url` may be absolute or
+    relative to `<registry>/<pkg>/`; `sha256` is verified and `entry` selects the
+    module file inside the archive (otherwise the shallowest `main.ail2` /
+    `lib.ail2`, or the only `.ail2` file). `--sha256` and the registry hash must
+    agree. Errors are `E_IO`/`E_HTTP` JSON with `"code"`.
+  `ail2 pack [out.zip] [dir]` zips `ail2.json` + all `*.ail2` files (skipping
+  `vendor/`, `target/`, `.git/`, hidden dirs) with default name
+  `<name>-<version>.zip` — the archive a registry serves.
 
 ## Self-hosted stdlib modules (`use "std/<name>"`)
 

@@ -29,7 +29,9 @@ fn usage() -> ! {
     eprintln!("  ail2 fmt [--write|-w] [--check] <file.ail2>");
     eprintln!("  ail2 repl                             interactive/pipe expression + assignment REPL");
     eprintln!("  ail2 profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL2_TRACE");
-    eprintln!("  ail2 add <alias> <file-or-dir>        vendor module under ./vendor and record in ail2.json");
+    eprintln!("  ail2 add <alias> <file-or-dir|url|name[@version]> [--sha256 HEX] [--registry URL]");
+    eprintln!("                                        vendor a local/remote module under ./vendor and record in ail2.json");
+    eprintln!("  ail2 pack [out.zip] [dir]             package ail2.json + *.ail2 files as a zip (for a registry)");
     eprintln!("  ail2 lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)");
     eprintln!("  ail2 doc <file.ail2> [-o out.md]      generate a markdown reference (types, nodes, contracts, deps, source)");
     eprintln!("  ail2 --version");
@@ -699,10 +701,22 @@ fn main() {
             }
         }
         "add" => {
-            if args.len() < 4 { usage(); }
-            let alias = args[2].clone();
-            let src = PathBuf::from(&args[3]);
-            if !src.exists() { fail(&AilError::new("E_IO", format!("add: source {} does not exist", src.display()))); }
+            let mut positional: Vec<String> = Vec::new();
+            let mut sha_flag: Option<String> = None;
+            let mut reg_flag: Option<String> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sha256" => { i += 1; if i >= args.len() { usage(); } sha_flag = Some(args[i].clone()); }
+                    "--registry" => { i += 1; if i >= args.len() { usage(); } reg_flag = Some(args[i].clone()); }
+                    a if a.starts_with("--") => fail(&AilError::new("E_ARGS", format!("add: unknown option {a}"))),
+                    a => positional.push(a.to_string()),
+                }
+                i += 1;
+            }
+            if positional.len() < 2 { usage(); }
+            let alias = positional[0].clone();
+            let source = positional[1].clone();
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let mf = cwd.join("ail2.json");
             let mut manifest: BTreeMap<String, Value> = if mf.is_file() {
@@ -719,26 +733,100 @@ fn main() {
             };
             let vendor = cwd.join("vendor");
             if let Err(e) = std::fs::create_dir_all(&vendor) { fail(&AilError::new("E_IO", format!("add: create vendor: {e}"))); }
+            let is_url = source.starts_with("http://") || source.starts_with("https://");
+            let local = PathBuf::from(&source);
             let (dep_rel, dest_display, entry_display): (String, String, String);
-            if src.is_dir() {
-                let entry = if src.join("main.ail2").is_file() { "main.ail2" } else if src.join("lib.ail2").is_file() { "lib.ail2" } else {
-                    fail(&AilError::new("E_IO", "add: directory module must contain main.ail2 or lib.ail2"));
-                };
-                let dest = vendor.join(&alias);
-                let _ = std::fs::remove_dir_all(&dest);
-                if let Err(e) = copy_dir_all(&src, &dest) { fail(&AilError::new("E_IO", format!("add: copy {}: {e}", src.display()))); }
-                dep_rel = format!("vendor/{alias}/{entry}");
-                dest_display = dest.to_string_lossy().to_string();
-                entry_display = dest.join(entry).to_string_lossy().to_string();
-            } else if src.is_file() {
-                let fname = if alias.ends_with(".ail2") { alias.clone() } else { format!("{alias}.ail2") };
-                let dest = vendor.join(&fname);
-                if let Err(e) = std::fs::copy(&src, &dest) { fail(&AilError::new("E_IO", format!("add: copy {}: {e}", src.display()))); }
-                dep_rel = format!("vendor/{fname}");
-                dest_display = dest.to_string_lossy().to_string();
-                entry_display = dest_display.clone();
+            if !is_url && local.exists() {
+                // ---- local file or directory (original behavior) ----
+                if local.is_dir() {
+                    let entry = if local.join("main.ail2").is_file() { "main.ail2" } else if local.join("lib.ail2").is_file() { "lib.ail2" } else {
+                        fail(&AilError::new("E_IO", "add: directory module must contain main.ail2 or lib.ail2"));
+                    };
+                    let dest = vendor.join(&alias);
+                    let _ = std::fs::remove_dir_all(&dest);
+                    if let Err(e) = copy_dir_all(&local, &dest) { fail(&AilError::new("E_IO", format!("add: copy {}: {e}", local.display()))); }
+                    dep_rel = format!("vendor/{alias}/{entry}");
+                    dest_display = dest.to_string_lossy().to_string();
+                    entry_display = dest.join(entry).to_string_lossy().to_string();
+                } else if local.is_file() {
+                    let fname = if alias.ends_with(".ail2") { alias.clone() } else { format!("{alias}.ail2") };
+                    let dest = vendor.join(&fname);
+                    if let Err(e) = std::fs::copy(&local, &dest) { fail(&AilError::new("E_IO", format!("add: copy {}: {e}", local.display()))); }
+                    dep_rel = format!("vendor/{fname}");
+                    dest_display = dest.to_string_lossy().to_string();
+                    entry_display = dest_display.clone();
+                } else {
+                    fail(&AilError::new("E_IO", format!("add: unsupported source {}", local.display())));
+                }
             } else {
-                fail(&AilError::new("E_IO", format!("add: unsupported source {}", src.display())));
+                // ---- remote URL or registry name[@version] ----
+                let (final_url, expected_sha, entry_hint): (String, Option<String>, Option<String>);
+                if is_url {
+                    final_url = source.clone();
+                    expected_sha = sha_flag.clone();
+                    entry_hint = None;
+                } else {
+                    let (name, ver) = match source.split_once('@') {
+                        Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                        None => (source.clone(), None),
+                    };
+                    let reg = reg_flag.clone()
+                        .or_else(|| manifest.get("registry").and_then(|v| v.as_str_ref()).map(|s| s.to_string()))
+                        .or_else(|| std::env::var("AIL2_REGISTRY").ok())
+                        .unwrap_or_else(|| fail(&AilError::new("E_IO", "add: no registry configured (set \"registry\" in ail2.json, AIL2_REGISTRY, or --registry URL)")));
+                    let base = reg.trim_end_matches('/').to_string();
+                    let idx_url = format!("{base}/{}/{}.json", name, ver.unwrap_or_else(|| "latest".to_string()));
+                    let idx_path = std::env::temp_dir().join(format!("ail2_idx_{}_{}.json", std::process::id(), alias));
+                    if let Err(e) = package_download(&idx_url, &idx_path) { fail(&e); }
+                    let idx_text = std::fs::read_to_string(&idx_path).unwrap_or_default();
+                    let _ = std::fs::remove_file(&idx_path);
+                    let idx = match parse_json(&idx_text) {
+                        Ok(v) => v,
+                        Err(e) => fail(&AilError::new("E_IO", format!("add: invalid registry index {idx_url}: {e}"))),
+                    };
+                    let u = idx.as_map_ref().and_then(|m| m.get("url")).and_then(|v| v.as_str_ref()).map(|s| s.to_string())
+                        .unwrap_or_else(|| fail(&AilError::new("E_IO", format!("add: registry index {idx_url} has no \"url\""))));
+                    final_url = if u.starts_with("http://") || u.starts_with("https://") { u } else { format!("{base}/{}/{}", name, u.trim_start_matches('/')) };
+                    let idx_sha = idx.as_map_ref().and_then(|m| m.get("sha256")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+                    expected_sha = match (sha_flag.clone(), idx_sha) {
+                        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => fail(&AilError::new("E_IO", format!("add: --sha256 {a} conflicts with registry sha256 {b}"))),
+                        (Some(a), _) => Some(a),
+                        (None, b) => b,
+                    };
+                    entry_hint = idx.as_map_ref().and_then(|m| m.get("entry")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+                }
+                let tmp_archive = std::env::temp_dir().join(format!("ail2_pkg_{}_{}.bin", std::process::id(), alias));
+                if let Err(e) = package_download(&final_url, &tmp_archive) { fail(&e); }
+                let got_sha = match package_sha256(&tmp_archive) { Ok(h) => h, Err(e) => { let _ = std::fs::remove_file(&tmp_archive); fail(&e); } };
+                if let Some(want) = &expected_sha {
+                    if !got_sha.eq_ignore_ascii_case(want) {
+                        let _ = std::fs::remove_file(&tmp_archive);
+                        fail(&AilError::new("E_IO", format!("add: sha256 mismatch for {final_url}: expected {want}, got {got_sha}")));
+                    }
+                }
+                let url_path = final_url.split('?').next().unwrap_or(&final_url).to_string();
+                if url_path.ends_with(".ail2") {
+                    let fname = if alias.ends_with(".ail2") { alias.clone() } else { format!("{alias}.ail2") };
+                    let dest = vendor.join(&fname);
+                    if let Err(e) = std::fs::copy(&tmp_archive, &dest) { let _ = std::fs::remove_file(&tmp_archive); fail(&AilError::new("E_IO", format!("add: write {}: {e}", dest.display()))); }
+                    let _ = std::fs::remove_file(&tmp_archive);
+                    dep_rel = format!("vendor/{fname}");
+                    dest_display = dest.to_string_lossy().to_string();
+                    entry_display = dest_display.clone();
+                } else {
+                    let dest = vendor.join(&alias);
+                    let _ = std::fs::remove_dir_all(&dest);
+                    if let Err(e) = package_extract(&tmp_archive, &dest) { let _ = std::fs::remove_file(&tmp_archive); fail(&e); }
+                    let _ = std::fs::remove_file(&tmp_archive);
+                    let entry = match entry_hint {
+                        Some(h) if dest.join(&h).is_file() => h,
+                        Some(h) => fail(&AilError::new("E_IO", format!("add: registry entry \"{h}\" not found in package"))),
+                        None => package_find_entry(&dest).unwrap_or_else(|| fail(&AilError::new("E_IO", "add: package must contain main.ail2 or lib.ail2 (or a single .ail2 file), or declare \"entry\""))),
+                    };
+                    dep_rel = format!("vendor/{alias}/{entry}");
+                    dest_display = dest.to_string_lossy().to_string();
+                    entry_display = dest.join(&entry).to_string_lossy().to_string();
+                }
             }
             let mut deps: BTreeMap<String, Value> = manifest.get("deps").and_then(|v| v.as_map_ref()).map(|m| m.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()).unwrap_or_default();
             deps.insert(alias.clone(), Value::str(dep_rel.as_str()));
@@ -748,6 +836,30 @@ fn main() {
             }
             println!("{{\"alias\":{},\"path\":{},\"entry\":{},\"manifest\":{}}}",
                 value::json_quote(&alias), value::json_quote(&dest_display), value::json_quote(&entry_display), value::json_quote(&mf.to_string_lossy()));
+            exit(0);
+        }
+        "pack" => {
+            let positional: Vec<String> = args[2..].iter().cloned().collect();
+            let dir = if positional.len() >= 2 { PathBuf::from(&positional[1]) } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")) };
+            if !dir.is_dir() { fail(&AilError::new("E_IO", format!("pack: {} is not a directory", dir.display()))); }
+            let mf = dir.join("ail2.json");
+            let (pname, pver) = if mf.is_file() {
+                let text = std::fs::read_to_string(&mf).unwrap_or_default();
+                let m = parse_json(&text).ok();
+                let n = m.as_ref().and_then(|v| v.as_map_ref()).and_then(|mm| mm.get("name")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| "package".to_string());
+                let v = m.as_ref().and_then(|v| v.as_map_ref()).and_then(|mm| mm.get("version")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| "0.1.0".to_string());
+                (n, v)
+            } else {
+                ("package".to_string(), "0.1.0".to_string())
+            };
+            let out = if !positional.is_empty() { PathBuf::from(&positional[0]) } else { dir.join(format!("{pname}-{pver}.zip")) };
+            let mut entries: BTreeMap<String, Value> = BTreeMap::new();
+            package_walk(&dir, &dir, &mut entries);
+            if entries.is_empty() { fail(&AilError::new("E_IO", format!("pack: no .ail2 files or ail2.json in {}", dir.display()))); }
+            let nfiles = entries.len();
+            cli_builtin("zip_create", vec![Value::str(out.to_string_lossy().as_ref()), Value::map(entries)])
+                .unwrap_or_else(|e| fail(&e));
+            println!("{{\"path\":{},\"files\":{}}}", value::json_quote(&out.to_string_lossy()), nfiles);
             exit(0);
         }
         "test" => {
@@ -851,6 +963,78 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
         if p.is_dir() { copy_dir_all(&p, &q)?; } else { std::fs::copy(&p, &q)?; }
     }
     Ok(())
+}
+
+fn cli_builtin(name: &str, args: Vec<Value>) -> Result<Value, AilError> {
+    match stdlib::dispatch(name, &args, "cli", &HashMap::new()) {
+        Some(r) => r,
+        None => Err(AilError::new("E_ARGS", format!("internal: unknown builtin {name}"))),
+    }
+}
+
+fn package_download(url: &str, path: &Path) -> Result<(), AilError> {
+    let mut opts = BTreeMap::new();
+    opts.insert("timeout_s".to_string(), Value::Int(60));
+    let r = cli_builtin("http_download", vec![Value::str(url), Value::str(path.to_string_lossy().as_ref()), Value::map(opts)])?;
+    let status = r.as_map_ref().and_then(|m| m.get("status")).and_then(|v| v.as_int()).unwrap_or(0);
+    if status < 200 || status >= 400 {
+        return Err(AilError::new("E_HTTP", format!("add: GET {url} returned HTTP {status}")));
+    }
+    Ok(())
+}
+
+fn package_sha256(path: &Path) -> Result<String, AilError> {
+    let data = std::fs::read(path).map_err(|e| AilError::new("E_IO", format!("read {}: {e}", path.display())))?;
+    let v = cli_builtin("sha256", vec![Value::bytes(data)])?;
+    Ok(v.as_str_ref().map(|s| s.to_string()).unwrap_or_default())
+}
+
+fn package_find_entry(dir: &Path) -> Option<String> {
+    let mut files = Vec::new();
+    collect_ail2_files(dir, &mut files);
+    if files.is_empty() { return None; }
+    let mut best: Option<(u8, usize, String)> = None;
+    for f in &files {
+        let rel = f.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
+        let name = f.file_name().and_then(|x| x.to_str()).unwrap_or("");
+        let score = if name == "main.ail2" { 0u8 } else if name == "lib.ail2" { 1 } else { 2 };
+        let comps = rel.split('/').count();
+        let better = match &best { None => true, Some((bs, bc, _)) => (score, comps) < (*bs, *bc) };
+        if better { best = Some((score, comps, rel)); }
+    }
+    let (score, _, rel) = best?;
+    if score == 2 && files.len() != 1 { return None; }
+    Some(rel)
+}
+
+fn package_extract(archive: &Path, dest: &Path) -> Result<(), AilError> {
+    std::fs::create_dir_all(dest).map_err(|e| AilError::new("E_IO", format!("add: mkdir {}: {e}", dest.display())))?;
+    let mut head = [0u8; 4];
+    let n = std::fs::File::open(archive).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+    let is_zip = n >= 4 && &head[..4] == b"PK\x03\x04";
+    let bname = if is_zip { "zip_extract" } else { "tar_extract" };
+    cli_builtin(bname, vec![Value::str(archive.to_string_lossy().as_ref()), Value::str(dest.to_string_lossy().as_ref())])
+        .map_err(|e| AilError::new("E_IO", format!("add: extract {}: {}", archive.display(), e.msg)))?;
+    Ok(())
+}
+
+fn package_walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Value>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return; };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    for p in entries {
+        let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
+        if p.is_dir() {
+            if name == "vendor" || name == "target" || name == ".git" || name.starts_with('.') { continue; }
+            package_walk(&p, base, out);
+        } else if p.extension().and_then(|x| x.to_str()) == Some("ail2") || name == "ail2.json" {
+            if let Ok(rel) = p.strip_prefix(base) {
+                if let Ok(data) = std::fs::read(&p) {
+                    out.insert(rel.to_string_lossy().replace('\\', "/"), Value::bytes(data));
+                }
+            }
+        }
+    }
 }
 
 fn collect_ail2_files(dir: &Path, out: &mut Vec<PathBuf>) {

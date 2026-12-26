@@ -62,6 +62,7 @@ Notes:
   (`MatrixData.bytes`), so no tag-space or hot-path regression.
 - Scope (updated): everything stays on the backlog **except mobile**, which is
   explicitly deferred for now. That includes GUI/desktop, multimedia/data
-  science/ML, a remote package registry (`ail2 add` currently vendors locally
-  only), AMQP/Kafka client modules, AOT-compiler fuzzing, and TLS <= 1.1 /
-  P-521 support. `sh`/`exec` remain escape hatches, not the target architecture.
+  science/ML, AOT-compiler fuzzing, and TLS <= 1.1 / P-521 support.
+  `sh`/`exec` remain escape hatches, not the target architecture. (Since this
+  note was first written, SSH/SFTP, AMQP/Kafka modules and the remote package
+  registry (`ail2 add` URL/registry + `ail2 pack`) have landed.)

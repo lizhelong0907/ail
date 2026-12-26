@@ -27,6 +27,25 @@ populate it. Example:
 {"code":"E_VERIFY","node":"c","line":3,"deps":["a","b"],"msg":"verification failed: bad"}
 ```
 
+## `ail2 add` and `ail2 pack` (local + remote packages)
+
+`ail2 add <alias> <source> [--sha256 HEX] [--registry URL]` vendors a module into
+`./vendor/` and records it in `./ail2.json` `deps`. Source forms:
+
+- local file or directory;
+- `http(s)://...` URL: archive (`.zip`, `.tar`, `.tar.gz`) or a single `.ail2`;
+  `--sha256` verifies the downloaded bytes;
+- registry name `pkg` / `pkg@1.0.0`: fetches `<registry>/<pkg>/<latest|version>.json`
+  (`{"name", "version", "url", "sha256"?, "entry"?}`; relative `url` resolves
+  under `<registry>/<pkg>/`). Registry comes from `--registry`, `ail2.json`
+  `"registry"`, or `AIL2_REGISTRY`.
+
+`ail2 pack [out.zip] [dir]` builds the package archive (`ail2.json` + `*.ail2`,
+skipping `vendor/`, `target/`, `.git/`, hidden dirs; default
+`<name>-<version>.zip`). Both print one JSON line (`{"alias","path","entry",
+"manifest"}` / `{"path","files"}`); failures are JSON errors (`E_IO`/`E_HTTP`,
+e.g. sha256 mismatch lists expected and actual hashes).
+
 ## `ail2 fmt [--write|-w] [--check] <file.ail2>`
 
 Canonical AST printer. Default prints canonical source to stdout; `-w` rewrites

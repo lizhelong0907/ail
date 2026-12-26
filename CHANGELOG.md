@@ -2,6 +2,24 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Remote package registry support (`ail2 add` URL / registry), `ail2 pack`
+- `ail2 add <alias> <source> [--sha256 HEX] [--registry URL]` now accepts:
+  local file/dir (unchanged), `http(s)://` URL to a `.zip` / `.tar` / `.tar.gz`
+  archive or single `.ail2`, and registry names `pkg` / `pkg@version` resolved
+  through `<registry>/<pkg>/<latest|version>.json`
+  (`{name, version, url, sha256?, entry?}`, relative `url` under
+  `<registry>/<pkg>/`). Registry base from `--registry`, `ail2.json` `"registry"`,
+  or `AIL2_REGISTRY`. SHA-256 verified (flag/registry must agree), archives
+  extracted with the builtin `zip_extract`/`tar_extract` via `stdlib::dispatch`,
+  entry auto-detected (shallowest `main.ail2`/`lib.ail2` or single `.ail2`).
+- New `ail2 pack [out.zip] [dir]` builds a package archive (`ail2.json` + `*.ail2`,
+  skipping `vendor/`, `target/`, `.git/`, hidden dirs; default
+  `<name>-<version>.zip`) using the builtin `zip_create`.
+- Test: `package_registry_pack_and_remote_add_work` (pack → sha256 → fake
+  HTTP registry via `python3 -m http.server` → add by URL + by registry
+  `@version` / latest / manifest registry / `AIL2_REGISTRY` → `use` in a consumer
+  plan; sha256 mismatch, missing registry and 404 failures) → integration 127.
+
 ### AMQP 0-9-1 and Kafka client modules, `crc32` builtin
 - **New module `std/amqp.ail2`** (AIL-written AMQP 0-9-1 / RabbitMQ wire protocol over `net_*` + TLS):
   handshake (PLAIN auth, Tune, Open, channel 1), field tables (nil/bool/int/double/string/bytes/list/map),
