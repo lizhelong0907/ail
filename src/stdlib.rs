@@ -135,8 +135,19 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "hex_decode" => Some(b_hex_decode(args, node)),
         "sha256" => Some(b_sha256(args, node)),
         "hmac_sha256" => Some(b_hmac_sha256(args, node)),
+        "sha512" => Some(b_sha512(args, node)),
+        "random_bytes" => Some(b_random_bytes(args, node)),
+        "ct_equal" => Some(b_ct_equal(args, node)),
+        "aes_gcm_encrypt" => Some(b_aes_gcm_encrypt(args, node)),
+        "aes_gcm_decrypt" => Some(b_aes_gcm_decrypt(args, node)),
+        "aes_cbc_encrypt" => Some(b_aes_cbc_encrypt(args, node)),
+        "aes_cbc_decrypt" => Some(b_aes_cbc_decrypt(args, node)),
         "zlib_compress" => Some(b_zlib_compress(args, node)),
         "zlib_decompress" => Some(b_zlib_decompress(args, node)),
+        "gzip_compress" => Some(b_gzip_compress(args, node)),
+        "gzip_decompress" => Some(b_gzip_decompress(args, node)),
+        "gzip_compress_bytes" => Some(b_gzip_compress_bytes(args, node)),
+        "gzip_decompress_bytes" => Some(b_gzip_decompress_bytes(args, node)),
         "html_escape" => Some(b_html_escape(args, node)),
         "html_unescape" => Some(b_html_unescape(args, node)),
         "html_parse" => Some(b_html_parse(args, node)),
@@ -736,14 +747,476 @@ fn b_hmac_sha256(args: &[Value], node: &str) -> Result<Value, AilError> {
 
 fn key_block_from(h: &[u8; 32], k: &mut [u8; 64]) { k[..32].copy_from_slice(h); }
 
+const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+];
+const AES_INV_SBOX: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+];
+
+const SHA512_K: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+];
+
+fn sha512_bytes(data: &[u8]) -> [u8; 64] {
+    let mut h: [u64; 8] = [
+        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+    ];
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u128).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 128 != 112 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(128) {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes([chunk[i*8], chunk[i*8+1], chunk[i*8+2], chunk[i*8+3], chunk[i*8+4], chunk[i*8+5], chunk[i*8+6], chunk[i*8+7]]);
+        }
+        for i in 16..80 {
+            let s0 = w[i-15].rotate_right(1) ^ w[i-15].rotate_right(8) ^ (w[i-15] >> 7);
+            let s1 = w[i-2].rotate_right(19) ^ w[i-2].rotate_right(61) ^ (w[i-2] >> 6);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b); h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f); h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..8 { out[i*8..i*8+8].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+
+fn b_sha512(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("sha512", args, 1, 1, node)?;
+    Ok(Value::str(hex_of(&sha512_bytes(bytes_arg("sha512", args, 0, node)?))))
+}
+
+fn random_bytes_raw(n: usize) -> Result<Vec<u8>, String> {
+    if n == 0 { return Ok(Vec::new()); }
+    if n > 1024 * 1024 { return Err("random_bytes: max 1 MiB per call".into()); }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+        let mut out = vec![0u8; n];
+        f.read_exact(&mut out).map_err(|e| format!("read /dev/urandom: {e}"))?;
+        return Ok(out);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(h) = dyn_open_names(&[b"bcrypt.dll\0"]) {
+            if let Some(p) = dyn_sym(h, "BCryptGenRandom") {
+                unsafe {
+                    let f: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8, u32, u32) -> i32 = std::mem::transmute(p);
+                    let mut out = vec![0u8; n];
+                    let rc = f(std::ptr::null_mut(), out.as_mut_ptr(), n as u32, 0x2);
+                    if rc == 0 { return Ok(out); }
+                }
+            }
+        }
+        return Err("random_bytes: BCryptGenRandom unavailable".into());
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = n; Err("random_bytes: unsupported platform".into()) }
+}
+
+fn b_random_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("random_bytes", args, 1, 1, node)?;
+    let n = iarg("random_bytes", args, 0, node)?;
+    if n < 0 { return Err(err("E_ARGS", "random_bytes: length must be >= 0", node)); }
+    random_bytes_raw(n as usize).map(Value::bytes).map_err(|e| err("E_CRYPTO", e, node))
+}
+
+fn ct_equal_raw(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut diff = 0u8;
+    for i in 0..a.len() { diff |= a[i] ^ b[i]; }
+    diff == 0
+}
+
+fn b_ct_equal(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("ct_equal", args, 2, 2, node)?;
+    let a = bytes_arg("ct_equal", args, 0, node)?;
+    let b = bytes_arg("ct_equal", args, 1, node)?;
+    Ok(Value::Bool(ct_equal_raw(a, b)))
+}
+
+fn aes_key_expand(key: &[u8]) -> Result<(Vec<[u8; 4]>, usize), String> {
+    if !matches!(key.len(), 16 | 24 | 32) { return Err(format!("AES key must be 16, 24 or 32 bytes, got {}", key.len())); }
+    let nk = key.len() / 4;
+    let nr = nk + 6;
+    let mut w: Vec<[u8; 4]> = key.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    let rcon: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    let mut i = nk;
+    while w.len() < 4 * (nr + 1) {
+        let mut t = w[i - 1];
+        if i % nk == 0 {
+            t = [t[1], t[2], t[3], t[0]];
+            for b in t.iter_mut() { *b = AES_SBOX[*b as usize]; }
+            t[0] ^= rcon[i / nk - 1];
+        } else if nk > 6 && i % nk == 4 {
+            for b in t.iter_mut() { *b = AES_SBOX[*b as usize]; }
+        }
+        let prev = w[i - nk];
+        w.push([prev[0] ^ t[0], prev[1] ^ t[1], prev[2] ^ t[2], prev[3] ^ t[3]]);
+        i += 1;
+    }
+    Ok((w, nr))
+}
+
+fn aes_add_round_key(s: &mut [u8; 16], w: &[[u8; 4]], round: usize) {
+    for c in 0..4 {
+        let kw = w[round * 4 + c];
+        s[c * 4] ^= kw[0]; s[c * 4 + 1] ^= kw[1]; s[c * 4 + 2] ^= kw[2]; s[c * 4 + 3] ^= kw[3];
+    }
+}
+
+fn aes_shift_rows(s: &mut [u8; 16]) {
+    let old = *s;
+    for r in 1..4 {
+        for c in 0..4 {
+            s[c * 4 + r] = old[((c + r) % 4) * 4 + r];
+        }
+    }
+}
+
+fn aes_inv_shift_rows(s: &mut [u8; 16]) {
+    let old = *s;
+    for r in 1..4 {
+        for c in 0..4 {
+            s[c * 4 + r] = old[((c + 4 - r) % 4) * 4 + r];
+        }
+    }
+}
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if b & 1 != 0 { p ^= a; }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 { a ^= 0x1b; }
+        b >>= 1;
+    }
+    p
+}
+
+fn aes_mix_columns(s: &mut [u8; 16]) {
+    for c in 0..4 {
+        let a0 = s[c * 4]; let a1 = s[c * 4 + 1]; let a2 = s[c * 4 + 2]; let a3 = s[c * 4 + 3];
+        s[c * 4] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
+        s[c * 4 + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
+        s[c * 4 + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
+        s[c * 4 + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
+    }
+}
+
+fn aes_inv_mix_columns(s: &mut [u8; 16]) {
+    for c in 0..4 {
+        let a0 = s[c * 4]; let a1 = s[c * 4 + 1]; let a2 = s[c * 4 + 2]; let a3 = s[c * 4 + 3];
+        s[c * 4] = gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9);
+        s[c * 4 + 1] = gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13);
+        s[c * 4 + 2] = gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11);
+        s[c * 4 + 3] = gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14);
+    }
+}
+
+fn aes_encrypt_block(block: [u8; 16], w: &[[u8; 4]], nr: usize) -> [u8; 16] {
+    let mut s = block;
+    aes_add_round_key(&mut s, w, 0);
+    for r in 1..nr {
+        for b in s.iter_mut() { *b = AES_SBOX[*b as usize]; }
+        aes_shift_rows(&mut s);
+        aes_mix_columns(&mut s);
+        aes_add_round_key(&mut s, w, r);
+    }
+    for b in s.iter_mut() { *b = AES_SBOX[*b as usize]; }
+    aes_shift_rows(&mut s);
+    aes_add_round_key(&mut s, w, nr);
+    s
+}
+
+fn aes_decrypt_block(block: [u8; 16], w: &[[u8; 4]], nr: usize) -> [u8; 16] {
+    let mut s = block;
+    aes_add_round_key(&mut s, w, nr);
+    for r in (1..nr).rev() {
+        aes_inv_shift_rows(&mut s);
+        for b in s.iter_mut() { *b = AES_INV_SBOX[*b as usize]; }
+        aes_add_round_key(&mut s, w, r);
+        aes_inv_mix_columns(&mut s);
+    }
+    aes_inv_shift_rows(&mut s);
+    for b in s.iter_mut() { *b = AES_INV_SBOX[*b as usize]; }
+    aes_add_round_key(&mut s, w, 0);
+    s
+}
+
+fn ghash_mul(x: u128, y: u128) -> u128 {
+    let mut z = 0u128;
+    let mut v = y;
+    for i in 0..128 {
+        if (x >> (127 - i)) & 1 == 1 { z ^= v; }
+        let lsb = v & 1;
+        v >>= 1;
+        if lsb != 0 { v ^= 0xE1000000000000000000000000000000u128; }
+    }
+    z
+}
+
+fn ghash_update(y: u128, h: u128, data: &[u8]) -> u128 {
+    let mut y = y;
+    for chunk in data.chunks(16) {
+        let mut blk = [0u8; 16];
+        blk[..chunk.len()].copy_from_slice(chunk);
+        y = ghash_mul(y ^ u128::from_be_bytes(blk), h);
+    }
+    y
+}
+
+fn gcm_ghash(h: u128, aad: &[u8], ct: &[u8]) -> u128 {
+    let mut y = ghash_update(0, h, aad);
+    y = ghash_update(y, h, ct);
+    let mut lenblk = [0u8; 16];
+    lenblk[..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
+    lenblk[8..].copy_from_slice(&((ct.len() as u64).wrapping_mul(8)).to_be_bytes());
+    ghash_mul(y ^ u128::from_be_bytes(lenblk), h)
+}
+
+fn gcm_j0(h: u128, nonce: &[u8]) -> [u8; 16] {
+    if nonce.len() == 12 {
+        let mut j0 = [0u8; 16];
+        j0[..12].copy_from_slice(nonce);
+        j0[15] = 1;
+        return j0;
+    }
+    let mut y = ghash_update(0, h, nonce);
+    let mut lenblk = [0u8; 16];
+    lenblk[8..].copy_from_slice(&((nonce.len() as u64).wrapping_mul(8)).to_be_bytes());
+    y = ghash_mul(y ^ u128::from_be_bytes(lenblk), h);
+    y.to_be_bytes()
+}
+
+fn gcm_inc32(ctr: &mut [u8; 16]) {
+    let n = u32::from_be_bytes([ctr[12], ctr[13], ctr[14], ctr[15]]).wrapping_add(1);
+    ctr[12..16].copy_from_slice(&n.to_be_bytes());
+}
+
+fn gcm_ctr_xor(block0: [u8; 16], w: &[[u8; 4]], nr: usize, input: &[u8]) -> Vec<u8> {
+    let mut ctr = block0;
+    let mut out = Vec::with_capacity(input.len());
+    for chunk in input.chunks(16) {
+        gcm_inc32(&mut ctr);
+        let ks = aes_encrypt_block(ctr, w, nr);
+        for (i, b) in chunk.iter().enumerate() { out.push(b ^ ks[i]); }
+    }
+    out
+}
+
+fn aes_gcm_encrypt_raw(key: &[u8], plaintext: &[u8], aad: &[u8], nonce: &[u8]) -> Result<(Vec<u8>, [u8; 16]), String> {
+    if nonce.is_empty() { return Err("aes_gcm: nonce must not be empty".into()); }
+    if nonce.len() > 1 << 20 { return Err("aes_gcm: nonce too long".into()); }
+    let (w, nr) = aes_key_expand(key)?;
+    let h = u128::from_be_bytes(aes_encrypt_block([0u8; 16], &w, nr));
+    let j0 = gcm_j0(h, nonce);
+    let ct = gcm_ctr_xor(j0, &w, nr, plaintext);
+    let s = gcm_ghash(h, aad, &ct);
+    let ek = u128::from_be_bytes(aes_encrypt_block(j0, &w, nr));
+    let tag = (ek ^ s).to_be_bytes();
+    Ok((ct, tag))
+}
+
+fn aes_gcm_decrypt_raw(key: &[u8], nonce: &[u8], ciphertext: &[u8], tag: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+    if tag.len() != 16 { return Err(format!("aes_gcm: tag must be 16 bytes, got {}", tag.len())); }
+    if nonce.is_empty() { return Err("aes_gcm: nonce must not be empty".into()); }
+    let (w, nr) = aes_key_expand(key)?;
+    let h = u128::from_be_bytes(aes_encrypt_block([0u8; 16], &w, nr));
+    let j0 = gcm_j0(h, nonce);
+    let s = gcm_ghash(h, aad, ciphertext);
+    let ek = u128::from_be_bytes(aes_encrypt_block(j0, &w, nr));
+    let expected = (ek ^ s).to_be_bytes();
+    if !ct_equal_raw(&expected, tag) { return Err("aes_gcm: authentication failed (wrong key, nonce, aad or corrupted data)".into()); }
+    Ok(gcm_ctr_xor(j0, &w, nr, ciphertext))
+}
+
+fn aes_cbc_encrypt_raw(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    if iv.len() != 16 { return Err(format!("aes_cbc: iv must be 16 bytes, got {}", iv.len())); }
+    let (w, nr) = aes_key_expand(key)?;
+    let mut padded = plaintext.to_vec();
+    let pad = 16 - (padded.len() % 16);
+    padded.extend(std::iter::repeat(pad as u8).take(pad));
+    let mut out = Vec::with_capacity(padded.len());
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    for chunk in padded.chunks(16) {
+        let mut blk = [0u8; 16];
+        for i in 0..16 { blk[i] = chunk[i] ^ prev[i]; }
+        let enc = aes_encrypt_block(blk, &w, nr);
+        out.extend_from_slice(&enc);
+        prev = enc;
+    }
+    Ok(out)
+}
+
+fn aes_cbc_decrypt_raw(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    if iv.len() != 16 { return Err(format!("aes_cbc: iv must be 16 bytes, got {}", iv.len())); }
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 { return Err("aes_cbc: ciphertext length must be a positive multiple of 16".into()); }
+    let (w, nr) = aes_key_expand(key)?;
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(iv);
+    for chunk in ciphertext.chunks(16) {
+        let mut blk = [0u8; 16];
+        blk.copy_from_slice(chunk);
+        let dec = aes_decrypt_block(blk, &w, nr);
+        for i in 0..16 { out.push(dec[i] ^ prev[i]); }
+        prev = blk;
+    }
+    let pad = *out.last().unwrap() as usize;
+    if pad == 0 || pad > 16 || out.len() < pad { return Err("aes_cbc: invalid PKCS#7 padding (wrong key or truncated data)".into()); }
+    if !out[out.len() - pad..].iter().all(|b| *b as usize == pad) { return Err("aes_cbc: invalid PKCS#7 padding (wrong key or corrupted data)".into()); }
+    out.truncate(out.len() - pad);
+    Ok(out)
+}
+
+fn b_aes_gcm_encrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("aes_gcm_encrypt", args, 2, 3, node)?;
+    let key = bytes_only_arg("aes_gcm_encrypt", args, 0, node)?;
+    let pt = bytes_arg("aes_gcm_encrypt", args, 1, node)?;
+    let opts = args.get(2).and_then(|v| v.as_map_ref());
+    let aad: Vec<u8> = match opts.and_then(|m| m.get("aad")) {
+        Some(v) if v.as_bytes_ref().is_some() => v.as_bytes_ref().unwrap().to_vec(),
+        Some(v) if v.as_str_ref().is_some() => v.as_str_ref().unwrap().as_bytes().to_vec(),
+        Some(v) if v.is_nil() => Vec::new(),
+        Some(_) => return Err(err("E_TYPE", "aes_gcm_encrypt: opts.aad must be bytes or string", node)),
+        None => Vec::new(),
+    };
+    let nonce: Vec<u8> = match opts.and_then(|m| m.get("nonce")) {
+        Some(v) if v.as_bytes_ref().is_some() => v.as_bytes_ref().unwrap().to_vec(),
+        Some(v) if v.is_nil() => random_bytes_raw(12).map_err(|e| err("E_CRYPTO", e, node))?,
+        Some(_) => return Err(err("E_TYPE", "aes_gcm_encrypt: opts.nonce must be bytes", node)),
+        None => random_bytes_raw(12).map_err(|e| err("E_CRYPTO", e, node))?,
+    };
+    let (ct, tag) = aes_gcm_encrypt_raw(key, pt, &aad, &nonce).map_err(|e| err("E_CRYPTO", e, node))?;
+    Ok(map_of(vec![
+        ("nonce", Value::bytes(nonce)),
+        ("ciphertext", Value::bytes(ct)),
+        ("tag", Value::bytes(tag.to_vec())),
+    ]))
+}
+
+fn b_aes_gcm_decrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("aes_gcm_decrypt", args, 4, 5, node)?;
+    let key = bytes_only_arg("aes_gcm_decrypt", args, 0, node)?;
+    let nonce = bytes_only_arg("aes_gcm_decrypt", args, 1, node)?;
+    let ct = bytes_only_arg("aes_gcm_decrypt", args, 2, node)?;
+    let tag = bytes_only_arg("aes_gcm_decrypt", args, 3, node)?;
+    let aad: Vec<u8> = if args.len() == 5 {
+        if args[4].is_nil() { Vec::new() }
+        else if args[4].as_bytes_ref().is_some() { args[4].as_bytes_ref().unwrap().to_vec() }
+        else if args[4].as_str_ref().is_some() { args[4].as_str_ref().unwrap().as_bytes().to_vec() }
+        else { return Err(err("E_TYPE", "aes_gcm_decrypt: aad must be bytes or string", node)); }
+    } else { Vec::new() };
+    let pt = aes_gcm_decrypt_raw(key, nonce, ct, tag, &aad).map_err(|e| err("E_CRYPTO", e, node))?;
+    Ok(Value::bytes(pt))
+}
+
+fn b_aes_cbc_encrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("aes_cbc_encrypt", args, 3, 3, node)?;
+    let key = bytes_only_arg("aes_cbc_encrypt", args, 0, node)?;
+    let iv = bytes_only_arg("aes_cbc_encrypt", args, 1, node)?;
+    let pt = bytes_arg("aes_cbc_encrypt", args, 2, node)?;
+    aes_cbc_encrypt_raw(key, iv, pt).map(Value::bytes).map_err(|e| err("E_CRYPTO", e, node))
+}
+
+fn b_aes_cbc_decrypt(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("aes_cbc_decrypt", args, 3, 3, node)?;
+    let key = bytes_only_arg("aes_cbc_decrypt", args, 0, node)?;
+    let iv = bytes_only_arg("aes_cbc_decrypt", args, 1, node)?;
+    let ct = bytes_only_arg("aes_cbc_decrypt", args, 2, node)?;
+    aes_cbc_decrypt_raw(key, iv, ct).map(Value::bytes).map_err(|e| err("E_CRYPTO", e, node))
+}
+
+
 // ---------------- zlib compression (runtime dynamic loading) ----------------
 
 type CULong = std::ffi::c_ulong;
 type FnCompress2 = unsafe extern "C" fn(*mut u8, *mut CULong, *const u8, CULong, std::ffi::c_int) -> std::ffi::c_int;
 type FnCompressBound = unsafe extern "C" fn(CULong) -> CULong;
 type FnUncompress = unsafe extern "C" fn(*mut u8, *mut CULong, *const u8, CULong) -> std::ffi::c_int;
+type FnGzOpen = unsafe extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_void;
+type FnGzWrite = unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, std::ffi::c_uint) -> std::ffi::c_int;
+type FnGzRead = unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, std::ffi::c_uint) -> std::ffi::c_int;
+type FnGzClose = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
 
-struct ZlibApi { compress2: FnCompress2, compress_bound: FnCompressBound, uncompress: FnUncompress }
+struct ZlibApi {
+    compress2: FnCompress2,
+    compress_bound: FnCompressBound,
+    uncompress: FnUncompress,
+    gzopen: FnGzOpen,
+    gzwrite: FnGzWrite,
+    gzread: FnGzRead,
+    gzclose: FnGzClose,
+}
 static ZLIB_API: OnceLock<Option<ZlibApi>> = OnceLock::new();
 
 fn load_zlib_api() -> Option<ZlibApi> {
@@ -764,6 +1237,10 @@ fn load_zlib_api() -> Option<ZlibApi> {
             compress2: get(h, "compress2")?,
             compress_bound: get(h, "compressBound")?,
             uncompress: get(h, "uncompress")?,
+            gzopen: get(h, "gzopen")?,
+            gzwrite: get(h, "gzwrite")?,
+            gzread: get(h, "gzread")?,
+            gzclose: get(h, "gzclose")?,
         })
     }
 }
@@ -823,6 +1300,94 @@ fn b_zlib_decompress(args: &[Value], node: &str) -> Result<Value, AilError> {
     let src = b64_decode_bytes(b64).map_err(|e| err("E_ZLIB", format!("zlib_decompress: invalid base64: {e}"), node))?;
     let out = zlib_decompress_bytes_raw(&src, node)?;
     let text = String::from_utf8(out).map_err(|_| err("E_ZLIB", "zlib_decompress: result is not valid UTF-8 (use zlib_decompress_bytes)", node))?;
+    Ok(Value::str(text))
+}
+
+fn gzip_temp_path() -> std::path::PathBuf {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    std::env::temp_dir().join(format!("ail2_gzip_{}_{}.gz", std::process::id(), stamp))
+}
+
+fn gzip_compress_raw(data: &[u8], node: &str) -> Result<Vec<u8>, AilError> {
+    use std::ffi::CString;
+    let api = zlib_api(node)?;
+    let path = gzip_temp_path();
+    let cpath = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| err("E_ZLIB", "gzip: invalid temp path", node))?;
+    let f = unsafe { (api.gzopen)(cpath.as_ptr(), b"wb\0".as_ptr() as *const std::ffi::c_char) };
+    if f.is_null() { return Err(err("E_ZLIB", format!("gzip: gzopen failed for {}", path.display()), node)); }
+    let mut written = 0usize;
+    let mut failed = false;
+    while written < data.len() {
+        let chunk = (data.len() - written).min(1 << 30);
+        let rc = unsafe { (api.gzwrite)(f, data[written..].as_ptr() as *const std::ffi::c_void, chunk as std::ffi::c_uint) };
+        if rc <= 0 { failed = true; break; }
+        written += rc as usize;
+    }
+    let close_rc = unsafe { (api.gzclose)(f) };
+    if failed || close_rc != 0 {
+        let _ = std::fs::remove_file(&path);
+        return Err(err("E_ZLIB", "gzip: gzwrite/gzclose failed", node));
+    }
+    let out = std::fs::read(&path).map_err(|e| { let _ = std::fs::remove_file(&path); err("E_ZLIB", format!("gzip: read temp output: {e}"), node) })?;
+    let _ = std::fs::remove_file(&path);
+    Ok(out)
+}
+
+fn gzip_decompress_raw(data: &[u8], node: &str) -> Result<Vec<u8>, AilError> {
+    use std::ffi::CString;
+    let api = zlib_api(node)?;
+    let path = gzip_temp_path();
+    std::fs::write(&path, data).map_err(|e| err("E_ZLIB", format!("gzip: write temp input: {e}"), node))?;
+    let cpath = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| { let _ = std::fs::remove_file(&path); err("E_ZLIB", "gzip: invalid temp path", node) })?;
+    let f = unsafe { (api.gzopen)(cpath.as_ptr(), b"rb\0".as_ptr() as *const std::ffi::c_char) };
+    if f.is_null() { let _ = std::fs::remove_file(&path); return Err(err("E_ZLIB", format!("gzip: gzopen failed for {}", path.display()), node)); }
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let rc = unsafe { (api.gzread)(f, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len() as std::ffi::c_uint) };
+        if rc < 0 {
+            unsafe { (api.gzclose)(f); }
+            let _ = std::fs::remove_file(&path);
+            return Err(err("E_ZLIB", "gzip: gzread failed (corrupt gzip data?)", node));
+        }
+        if rc == 0 { break; }
+        if out.len() + rc as usize > 128 * 1024 * 1024 {
+            unsafe { (api.gzclose)(f); }
+            let _ = std::fs::remove_file(&path);
+            return Err(err("E_ZLIB", "gzip: decompressed data exceeds 128 MiB limit", node));
+        }
+        out.extend_from_slice(&buf[..rc as usize]);
+    }
+    unsafe { (api.gzclose)(f); }
+    let _ = std::fs::remove_file(&path);
+    Ok(out)
+}
+
+fn b_gzip_compress_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("gzip_compress_bytes", args, 1, 1, node)?;
+    let src = bytes_arg("gzip_compress_bytes", args, 0, node)?;
+    Ok(Value::bytes(gzip_compress_raw(src, node)?))
+}
+
+fn b_gzip_decompress_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("gzip_decompress_bytes", args, 1, 1, node)?;
+    let src = bytes_only_arg("gzip_decompress_bytes", args, 0, node)?;
+    Ok(Value::bytes(gzip_decompress_raw(src, node)?))
+}
+
+fn b_gzip_compress(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("gzip_compress", args, 1, 1, node)?;
+    let src = bytes_arg("gzip_compress", args, 0, node)?;
+    let gz = gzip_compress_raw(src, node)?;
+    Ok(Value::str(b64_encode_bytes(&gz)))
+}
+
+fn b_gzip_decompress(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("gzip_decompress", args, 1, 1, node)?;
+    let b64 = sarg("gzip_decompress", args, 0, node)?;
+    let src = b64_decode_bytes(b64).map_err(|e| err("E_ZLIB", format!("gzip_decompress: invalid base64: {e}"), node))?;
+    let out = gzip_decompress_raw(&src, node)?;
+    let text = String::from_utf8(out).map_err(|_| err("E_ZLIB", "gzip_decompress: result is not valid UTF-8 (use gzip_decompress_bytes)", node))?;
     Ok(Value::str(text))
 }
 

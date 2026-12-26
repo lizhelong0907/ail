@@ -200,9 +200,20 @@ entities decoded) both return a document node:
 - `zlib_compress(text|bytes) -> base64 string`, `zlib_decompress(base64) -> text`
   (dynamically loads zlib; `E_ZLIB` if missing or invalid). Raw variants:
   `zlib_compress_bytes`, `zlib_decompress_bytes`.
+- `gzip_compress(text|bytes) -> base64 string`, `gzip_decompress(base64) -> text`,
+  raw bytes variants `gzip_compress_bytes`, `gzip_decompress_bytes` (uses dynamic
+  zlib `gz*` API; `E_ZLIB` if zlib is missing or input is invalid; 128 MiB cap).
 - `b64_encode(s)`, `b64_decode(s)`, `hex_encode(s)`, `hex_decode(s)`.
-- `sha256(s) -> hex`, `hmac_sha256(key, s) -> hex`.
-  (No symmetric encryption/AES builtin; use HTTPS/curl or external tools.)
+- `sha256(s) -> hex`, `sha512(s) -> hex`, `hmac_sha256(key, s) -> hex`,
+  `ct_equal(a, b) -> bool` (constant-time comparison for bytes/strings).
+- `random_bytes(n) -> bytes` (0..1 MiB; OS CSPRNG: `/dev/urandom` / `BCryptGenRandom`).
+- AES-256/192/128 (pure Rust, keys 16/24/32 bytes):
+  - `aes_gcm_encrypt(key, plaintext, opts?) -> {nonce, ciphertext, tag}`; opts
+    `{nonce?: bytes, aad?: bytes|string}`; omitting `nonce` generates 12 random
+    bytes; GCM tag is 16 bytes. `aes_gcm_decrypt(key, nonce, ciphertext, tag, aad?) -> bytes`,
+    authentication failure is `E_CRYPTO`.
+  - `aes_cbc_encrypt(key, iv, plaintext) -> bytes` / `aes_cbc_decrypt(key, iv, ciphertext) -> bytes`
+    (16-byte IV, PKCS#7 padding; bad padding/key is `E_CRYPTO`).
 - `url_encode(s)`, `url_decode(s)` (form `+` -> space),
   `parse_query(q) -> map`, `parse_url(url) -> {scheme, host, port, path, query, fragment}`.
 - `html_escape(s)`, `html_unescape(s)`, `html_text(html) -> normalized text`
