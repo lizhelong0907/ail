@@ -221,3 +221,58 @@ mysql_exec = (h, sql, params) => let tmo = 30000 in let ps = my_write_packet(h, 
 }
 
 mysql_close = h => when net_write(h, bytes_from_ints([1, 0, 0, 0, 1]), {timeout_ms: 5000}) { _ => net_close(h) }
+
+# ---- connection pool (channel-backed, mirrors std/postgres) ----
+# mysql_pool(cfg) -> {channel, size, cfg}    cfg["pool_size"] (default 4) connections opened up front
+#   Prefer mysql_pool_with(pool, fn(conn) => ...) — returns the connection even when the callback
+#   raises, and re-raises the error as E_MYSQL. Or use mysql_pool_acquire / mysql_pool_release.
+mysql_pool = cfg => let n = when cfg["pool_size"] { nil => 4, p => p } in let n = when n < 1 { true => fail("mysql: pool_size must be >= 1", "mysql"), _ => n } in let ch = channel(n) in let opened = map(range(n), fn(k) => mysql_connect(cfg)) in let queued = fold(opened, 0, fn(acc, c) => when send(ch, c) { _ => acc + 1 }) in {channel: ch, size: queued, cfg: cfg}
+
+mysql_pool_acquire = pool => when recv(pool["channel"]) {
+  {value: c} => c,
+  nil => fail("mysql: pool is closed", "mysql")
+}
+
+mysql_pool_release = (pool, c) => when send(pool["channel"], c) { _ => true }
+
+mysql_pool_with = (pool, f) => let c = mysql_pool_acquire(pool) in let r = attempt(fn() => {ok: true, value: f(c)}, e => {ok: false, error: e}) in let rel = mysql_pool_release(pool, c) in when r {
+  {ok: true, value: v} => v,
+  {ok: false, error: e} => fail(e["msg"], "mysql")
+}
+
+mysql_pool_close = pool => let ch = pool["channel"] in when close(ch) { _ => loop_while(0, fn(k) => true, fn(k) => when recv(ch) {
+  {value: c} => when mysql_close(c) { _ => k + 1 },
+  nil => stop(k)
+}) }
+
+# ---- migrations ----
+# Split a SQL script into statements on top-level ';' (single/double/backtick quotes and
+# backslash escapes are respected). Useful because COM_QUERY runs one statement at a time.
+my_split_sql = sql => let xs = bytes_to_ints(bytes_from_text(sql)) in when loop_while([0, 0, [], []], fn(s) => s[0] < len(xs), fn(s) => let c = xs[s[0]] in let q = s[1] in when q {
+  0 => when c {
+    39 => [s[0] + 1, 39, flat_map([s[2], [39]], fn(v) => v), s[3]],
+    34 => [s[0] + 1, 34, flat_map([s[2], [34]], fn(v) => v), s[3]],
+    96 => [s[0] + 1, 96, flat_map([s[2], [96]], fn(v) => v), s[3]],
+    59 => let st = trim(bytes_to_text(bytes_from_ints(s[2]))) in [s[0] + 1, 0, [], when len(st) > 0 { true => flat_map([s[3], [st]], fn(v) => v), _ => s[3] }],
+    _ => [s[0] + 1, 0, flat_map([s[2], [c]], fn(v) => v), s[3]]
+  },
+  _ => when c == q {
+    true => [s[0] + 1, 0, flat_map([s[2], [c]], fn(v) => v), s[3]],
+    _ => when c == 92 and q != 96 {
+      true => [s[0] + 2, q, flat_map([s[2], when s[0] + 1 < len(xs) { true => [92, xs[s[0] + 1]], _ => [92] }], fn(v) => v), s[3]],
+      _ => [s[0] + 1, q, flat_map([s[2], [c]], fn(v) => v), s[3]]
+    }
+  }
+}) { s => let tail = trim(bytes_to_text(bytes_from_ints(s[2]))) in when len(tail) > 0 { true => flat_map([s[3], [tail]], fn(v) => v), _ => s[3] } }
+
+# mysql_migrate(h, dir) -> list of versions applied by this call (file names minus ".sql", lexical order).
+# *.sql files are split into statements (my_split_sql) and run in order; the version is recorded in
+# schema_migrations only after every statement succeeded (BEGIN/COMMIT; note MySQL DDL implicitly
+# commits, so a partially applied DDL file may need manual cleanup before retrying). A failing file
+# raises E_MYSQL and is not recorded, so the next call retries it.
+mysql_migrate = (h, dir) => let q = sql => mysql_query(h, sql) in when q("CREATE TABLE IF NOT EXISTS schema_migrations (version varchar(255) PRIMARY KEY, applied_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP)") {
+  _ => let applied = map(q("SELECT version FROM schema_migrations ORDER BY version")["rows"], fn(row) => row[0]) in let files = filter(list_dir(dir), fn(name) => endswith(name, ".sql")) in let pending = filter(files, fn(name) => when any(applied, fn(v) => v == replace(name, ".sql", "")) { true => false, _ => true }) in fold(pending, [], fn(acc, name) => let version = replace(name, ".sql", "") in let stmts = my_split_sql(read_file(join_path(dir, name))) in let step = attempt(fn() => let b0 = q("BEGIN") in let rs = when len(stmts) == 0 { true => [], _ => seq(map(stmts, fn(st) => fn() => q(st))) } in let ins = mysql_exec(h, "INSERT INTO schema_migrations (version) VALUES (?)", [version]) in q("COMMIT"), e => {ok: false, error: e}) in when step {
+    {ok: false, error: e} => when attempt(fn() => q("ROLLBACK"), _ => "rollback-failed") { _ => fail("mysql: migration " + name + " failed: " + e["msg"], "mysql") },
+    _ => flat_map([acc, [version]], fn(v) => v)
+  })
+}

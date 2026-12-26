@@ -3830,6 +3830,69 @@ print("mysql-ok", v1, v2)
 }
 
 #[test]
+fn mysql_pool_and_migrations_work() {
+    let dir = tmp_dir("mypool");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fake = manifest.join("tests/fixtures/mysql_fake.py");
+    let port: u16 = 50600 + (std::process::id() % 300) as u16;
+    let mut srv = Command::new("python3").args([fake.to_str().unwrap(), &port.to_string(), "native"])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut ok = false;
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { ok = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ok, "mysql fixture did not start");
+    let mig1 = dir.join("mig1");
+    fs::create_dir_all(&mig1).unwrap();
+    fs::write(mig1.join("0001_init.sql"), "CREATE TABLE ail_mig_items (id int);\nINSERT INTO ail_mig_items VALUES (1);\n").unwrap();
+    fs::write(mig1.join("0002_more.sql"), "INSERT INTO ail_mig_items VALUES (2);\n").unwrap();
+    let mig2 = dir.join("mig2");
+    fs::create_dir_all(&mig2).unwrap();
+    fs::write(mig2.join("0001_init.sql"), "INSERT INTO ail_mig_items VALUES (10);\n").unwrap();
+    fs::write(mig2.join("0002_bad.sql"), "CREATE TABLE z (id int);\nERROR boom;\n").unwrap();
+    let src = r#"use "std/mysql" as my
+pool = my::mysql_pool({host: "127.0.0.1", port: __P__, user: "u", password: "secret", pool_size: 2})
+rs = seq([
+  fn() => my::mysql_pool_with(pool, fn(c) => my::mysql_query(c, "SELECT 1 AS one, 'hi' AS two, NULL AS three")["rows"]),
+  fn() => attempt(fn() => my::mysql_pool_with(pool, fn(c) => my::mysql_query(c, "ERROR boom")), e => e["code"]),
+  fn() => my::mysql_pool_with(pool, fn(c) => my::mysql_query(c, "SELECT 1 AS one, 'hi' AS two, NULL AS three")["rows"])
+])
+pair = seq([fn() => task(fn() => my::mysql_pool_with(pool, fn(c) => my::mysql_query(c, "SELECT id, name FROM t ORDER BY id")["rows"])), fn() => task(fn() => my::mysql_pool_with(pool, fn(c) => my::mysql_query(c, "SELECT 1 AS one, 'hi' AS two, NULL AS three")["rows"]))])
+both = seq([fn() => await(pair[0]), fn() => await(pair[1])])
+closed = when [rs, both] { _ => my::mysql_pool_close(pool) }
+h = when closed { _ => my::mysql_connect({host: "127.0.0.1", port: __P__, user: "u", password: "secret"}) }
+ms = seq([
+  fn() => my::mysql_migrate(h, "__MIG1__"),
+  fn() => my::mysql_migrate(h, "__MIG1__"),
+  fn() => attempt(fn() => my::mysql_migrate(h, "__MIG2__"), e => e["code"]),
+  fn() => my::mysql_close(h)
+])
+v = verify(rs[0] == [["1", "hi", nil]] and rs[1] == "E_MYSQL" and rs[2] == [["1", "hi", nil]] and both[0] == [["1", "alice"], ["2", nil]] and closed == 2 and ms[0] == ["0001_init", "0002_more"] and ms[1] == [] and ms[2] == "E_MYSQL" and ms[3], "mysql pool + migrations")
+print("mypool-ok", v)
+"#;
+    let plan = dir.join("mypool.ail2");
+    fs::write(&plan, src.replace("__P__", &port.to_string()).replace("__MIG1__", mig1.to_str().unwrap()).replace("__MIG2__", mig2.to_str().unwrap())).unwrap();
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "mypool stderr: {err}");
+    assert!(out.contains("mypool-oktrue"), "stdout: {out}");
+    // fix the bad migration -> only the previously failed file applies on the next call
+    fs::write(mig2.join("0002_bad.sql"), "INSERT INTO ail_mig_items VALUES (20);\n").unwrap();
+    let src2 = r#"use "std/mysql" as my
+h = my::mysql_connect({host: "127.0.0.1", port: __P__, user: "u", password: "secret"})
+m = seq([fn() => my::mysql_migrate(h, "__MIG2__"), fn() => my::mysql_migrate(h, "__MIG2__"), fn() => my::mysql_close(h)])
+v = verify(m[0] == ["0002_bad"] and m[1] == [] and m[2], "mysql migration retry only applies the previously failed file")
+print("myretry-ok", v)
+"#.replace("__P__", &port.to_string()).replace("__MIG2__", mig2.to_str().unwrap());
+    let plan2 = dir.join("myretry.ail2");
+    fs::write(&plan2, src2).unwrap();
+    let (code, out, err) = run(&["run", plan2.to_str().unwrap()]);
+    let _ = srv.kill(); let _ = srv.wait();
+    assert_eq!(code, 0, "myretry stderr: {err}");
+    assert!(out.contains("myretry-oktrue"), "stdout: {out}");
+}
+
+#[test]
 fn tls12_client_interoperates_with_legacy_servers() {
     let dir = tmp_dir("tls12");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

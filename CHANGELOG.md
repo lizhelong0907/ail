@@ -2,6 +2,17 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### MySQL — connection pool + migrations
+- `mysql_pool(cfg)` (channel-backed, `pool_size` default 4), `mysql_pool_acquire`, `mysql_pool_release`,
+  `mysql_pool_with(pool, fn(h) => …)` (releases on success and failure), `mysql_pool_close`.
+- `mysql_migrate(h, dir)`: sorted `*.sql`, skips versions already in `schema_migrations`, splits each
+  file into statements on top-level `;` (single/double/backtick quotes + backslash escapes respected)
+  and runs one COM_QUERY per statement in BEGIN/COMMIT; the version is recorded via
+  `mysql_exec(..., "INSERT INTO schema_migrations (version) VALUES (?)", [version])` only after all
+  statements succeed (failing file → `E_MYSQL`, not recorded, retried next call).
+  Fixture `mysql_fake.py` (schema_migrations queries/insert, DDL/BEGIN/COMMIT); test
+  `mysql_pool_and_migrations_work`.
+
 ### TLS 1.2 client fallback (pure Rust)
 - ClientHello now offers TLS 1.3 (preferred) + TLS 1.2 (`ECDHE_RSA`/`ECDHE_ECDSA` with
   `AES_128_GCM_SHA256` / `AES_256_GCM_SHA384`), `supported_versions` [1.3, 1.2], groups x25519 +

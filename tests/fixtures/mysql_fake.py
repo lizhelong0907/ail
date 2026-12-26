@@ -19,6 +19,8 @@ Prepared:
   ERROR ...                                   -> ERR 1064
 """
 import hashlib, socket, ssl, struct, sys, threading
+MIGRATIONS = []
+MIG_LOCK = threading.Lock()
 
 port = int(sys.argv[1])
 mode = sys.argv[2] if len(sys.argv) > 2 else "native"
@@ -133,7 +135,13 @@ def send_bin_result(c, s, cols, rows):
 
 def handle_query(c, sql, s):
     low = sql.strip().lower()
-    if low.startswith("select 1 as one"):
+    if low.startswith("select version from schema_migrations"):
+        with MIG_LOCK:
+            vers = sorted(MIGRATIONS)
+        send_text_result(c, s, [("version", 253, 0)], [[v] for v in vers])
+    elif low.startswith("create table") or low.startswith("begin") or low.startswith("commit") or low.startswith("rollback"):
+        ok(c, s, affected=0)
+    elif low.startswith("select 1 as one"):
         send_text_result(c, s, [("one", 253, 0), ("two", 253, 0), ("three", 253, 0)], [["1", "hi", None]])
     elif low.startswith("select id, name from t order by id"):
         send_text_result(c, s, [("id", 3, 0), ("name", 253, 0)], [["1", "alice"], ["2", None]])
@@ -286,6 +294,10 @@ def handle_conn(c):
             s = seq + 1
             if sql.startswith("ERROR"):
                 err(c, s, 1064, "42000", 'You have an error in your SQL syntax near "ERROR"')
+            elif sql.strip().lower().startswith("insert into schema_migrations"):
+                with MIG_LOCK:
+                    MIGRATIONS.append(params[0] if params and params[0] is not None else "")
+                ok(c, s, affected=1)
             elif sql.startswith("SELECT ? AS a, ? AS b"):
                 send_bin_result(c, s, cols, [[params[0], params[1]]])
             elif sql.startswith("SELECT id, name FROM t WHERE id > ?"):
