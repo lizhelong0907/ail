@@ -50,18 +50,23 @@ Added: `append_file(path, value)` (returns path), `list_dir(path)` (sorted names
 ## Text and regex (pure Rust engine, no external crate)
 
 `re_test(pattern, text) -> bool`, `re_find(pattern, text) -> string|nil`,
-`re_match(pattern, text) -> {match, start, end, groups}|nil` (byte offsets;
-`groups` is capture groups 1..N with `nil` for unmatched),
+`re_match(pattern, text) -> {match, start, end, groups, named}|nil` (byte offsets;
+`groups` is capture groups 1..N with `nil` for unmatched; `named` maps named
+groups to strings/nil),
 `re_find_all(pattern, text) -> list<string>`,
 `re_replace(pattern, text, replacement) -> string` (all matches; `$0..$99`,
-`${N}`, `$$`), `re_split(pattern, text) -> list<string>`.
+`${N}`, `${name}`, `$$`), `re_split(pattern, text) -> list<string>`.
 
 Syntax: literals, `.`, character classes `[a-z]`, `[^...]`, `\d \D \w \W \s \S`,
 anchors `^ $`, word boundaries `\b \B`, groups `(...)`, non-capturing `(?:...)`,
 alternation `|`, quantifiers `* + ? {m} {m,} {m,n}` with lazy `*? +? ??`,
-escapes, backreferences `\1`..`\9`, and leading `(?i)` case-insensitive flag.
+escapes, backreferences `\1`..`\9`, named groups `(?P<name>...)` / `(?<name>...)`,
+named backreferences `\k<name>` / `\g<name>`, positive/negative lookahead
+`(?=...)` / `(?!...)`, positive/negative lookbehind `(?<=...)` / `(?<!...)`, and
+leading `(?i)` case-insensitive flag.
 Invalid patterns or runaway backtracking (2M step budget) return `E_REGEX`.
-Not supported: lookaround, named group references, Unicode property classes.
+Not supported: Unicode property classes, variable-length lookbehind optimization
+(lookbehind tests candidate start positions).
 
 ## Dates and times (UTC)
 
@@ -70,14 +75,18 @@ All timestamps are integer milliseconds since Unix epoch (Int).
 
 - `date_parse(iso) -> ms`: `YYYY-MM-DD`, optional `THH:MM[:SS[.fff]]`, optional
   `Z` or `±HH:MM` / `±HHMM` timezone offset.
-- `date_format(ms [, fmt]) -> string`: default `%Y-%m-%dT%H:%M:%S%.3fZ`; supports
-  `%Y %m %d %H %M %S %.3f %s %j %u %w %z %:z %%`.
-- `date_parts(ms) -> {year, month, day, hour, minute, second, ms, weekday, yearday, epoch_ms}`
-  (`weekday` 1=Mon..7=Sun).
-- `date_from_parts({year, month, day, hour?, minute?, second?, ms?}) -> ms`.
+- `date_format(ms [, fmt [, tz_offset_min]]) -> string`: default
+  `%Y-%m-%dT%H:%M:%S%.3fZ`; supports `%Y %m %d %H %M %S %.3f %s %j %u %w %z %:z %%`.
+  `tz_offset_min` shifts local calendar fields and renders `%z`/`%:z` (e.g.
+  `-300` -> `-0500`/`-05:00`); `%s` remains true UTC epoch seconds.
+- `date_parts(ms [, tz_offset_min]) -> {year, month, day, hour, minute, second, ms,
+  weekday, yearday, epoch_ms, tz_offset_min}` (`weekday` 1=Mon..7=Sun; calendar
+  fields shifted by the offset, `epoch_ms` unchanged).
+- `date_from_parts({year, month, day, hour?, minute?, second?, ms?, tz_offset_min?}) -> ms`
+  (map fields are local wall time at `tz_offset_min`).
 - `date_add(ms, amount, unit)` / `date_diff(a, b, unit?)`: units `ms s m h d w`;
   `date_diff` returns `(b - a) / unit`.
-Errors: `E_DATE`. Everything is UTC (no timezone database).
+Errors: `E_DATE` (offset range ±1440 minutes). No IANA timezone database: pass a fixed offset; `date_parse` understands ISO offsets.
 
 ## CSV
 

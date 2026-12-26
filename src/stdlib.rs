@@ -532,7 +532,7 @@ fn b_log(args: &[Value], node: &str) -> Result<Value, AilError> {
         for (k, v) in fm.iter() { m.insert(k.to_string(), v.clone()); }
     }
     let ms = now_ms_i64();
-    m.insert("ts".into(), Value::str(format_iso(ms, "%Y-%m-%dT%H:%M:%S%.3fZ")));
+    m.insert("ts".into(), Value::str(format_iso(ms, "%Y-%m-%dT%H:%M:%S%.3fZ", 0)));
     m.insert("level".into(), Value::str(level));
     m.insert("msg".into(), msg);
     let line = Value::map(m).to_json().unwrap_or_else(|_| "{}".into());
@@ -1501,8 +1501,8 @@ fn date_comps(ms: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64, i64) {
     (y, mo, d, hour, min, sec, milli, wd, doy)
 }
 
-fn format_iso(ms: i64, fmt: &str) -> String {
-    let (y, mo, d, hour, min, sec, milli, wd, doy) = date_comps(ms);
+fn format_iso(ms: i64, fmt: &str, offset_min: i64) -> String {
+    let (y, mo, d, hour, min, sec, milli, wd, doy) = date_comps(ms + offset_min * 60_000);
     let mut out = String::new();
     let chars: Vec<char> = fmt.chars().collect();
     let mut i = 0;
@@ -1521,8 +1521,19 @@ fn format_iso(ms: i64, fmt: &str) -> String {
                 'j' => out.push_str(&format!("{:03}", doy)),
                 'u' => { let u = if wd == 0 { 7 } else { wd }; out.push_str(&format!("{}", u)); }
                 'w' => out.push_str(&format!("{}", wd)),
-                'z' => out.push_str("+0000"),
-                ':' => { if i + 1 < chars.len() && chars[i+1] == 'z' { out.push_str("+00:00"); i += 1; } else { out.push(':') } }
+                'z' => {
+                    let sign = if offset_min < 0 { '-' } else { '+' };
+                    let a = offset_min.abs();
+                    out.push_str(&format!("{}{:02}{:02}", sign, a / 60, a % 60));
+                }
+                ':' => {
+                    if i + 1 < chars.len() && chars[i+1] == 'z' {
+                        let sign = if offset_min < 0 { '-' } else { '+' };
+                        let a = offset_min.abs();
+                        out.push_str(&format!("{}{:02}:{:02}", sign, a / 60, a % 60));
+                        i += 1;
+                    } else { out.push(':'); }
+                }
                 '.' => {
                     if i + 2 < chars.len() && chars[i + 1] == '3' && chars[i + 2] == 'f' {
                         out.push('.'); out.push_str(&format!("{:03}", milli)); i += 2;
@@ -1543,21 +1554,25 @@ fn b_date_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 fn b_date_format(args: &[Value], node: &str) -> Result<Value, AilError> {
-    need("date_format", args, 1, 2, node)?;
+    need("date_format", args, 1, 3, node)?;
     let ms = iarg("date_format", args, 0, node)?;
-    let fmt = if args.len() == 2 { sarg("date_format", args, 1, node)? } else { "%Y-%m-%dT%H:%M:%S%.3fZ" };
-    Ok(Value::str(format_iso(ms, fmt)))
+    let fmt = if args.len() >= 2 { sarg("date_format", args, 1, node)? } else { "%Y-%m-%dT%H:%M:%S%.3fZ" };
+    let offset_min = if args.len() == 3 { iarg("date_format", args, 2, node)? } else { 0 };
+    if offset_min < -1440 || offset_min > 1440 { return Err(err("E_DATE", "date_format: tz offset out of range (-1440..1440 minutes)", node)); }
+    Ok(Value::str(format_iso(ms, fmt, offset_min)))
 }
 
 fn b_date_parts(args: &[Value], node: &str) -> Result<Value, AilError> {
-    need("date_parts", args, 1, 1, node)?;
+    need("date_parts", args, 1, 2, node)?;
     let ms = iarg("date_parts", args, 0, node)?;
-    let (y, mo, d, hour, min, sec, milli, wd, doy) = date_comps(ms);
+    let offset_min = if args.len() == 2 { iarg("date_parts", args, 1, node)? } else { 0 };
+    if offset_min < -1440 || offset_min > 1440 { return Err(err("E_DATE", "date_parts: tz offset out of range (-1440..1440 minutes)", node)); }
+    let (y, mo, d, hour, min, sec, milli, wd, doy) = date_comps(ms + offset_min * 60_000);
     Ok(map_of(vec![
         ("year", Value::Int(y)), ("month", Value::Int(mo)), ("day", Value::Int(d)),
         ("hour", Value::Int(hour)), ("minute", Value::Int(min)), ("second", Value::Int(sec)),
         ("ms", Value::Int(milli)), ("weekday", Value::Int(if wd == 0 { 7 } else { wd })),
-        ("yearday", Value::Int(doy)), ("epoch_ms", Value::Int(ms)),
+        ("yearday", Value::Int(doy)), ("epoch_ms", Value::Int(ms)), ("tz_offset_min", Value::Int(offset_min)),
     ]))
 }
 
@@ -1573,9 +1588,11 @@ fn b_date_from_parts(args: &[Value], node: &str) -> Result<Value, AilError> {
     let min = m.get("minute").and_then(|v| v.as_int()).unwrap_or(0);
     let sec = m.get("second").and_then(|v| v.as_int()).unwrap_or(0);
     let milli = m.get("ms").and_then(|v| v.as_int()).unwrap_or(0);
+    let offset_min = m.get("tz_offset_min").and_then(|v| v.as_int()).unwrap_or(0);
+    if offset_min < -1440 || offset_min > 1440 { return Err(err("E_DATE", "date_from_parts: tz_offset_min out of range", node)); }
     if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) { return Err(err("E_DATE", "date_from_parts: month/day out of range", node)); }
     if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec) { return Err(err("E_DATE", "date_from_parts: time out of range", node)); }
-    Ok(Value::Int((days_from_civil(y, mo, d) * 86400 + hour * 3600 + min * 60 + sec) * 1000 + milli))
+    Ok(Value::Int((days_from_civil(y, mo, d) * 86400 + hour * 3600 + min * 60 + sec - offset_min * 60) * 1000 + milli))
 }
 
 fn unit_ms(unit: &str, node: &str) -> Result<i64, AilError> {
@@ -1862,11 +1879,12 @@ enum RNode {
     Rep { n: Box<RNode>, min: usize, max: Option<usize>, lazy: bool },
     Group(usize, Box<RNode>),
     Backref(usize),
+    Look { ahead: bool, positive: bool, inner: Box<RNode> },
 }
 
-struct Regex { root: RNode, ngroups: usize, ci: bool }
+struct Regex { root: RNode, ngroups: usize, ci: bool, names: BTreeMap<String, usize> }
 
-struct RParser { cs: Vec<char>, pos: usize, groups: usize, ci: bool }
+struct RParser { cs: Vec<char>, pos: usize, groups: usize, ci: bool, names: BTreeMap<String, usize> }
 
 impl RParser {
     fn peek(&self) -> Option<char> { self.cs.get(self.pos).copied() }
@@ -1928,31 +1946,57 @@ impl RParser {
         let c = self.next().ok_or_else(|| "unexpected end of pattern".to_string())?;
         match c {
             '(' => {
-                let capture = if self.peek() == Some('?') {
+                let mut capture = true;
+                let mut group_name: Option<String> = None;
+                if self.peek() == Some('?') {
                     self.pos += 1;
                     match self.next() {
-                        Some(':') => false,
+                        Some(':') => { capture = false; }
                         Some('P') if self.peek() == Some('<') => {
-                            // named group (?P<name>...) treated as capturing
                             self.pos += 1;
                             let mut nm = String::new();
                             while let Some(ch) = self.peek() { if ch == '>' { break; } nm.push(ch); self.pos += 1; }
                             if self.peek() != Some('>') || nm.is_empty() { return Err("invalid named group syntax".into()); }
                             self.pos += 1;
-                            true
+                            group_name = Some(nm);
                         }
-                        Some('=') | Some('!') => return Err("lookahead groups are not supported".into()),
+                        Some('<') => {
+                            if self.peek() == Some('=') || self.peek() == Some('!') {
+                                let positive = self.next() == Some('=');
+                                let inner = self.parse_alt()?;
+                                if self.next() != Some(')') { return Err("unterminated lookbehind (missing `)`) ".into()); }
+                                return Ok(RNode::Look { ahead: false, positive, inner: Box::new(inner) });
+                            }
+                            let mut nm = String::new();
+                            while let Some(ch) = self.peek() { if ch == '>' { break; } nm.push(ch); self.pos += 1; }
+                            if self.peek() != Some('>') || nm.is_empty() { return Err("invalid named group syntax".into()); }
+                            self.pos += 1;
+                            group_name = Some(nm);
+                        }
+                        Some('=') => {
+                            let inner = self.parse_alt()?;
+                            if self.next() != Some(')') { return Err("unterminated lookahead (missing `)`) ".into()); }
+                            return Ok(RNode::Look { ahead: true, positive: true, inner: Box::new(inner) });
+                        }
+                        Some('!') => {
+                            let inner = self.parse_alt()?;
+                            if self.next() != Some(')') { return Err("unterminated lookahead (missing `)`) ".into()); }
+                            return Ok(RNode::Look { ahead: true, positive: false, inner: Box::new(inner) });
+                        }
                         Some('i') => {
-                            // inline (?i) flag at start of group? treat as global flag for the rest
                             if self.peek() == Some(')') { self.pos += 1; return Ok(RNode::Empty); }
                             self.ci = true;
-                            false
+                            capture = false;
                         }
                         Some(x) => return Err(format!("unsupported group syntax (?{x}...")),
                         None => return Err("unterminated group".into()),
                     }
-                } else { true };
+                }
                 let id = if capture { self.groups += 1; self.groups } else { 0 };
+                if let Some(nm) = group_name {
+                    if self.names.contains_key(&nm) { return Err(format!("duplicate group name {nm}")); }
+                    self.names.insert(nm, id);
+                }
                 let inner = self.parse_alt()?;
                 if self.next() != Some(')') { return Err("unterminated group (missing `)`) ".into()); }
                 if capture { Ok(RNode::Group(id, Box::new(inner))) } else { Ok(inner) }
@@ -1980,6 +2024,17 @@ impl RParser {
             'b' => Ok(RNode::WordB(false)),
             'B' => Ok(RNode::WordB(true)),
             '1'..='9' => Ok(RNode::Backref((c as u8 - b'0') as usize)),
+            'k' | 'g' if self.peek() == Some('<') => {
+                self.pos += 1;
+                let mut nm = String::new();
+                while let Some(ch) = self.peek() { if ch == '>' { break; } nm.push(ch); self.pos += 1; }
+                if self.peek() != Some('>') || nm.is_empty() { return Err("invalid named backreference syntax".into()); }
+                self.pos += 1;
+                match self.names.get(&nm) {
+                    Some(id) => Ok(RNode::Backref(*id)),
+                    None => Err(format!("unknown named group {nm}")),
+                }
+            }
             'n' => Ok(RNode::Char('\n')),
             't' => Ok(RNode::Char('\t')),
             'r' => Ok(RNode::Char('\r')),
@@ -2044,12 +2099,12 @@ fn parse_regex(pat: &str) -> Result<Regex, String> {
             chars = chars[4..].to_vec();
         }
     }
-    let mut p = RParser { cs: chars, pos: 0, groups: 0, ci };
+    let mut p = RParser { cs: chars, pos: 0, groups: 0, ci, names: BTreeMap::new() };
     let root = p.parse_alt()?;
     if p.pos < p.cs.len() {
         return Err(format!("unexpected `{}` in pattern", p.cs[p.pos]));
     }
-    Ok(Regex { root, ngroups: p.groups, ci: p.ci })
+    Ok(Regex { root, ngroups: p.groups, ci: p.ci, names: p.names })
 }
 
 #[derive(Clone)]
@@ -2116,6 +2171,27 @@ impl<'a> MatchCtx<'a> {
                 });
                 if !ok { *caps = saved; }
                 ok
+            }
+            RNode::Look { ahead, positive, inner } => {
+                let saved = caps.clone();
+                let ok = if *ahead {
+                    self.mnode(inner, pos, caps, &mut |_, _| true)
+                } else {
+                    let mut found = false;
+                    for st in (0..=pos).rev() {
+                        let mut trial = saved.clone();
+                        let mut ended = false;
+                        let matched = self.mnode(inner, st, &mut trial, &mut |p, _| {
+                            if p == pos { ended = true; true } else { false }
+                        });
+                        if matched && ended { *caps = trial; found = true; break; }
+                    }
+                    found
+                };
+                let good = ok == *positive;
+                if good {
+                    if *positive { cont(pos, caps) } else { *caps = saved; cont(pos, caps) }
+                } else { *caps = saved; false }
             }
             RNode::Rep { n, min, max, lazy } => self.mrep(n, *min, *max, *lazy, pos, caps, 0, cont),
             RNode::Backref(k) => {
@@ -2270,17 +2346,22 @@ fn b_re_match(args: &[Value], node: &str) -> Result<Value, AilError> {
             let groups: Vec<Value> = (1..=m.ngroups).map(|i| match re_group_text(text, &byte_at, &m, i) {
                 Some(s) => Value::str(s), None => Value::Nil,
             }).collect();
+            let named_map: BTreeMap<String, Value> = re.names.iter().map(|(name, idx)| {
+                let v = match re_group_text(text, &byte_at, &m, *idx) { Some(s) => Value::str(s), None => Value::Nil };
+                (name.clone(), v)
+            }).collect();
             Ok(map_of(vec![
                 ("match", Value::str(&text[m.start_byte..m.end_byte])),
                 ("start", Value::Int(m.start_byte as i64)),
                 ("end", Value::Int(m.end_byte as i64)),
                 ("groups", Value::list(groups)),
+                ("named", Value::map(named_map)),
             ]))
         }
     }
 }
 
-fn expand_replacement(repl: &str, text: &str, byte_at: &[usize], m: &ReMatch, node: &str) -> Result<String, AilError> {
+fn expand_replacement(re: &Regex, repl: &str, text: &str, byte_at: &[usize], m: &ReMatch, node: &str) -> Result<String, AilError> {
     let cs: Vec<char> = repl.chars().collect();
     let mut out = String::new();
     let mut i = 0usize;
@@ -2293,11 +2374,13 @@ fn expand_replacement(repl: &str, text: &str, byte_at: &[usize], m: &ReMatch, no
                 let mut name = String::new();
                 while j < cs.len() && cs[j] != '}' { name.push(cs[j]); j += 1; }
                 if j >= cs.len() { return Err(err("E_REGEX", "re_replace: unterminated ${...} in replacement", node)); }
-                if let Ok(idx) = name.parse::<usize>() {
-                    if idx > m.ngroups { return Err(err("E_REGEX", format!("re_replace: replacement references unknown group {idx}"), node)); }
-                    if let Some(s) = re_group_text(text, byte_at, m, idx) { out.push_str(s); }
-                } else {
-                    return Err(err("E_REGEX", format!("re_replace: named group ${{{name}}} is not supported"), node));
+                let parsed_idx = if let Ok(idx) = name.parse::<usize>() { Some(idx) } else { re.names.get(&name).copied() };
+                match parsed_idx {
+                    Some(idx) => {
+                        if idx == 0 || idx > m.ngroups { return Err(err("E_REGEX", format!("re_replace: replacement references unknown group {name}"), node)); }
+                        if let Some(s) = re_group_text(text, byte_at, m, idx) { out.push_str(s); }
+                    }
+                    None => return Err(err("E_REGEX", format!("re_replace: replacement references unknown group {name}"), node)),
                 }
                 i = j + 1;
                 continue;
@@ -2333,7 +2416,7 @@ fn b_re_replace(args: &[Value], node: &str) -> Result<Value, AilError> {
             None => { out.push_str(&text[cursor_byte..]); break; }
             Some(m) => {
                 out.push_str(&text[cursor_byte..m.start_byte]);
-                out.push_str(&expand_replacement(repl, text, &byte_at, &m, node)?);
+                out.push_str(&expand_replacement(&re, repl, text, &byte_at, &m, node)?);
                 cursor_byte = m.end_byte;
                 if m.end_char > m.start_char { from_char = m.end_char; }
                 else {

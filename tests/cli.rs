@@ -1422,6 +1422,13 @@ v29 = verify(re_split("[,;]\\s*", "a, b;c,d") == ["a", "b", "c", "d"], "re split
 v30 = verify(re_test("[A-Z]{2,4}", "xx ABCD yy") && re_test("^[^0-9]+$", "abc") && re_test("(?:ab)+", "abab") && re_test("a|b|c", "xbx"), "re classes/alt")
 v31 = verify(re_replace("(a)(b)?", "ab a", "$1$2!") == "ab! a!", "re optional group")
 v32 = verify(attempt(fn() => re_test("(", "x"), (e) => e["code"] == "E_REGEX"), "re error")
+v62 = verify(re_test("foo(?=bar)", "foobar") && !re_test("foo(?=bar)", "foobaz") && re_test("foo(?!bar)", "foobaz") && re_test("(?<=foo)bar", "foobar") && !re_test("(?<!foo)bar", "foobar"), "re lookaround")
+nm = re_match("(?P<user>\\w+)@(?<host>\\w+\\.\\w+)", "bob@example.com")
+v63 = verify(nm["named"]["user"] == "bob" && nm["named"]["host"] == "example.com" && re_replace("(?P<user>\\w+)@(?<host>\\w+)", "bob@example", "${user} at ${host}") == "bob at example" && re_test("(?<w>\\w+)-\\k<w>", "ab-ab"), "re named groups")
+epoch0 = date_parse("2024-01-01T00:00:00Z")
+dp = date_parts(epoch0, 330)
+v64 = verify(date_format(epoch0, "%Y-%m-%d %H:%M %z %:z", -300) == "2023-12-31 19:00 -0500 -05:00" && date_format(epoch0, "%z %:z", 330) == "+0530 +05:30" && dp["hour"] == 5 && dp["minute"] == 30 && dp["epoch_ms"] == epoch0 && dp["tz_offset_min"] == 330, "date tz format/parts")
+v65 = verify(date_from_parts({year: 2023, month: 12, day: 31, hour: 19, minute: 0, tz_offset_min: -300}) == epoch0 && date_from_parts({year: 2024, month: 1, day: 1, hour: 5, minute: 30, tz_offset_min: 330}) == epoch0 && attempt(fn() => date_parts(epoch0, 2000), (e) => e["code"] == "E_DATE"), "date tz from parts")
 # HTML helpers
 h = "<html><head><style>x{}</style><script>alert(1)</script></head><body><h1>Hello &amp; welcome</h1><p>line &lt;two&gt;</p><a href=\"/a?x=1&amp;y=2\">A</a><a href='b.html'>B</a></body></html>"
 v33 = verify(html_text(h) == "Hello & welcome line <two> A B", "html text")
