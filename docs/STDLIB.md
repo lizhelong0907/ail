@@ -315,8 +315,15 @@ entities decoded) both return a document node:
   (SHA-256/SHA-384); offered groups x25519, secp256r1, secp384r1. Certificate verification supports
   RSA, ECDSA P-256, ECDSA P-384 and Ed25519 keys in the leaf and any chain certificate (certificate
   signatures themselves may be Ed25519, ECDSA P-256/P-384 or RSA).
-  TLS 1.2 server side, TLS 1.1 and older, and non-RSA/P-256 **private keys** (server or mTLS client
-  keys) are not supported yet — a P-384/Ed25519 private key file is rejected with a clear `E_TLS`.
+  **TLS 1.2 server side**: a TLS 1.3-capable client negotiates TLS 1.3; clients that only offer
+  TLS 1.2 (legacy curl/OpenSSL/Python) are served over TLS 1.2 ECDHE (x25519) with
+  `ECDHE_RSA_AES_128/256_GCM` / `ECDHE_ECDSA_AES_128/256_GCM`, ServerHello with ALPN and
+  extended_master_secret (when offered), TLS 1.2 Certificate + ServerKeyExchange (RSA-PSS or
+  ECDSA P-256 signature), optional `CertificateRequest` / client-certificate chain +
+  CertificateVerify verification (`client_ca`), RFC 5288 AES-GCM records and both Finished
+  checks. Applies to `net_tls_accept`, HTTPS/WSS servers and every other TLS server builtin.
+  TLS 1.1 and older, and non-RSA/P-256 **private keys** (server or mTLS client keys) are still
+  unsupported — a P-384/Ed25519 private key file is rejected with a clear `E_TLS`.
   A clean TCP close at a record boundary (servers that skip `close_notify`) is treated as end-of-stream;
   a timeout returns the usual `E_NET` timeout error.
   Options: `verify_tls: false` disables verification (explicit opt-in for

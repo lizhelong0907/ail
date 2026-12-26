@@ -2,6 +2,13 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### TLS 1.2 server side (pure Rust)
+- `tls13_server_handshake` now parses the full TLS 1.2 ClientHello (supported_versions, signature_algorithms, supported_groups, ALPN, extended_master_secret, renegotiation_info/SCSV) and dispatches to the new `tls12_server_handshake` when the client does not offer 1.3.
+- Server flight: ServerHello (empty session id, cipher suite, ALPN, EMS + renegotiation_info + ec_point_formats extensions), TLS 1.2 Certificate (`tls_build_cert_msg12`), ECDHE x25519 ServerKeyExchange signed with RSA-PSS or ECDSA P-256 (selected from the client's signature_algorithms), optional CertificateRequest (mTLS), ServerHelloDone.
+- Client flight: Certificate / ClientKeyExchange / CertificateVerify (digest-level verification via new `tls_verify_sig_digest`, Ed25519 over raw bytes via `tls_verify_cv12`, RSA verify refactored into `rsa_verify_pkcs1_digest` / `rsa_verify_pss_digest`), ChangeCipherSpec, encrypted Finished; master secret with EMS (RFC 7627) when offered, TLS 1.2 PRF key expansion, RFC 5288 AES-GCM records (`Tls12Traffic` read/write halves in `TlsConn`), server CCS + encrypted Finished. Supported suites: `ECDHE_RSA/ECDSA` with `AES_128_GCM_SHA256` / `AES_256_GCM_SHA384`.
+- Applies everywhere a TLS server is built (`net_tls_accept`, HTTPS/WSS servers).
+- Test `tls12_server_serves_openssl_clients`: Python/OpenSSL TLS 1.2 clients against AIL servers (RSA AES-128 + AES-256, ECDSA P-256 AES-128 + AES-256, mTLS with client certificate, missing client certificate rejected). Tests use a stdout readiness line (`wait_ready_line`) instead of a TCP probe so bounded accept loops are not disturbed, and `ChildGuard` cleans up server processes on panic; a `BUILD_SLOTS` semaphore in `run()` caps concurrent `ail2 build` rustc processes at 5 so the full suite stays under the 8G memory cap.
+
 ### TLS: Ed25519 and ECDSA P-384 certificates (verification)
 - New pure-Rust `ed25519_verify` (extended twisted-Edwards point arithmetic on the existing curve25519
   field ops, RFC 8032 decompress/sqrt, scalars reduced mod L with the generic `Mont`, base point

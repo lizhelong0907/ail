@@ -54,13 +54,53 @@ fn wait_ports(ports: &[u16], label: &str) {
     }
 }
 
+/// Wait for a spawned AIL server to print its readiness line on stdout (does not open a TCP
+/// connection, so it cannot consume an accept slot from a bounded accept loop).
+fn wait_ready_line(child: &mut std::process::Child, want: &str) {
+    let stdout = child.stdout.take().expect("child stdout piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut r = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        let _ = tx.send(line);
+        let mut rest = String::new();
+        let _ = std::io::Read::read_to_string(&mut r, &mut rest);
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("server readiness line timed out");
+    assert!(line.contains(want), "server readiness line: {line:?}");
+}
+
 fn write_plan(dir: &Path, src: &str) -> PathBuf {
     let p = dir.join("plan.ail2");
     fs::write(&p, src).unwrap();
     p
 }
 
+/// Cap concurrent `ail2 build` invocations (each spawns a rustc that uses ~0.6–1.5 GB) so the
+/// full suite stays below the 8G memory cap even with 18 test threads running AOT tests.
+static BUILD_SLOTS: std::sync::Mutex<usize> = std::sync::Mutex::new(5);
+static BUILD_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+struct BuildSlot;
+impl Drop for BuildSlot {
+    fn drop(&mut self) {
+        let mut n = BUILD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        *n += 1;
+        BUILD_CV.notify_one();
+    }
+}
+
+fn acquire_build_slot() -> BuildSlot {
+    let mut n = BUILD_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    while *n == 0 { n = BUILD_CV.wait(n).unwrap_or_else(|e| e.into_inner()); }
+    *n -= 1;
+    BuildSlot
+}
+
 fn run(args: &[&str]) -> (i32, String, String) {
+    let _slot = if args.first() == Some(&"build") { Some(acquire_build_slot()) } else { None };
     let out = Command::new(bin()).args(args).output().expect("spawn ail2");
     (
         out.status.code().unwrap_or(-1),
@@ -4065,6 +4105,102 @@ print("ed384-ok", v1, v2, v3)
     drop(children);
     assert_eq!(aout.status.code(), Some(0), "aot stderr: {astderr}");
     assert_eq!(astdout, out, "interp/AOT output parity");
+}
+
+#[test]
+fn tls12_server_serves_openssl_clients() {
+    let dir = tmp_dir("tls12srv");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
+    let pp = alloc_ports(3);
+    let (pa, pb, pc) = (pp[0], pp[1], pp[2]);
+    let tpl = r#"l = net_tcp_listen("127.0.0.1", __PORT__)
+ready = net_local(l)
+listening = print("ready-tls12:", ready["port"])
+handled = when ready { rp => loop_while(0, fn(i) => i < __N__, fn(i) => when net_accept(l, {timeout_ms: 10000}) {
+  nil => stop(i),
+  c => when attempt(fn() => net_tls_accept(c, "__CERT__", "__KEY__"__OPT__), err => {err: true}) {
+    {err: _} => i + 1,
+    t => when seq([
+      fn() => net_read(t, 4096, {timeout_ms: 3000}),
+      fn() => net_write(t, "ok:" + str(i), {timeout_ms: 3000}),
+      fn() => net_close(t)
+    ]) { _ => i + 1 }
+  }
+}) }
+verify(handled == __N__, "tls12 server handled all connections")
+print("tls12srv-ok", handled)
+"#;
+    let mk = |port: u16, cert: &str, key: &str, opt: &str, n: usize| tpl
+        .replace("__PORT__", &port.to_string())
+        .replace("__CERT__", cert)
+        .replace("__KEY__", key)
+        .replace("__OPT__", opt)
+        .replace("__N__", &n.to_string());
+    let src_a = mk(pa, &fx("tls_cert.pem"), &fx("tls_key.pem"), "", 2);
+    let src_b = mk(pb, &fx("pure_tls_srv.pem"), &fx("pure_tls_srv.key"), "", 2);
+    let src_c = mk(pc, &fx("pure_tls_srv.pem"), &fx("pure_tls_srv.key"), &format!(", {{client_ca: \"{}\"}}", fx("pure_tls_ca.pem")), 2);
+    for (name, src) in [("a", &src_a), ("b", &src_b), ("c", &src_c)] {
+        fs::write(dir.join(format!("srv_{name}.ail2")), src).unwrap();
+    }
+    let py = r#"import ssl, socket, sys
+fx = sys.argv[1]
+pa, pb, pc = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+def do(port, ca, cipher, cert=None, expect_ok=True):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(ca)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_ciphers(cipher)
+    if cert: ctx.load_cert_chain(cert[0], cert[1])
+    if not expect_ok:
+        try:
+            s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5), server_hostname="localhost")
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            data = s.recv(100)
+            if data: raise SystemExit("expected failure but got reply")
+        except (ssl.SSLError, OSError, ConnectionError):
+            return
+        return
+    s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5), server_hostname="localhost")
+    s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    data = s.recv(100)
+    assert data.startswith(b"ok:"), data
+    assert s.version() == "TLSv1.2", s.version()
+    s.close()
+do(pa, fx + "/tls_cert.pem", "ECDHE-RSA-AES128-GCM-SHA256")
+do(pa, fx + "/tls_cert.pem", "ECDHE-RSA-AES256-GCM-SHA384")
+do(pb, fx + "/pure_tls_ca.pem", "ECDHE-ECDSA-AES128-GCM-SHA256")
+do(pb, fx + "/pure_tls_ca.pem", "ECDHE-ECDSA-AES256-GCM-SHA384")
+do(pc, fx + "/pure_tls_ca.pem", "ECDHE-ECDSA-AES128-GCM-SHA256", (fx + "/pure_tls_cli.pem", fx + "/pure_tls_cli.key"))
+do(pc, fx + "/pure_tls_ca.pem", "ECDHE-ECDSA-AES128-GCM-SHA256", expect_ok=False)
+print("py-client-ok")
+"#;
+    let pyf = dir.join("client.py");
+    fs::write(&pyf, py).unwrap();
+    let run_client = || {
+        let out = Command::new("python3").args([pyf.to_str().unwrap(), manifest.join("tests/fixtures").to_str().unwrap(), &pa.to_string(), &pb.to_string(), &pc.to_string()]).output().unwrap();
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    // interp servers
+    let mut srvs = ChildGuard::new();
+    for n in ["a", "b", "c"] {
+        let c = Command::new(bin()).args(["run", dir.join(format!("srv_{n}.ail2")).to_str().unwrap()])
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        srvs.0.push(c);
+    }
+    for c in srvs.0.iter_mut() { wait_ready_line(c, "ready-tls12:"); }
+    let (ccode, cout, cerr) = run_client();
+    let mut srv_err = String::new();
+    let mut srv_codes = Vec::new();
+    for c in srvs.0.drain(..) {
+        let out = c.wait_with_output().unwrap();
+        srv_codes.push(out.status.code().unwrap_or(-1));
+        if out.status.code() != Some(0) { srv_err.push_str(&String::from_utf8_lossy(&out.stderr)); }
+    }
+    assert_eq!(ccode, 0, "python client stderr: {cerr}\nstdout: {cout}\nserver err: {srv_err}");
+    assert!(cout.contains("py-client-ok"), "client stdout: {cout}");
+    assert_eq!(srv_codes, vec![0, 0, 0], "server exits: {srv_codes:?} {srv_err}");
 }
 
 #[test]
