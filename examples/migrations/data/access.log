@@ -1,0 +1,10 @@
+2024-01-01T10:00:00Z INFO user=alice action=login ms=120
+2024-01-01T10:05:00Z INFO user=bob action=login ms=80
+2024-01-01T11:00:00Z ERROR user=alice action=export ms=900
+2024-01-01T11:10:00Z INFO user=carol action=login ms=60
+2024-01-01T11:20:00Z ERROR user=bob action=export ms=450
+2024-01-01T12:00:00Z INFO user=alice action=logout ms=30
+2024-01-01T12:10:00Z ERROR user=alice action=export ms=1100
+2024-01-01T12:30:00Z INFO user=bob action=logout ms=25
+2024-01-01T13:00:00Z INFO user=carol action=query ms=210
+2024-01-01T13:05:00Z ERROR user=carol action=query ms=700

@@ -971,6 +971,27 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
     let effective_plan = crate::eval::optimize_plan(plan);
     let plan = &effective_plan;
     let layers = topo_layers(plan)?;
+    let all_names: std::collections::HashSet<String> = plan.nodes.iter().map(|n| n.name.clone()).collect();
+    let deps_for = |node: &crate::ast::Node| -> Vec<String> {
+        node_dep_refs(node).into_iter().filter(|r| all_names.contains(r)).collect()
+    };
+    let dep_map: HashMap<String, Vec<String>> = plan.nodes.iter().map(|n| (n.name.clone(), deps_for(n))).collect();
+    let dep_closure = |name: &str| -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<String> = dep_map.get(name).cloned().unwrap_or_default();
+        while let Some(d) = stack.pop() {
+            if seen.insert(d.clone()) {
+                if let Some(ds) = dep_map.get(&d) { for x in ds { stack.push(x.clone()); } }
+            }
+        }
+        seen.into_iter().collect()
+    };
+    let deps_vec_code = |ds: &[String]| -> String {
+        format!("vec![{}]", ds.iter().map(|d| format!("{}.to_string()", rust_str(d))).collect::<Vec<_>>().join(", "))
+    };
+    let trace_deps_lit = |ds: &[String]| -> String {
+        rust_str(&ds.iter().map(|d| rust_str(d)).collect::<Vec<_>>().join(","))
+    };
     let mut g = Gen { counter: 0 };
     let mut top_scope: HashMap<String, String> = HashMap::new();
     top_scope.insert("__holes".into(), "holes".into());
@@ -986,17 +1007,25 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
             let ec = node_expr_code(&mut g, node, &scope)?;
             let var = format!("v_{idx}");
             let line = node.line;
-            body_code.push_str(&format!("    let {var}: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}))?;\n"));
+            let nd = deps_for(node);
+            let dcode = deps_vec_code(&dep_closure(&node.name));
+            let dlit = trace_deps_lit(&nd);
+            body_code.push_str(&format!("    let __t_{idx} = std::time::Instant::now();\n"));
+            body_code.push_str(&format!("    let {var}: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n"));
             if let Some(ct) = &node.contract {
                 body_code.push_str(&format!(
-                    "    eval::rt::check_contract(&{var}, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}))?;\n",
+                    "    eval::rt::check_contract(&{var}, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n",
                     type_code(ct), rust_str(&node.name)
                 ));
             }
+            body_code.push_str(&format!(
+                "    __trace.push(format!(\"{{{{\\\"node\\\":\\\"{{}}\\\",\\\"deps\\\":[{{}}],\\\"ms\\\":{{}}}}}}\", {}, {}, __t_{idx}.elapsed().as_millis()));\n",
+                rust_str(&node.name), dlit
+            ));
             node_vars.insert(node.name.clone(), var);
         } else {
-            let vars: Vec<String> = layer.iter().map(|i| format!("v_{i}")).collect();
-            let tuple_ty = format!("({})", vec!["Value"; vars.len()].join(", "));
+            let vars: Vec<String> = layer.iter().map(|i| format!("__r_{i}")).collect();
+            let tuple_ty = format!("({})", vec!["(Value, u128)"; vars.len()].join(", "));
             body_code.push_str(&format!(
                 "    let ({}) = std::thread::scope(|__scope_{layer_idx}| -> Result<{tuple_ty}, eval::AilError> {{\n",
                 vars.join(", ")
@@ -1009,22 +1038,32 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
                 let ec = node_expr_code(&mut g, node, &scope)?;
                 let handle = format!("__h_{idx}");
                 let line = node.line;
+                let nd = deps_for(node);
+                let dcode = deps_vec_code(&dep_closure(&node.name));
                 let checks = match &node.contract {
                     Some(ct) => format!(
-                        "eval::rt::check_contract(&__v, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}))?; ",
+                        "eval::rt::check_contract(&__v, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?; ",
                         type_code(ct), rust_str(&node.name)
                     ),
                     None => String::new(),
                 };
                 body_code.push_str(&format!(
-                    "        let {handle} = __scope_{layer_idx}.spawn(|| -> Result<Value, eval::AilError> {{ let __v: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}))?; {checks}Ok(__v) }});\n"
+                    "        let {handle} = __scope_{layer_idx}.spawn(|| -> Result<(Value, u128), eval::AilError> {{ let __t = std::time::Instant::now(); let __v: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?; {checks}Ok((__v, __t.elapsed().as_millis())) }});\n"
                 ));
                 spawned.push(handle);
             }
             let joined = spawned.iter().map(|h| format!("{h}.join().unwrap()?")).collect::<Vec<_>>().join(", ");
             body_code.push_str(&format!("        Ok(({joined}))\n    }})?;\n"));
             for idx in layer {
-                node_vars.insert(plan.nodes[*idx].name.clone(), format!("v_{idx}"));
+                let node = &plan.nodes[*idx];
+                let nd = deps_for(node);
+                let dlit = trace_deps_lit(&nd);
+                body_code.push_str(&format!("    let v_{idx} = __r_{idx}.0;\n"));
+                body_code.push_str(&format!(
+                    "    __trace.push(format!(\"{{{{\\\"node\\\":\\\"{{}}\\\",\\\"deps\\\":[{{}}],\\\"ms\\\":{{}}}}}}\", {}, {}, __r_{idx}.1));\n",
+                    rust_str(&node.name), dlit
+                ));
+                node_vars.insert(node.name.clone(), format!("v_{idx}"));
             }
         }
     }
@@ -1043,7 +1082,7 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
     out.push_str(&format!("mod stdlib {{\n{RUNTIME_STDLIB}\n}}\n"));
     out.push_str("use value::Value;\n\n");
     out.push_str(&format!(
-        "fn run() -> Result<(), eval::AilError> {{\n    let holes = {holes_init};\n{body_code}    Ok(())\n}}\n\n"
+        "fn run() -> Result<(), eval::AilError> {{\n    let holes = {holes_init};\n    let mut __trace: Vec<String> = Vec::new();\n{body_code}    if let Ok(tp) = std::env::var(\"AIL2_TRACE\") {{\n        if let Ok(mut f) = std::fs::File::create(tp) {{\n            use std::io::Write;\n            for line in &__trace {{ let _ = writeln!(f, \"{{}}\", line); }}\n        }}\n    }}\n    Ok(())\n}}\n\n"
     ));
     out.push_str("fn main() {\n    stdlib::set_script_args(std::env::args().skip(1).collect());\n    match run() {\n        Ok(()) => std::process::exit(0),\n        Err(e) => { eprintln!(\"{}\", e.to_json()); std::process::exit(e.exit_code()); }\n    }\n}\n");
     Ok(out)

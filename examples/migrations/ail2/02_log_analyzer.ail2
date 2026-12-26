@@ -1,0 +1,22 @@
+# Parse access log lines and report per-user/level aggregates.
+pat = "^(?P<ts>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z) (?P<level>\\w+) user=(?P<user>\\w+) action=(?P<action>\\w+) ms=(?P<ms>\\d+)$"
+lines = read_lines("data/access.log")
+recs = map(lines, line => let m = re_match(pat, line) in {
+  user: m["named"]["user"],
+  level: m["named"]["level"],
+  ms: int(m["named"]["ms"]),
+  hour: date_format(date_parse(m["named"]["ts"]), "%H")
+})
+users = fold(recs, {}, (acc, r) => let cur = get_or(acc, r["user"], {count: 0, errors: 0, total_ms: 0}) in let err = when r["level"] { "ERROR" => 1, _ => 0 } in
+  put(acc, r["user"], {count: cur["count"] + 1, errors: cur["errors"] + err, total_ms: cur["total_ms"] + r["ms"]}))
+hours = fold(recs, {}, (acc, r) => put(acc, r["hour"], get_or(acc, r["hour"], 0) + 1))
+busiest = sort_by(entries(hours), e => -e[1])[0][0]
+result = {
+  users: users,
+  events: len(recs),
+  errors: fold(values(users), 0, (a, u) => a + u["errors"]),
+  hours: hours,
+  busiest_hour: busiest
+}
+w = write_json("out/02_log_analyzer.json", result)
+verify(file_size(w) > 0, "wrote 02_log_analyzer.json")

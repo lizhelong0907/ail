@@ -6,7 +6,7 @@ mod parser;
 mod stdlib;
 mod value;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
@@ -21,35 +21,130 @@ fn usage() -> ! {
     eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--trace trace.jsonl] [--show] [-- script-args...]");
     eprintln!("  ail2 check <file.ail2>");
     eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json]   (AOT: generate Rust and compile with rustc)");
+    eprintln!("  ail2 test <file-or-dir>...            run plans, print JSON summary");
+    eprintln!("  ail2 fmt [--write|-w] [--check] <file.ail2>");
+    eprintln!("  ail2 repl                             interactive/pipe expression + assignment REPL");
+    eprintln!("  ail2 add <alias> <file-or-dir>        vendor module under ./vendor and record in ail2.json");
     eprintln!("  ail2 --version");
     exit(2);
 }
 
-fn resolve_import(from: &Path, rel: &str) -> PathBuf {
-    let base = from.parent().unwrap_or_else(|| Path::new("."));
-    let try_path = |p: PathBuf| -> Option<PathBuf> {
-        if p.is_file() { return Some(p); }
-        if p.extension().is_none() {
-            let q = p.with_extension("ail2");
+fn try_module_path(p: PathBuf) -> Option<PathBuf> {
+    if p.is_file() { return Some(p); }
+    if p.is_dir() {
+        for f in ["main.ail2", "mod.ail2", "lib.ail2"] {
+            let q = p.join(f);
             if q.is_file() { return Some(q); }
         }
-        None
-    };
-    if let Some(p) = try_path(base.join(rel)) { return p; }
+    }
+    if p.extension().is_none() {
+        let q = p.with_extension("ail2");
+        if q.is_file() { return Some(q); }
+    }
+    None
+}
+
+fn manifest_dep(from: &Path, rel: &str) -> Option<PathBuf> {
+    let mut dir = from.parent()?.to_path_buf();
+    loop {
+        let mf = dir.join("ail2.json");
+        if mf.is_file() {
+            let text = std::fs::read_to_string(&mf).ok()?;
+            let v = parse_json(&text).ok()?;
+            let deps = v.as_map_ref()?.get("deps")?.as_map_ref()?;
+            let key = rel.strip_suffix(".ail2").unwrap_or(rel);
+            for k in [rel, key] {
+                if let Some(p) = deps.get(k).and_then(|x| x.as_str_ref()) {
+                    return Some(dir.join(p));
+                }
+            }
+            return None;
+        }
+        if !dir.pop() { return None; }
+    }
+}
+
+fn resolve_import(from: &Path, rel: &str) -> PathBuf {
+    let base = from.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(p) = try_module_path(base.join(rel)) { return p; }
+    if let Some(p) = manifest_dep(from, rel).and_then(try_module_path) { return p; }
     if let Ok(dirs) = std::env::var("AIL2_PATH") {
         for d in std::env::split_paths(&dirs) {
             if !d.as_os_str().is_empty() {
-                if let Some(p) = try_path(d.join(rel)) { return p; }
+                if let Some(p) = try_module_path(d.join(rel)) { return p; }
             }
         }
     }
     base.join(rel)
 }
 
+fn rename_pattern_binds(p: &ast::Pattern, out: &mut Vec<String>) {
+    match p {
+        ast::Pattern::Bind(n, _) => out.push(n.clone()),
+        ast::Pattern::List(xs) => for x in xs { rename_pattern_binds(x, out); },
+        ast::Pattern::Map(fs) => for (_, x) in fs { rename_pattern_binds(x, out); },
+        _ => {}
+    }
+}
+
+fn rename_expr(e: &ast::Expr, map: &HashMap<String, String>, bound: &mut Vec<String>) -> ast::Expr {
+    use ast::Expr;
+    match e {
+        Expr::Ident(n) => {
+            if !bound.iter().any(|b| b == n) {
+                if let Some(nn) = map.get(n) { return Expr::Ident(nn.clone()); }
+            }
+            Expr::Ident(n.clone())
+        }
+        Expr::List(xs) => Expr::List(xs.iter().map(|x| rename_expr(x, map, bound)).collect()),
+        Expr::Map(ps) => Expr::Map(ps.iter().map(|(k, v)| (k.clone(), rename_expr(v, map, bound))).collect()),
+        Expr::Call(f, args) => Expr::Call(Box::new(rename_expr(f, map, bound)), args.iter().map(|x| rename_expr(x, map, bound)).collect()),
+        Expr::Index(a, b) => Expr::Index(Box::new(rename_expr(a, map, bound)), Box::new(rename_expr(b, map, bound))),
+        Expr::Unary(op, x) => Expr::Unary(op.clone(), Box::new(rename_expr(x, map, bound))),
+        Expr::Binary(op, a, b) => Expr::Binary(op.clone(), Box::new(rename_expr(a, map, bound)), Box::new(rename_expr(b, map, bound))),
+        Expr::Lambda { params, body } => {
+            let n = bound.len();
+            bound.extend(params.iter().cloned());
+            let b = rename_expr(body, map, bound);
+            bound.truncate(n);
+            Expr::Lambda { params: params.clone(), body: Box::new(b) }
+        }
+        Expr::Hole { contract, hint, must } => Expr::Hole {
+            contract: contract.clone(),
+            hint: hint.clone(),
+            must: must.as_ref().map(|m| Box::new(rename_expr(m, map, bound))),
+        },
+        Expr::When { subject, arms } => {
+            let subject = rename_expr(subject, map, bound);
+            let arms = arms.iter().map(|a| {
+                let n = bound.len();
+                rename_pattern_binds(&a.pattern, bound);
+                let guard = a.guard.as_ref().map(|g| rename_expr(g, map, bound));
+                let body = rename_expr(&a.body, map, bound);
+                bound.truncate(n);
+                ast::Arm { pattern: a.pattern.clone(), guard, body }
+            }).collect();
+            Expr::When { subject: Box::new(subject), arms }
+        }
+        Expr::Let(name, val, body) => {
+            let val = rename_expr(val, map, bound);
+            let n = bound.len();
+            bound.push(name.clone());
+            let body = rename_expr(body, map, bound);
+            bound.truncate(n);
+            Expr::Let(name.clone(), Box::new(val), Box::new(body))
+        }
+        _ => e.clone(),
+    }
+}
+
 fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collections::HashSet<PathBuf>) -> Result<ast::Plan, AilError> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if stack.contains(&canon) {
         return Err(AilError::new("E_IMPORT", format!("use cycle at {}", path.display())));
+    }
+    if visited.contains(&canon) && stack.is_empty() {
+        return Ok(ast::Plan { uses: Vec::new(), nodes: Vec::new() });
     }
     if visited.contains(&canon) {
         return Ok(ast::Plan { uses: Vec::new(), nodes: Vec::new() });
@@ -60,10 +155,23 @@ fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collectio
         .map_err(|msg| AilError::new("E_PARSE", format!("{}: {msg}", path.display())))?;
     stack.push(canon.clone());
     let mut nodes = Vec::new();
-    for (rel, line) in &plan.uses {
+    for (rel, line, alias) in &plan.uses {
         let target = resolve_import(path, rel);
-        let sub = load_plan(&target, stack, visited).map_err(|e| e.with_line(*line))?;
-        nodes.extend(sub.nodes);
+        if let Some(al) = alias {
+            let mut sub_visited = std::collections::HashSet::new();
+            let sub = load_plan(&target, stack, &mut sub_visited).map_err(|e| e.with_line(*line))?;
+            let names: std::collections::BTreeSet<String> = sub.nodes.iter().map(|n| n.name.clone()).collect();
+            let map: HashMap<String, String> = names.iter().map(|n| (n.clone(), format!("{al}::{n}"))).collect();
+            for mut n in sub.nodes {
+                let orig = n.name.clone();
+                n.expr = rename_expr(&n.expr, &map, &mut Vec::new());
+                n.name = map.get(&orig).cloned().unwrap_or(orig);
+                nodes.push(n);
+            }
+        } else {
+            let sub = load_plan(&target, stack, visited).map_err(|e| e.with_line(*line))?;
+            nodes.extend(sub.nodes);
+        }
     }
     stack.pop();
     nodes.extend(plan.nodes);
@@ -293,6 +401,292 @@ fn main() {
                 Err(e) => fail(&e),
             }
         }
+        "add" => {
+            if args.len() < 4 { usage(); }
+            let alias = args[2].clone();
+            let src = PathBuf::from(&args[3]);
+            if !src.exists() { fail(&AilError::new("E_IO", format!("add: source {} does not exist", src.display()))); }
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let mf = cwd.join("ail2.json");
+            let mut manifest: BTreeMap<String, Value> = if mf.is_file() {
+                let text = std::fs::read_to_string(&mf).unwrap_or_default();
+                match parse_json(&text) {
+                    Ok(v) => v.as_map_ref().map(|m| m.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()).unwrap_or_default(),
+                    Err(e) => fail(&AilError::new("E_IO", format!("add: invalid ail2.json: {e}"))),
+                }
+            } else {
+                let mut m = BTreeMap::new();
+                m.insert("name".to_string(), Value::str(cwd.file_name().and_then(|x| x.to_str()).unwrap_or("project")));
+                m.insert("version".to_string(), Value::str("0.1.0"));
+                m
+            };
+            let vendor = cwd.join("vendor");
+            if let Err(e) = std::fs::create_dir_all(&vendor) { fail(&AilError::new("E_IO", format!("add: create vendor: {e}"))); }
+            let (dep_rel, dest_display, entry_display): (String, String, String);
+            if src.is_dir() {
+                let entry = if src.join("main.ail2").is_file() { "main.ail2" } else if src.join("lib.ail2").is_file() { "lib.ail2" } else {
+                    fail(&AilError::new("E_IO", "add: directory module must contain main.ail2 or lib.ail2"));
+                };
+                let dest = vendor.join(&alias);
+                let _ = std::fs::remove_dir_all(&dest);
+                if let Err(e) = copy_dir_all(&src, &dest) { fail(&AilError::new("E_IO", format!("add: copy {}: {e}", src.display()))); }
+                dep_rel = format!("vendor/{alias}/{entry}");
+                dest_display = dest.to_string_lossy().to_string();
+                entry_display = dest.join(entry).to_string_lossy().to_string();
+            } else if src.is_file() {
+                let fname = if alias.ends_with(".ail2") { alias.clone() } else { format!("{alias}.ail2") };
+                let dest = vendor.join(&fname);
+                if let Err(e) = std::fs::copy(&src, &dest) { fail(&AilError::new("E_IO", format!("add: copy {}: {e}", src.display()))); }
+                dep_rel = format!("vendor/{fname}");
+                dest_display = dest.to_string_lossy().to_string();
+                entry_display = dest_display.clone();
+            } else {
+                fail(&AilError::new("E_IO", format!("add: unsupported source {}", src.display())));
+            }
+            let mut deps: BTreeMap<String, Value> = manifest.get("deps").and_then(|v| v.as_map_ref()).map(|m| m.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()).unwrap_or_default();
+            deps.insert(alias.clone(), Value::str(dep_rel.as_str()));
+            manifest.insert("deps".to_string(), Value::map(deps));
+            if let Err(e) = std::fs::write(&mf, Value::map(manifest).to_json().unwrap_or_else(|_| "{}".into())) {
+                fail(&AilError::new("E_IO", format!("add: write ail2.json: {e}")));
+            }
+            println!("{{\"alias\":{},\"path\":{},\"entry\":{},\"manifest\":{}}}",
+                value::json_quote(&alias), value::json_quote(&dest_display), value::json_quote(&entry_display), value::json_quote(&mf.to_string_lossy()));
+            exit(0);
+        }
+        "test" => {
+            let mut files: Vec<PathBuf> = Vec::new();
+            for a in &args[2..] {
+                let p = PathBuf::from(a);
+                if p.is_dir() {
+                    collect_ail2_files(&p, &mut files);
+                } else {
+                    files.push(p);
+                }
+            }
+            if files.is_empty() { usage(); }
+            files.sort();
+            files.dedup();
+            let mut entries: Vec<String> = Vec::new();
+            let mut passed = 0usize;
+            let mut failed = 0usize;
+            let mut fail_code = 0i32;
+            for f in &files {
+                let t0 = std::time::Instant::now();
+                let outcome: Result<usize, AilError> = (|| {
+                    let plan = load_plan(f, &mut Vec::new(), &mut std::collections::HashSet::new())?;
+                    let errors = static_check(&plan);
+                    if let Some(e) = errors.into_iter().next() { return Err(e); }
+                    run_plan(&plan, &RunOptions { holes: HashMap::new(), hole_meta: HashMap::new() })?;
+                    Ok(plan.nodes.len())
+                })();
+                let ms = t0.elapsed().as_millis();
+                let fname = value::json_quote(&f.to_string_lossy());
+                match outcome {
+                    Ok(nodes) => {
+                        passed += 1;
+                        entries.push(format!("{{\"file\":{fname},\"ok\":true,\"nodes\":{nodes},\"ms\":{ms}}}"));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        if fail_code == 0 { fail_code = e.exit_code(); }
+                        entries.push(format!(
+                            "{{\"file\":{fname},\"ok\":false,\"ms\":{ms},\"error\":{}}}",
+                            e.to_json()
+                        ));
+                    }
+                }
+            }
+            println!("{{\"ok\":{},\"passed\":{passed},\"failed\":{failed},\"tests\":[{}]}}",
+                if failed == 0 { "true" } else { "false" }, entries.join(","));
+            exit(if failed == 0 { 0 } else { fail_code.max(1) });
+        }
+        "fmt" => {
+            let mut write = false;
+            let mut check = false;
+            let mut file: Option<String> = None;
+            for a in &args[2..] {
+                match a.as_str() {
+                    "--write" | "-w" => write = true,
+                    "--check" => check = true,
+                    other if other.starts_with('-') => { eprintln!("unknown option: {other}"); usage(); }
+                    other => file = Some(other.to_string()),
+                }
+            }
+            let file = match file { Some(f) => f, None => usage() };
+            let src = match std::fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => fail(&AilError::new("E_IO", format!("cannot read {file}: {e}"))),
+            };
+            let plan = match parser::parse(&src) {
+                Ok(p) => p,
+                Err(msg) => fail(&AilError::new("E_PARSE", format!("{file}: {msg}"))),
+            };
+            let formatted = ast::format_plan(&plan);
+            if check {
+                if formatted == src {
+                    exit(0);
+                } else {
+                    eprintln!("{}", AilError::new("E_FMT", format!("{file} is not canonically formatted")).to_json());
+                    exit(1);
+                }
+            }
+            if write {
+                if let Err(e) = std::fs::write(&file, &formatted) { fail(&AilError::new("E_IO", format!("write {file}: {e}"))); }
+            } else {
+                print!("{formatted}");
+            }
+            exit(0);
+        }
+        "repl" => {
+            repl();
+            exit(0);
+        }
         _ => usage(),
+    }
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let q = dst.join(entry.file_name());
+        if p.is_dir() { copy_dir_all(&p, &q)?; } else { std::fs::copy(&p, &q)?; }
+    }
+    Ok(())
+}
+
+fn collect_ail2_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() { collect_ail2_files(&p, out); }
+            else if p.extension().and_then(|x| x.to_str()) == Some("ail2") { out.push(p); }
+        }
+    }
+}
+
+fn repl_json(v: &Value) -> String {
+    if let Ok(s) = v.to_json() { return s; }
+    if let Some(m) = v.as_map_ref() {
+        let parts: Vec<String> = m.iter().map(|(k, val)| format!("{}:{}", value::json_quote(k), repl_json(val))).collect();
+        return format!("{{{}}}", parts.join(","));
+    }
+    if let Some(xs) = v.as_list_ref() {
+        let parts: Vec<String> = xs.iter().map(|x| repl_json(x)).collect();
+        return format!("[{}]", parts.join(","));
+    }
+    value::json_quote(&v.display())
+}
+
+fn repl_has_assignment(line: &str) -> bool {
+    let b = line.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' { i += 2; continue; }
+            if c == q { quote = None; }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { b[i - 1] } else { 0 };
+                let next = if i + 1 < b.len() { b[i + 1] } else { 0 };
+                if next != b'=' && next != b'>' && prev != b'=' && prev != b'<' && prev != b'>' && prev != b'!' {
+                    return true;
+                }
+                if next == b'=' { i += 1; }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn repl() {
+    use std::io::{BufRead, IsTerminal};
+    use std::sync::Arc;
+    let interactive = std::io::stdin().is_terminal();
+    let stdin = std::io::stdin();
+    let mut env: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let mut node_sources: Vec<String> = Vec::new();
+    let empty_holes: HashMap<String, Value> = HashMap::new();
+    loop {
+        if interactive { eprint!("ail2> "); let _ = std::io::stderr().flush(); }
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if line.starts_with(':') {
+            match line {
+                ":q" | ":quit" | ":exit" => break,
+                ":help" => {
+                    println!("{}", value::json_quote("commands: :help :env :plan :reset :quit; input: assignment `name = expr` / `name: type = expr` or expression"));
+                }
+                ":env" => {
+                    let parts: Vec<String> = env.iter().map(|(k, v)| format!("{}:{}", value::json_quote(k), repl_json(v))).collect();
+                    println!("{{{}}}", parts.join(","));
+                }
+                ":plan" => {
+                    println!("{}", value::json_quote(&node_sources.join("\n")));
+                }
+                ":reset" => { env.clear(); node_sources.clear(); }
+                other => { eprintln!("{}", AilError::new("E_ARGS", format!("unknown repl command {other}")).to_json()); }
+            }
+            continue;
+        }
+        // Assignment only when there is a top-level single `=` (ignoring ==, =>, <=, >=, !=).
+        let is_assignment = repl_has_assignment(line);
+        let (name_opt, expr, contract) = if is_assignment {
+            match parser::parse(&format!("{line}\n")).ok().and_then(|p| {
+                if p.nodes.len() == 1 { p.nodes.into_iter().next() } else { None }
+            }) {
+                Some(n) => (Some(n.name), n.expr, n.contract),
+                None => {
+                    eprintln!("{}", AilError::new("E_PARSE", format!("cannot parse assignment: {line}")).to_json());
+                    continue;
+                }
+            }
+        } else {
+            match parser::parse(&format!("__repl = {line}\n")).ok().and_then(|p| p.nodes.into_iter().next()) {
+                Some(n) => (None, n.expr, None),
+                None => {
+                    eprintln!("{}", AilError::new("E_PARSE", format!("cannot parse: {line}")).to_json());
+                    continue;
+                }
+            }
+        };
+        let globals = Arc::new(env.clone());
+        match eval::eval_expr_top(&expr, &globals, &[], "repl", &empty_holes) {
+            Ok(v) => {
+                if let Some(ct) = &contract {
+                    if !ct.matches(&v) {
+                        eprintln!("{}", AilError::new("E_CONTRACT", format!("value violates contract {}", ct.show())).with_node("repl").to_json());
+                        continue;
+                    }
+                }
+                if let Some(n) = &name_opt {
+                    env.insert(n.clone(), v.clone());
+                    node_sources.push(line.to_string());
+                    println!("{{\"name\":{},\"value\":{}}}", value::json_quote(n), repl_json(&v));
+                } else {
+                    println!("{}", repl_json(&v));
+                }
+            }
+            Err(e) => eprintln!("{}", e.to_json()),
+        }
     }
 }

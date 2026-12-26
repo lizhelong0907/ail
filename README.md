@@ -1,5 +1,7 @@
 # AIL-2
 
+Tooling: `ail2 test <files-or-dirs>`, `ail2 fmt [--write|--check] <file>`, `ail2 repl`, JSON errors with `deps` provenance, and AOT traces via `AIL2_TRACE=out.jsonl` (see `docs/TOOLING.md`).
+
 A plan-graph language for AI: **no statements, no `if`/`while`, no type-annotation system** — just nodes, dataflow, executable contracts, holes, and provenance. Rust runtime, zero dependencies, parallel by default.
 
 > v0 (S-expression Python implementation, 64 tests) lives in `../ailang` and stays as the reference semantics + benchmark baseline.

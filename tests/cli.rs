@@ -1712,3 +1712,115 @@ v = verify(server["served"] == 5, "raw server served")
     let (code, _, err) = run(&["run", spec_plan.to_str().unwrap(), "--", "--port", "9000", "--verbose", "--name", "alice", "--ratio", "0.5", "p1", "p2"]);
     assert_eq!(code, 0, "cli spec stderr: {err}");
 }
+
+#[test]
+fn cli_test_fmt_repl_deps_and_aot_trace_work() {
+    let dir = tmp_dir("tooling");
+    // error provenance deps in interpreter and AOT
+    let deps_plan = dir.join("deps.ail2");
+    fs::write(&deps_plan, "a = 1\nb = a + 2\nc = verify(b == 99, \"bad\")\n").unwrap();
+    let (code, _, err) = run(&["run", deps_plan.to_str().unwrap()]);
+    assert_eq!(code, 10, "deps interp err: {err}");
+    assert!(err.contains("\"deps\":[\"a\",\"b\"]"), "deps interp json: {err}");
+    let deps_bin = dir.join("deps_bin");
+    let (code, _, err) = run(&["build", deps_plan.to_str().unwrap(), "-o", deps_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "deps build: {err}");
+    let o = Command::new(&deps_bin).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 10);
+    let ae = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(ae.contains("\"deps\":[\"a\",\"b\"]"), "deps aot json: {ae}");
+    // ail2 test runner
+    let tdir = dir.join("testsuite");
+    fs::create_dir_all(tdir.join("sub")).unwrap();
+    fs::write(tdir.join("sub/pass.ail2"), "a = 1\nv = verify(a == 1, \"pass\")\n").unwrap();
+    fs::write(tdir.join("fail.ail2"), "a = 1\nv = verify(a == 2, \"fail\")\n").unwrap();
+    let (code, out, err) = run(&["test", tdir.to_str().unwrap()]);
+    assert_eq!(code, 10, "test dir exit: {err}");
+    assert!(out.contains("\"ok\":false") && out.contains("\"passed\":1") && out.contains("\"failed\":1") && out.contains("\"deps\":[\"a\"]"), "test summary: {out}");
+    let (code, out, _) = run(&["test", tdir.join("sub/pass.ail2").to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert!(out.contains("\"ok\":true") && out.contains("\"passed\":1"), "pass summary: {out}");
+    // fmt canonical + check + write + parse/run
+    let fmt_in = dir.join("fmt.ail2");
+    let src = "a: number = 1+2\nb = map([1,2,3], x => x * 2)\nd = n => when n { 0 => 1, _ if n > 0 => let y = n - 1 in d(y), _ => fail(\"neg\") }\nh = ?{number, hint: \"answer\", must: a == 3}\nm = {\"Content-Type\": \"text/plain\", plain: true}\ns = \"line\\nquote\\\"slash\\\\\"\n";
+    fs::write(&fmt_in, src).unwrap();
+    let (code, formatted, err) = run(&["fmt", fmt_in.to_str().unwrap()]);
+    assert_eq!(code, 0, "fmt stderr: {err}");
+    assert!(formatted.contains("a: number = (1 + 2)") && formatted.contains("\"Content-Type\": \"text/plain\""), "formatted: {formatted}");
+    let fmt_out = dir.join("fmt_out.ail2");
+    fs::write(&fmt_out, &formatted).unwrap();
+    let (code, chk, err) = run(&["check", fmt_out.to_str().unwrap()]);
+    assert_eq!(code, 0, "formatted check: {chk} {err}");
+    let (code, _, _) = run(&["fmt", "--check", fmt_in.to_str().unwrap()]);
+    assert_eq!(code, 1, "noncanonical check should fail");
+    let (code, _, err) = run(&["fmt", "-w", fmt_in.to_str().unwrap()]);
+    assert_eq!(code, 0, "fmt -w: {err}");
+    let (code, _, err) = run(&["fmt", "--check", fmt_in.to_str().unwrap()]);
+    assert_eq!(code, 0, "fmt check after write: {err}");
+    let run_plan = dir.join("fmt_run.ail2");
+    fs::write(&run_plan, "a = 1 + 2\nb = map([1,2,3], x => x * 2)\nc = when b { [2,4,6] => \"yes\", _ => \"no\" }\nv = verify(a == 3 && c == \"yes\", \"fmt roundtrip\")\n").unwrap();
+    let (code, formatted, err) = run(&["fmt", run_plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    fs::write(&run_plan, formatted).unwrap();
+    let (code, _, err) = run(&["run", run_plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "formatted run: {err}");
+    // REPL via piped stdin
+    let mut child = Command::new(bin()).args(["repl"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    use std::io::Write;
+    child.stdin.as_mut().unwrap().write_all(b"x = 1 + 2\nx * 3\nf = (a, b) => a + b\nf(2, 4)\n:env\n:quit\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code().unwrap_or(-1), 0);
+    let ro = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(ro.contains("{\"name\":\"x\",\"value\":3}") && ro.contains("\n9\n") && ro.contains("\n6\n") && ro.contains("\"x\":3"), "repl stdout: {ro}");
+    // AOT trace via AIL2_TRACE
+    let trace_plan = dir.join("trace.ail2");
+    fs::write(&trace_plan, "a = 1\nb = sleep_ms(20)\nc = a + 1\n").unwrap();
+    let trace_bin = dir.join("trace_bin");
+    let (code, _, err) = run(&["build", trace_plan.to_str().unwrap(), "-o", trace_bin.to_str().unwrap()]);
+    assert_eq!(code, 0, "trace build: {err}");
+    let trace_file = dir.join("trace.jsonl");
+    let o = Command::new(&trace_bin).env("AIL2_TRACE", &trace_file).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0);
+    let tr = fs::read_to_string(&trace_file).unwrap();
+    assert!(tr.contains("\"node\":\"a\"") && tr.contains("\"node\":\"b\"") && tr.contains("\"node\":\"c\"") && tr.contains("\"deps\":[\"a\"]") && tr.contains("\"ms\":"), "aot trace: {tr}");
+}
+
+#[test]
+fn module_aliases_manifest_and_vendoring_work() {
+    let dir = tmp_dir("pkg");
+    let src = dir.join("mathsrc");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("main.ail2"), "base = 10\ntwice = base * 2\nadd = x => x + twice\n").unwrap();
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    let main = proj.join("main.ail2");
+    fs::write(&main, "use \"math\" as m\nuse \"math\" as n\nv = verify(m::base == 10 && m::twice == 20 && m::add(5) == 25 && n::base + m::twice == 30, \"aliases\")\n").unwrap();
+    let out = Command::new(bin()).current_dir(&proj).args(["add", "math", src.to_str().unwrap()]).output().unwrap();
+    assert_eq!(out.status.code().unwrap_or(-1), 0, "add stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let out_s = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out_s.contains("\"alias\":\"math\""), "add output: {out_s}");
+    let manifest = fs::read_to_string(proj.join("ail2.json")).unwrap();
+    assert!(manifest.contains("\"math\":\"vendor/math/main.ail2\""), "manifest: {manifest}");
+    assert!(proj.join("vendor/math/main.ail2").is_file());
+    let (code, _, err) = run(&["run", main.to_str().unwrap()]);
+    assert_eq!(code, 0, "alias run stderr: {err}");
+    let bin_path = dir.join("alias_bin");
+    let (code, _, err) = run(&["build", main.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "alias build stderr: {err}");
+    let o = Command::new(&bin_path).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "alias aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    // file module vendoring + manifest resolution
+    let util = dir.join("util.ail2");
+    fs::write(&util, "val = 42\n").unwrap();
+    let use_file = proj.join("use_file.ail2");
+    fs::write(&use_file, "use \"util\" as u\nv = verify(u::val == 42, \"file alias\")\n").unwrap();
+    let out = Command::new(bin()).current_dir(&proj).args(["add", "util", util.to_str().unwrap()]).output().unwrap();
+    assert_eq!(out.status.code().unwrap_or(-1), 0, "add file stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let (code, _, err) = run(&["run", use_file.to_str().unwrap()]);
+    assert_eq!(code, 0, "file alias stderr: {err}");
+    assert!(proj.join("vendor/util.ail2").is_file());
+    // verify fmt preserves aliases
+    let (code, formatted, err) = run(&["fmt", main.to_str().unwrap()]);
+    assert_eq!(code, 0, "fmt aliases stderr: {err}");
+    assert!(formatted.contains("use \"math\" as m") && formatted.contains("use \"math\" as n"), "fmt aliases: {formatted}");
+}

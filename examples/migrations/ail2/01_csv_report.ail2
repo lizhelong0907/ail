@@ -1,0 +1,13 @@
+# Aggregate positive sales rows by region and write a JSON report.
+rows = csv_records(read_file("data/sales.csv"))
+valid = filter(rows, r => int(r["units"]) > 0)
+by_region = fold(valid, {}, (acc, r) => put(acc, r["region"], get_or(acc, r["region"], 0) + int(r["units"]) * int(r["price_cents"])))
+ranked = sort_by(entries(by_region), e => -e[1])
+summary = {
+  rows: len(valid),
+  total_cents: fold(values(by_region), 0, (a, x) => a + x),
+  regions: by_region,
+  top: ranked[0][0]
+}
+w = write_json("out/01_csv_report.json", summary)
+verify(file_size(w) > 0, "wrote 01_csv_report.json")

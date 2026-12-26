@@ -1,0 +1,9 @@
+# Extract an HTML table into structured header + row records.
+doc = html_parse(read_file("data/table.html"))
+trs = html_select(doc, "table tr")
+cells = map(trs, tr => map(html_select(tr, "th, td"), c => node_text(c)))
+headers = cells[0]
+rows = map(slice(cells, 1, len(cells)), row => fold(range(0, len(headers)), {}, (acc, i) => put(acc, headers[i], row[i])))
+result = {headers: headers, rows: rows}
+w = write_json("out/03_html_table.json", result)
+verify(file_size(w) > 0, "wrote 03_html_table.json")

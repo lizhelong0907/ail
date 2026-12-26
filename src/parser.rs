@@ -75,7 +75,12 @@ impl Parser {
             if matches!(self.peek(), Tok::Ident(k) if k == "use") && matches!(self.peek_at(1), Tok::Str(_)) {
                 self.pos += 1;
                 let rel = match self.next() { Tok::Str(s) => s, _ => unreachable!() };
-                uses.push((rel, line));
+                let mut alias: Option<String> = None;
+                if matches!(self.peek(), Tok::Ident(k) if k == "as") {
+                    self.pos += 1;
+                    alias = Some(self.ident()?);
+                }
+                uses.push((rel, line, alias));
                 match self.peek() {
                     Tok::Newline => { self.pos += 1; }
                     Tok::Eof => break,
@@ -409,7 +414,16 @@ impl Parser {
                     let body = self.parse_expr()?;
                     Ok(Expr::Lambda { params, body: Box::new(body) })
                 }
-                _ => Ok(Expr::Ident(name)),
+                _ => {
+                    let mut full = name;
+                    while matches!(self.peek(), Tok::ColonColon) {
+                        self.pos += 1;
+                        let seg = self.ident()?;
+                        full.push_str("::");
+                        full.push_str(&seg);
+                    }
+                    Ok(Expr::Ident(full))
+                }
             },
             Tok::LParen => {
                 let e = self.parse_expr()?;

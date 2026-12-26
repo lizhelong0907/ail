@@ -17,10 +17,20 @@ available in both the interpreter and AOT binaries (the runtime embeds
   rolls back on failure. SQLite write/read calls are tracked by the effect
   checker; either connect them with a data dependency or wrap them in `seq`.
 - **Modules are local files, not a registry.** `use "lib"` searches relative to
-  the importing file (adding `.ail2` when no extension), then directories in
-  `AIL2_PATH` (platform path separator). Diamond imports are loaded once;
-  cycles are `E_IMPORT`. Nodes are merged into the importing plan (flat
-  namespace), keeping plans single-file and dependency-free.
+  the importing file (adding `.ail2` when no extension; directories try
+  `main.ail2`/`mod.ail2`/`lib.ail2`), then `deps` entries in the nearest
+  ancestor `ail2.json`, then directories in `AIL2_PATH` (platform path
+  separator). Diamond imports are loaded once; cycles are `E_IMPORT`.
+  Unaliased imports merge nodes flat into the importing plan. `use "lib" as m`
+  creates a namespace: imported nodes become `m::name`, internal references are
+  rewritten, and expressions reference `m::name`; the same module may be
+  imported under multiple aliases (they are independent copies).
+- **Local vendoring (`ail2.json` + `ail2 add`).** `ail2 add <alias> <file-or-dir>`
+  copies the module into `./vendor/` (`vendor/<alias>.ail2` for files,
+  `vendor/<alias>/` with `main.ail2`/`lib.ail2` for directories) and records
+  `"deps": {"<alias>": "vendor/..."}` in `./ail2.json`. Nearest-ancestor
+  `ail2.json` is consulted during `use` resolution. There is intentionally no
+  central package registry or network fetch.
 
 ## CLI, stdin, logging, debugging
 

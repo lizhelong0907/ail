@@ -5,7 +5,7 @@ pub enum Tok {
     Num(f64),
     Str(String),
     // punctuation / operators
-    LParen, RParen, LBracket, RBracket, LBrace, RBrace, Comma, Colon, Eq, Arrow,
+    LParen, RParen, LBracket, RBracket, LBrace, RBrace, Comma, Colon, ColonColon, Eq, Arrow,
     EqEq, NotEq, Lt, Le, Gt, Ge, Plus, Minus, Star, Slash, Percent, Bang, AndAnd, OrOr,
     Question, Pipe,
     Newline,
@@ -69,7 +69,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             '{' => { out.push(Tok::LBrace); i += 1; }
             '}' => { out.push(Tok::RBrace); i += 1; }
             ',' => { out.push(Tok::Comma); i += 1; }
-            ':' => { out.push(Tok::Colon); i += 1; }
+            ':' => {
+                if i + 1 < b.len() && b[i + 1] == ':' { out.push(Tok::ColonColon); i += 2; }
+                else { out.push(Tok::Colon); i += 1; }
+            }
             '?' => { out.push(Tok::Question); i += 1; }
             '|' => {
                 if i + 1 < b.len() && b[i + 1] == '|' { out.push(Tok::OrOr); i += 2; }

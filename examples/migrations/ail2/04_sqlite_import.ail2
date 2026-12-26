@@ -1,0 +1,13 @@
+# Import orders CSV into SQLite and aggregate paid sales by region.
+rows = csv_records(read_file("data/orders.csv"))
+db = "out/orders.db"
+inserts = map(rows, r => {sql: "INSERT INTO orders VALUES (?,?,?,?)", params: [int(r["order_id"]), r["region"], int(r["amount_cents"]), r["status"]]})
+runs = seq([
+  fn() => sqlite_exec(db, "CREATE TABLE orders (id INTEGER, region TEXT, amount INTEGER, status TEXT)"),
+  fn() => sqlite_batch(db, inserts),
+  fn() => sqlite_query(db, "SELECT region, SUM(amount) AS total, COUNT(*) AS count FROM orders WHERE status = 'paid' GROUP BY region ORDER BY region"),
+  fn() => sqlite_query(db, "SELECT COUNT(*) AS n FROM orders")
+])
+result = {rows: runs[2], all_count: runs[3][0]["n"]}
+w = write_json("out/04_sqlite_import.json", result)
+verify(file_size(w) > 0, "wrote 04_sqlite_import.json")

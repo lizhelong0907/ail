@@ -12,11 +12,12 @@ pub struct AilError {
     pub msg: String,
     pub node: Option<String>,
     pub line: Option<usize>,
+    pub deps: Vec<String>,
 }
 
 impl AilError {
     pub fn new(code: &'static str, msg: impl Into<String>) -> Self {
-        AilError { code, msg: msg.into(), node: None, line: None }
+        AilError { code, msg: msg.into(), node: None, line: None, deps: Vec::new() }
     }
     pub fn with_node(mut self, n: &str) -> Self {
         if self.node.is_none() { self.node = Some(n.to_string()); }
@@ -24,6 +25,10 @@ impl AilError {
     }
     pub fn with_line(mut self, line: usize) -> Self {
         if self.line.is_none() { self.line = Some(line); }
+        self
+    }
+    pub fn with_deps(mut self, deps: Vec<String>) -> Self {
+        if self.deps.is_empty() { self.deps = deps; }
         self
     }
     pub fn exit_code(&self) -> i32 {
@@ -39,7 +44,8 @@ impl AilError {
             None => "null".into(),
         };
         let line = match self.line { Some(l) => l.to_string(), None => "null".into() };
-        format!("{{\"code\":{},\"node\":{},\"line\":{},\"msg\":{}}}", json_quote(self.code), node, line, json_quote(&self.msg))
+        let deps: Vec<String> = self.deps.iter().map(|d| json_quote(d)).collect();
+        format!("{{\"code\":{},\"node\":{},\"line\":{},\"deps\":[{}],\"msg\":{}}}", json_quote(self.code), node, line, deps.join(","), json_quote(&self.msg))
     }
 }
 
@@ -985,24 +991,27 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
             return Err(AilError::new("E_CYCLE", "dependency cycle detected in plan"));
         }
         let base = Arc::new(values.clone());
-        let results: Vec<Result<(String, Value, u128, Option<bool>), AilError>> = std::thread::scope(|scope| {
+        let results: Vec<Result<(String, Value, u128, Option<bool>), (String, AilError)>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for name in &layer {
                 let node = by_name[name].clone();
                 let base = Arc::clone(&base);
                 let holes = Arc::clone(&holes);
                 let deps_for_node = deps[name].clone();
-                handles.push(scope.spawn(move || -> Result<(String, Value, u128, Option<bool>), AilError> {
+                handles.push(scope.spawn(move || -> Result<(String, Value, u128, Option<bool>), (String, AilError)> {
                     let _ = deps_for_node;
                     let t0 = Instant::now();
-                    let v = eval_expr_top(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line))?;
+                    let v = match eval_expr_top(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line)) {
+                        Ok(v) => v,
+                        Err(e) => return Err((node.name.clone(), e)),
+                    };
                     let ms = t0.elapsed().as_millis();
                     let contract_ok = if let Some(c) = &node.contract {
                         if !c.matches(&v) {
-                            return Err(AilError::new(
+                            return Err((node.name.clone(), AilError::new(
                                 "E_CONTRACT",
                                 format!("node `{}` violates contract {} (got {})", node.name, c.show(), v.display()),
-                            ).with_node(&node.name).with_line(node.line));
+                            ).with_node(&node.name).with_line(node.line)));
                         }
                         Some(true)
                     } else { None };
@@ -1023,7 +1032,16 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
                     done.insert(name.clone());
                     remaining.remove(&name);
                 }
-                Err(e) => return Err(e),
+                Err((failed_node, e)) => {
+                    let mut seen = std::collections::BTreeSet::new();
+                    let mut stack: Vec<String> = deps.get(&failed_node).cloned().unwrap_or_default();
+                    while let Some(d) = stack.pop() {
+                        if seen.insert(d.clone()) {
+                            if let Some(ds) = deps.get(&d) { for x in ds { stack.push(x.clone()); } }
+                        }
+                    }
+                    return Err(e.with_deps(seen.into_iter().collect()));
+                }
             }
         }
     }
