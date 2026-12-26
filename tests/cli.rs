@@ -8470,3 +8470,65 @@ print("ad-ok", ok)
     assert_eq!(ao.status.code(), Some(0), "autodiff AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "autodiff interp/AOT mismatch");
 }
+
+#[test]
+fn flac_decode_works_in_interp_and_aot() {
+    let dir = tmp_dir("flac");
+    let src = r##"use "std/audio" as au
+a0 = au::flac_decode(read_bytes("__F0__"))
+a1 = au::flac_decode(read_bytes("__F1__"))
+a2 = au::flac_decode(read_bytes("__F2__"))
+a3 = au::flac_decode(read_bytes("__F3__"))
+a4 = au::flac_decode(read_bytes("__F4__"))
+a5 = au::flac_decode(read_bytes("__F5__"))
+a6 = au::flac_decode(read_bytes("__F6__"))
+a7 = au::flac_decode(read_bytes("__F7__"))
+ws = (a, sc) => round(sum(map(range(len(a["samples"])), fn(i) => (i + 1) * a["samples"][i] * sc)))
+w0 = ws(a0, 32768)
+w1 = ws(a1, 32768)
+w2 = ws(a2, 2147483648)
+w3 = ws(a3, 32768)
+w4 = ws(a4, 32768)
+w5 = ws(a5, 32768)
+w6 = ws(a6, 32768)
+w7 = ws(a7, 32768)
+ok = verify(
+  a0["rate"] == 8000 and a0["channels"] == 1 and a0["bits_per_sample"] == 16 and len(a0["samples"]) == 1600
+  and abs(a0["samples"][1] - 5550 / 32768) < 1e-12 and abs(a0["samples"][2] - 10443 / 32768) < 1e-12
+  and w0 == -75099200
+  and a1["rate"] == 8000 and a1["channels"] == 1 and len(a1["samples"]) == 1600 and w1 == -100229200
+  and a2["rate"] == 8000 and a2["channels"] == 1 and a2["bits_per_sample"] == 24 and len(a2["samples"]) == 800
+  and abs(a2["samples"][1] - 915724032 / 2147483648) < 1e-12 and w2 == 173447106256640
+  and a3["channels"] == 2 and len(a3["samples"]) == 2400 and w3 == -199280400
+  and a4["channels"] == 2 and len(a4["samples"]) == 3200 and w4 == -269715200
+  and a5["channels"] == 2 and len(a5["samples"]) == 3200 and w5 == -269715200
+  and a6["channels"] == 2 and len(a6["samples"]) == 3200 and w6 == -269715200
+  and a7["channels"] == 2 and len(a7["samples"]) == 3200 and w7 == -269715200
+  and attempt(fn() => au::flac_decode(bytes_from_text("nope")), e => e["code"]) == "E_AUDIO",
+  "flac decode"
+)
+print("flac-ok", ok)
+"##;
+    let src = src
+        .replace("__F0__", dir.join("f0.flac").to_str().unwrap());
+    for (i, n) in ["flac_mono_fixed.flac", "flac_mono_lpc.flac", "flac_noise24.flac", "flac_stereo_ms.flac", "flac_st_indep.flac", "flac_st_left_side.flac", "flac_st_right_side.flac", "flac_st_mid_side.flac"].iter().enumerate() {
+        std::fs::copy(Path::new("tests/fixtures").join(n), dir.join(format!("f{i}.flac"))).unwrap();
+    }
+    let src = src
+        .replace("__F1__", dir.join("f1.flac").to_str().unwrap())
+        .replace("__F2__", dir.join("f2.flac").to_str().unwrap())
+        .replace("__F3__", dir.join("f3.flac").to_str().unwrap())
+        .replace("__F4__", dir.join("f4.flac").to_str().unwrap())
+        .replace("__F5__", dir.join("f5.flac").to_str().unwrap())
+        .replace("__F6__", dir.join("f6.flac").to_str().unwrap())
+        .replace("__F7__", dir.join("f7.flac").to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "flac interp failed: {ierr}");
+    assert!(iout.contains("flac-oktrue"), "flac stdout: {iout}");
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "flac AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "flac AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "flac interp/AOT mismatch");
+}

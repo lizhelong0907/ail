@@ -19,6 +19,7 @@
 #   au::audio_rms(a) -> number, audio_peak(a) -> number
 #   au::audio_fade(a, fade_in_s, fade_out_s) -> audio
 #   au::audio_tone(rate, freq_hz, seconds, amp) -> mono audio
+#   au::flac_decode(bytes) -> audio             (fLaC; fixed/LPC/constant/verbatim subframes, Rice/Rice2, mid/side stereo, 8/12/16/20/24-bit)
 # Errors: fail(..., "audio") -> E_AUDIO; bad arguments -> E_ARGS/E_TYPE.
 
 _wav_rd_u16le = (bs, off) => bs[off] + bs[off + 1] * 256
@@ -345,6 +346,365 @@ audio_tone = (rate, freq, seconds, amp) => (
     false => (
       let frames = int(floor(rate * seconds)) in
       {rate: rate, channels: 1, samples: flat_map(range(frames), fn(i) => amp * sin(2 * pi() * freq * i / rate))}
+    )
+  }
+)
+# ---------------- FLAC decoder (subset: fixed/LPC/constant/verbatim subframes, rice/rice2, mid/side) ----------------
+_fl_p2 = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296, 8589934592, 17179869184, 34359738368, 68719476736, 137438953472, 274877906944, 549755813888, 1099511627776]
+
+_fl_getbits = (bs, bp, n) => (
+  let st = loop_while([0, bp, 0], fn(s) => s[2] < n, fn(s) => (
+    let idx = floor(s[1] / 8) in
+    when idx >= len(bs) { true => fail("flac_decode: truncated bitstream", "audio"), false => (
+      let bit = floor(bs[idx] / _fl_p2[7 - (s[1] % 8)]) % 2 in
+      [s[0] * 2 + bit, s[1] + 1, s[2] + 1]
+    ) }
+  )) in
+  [st[0], st[1]]
+)
+
+_fl_signed = (v, n) => when n < 1 { true => 0, false => (
+  let half = _fl_p2[n - 1] in
+  when v >= half { true => v - _fl_p2[n], false => v }
+) }
+
+_fl_rbits_s = (bs, bp, n) => (
+  let r = _fl_getbits(bs, bp, n) in
+  [_fl_signed(r[0], n), r[1]]
+)
+
+_fl_unary = (bs, bp) => (
+  let st = loop_while({bp: bp, q: 0, done: false}, fn(s) => not s["done"] and s["bp"] < len(bs) * 8, fn(s) => (
+    let r = _fl_getbits(bs, s["bp"], 1) in
+    when r[0] == 1 {
+      true => {bp: r[1], q: s["q"], done: true},
+      false => {bp: r[1], q: s["q"] + 1, done: false}
+    }
+  )) in
+  when st["done"] { true => st, false => fail("flac_decode: truncated unary code", "audio") }
+)
+
+_fl_skip_utf8 = (bs, bp) => (
+  let r = _fl_getbits(bs, bp, 8) in
+  let b = r[0] in
+  let extra = when b < 128 { true => 0, false => when b < 192 { true => fail("flac_decode: invalid UTF-8 frame number", "audio"), false => when b < 224 { true => 1, false => when b < 240 { true => 2, false => when b < 248 { true => 3, false => when b < 252 { true => 4, false => when b < 254 { true => 5, false => when b == 254 { true => 6, false => fail("flac_decode: invalid UTF-8 frame number", "audio") } } } } } } } } in
+  fold(range(extra), r[1], fn(p, _) => (_fl_getbits(bs, p, 8))[1])
+)
+
+_fl_rice_block = (bs, bp, count, kbits) => (
+  let esc = _fl_p2[kbits] - 1 in
+  let par = _fl_getbits(bs, bp, kbits) in
+  let param = par[0] in
+  let bp1 = par[1] in
+  let out = vec_new() in
+  when param == esc {
+    true => (
+      let r5 = _fl_getbits(bs, bp1, 5) in
+      let nb = r5[0] in
+      let bp2 = r5[1] in
+      when nb == 0 {
+        true => (let _ = fold(range(count), nil, fn(_, _) => (let _ = vec_push(out, 0) in nil)) in {bp: bp2, vals: vec_to_list(out)}),
+        false => (
+          let st = loop_while([bp2, 0], fn(s) => s[1] < count, fn(s) => (
+            let r = _fl_rbits_s(bs, s[0], nb) in
+            let _ = vec_push(out, r[0]) in
+            [r[1], s[1] + 1]
+          )) in
+          {bp: st[0], vals: vec_to_list(out)}
+        )
+      }
+    ),
+    false => (
+      let st = loop_while([bp1, 0], fn(s) => s[1] < count, fn(s) => (
+        let u = _fl_unary(bs, s[0]) in
+        let r = _fl_getbits(bs, u["bp"], param) in
+        let uv = u["q"] * _fl_p2[param] + r[0] in
+        let sv = when uv % 2 == 0 { true => floor(uv / 2), false => -floor((uv + 1) / 2) } in
+        let _ = vec_push(out, sv) in
+        [r[1], s[1] + 1]
+      )) in
+      {bp: st[0], vals: vec_to_list(out)}
+    )
+  }
+)
+
+_fl_residual = (bs, bp, block_size, order, method, po) => (
+  let kbits = when method { 0 => 4, 1 => 5, _ => fail("flac_decode: bad residual coding method", "audio") } in
+  let parts = _fl_p2[po] in
+  let psize = floor(block_size / parts) in
+  when psize * parts != block_size { true => fail("flac_decode: block size not divisible by partition order", "audio"), false => (
+    let out = vec_new() in
+    let st = loop_while({p: 0, bp: bp}, fn(s) => s["p"] < parts, fn(s) => (
+      let n = when s["p"] == 0 { true => psize - order, false => psize } in
+      when n < 0 { true => fail("flac_decode: invalid partition sample count", "audio"), false => (
+        let r = _fl_rice_block(bs, s["bp"], n, kbits) in
+        let _ = vec_extend(out, r["vals"]) in
+        {p: s["p"] + 1, bp: r["bp"]}
+      )}
+    )) in
+    {bp: st["bp"], vals: vec_to_list(out)}
+  )}
+)
+
+_fl_fixed_recon = (warm, res, order) => (
+  let v = vec_new() in
+  let _ = vec_extend(v, warm) in
+  let _ = fold(res, nil, fn(_, r) => (
+    let L = vec_len(v) in
+    let pred = when order {
+      0 => 0,
+      1 => vec_get(v, L - 1),
+      2 => 2 * vec_get(v, L - 1) - vec_get(v, L - 2),
+      3 => 3 * vec_get(v, L - 1) - 3 * vec_get(v, L - 2) + vec_get(v, L - 3),
+      _ => 4 * vec_get(v, L - 1) - 6 * vec_get(v, L - 2) + 4 * vec_get(v, L - 3) - vec_get(v, L - 4)
+    } in
+    let _ = vec_push(v, pred + r) in
+    nil
+  )) in
+  vec_to_list(v)
+)
+
+_fl_lpc_recon = (warm, res, coeffs, shift, order) => (
+  when shift < 0 or shift > 40 { true => fail("flac_decode: invalid LPC shift", "audio"), false => (
+    let v = vec_new() in
+    let _ = vec_extend(v, warm) in
+    let _ = fold(res, nil, fn(_, r) => (
+      let L = vec_len(v) in
+      let pred = fold(range(order), 0, fn(acc, j) => acc + coeffs[j] * vec_get(v, L - 1 - j)) in
+      let s = floor(pred / _fl_p2[shift]) + r in
+      let _ = vec_push(v, s) in
+      nil
+    )) in
+    vec_to_list(v)
+  )}
+)
+
+_fl_read_samples = (bs, bp, n, nbits) => (
+  let out = vec_new() in
+  let st = loop_while([bp, 0], fn(s) => s[1] < n, fn(s) => (
+    let r = _fl_rbits_s(bs, s[0], nbits) in
+    let _ = vec_push(out, r[0]) in
+    [r[1], s[1] + 1]
+  )) in
+  {bp: st[0], vals: vec_to_list(out)}
+)
+
+_fl_subframe = (bs, bp, bps, block_size) => (
+  let z = _fl_getbits(bs, bp, 1) in
+  when z[0] != 0 { true => fail("flac_decode: bad subframe zero bit", "audio"), false => (
+    let ty = _fl_getbits(bs, z[1], 6) in
+    let typ = ty[0] in
+    let wf = _fl_getbits(bs, ty[1], 1) in
+    let wflag = wf[0] in
+    let bp1 = wf[1] in
+    let wres = when wflag == 1 { true => (let u = _fl_unary(bs, bp1) in [u["q"] + 1, u["bp"]]), false => [0, bp1] } in
+    let wasted = wres[0] in
+    let bp2 = wres[1] in
+    let eff = bps - wasted in
+    when eff < 1 or eff > 32 { true => fail("flac_decode: invalid wasted-bits count", "audio"), false => (
+      let sh = s => s * _fl_p2[wasted] in
+      when typ == 0 {
+        true => (
+          let r = _fl_rbits_s(bs, bp2, eff) in
+          {bp: r[1], samples: map(range(block_size), fn(_) => sh(r[0]))}
+        ),
+        false => when typ == 1 {
+          true => (
+            let r = _fl_read_samples(bs, bp2, block_size, eff) in
+            {bp: r["bp"], samples: map(r["vals"], fn(x) => sh(x))}
+          ),
+          false => when typ >= 8 and typ <= 12 {
+            true => (
+              let order = typ - 8 in
+              let wr = _fl_read_samples(bs, bp2, order, eff) in
+              let m = _fl_getbits(bs, wr["bp"], 2) in
+              let method = m[0] in
+              let pr = _fl_getbits(bs, m[1], 4) in
+              let po = pr[0] in
+              let rr = _fl_residual(bs, pr[1], block_size, order, method, po) in
+              let rec = _fl_fixed_recon(wr["vals"], rr["vals"], order) in
+              {bp: rr["bp"], samples: map(rec, fn(x) => sh(x))}
+            ),
+            false => when typ >= 32 {
+              true => (
+                let order = (typ % 32) + 1 in
+                let wr = _fl_read_samples(bs, bp2, order, eff) in
+                let pr = _fl_getbits(bs, wr["bp"], 4) in
+                let pminus = pr[0] in
+                when pminus == 15 { true => fail("flac_decode: invalid LPC precision", "audio"), false => (
+                  let prec = pminus + 1 in
+                  let sr = _fl_getbits(bs, pr[1], 5) in
+                  let shift = sr[0] in
+                  let cr = _fl_read_samples(bs, sr[1], order, prec) in
+                  let m = _fl_getbits(bs, cr["bp"], 2) in
+                  let method = m[0] in
+                  let po_r = _fl_getbits(bs, m[1], 4) in
+                  let rr = _fl_residual(bs, po_r[1], block_size, order, method, po_r[0]) in
+                  let rec = _fl_lpc_recon(wr["vals"], rr["vals"], cr["vals"], shift, order) in
+                  {bp: rr["bp"], samples: map(rec, fn(x) => sh(x))}
+                )}
+              ),
+              false => fail("flac_decode: reserved subframe type " + str(typ), "audio")
+            }
+          }
+        }
+      }
+    )}
+  )}
+)
+
+_fl_decode_frame = (bs, start, sinfo) => (
+  let h = _fl_getbits(bs, start * 8, 16) in
+  let hv = h[0] in
+  when floor(hv / 4) != 16382 or floor(hv / 2) % 2 != 0 {
+    true => fail("flac_decode: bad frame sync", "audio"),
+    false => (
+      let bp = h[1] in
+      let rb = _fl_getbits(bs, bp, 4) in
+      let bcode = rb[0] in
+      let rr = _fl_getbits(bs, rb[1], 4) in
+      let rcode = rr[0] in
+      let rc = _fl_getbits(bs, rr[1], 4) in
+      let ccode = rc[0] in
+      let rs = _fl_getbits(bs, rc[1], 3) in
+      let scode = rs[0] in
+      let rz = _fl_getbits(bs, rs[1], 1) in
+      let _ = when rz[0] != 0 { true => fail("flac_decode: reserved frame header bit set", "audio"), _ => nil } in
+      let bp1 = _fl_skip_utf8(bs, rz[1]) in
+      let be = when bcode { 6 => 8, 7 => 16, _ => 0 } in
+      let re = when rcode { 12 => 8, 13 => 16, 14 => 16, _ => 0 } in
+      let br = when be > 0 { true => _fl_getbits(bs, bp1, be), false => [0, bp1] } in
+      let block_size = when bcode {
+        1 => 192,
+        2 => 576,
+        3 => 1152,
+        4 => 2304,
+        5 => 4608,
+        6 => br[0] + 1,
+        7 => br[0] + 1,
+        _ => 256 * _fl_p2[bcode - 8]
+      } in
+      let rr2 = when re > 0 { true => _fl_getbits(bs, br[1], re), false => [0, br[1]] } in
+      let rate = when rcode {
+        0 => sinfo["rate"],
+        1 => 88200,
+        2 => 176400,
+        3 => 192000,
+        4 => 8000,
+        5 => 16000,
+        6 => 22050,
+        7 => 24000,
+        8 => 32000,
+        9 => 44100,
+        10 => 48000,
+        11 => 96000,
+        12 => rr2[0] * 1000,
+        13 => rr2[0],
+        _ => rr2[0] * 10
+      } in
+      let nch = when ccode <= 7 { true => ccode + 1, false => 2 } in
+      let bps = when scode {
+        0 => sinfo["bps"],
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        _ => fail("flac_decode: invalid frame sample-size code", "audio")
+      } in
+      let ch_bps = when ccode {
+        8 => [bps, bps + 1],
+        9 => [bps + 1, bps],
+        10 => [bps, bps + 1],
+        _ => map(range(nch), fn(_) => bps)
+      } in
+      let crc8 = _fl_getbits(bs, rr2[1], 8) in
+      let chans = vec_new() in
+      let st = loop_while([crc8[1], 0], fn(s) => s[1] < nch, fn(s) => (
+        let r = _fl_subframe(bs, s[0], ch_bps[s[1]], block_size) in
+        let _ = vec_push(chans, r["samples"]) in
+        [r["bp"], s[1] + 1]
+      )) in
+      let aligned_bits = floor((st[0] + 7) / 8) * 8 in
+      let next_off = floor(aligned_bits / 8) + 2 in
+      when next_off > len(bs) { true => fail("flac_decode: truncated frame footer", "audio"), false => {
+        rate: rate, channels: nch, bits: bps, block_size: block_size, ccode: ccode,
+        ch_samples: vec_to_list(chans), next: next_off
+      }}
+    )
+  }
+)
+
+_fl_interleave = (chans, nch, block_size, ccode, bps) => (
+  let scale = _fl_p2[bps - 1] in
+  when ccode <= 7 {
+    true => flat_map(range(block_size), fn(i) => map(range(nch), fn(c) => chans[c][i] / scale)),
+    false => flat_map(range(block_size), fn(i) => (
+      let a = chans[0][i] in
+      let b = chans[1][i] in
+      when ccode {
+        8 => (let l = a in let r = l - b in [l / scale, r / scale]),
+        9 => (let r = b in let l = a + r in [l / scale, r / scale]),
+        _ => (
+          let mid = a in
+          let side = b in
+          let l = floor((2 * mid + side + 1) / 2) in
+          let r = l - side in
+          [l / scale, r / scale]
+        )
+      }
+    ))
+  }
+)
+
+flac_decode = bytes => (
+  let bs = bytes_to_ints(bytes) in
+  when len(bs) < 42 or bytes_to_text(bytes_slice(bytes, 0, 4)) != "fLaC" {
+    true => fail("flac_decode: not a FLAC stream", "audio"),
+    false => (
+      let meta = loop_while({off: 4, info: nil, done: false}, fn(s) => not s["done"] and s["off"] + 4 <= len(bs), fn(s) => (
+        let off = s["off"] in
+        let h = bs[off] in
+        let last = h >= 128 in
+        let typ = h % 128 in
+        let sz = bs[off + 1] * 65536 + bs[off + 2] * 256 + bs[off + 3] in
+        let p = off + 4 in
+        when p + sz > len(bs) { true => fail("flac_decode: truncated metadata block", "audio"), false => (
+          let info = when typ == 0 {
+            true => (
+              when sz < 34 { true => fail("flac_decode: short STREAMINFO", "audio"), false => (
+                let rate = bs[p + 10] * 4096 + bs[p + 11] * 16 + floor(bs[p + 12] / 16) in
+                let ch = floor(bs[p + 12] / 2) % 8 + 1 in
+                let bps = (bs[p + 12] % 2) * 16 + floor(bs[p + 13] / 16) + 1 in
+                let total = (bs[p + 13] % 16) * 4294967296 + bs[p + 14] * 16777216 + bs[p + 15] * 65536 + bs[p + 16] * 256 + bs[p + 17] in
+                {rate: rate, channels: ch, bps: bps, total: total}
+              )}
+            ),
+            false => s["info"]
+          } in
+          {off: p + sz, info: info, done: last}
+        )}
+      )) in
+      when meta["info"] == nil { true => fail("flac_decode: missing STREAMINFO", "audio"), false => (
+        let sinfo = meta["info"] in
+        let start_off = meta["off"] in
+        let out = vec_new() in
+        let st = loop_while({off: start_off}, fn(s) => s["off"] + 2 <= len(bs) and bs[s["off"]] == 255 and floor(bs[s["off"] + 1] / 4) == 62, fn(s) => (
+          let fr = _fl_decode_frame(bs, s["off"], sinfo) in
+          let ccode = fr["ccode"] in
+          let inter = _fl_interleave(fr["ch_samples"], fr["channels"], fr["block_size"], ccode, fr["bits"]) in
+          let _ = vec_extend(out, inter) in
+          {off: fr["next"]}
+        )) in
+        when vec_len(out) < 1 { true => fail("flac_decode: no audio frames", "audio"), false => (
+          let ch = sinfo["channels"] in
+          let total_out = vec_len(out) in
+          when total_out % ch != 0 { true => fail("flac_decode: channel count mismatch", "audio"), false => {
+            rate: sinfo["rate"], channels: ch, bits_per_sample: sinfo["bps"],
+            samples: vec_to_list(out)
+          }}
+        )}
+      )}
     )
   }
 )
