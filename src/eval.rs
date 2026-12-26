@@ -116,7 +116,7 @@ pub const BUILTINS: &[&str] = &[
     "sqlite_query", "sqlite_exec", "sqlite_batch", "seq", "http_serve", "ws_exchange", "ws_serve",
     "shared_state_get", "shared_state_set", "shared_state_delete", "shared_state_update", "shared_state_incr", "shared_state_list", "shared_state_tx", "shared_state_wait",
     "checksum16", "ipv4_packet_build", "ipv4_packet_parse", "udp_packet_build", "udp_packet_parse", "icmp_echo_build", "icmp_packet_parse",
-    "raw_socket_open", "raw_send_to", "raw_recv_from", "raw_close",
+    "raw_socket_open", "raw_send_to", "raw_recv_from", "raw_close", "systemd_unit",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -511,6 +511,7 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "raw_send_to" => (3, 4),
         "raw_recv_from" => (1, 3),
         "raw_close" => (1, 1),
+        "systemd_unit" => (1, 1),
         "seq" => (1, 1),
         "http_serve" => (2, 3),
         "ws_exchange" => (2, 3),
@@ -1398,7 +1399,7 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::Call(f, args) => match &**f {
             Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "read_bytes_range" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "bytes_from_f64" | "bytes_from_f32" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "chacha20_xor" | "chacha20_poly1305_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes" | "x25519" | "ed25519_public" | "ed25519_sign" | "poly1305" | "ipv4_packet_build" | "udp_packet_build" | "icmp_echo_build") => Some("bytes"),
             Expr::Ident(n) if matches!(n.as_str(), "ed25519_verify" | "rsa_verify_sha256" | "ecdsa_p256_verify" | "shared_state_delete" | "raw_close") => Some("bool"),
-            Expr::Ident(n) if matches!(n.as_str(), "str" | "json" | "type" | "upper" | "lower" | "trim" | "replace" | "join" | "read_file" | "b64_encode" | "hex_encode" | "url_encode") => Some("string"),
+            Expr::Ident(n) if matches!(n.as_str(), "str" | "json" | "type" | "upper" | "lower" | "trim" | "replace" | "join" | "read_file" | "b64_encode" | "hex_encode" | "url_encode" | "systemd_unit") => Some("string"),
             Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines" | "crc32" | "find_index" | "shared_state_incr" | "checksum16" | "raw_socket_open" | "raw_send_to") => Some("number"),
             Expr::Ident(n) if matches!(n.as_str(), "split" | "lines" | "keys" | "entries" | "values" | "range" | "sort" | "map" | "filter" | "glob" | "args" | "uniq" | "rev" | "flat_map" | "ffi_define_structs") => Some("list"),
             Expr::Ident(n) if matches!(n.as_str(), "put" | "merge" | "parse_query" | "parse_url" | "date_parts" | "dict_to_map" | "ffi_parse_header" | "ffi_load_header" | "daemonize" | "shared_state_set" | "shared_state_update" | "shared_state_list" | "shared_state_tx" | "shared_state_wait" | "ipv4_packet_parse" | "udp_packet_parse" | "icmp_packet_parse" | "raw_recv_from") => Some("map"),

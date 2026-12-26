@@ -260,6 +260,7 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "re_replace" => Some(b_re_replace(args, node)),
         "re_split" => Some(b_re_split(args, node)),
         "sqlite_query" => Some(b_sqlite_query(args, node)),
+        "systemd_unit" => Some(b_systemd_unit(args, node)),
         "checksum16" => Some(b_checksum16(args, node)),
         "ipv4_packet_build" => Some(b_ipv4_packet_build(args, node)),
         "ipv4_packet_parse" => Some(b_ipv4_packet_parse(args, node)),
@@ -13989,6 +13990,127 @@ fn b_raw_close(args: &[Value], node: &str) -> Result<Value, AilError> {
     {
         Ok(Value::Bool(false))
     }
+}
+
+
+// ---------------- systemd unit generation ----------------
+
+fn sd_exec_quote(s: &str) -> String {
+    let simple = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '=' | '+' | ',' | '@' | '~'));
+    if simple { return s.to_string(); }
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn sd_env_quote(v: &str) -> String {
+    let mut out = String::from("\"");
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn b_systemd_unit(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("systemd_unit", args, 1, 1, node)?;
+    let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "systemd_unit: opts must be a map", node))?;
+    let raw_name = m.get("name").and_then(|v| v.as_str_ref()).unwrap_or("ail2-app");
+    let name = raw_name.strip_suffix(".service").unwrap_or(raw_name);
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err(err("E_TYPE", format!("systemd_unit: invalid unit name `{raw_name}` (letters, digits, -, _, . only)"), node));
+    }
+    let mut exec_line: Option<String> = None;
+    if let Some(plan) = m.get("plan").and_then(|v| v.as_str_ref()) {
+        if plan.trim().is_empty() { return Err(err("E_TYPE", "systemd_unit: plan must not be empty", node)); }
+        let exe = std::env::current_exe().map_err(|e| err("E_IO", format!("systemd_unit: cannot locate current binary: {e}"), node))?;
+        let mut parts = vec![sd_exec_quote(&exe.to_string_lossy()), "run".to_string(), sd_exec_quote(plan)];
+        if let Some(xs) = m.get("args") {
+            for a in list_of(xs).ok_or_else(|| err("E_TYPE", "systemd_unit: args must be a list of strings", node))? {
+                let sv = a.as_str_ref().ok_or_else(|| err("E_TYPE", "systemd_unit: args must be a list of strings", node))?;
+                parts.push(sd_exec_quote(sv));
+            }
+        }
+        exec_line = Some(parts.join(" "));
+    } else if let Some(bin) = m.get("binary").and_then(|v| v.as_str_ref()) {
+        if bin.trim().is_empty() { return Err(err("E_TYPE", "systemd_unit: binary must not be empty", node)); }
+        let mut parts = vec![sd_exec_quote(bin)];
+        if let Some(xs) = m.get("args") {
+            for a in list_of(xs).ok_or_else(|| err("E_TYPE", "systemd_unit: args must be a list of strings", node))? {
+                let sv = a.as_str_ref().ok_or_else(|| err("E_TYPE", "systemd_unit: args must be a list of strings", node))?;
+                parts.push(sd_exec_quote(sv));
+            }
+        }
+        exec_line = Some(parts.join(" "));
+    } else if let Some(cmd) = m.get("command").and_then(|v| v.as_str_ref()) {
+        if cmd.trim().is_empty() { return Err(err("E_TYPE", "systemd_unit: command must not be empty", node)); }
+        exec_line = Some(cmd.to_string());
+    }
+    let exec_line = exec_line.ok_or_else(|| err("E_TYPE", "systemd_unit: opts requires one of plan, binary, command", node))?;
+    let desc = m.get("description").and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| format!("AIL-2 service {name}"));
+    let after: Vec<String> = match m.get("after") {
+        None => vec!["network.target".to_string()],
+        Some(v) if v.is_nil() => vec!["network.target".to_string()],
+        Some(v) => {
+            if let Some(s) = v.as_str_ref() { vec![s.to_string()] }
+            else if let Some(xs) = list_of(v) { xs.iter().map(|x| x.display()).collect() }
+            else { return Err(err("E_TYPE", "systemd_unit: after must be a string or list of strings", node)); }
+        }
+    };
+    let stype = m.get("type").and_then(|v| v.as_str_ref()).unwrap_or("simple");
+    let restart = m.get("restart").and_then(|v| v.as_str_ref()).unwrap_or("on-failure");
+    let restart_sec = m.get("restart_sec").and_then(|v| v.as_int().map(|i| i.to_string()).or_else(|| v.as_num().map(|n| format!("{n}")))).unwrap_or_else(|| "5".to_string());
+    let wanted_by: Vec<String> = match m.get("wanted_by") {
+        None => vec!["default.target".to_string()],
+        Some(v) if v.is_nil() => vec!["default.target".to_string()],
+        Some(v) => {
+            if let Some(s) = v.as_str_ref() { vec![s.to_string()] }
+            else if let Some(xs) = list_of(v) { xs.iter().map(|x| x.display()).collect() }
+            else { return Err(err("E_TYPE", "systemd_unit: wanted_by must be a string or list of strings", node)); }
+        }
+    };
+    let mut out = String::new();
+    out.push_str("# Generated by AIL-2 systemd_unit\n");
+    out.push_str("[Unit]\n");
+    out.push_str(&format!("Description={}\n", desc.replace('%', "%%")));
+    if !after.is_empty() { out.push_str(&format!("After={}\n", after.join(" "))); }
+    out.push_str("\n[Service]\n");
+    out.push_str(&format!("Type={stype}\n"));
+    out.push_str(&format!("ExecStart={exec_line}\n"));
+    if let Some(wd) = m.get("workdir").and_then(|v| v.as_str_ref()) {
+        if !wd.is_empty() { out.push_str(&format!("WorkingDirectory={wd}\n")); }
+    }
+    if let Some(u) = m.get("user").and_then(|v| v.as_str_ref()) { if !u.is_empty() { out.push_str(&format!("User={u}\n")); } }
+    if let Some(g) = m.get("group").and_then(|v| v.as_str_ref()) { if !g.is_empty() { out.push_str(&format!("Group={g}\n")); } }
+    if let Some(ef) = m.get("env_file") {
+        let files: Vec<String> = if let Some(s) = ef.as_str_ref() { vec![s.to_string()] } else if let Some(xs) = list_of(ef) { xs.iter().map(|x| x.display()).collect() } else { return Err(err("E_TYPE", "systemd_unit: env_file must be a string or list", node)); };
+        for f in files { out.push_str(&format!("EnvironmentFile={f}\n")); }
+    }
+    if let Some(ev) = m.get("env") {
+        let em = ev.as_map_ref().ok_or_else(|| err("E_TYPE", "systemd_unit: env must be a map", node))?;
+        let mut pairs: Vec<(&str, String)> = em.iter().map(|(k, v)| (k.as_str(), v.display())).collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, val) in pairs { out.push_str(&format!("Environment={}\n", sd_env_quote(&format!("{k}={val}")))); }
+    }
+    out.push_str(&format!("Restart={restart}\n"));
+    out.push_str(&format!("RestartSec={restart_sec}\n"));
+    out.push_str("\n[Install]\n");
+    out.push_str(&format!("WantedBy={}\n", wanted_by.join(" ")));
+    Ok(Value::str(out))
 }
 
 // ---------------- cross-process shared state (SQLite-backed, file-locked) ----------------

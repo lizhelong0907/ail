@@ -30,6 +30,7 @@ fn usage() -> ! {
     eprintln!("  ail2 repl                             interactive/pipe expression + assignment REPL");
     eprintln!("  ail2 profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL2_TRACE");
     eprintln!("  ail2 add <alias> <file-or-dir|url|name[@version]> [--sha256 HEX] [--registry URL]");
+    eprintln!("  ail2 service <plan.ail2|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR] [--env K=V]... [--restart MODE] [--print] [--reload] [--now]");
     eprintln!("                                        vendor a local/remote module under ./vendor and record in ail2.json");
     eprintln!("  ail2 pack [out.zip] [dir]             package ail2.json + *.ail2 files as a zip (for a registry)");
     eprintln!("  ail2 lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)");
@@ -862,6 +863,109 @@ fn main() {
             cli_builtin("zip_create", vec![Value::str(out.to_string_lossy().as_ref()), Value::map(entries)])
                 .unwrap_or_else(|e| fail(&e));
             println!("{{\"path\":{},\"files\":{}}}", value::json_quote(&out.to_string_lossy()), nfiles);
+            exit(0);
+        }
+        "service" => {
+            let mut target: Option<String> = None;
+            let mut name_opt: Option<String> = None;
+            let mut user_mode = true;
+            let mut out_dir: Option<String> = None;
+            let mut workdir: Option<String> = None;
+            let mut restart_opt: Option<String> = None;
+            let mut envs: BTreeMap<String, Value> = BTreeMap::new();
+            let mut print_only = false;
+            let mut reload = false;
+            let mut now = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => { i += 1; name_opt = Some(args.get(i).cloned().unwrap_or_else(|| fail(&AilError::new("E_ARGS", "service: --name requires a value")))); }
+                    "--user" => { user_mode = true; }
+                    "--system" => { user_mode = false; }
+                    "--dir" => { i += 1; out_dir = Some(args.get(i).cloned().unwrap_or_else(|| fail(&AilError::new("E_ARGS", "service: --dir requires a value")))); }
+                    "--workdir" => { i += 1; workdir = Some(args.get(i).cloned().unwrap_or_else(|| fail(&AilError::new("E_ARGS", "service: --workdir requires a value")))); }
+                    "--restart" => { i += 1; restart_opt = Some(args.get(i).cloned().unwrap_or_else(|| fail(&AilError::new("E_ARGS", "service: --restart requires a value")))); }
+                    "--env" => {
+                        i += 1;
+                        let kv = args.get(i).cloned().unwrap_or_else(|| fail(&AilError::new("E_ARGS", "service: --env requires KEY=VALUE")));
+                        let (k, v) = kv.split_once('=').unwrap_or_else(|| fail(&AilError::new("E_ARGS", format!("service: --env expects KEY=VALUE, got `{kv}`"))));
+                        envs.insert(k.to_string(), Value::str(v));
+                    }
+                    "--print" => { print_only = true; }
+                    "--reload" => { reload = true; }
+                    "--now" => { now = true; reload = true; }
+                    other if other.starts_with("--") => { fail(&AilError::new("E_ARGS", format!("service: unknown flag `{other}`"))); }
+                    other => {
+                        if target.is_some() { fail(&AilError::new("E_ARGS", format!("service: unexpected argument `{other}`"))); }
+                        target = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let target = target.unwrap_or_else(|| fail(&AilError::new("E_ARGS", "service: expected a plan (.ail2) or binary path")));
+            let tpath = PathBuf::from(&target);
+            let abs = std::fs::canonicalize(&tpath).unwrap_or_else(|_| tpath.clone());
+            if !abs.exists() { fail(&AilError::new("E_IO", format!("service: {} does not exist", abs.display()))); }
+            let is_plan = abs.extension().and_then(|e| e.to_str()) == Some("ail2");
+            let default_name = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("ail2-app").chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect::<String>();
+            let name = name_opt.unwrap_or(default_name);
+            let mut opts: BTreeMap<String, Value> = BTreeMap::new();
+            opts.insert("name".to_string(), Value::str(name.as_str()));
+            if is_plan { opts.insert("plan".to_string(), Value::str(abs.to_string_lossy().as_ref())); }
+            else { opts.insert("binary".to_string(), Value::str(abs.to_string_lossy().as_ref())); }
+            let wd = workdir.or_else(|| if is_plan { abs.parent().map(|p| p.to_string_lossy().to_string()) } else { None });
+            if let Some(w) = wd { opts.insert("workdir".to_string(), Value::str(w)); }
+            if let Some(r) = restart_opt { opts.insert("restart".to_string(), Value::str(r)); }
+            if !envs.is_empty() { opts.insert("env".to_string(), Value::map(envs)); }
+            let unit = cli_builtin("systemd_unit", vec![Value::map(opts)]).unwrap_or_else(|e| fail(&e));
+            let unit_text = unit.as_str_ref().map(|s| s.to_string()).unwrap_or_default();
+            if print_only {
+                print!("{unit_text}");
+                exit(0);
+            }
+            let dir = match out_dir {
+                Some(d) => PathBuf::from(d),
+                None => {
+                    if user_mode {
+                        if let Ok(x) = std::env::var("XDG_CONFIG_HOME") { PathBuf::from(x).join("systemd/user") }
+                        else if let Ok(h) = std::env::var("HOME") { PathBuf::from(h).join(".config/systemd/user") }
+                        else { PathBuf::from(".") }
+                    } else { PathBuf::from("/etc/systemd/system") }
+                }
+            };
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(&AilError::new("E_IO", format!("service: create {}: {e}", dir.display()))));
+            let unit_path = dir.join(format!("{name}.service"));
+            std::fs::write(&unit_path, unit_text.as_bytes()).unwrap_or_else(|e| fail(&AilError::new("E_IO", format!("service: write {}: {e}", unit_path.display()))));
+            let mut reloaded = false;
+            let mut reload_error: Option<String> = None;
+            let mut started = false;
+            let mut start_error: Option<String> = None;
+            if reload {
+                let scope: &[&str] = if user_mode { &["--user"] } else { &[] };
+                let mut cmd = std::process::Command::new("systemctl");
+                cmd.args(scope).args(["daemon-reload"]);
+                match cmd.output() {
+                    Ok(o) if o.status.success() => { reloaded = true; }
+                    Ok(o) => { reload_error = Some(String::from_utf8_lossy(&o.stderr).trim().to_string()); }
+                    Err(e) => { reload_error = Some(format!("systemctl not available: {e}")); }
+                }
+                if now {
+                    let mut cmd = std::process::Command::new("systemctl");
+                    cmd.args(scope).args(["enable", "--now", &format!("{name}.service")]);
+                    match cmd.output() {
+                        Ok(o) if o.status.success() => { started = true; }
+                        Ok(o) => { start_error = Some(String::from_utf8_lossy(&o.stderr).trim().to_string()); }
+                        Err(e) => { start_error = Some(format!("systemctl not available: {e}")); }
+                    }
+                }
+            }
+            let mut out = format!("{{\"path\":{},\"name\":{},\"service\":{},\"bytes\":{},\"reloaded\":{}",
+                value::json_quote(&unit_path.to_string_lossy()), value::json_quote(&name), value::json_quote(&format!("{name}.service")), unit_text.len(), reloaded);
+            if let Some(e) = reload_error { out.push_str(&format!(",\"reload_error\":{}", value::json_quote(&e))); }
+            if reload && now { out.push_str(&format!(",\"started\":{}", started)); }
+            if let Some(e) = start_error { out.push_str(&format!(",\"start_error\":{}", value::json_quote(&e))); }
+            out.push('}');
+            println!("{out}");
             exit(0);
         }
         "test" => {

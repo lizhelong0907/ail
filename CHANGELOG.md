@@ -2,6 +2,20 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### systemd unit generation (`systemd_unit` builtin, `ail2 service` CLI)
+- New builtin `systemd_unit(opts) -> string` (count 354 → 355): builds a `.service` unit from
+  `plan` (`ExecStart="<ail2>" run "<plan>"`), `binary`, or raw `command`; supports `args`
+  (quoted/escaped: whitespace -> double quotes, `%` -> `%%`, `$` -> `$$`), `name`, `description`,
+  `after`, `wanted_by`, `workdir`, `user`, `group`, `env` (sorted `Environment="K=V"`),
+  `env_file`, `type`, `restart`, `restart_sec`.
+- New CLI `ail2 service <plan.ail2|binary> [--name N] [--user|--system] [--dir DIR]
+  [--workdir DIR] [--env K=V]... [--restart MODE] [--print] [--reload] [--now]` writes the unit to
+  `~/.config/systemd/user` / `/etc/systemd/system` (or `--dir`), `--print` prints without writing,
+  `--reload`/`--now` invoke `systemctl` and report `reloaded`/`reload_error`/`started`/`start_error`
+  in the JSON output.
+- Test `systemd_unit_generation_and_service_cli` (interp + AOT parity, CLI write/print/binary
+  target/error paths/reload) → integration 134.
+
 ### HTTP proxy, `std/tcp_server` concurrent TCP server framework, packet codecs + raw sockets
 - HTTP client proxy support in `http_request`/`http_get`/`http_post`/`http_download`:
   `proxy: "http://[user:pass@]host:port"` (plain HTTP uses absolute-form requests, HTTPS uses a

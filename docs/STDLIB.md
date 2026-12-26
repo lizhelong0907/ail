@@ -290,6 +290,32 @@ executed, matching `sqlite_prepare`). Explicit indexes from externally-created
 files are ignored (table scans still work); rewriting such a file preserves
 tables/autoindexes/`sqlite_sequence`, not other index metadata.
 
+## systemd units (`systemd_unit`, `ail2 service`)
+
+- `systemd_unit(opts) -> string` builds a systemd `.service` unit (pure string generation, works in
+  interpreter and AOT). `opts`:
+  - exactly one of `plan` (path to a `.ail2` plan -> `ExecStart="<current ail2 binary>" run "<plan>"`),
+    `binary` (executable path), or `command` (raw ExecStart command line, used verbatim);
+  - `args` (list of strings, quoted/escaped for `plan`/`binary`; paths/args with spaces are
+    double-quoted, `%` -> `%%`, `$` -> `$$`);
+  - `name` (unit base name, default `ail2-app`; letters/digits/`-_.` only, `.service` stripped),
+    `description` (default `AIL-2 service <name>`), `after` (string or list, default
+    `network.target`), `wanted_by` (string or list, default `default.target`),
+    `workdir` -> `WorkingDirectory=`, `user`/`group`, `env` (map -> sorted
+    `Environment="K=V"` lines with values escaped), `env_file` (string/list),
+    `type` (default `simple`), `restart` (default `on-failure`), `restart_sec` (default `5`).
+  Errors: `E_TYPE` for missing exec source / bad name / wrong option types.
+- CLI `ail2 service <plan.ail2|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR]
+  [--env K=V]... [--restart MODE] [--print] [--reload] [--now]`:
+  resolves the target to an absolute path, generates the unit with `systemd_unit`, and writes
+  `<dir>/<name>.service` (default dir: `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`
+  for `--user`, `/etc/systemd/system` for `--system`). Plans get `WorkingDirectory=` = plan parent
+  by default. `--print` writes the unit to stdout without touching disk. `--reload` runs
+  `systemctl [--user] daemon-reload` and `--now` also `enable --now <name>.service`; failures are
+  reported as `reloaded: false` + `reload_error` (and `started`/`start_error`) in the JSON output
+  rather than aborting after the file was written. Output: `{"path","name","service","bytes",
+  "reloaded",...}`. Missing target -> `E_IO`, bad flags -> `E_ARGS`, invalid unit name -> `E_TYPE`.
+
 ## Cross-process shared state (`shared_state_*`)
 
 Safe shared key/value state for cooperating processes (or tasks), stored in a
