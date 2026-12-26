@@ -85,12 +85,14 @@ fn resolve_import(from: &Path, rel: &str) -> PathBuf {
 const STD_JSON: &str = include_str!("../std/json.ail2");
 const STD_CSV: &str = include_str!("../std/csv.ail2");
 const STD_INI: &str = include_str!("../std/ini.ail2");
+const STD_DATE: &str = include_str!("../std/date.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
         "json" => Some(STD_JSON),
         "csv" => Some(STD_CSV),
         "ini" => Some(STD_INI),
+        "date" => Some(STD_DATE),
         _ => None,
     }
 }

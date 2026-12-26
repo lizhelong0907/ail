@@ -2,6 +2,15 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M6 (v4) — self-hosted `std/date`
+- New `std/date.ail2` (pure AIL, ~180 lines): `date_parse` (ISO 8601 + RFC 2822), `date_parts(_tz)`,
+  `date_from_parts` (tz_offset_min + UTC/Z/GMT/UTC±N tz strings), `date_format(_fmt/_tz)` (all specifiers),
+  `date_add`, `date_diff`. Embedded (`use "std/date"` / `as d`), errors `fail(..., "date")` → `E_DATE`.
+- Known limit: IANA zone names stay in the builtin (no tzdata in AIL); fixed offsets fully covered.
+- Test: `self_hosted_std_date_module_matches_builtins` (30 ISO/RFC strings incl. E_DATE errors, parts over
+  negative timestamps and offsets, 10 formats, 9 from_parts maps, add/diff, IANA-limit assertion,
+  flat-import shadowing, interp + AOT). Total **2 unit + 74 integration**.
+
 ### AI CORE M6 (v3) — self-hosted `std/ini`
 - New `std/ini.ail2`: `ini_parse(text)` / `ini_write(map)` in pure AIL; embodied via `include_str!`,
   `use "std/ini"` (flat shadows builtins) or `use "std/ini" as i`. Errors `fail(..., "ini")` → `E_INI`

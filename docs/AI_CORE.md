@@ -52,7 +52,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M3c | **Thicker static checks** | lambda-call arity, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v1)** — types beyond primitive kinds still runtime |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
-| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json`, `std/csv`, `std/ini` ported; embedded module loader done |
+| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json`, `std/csv`, `std/ini`, `std/date` ported; embedded module loader done |
 
 M1–M5 are the precondition for M6: you cannot write an AIL stdlib without loops, mutable state,
 types and FFI.
@@ -252,9 +252,17 @@ directory (a local `std/json.ail2` next to the plan still wins if present). Unkn
   errors (`fail(..., "ini")` → `E_INI`); writer emits scalars first then `[section]` blocks separated by a
   blank line, string newlines re-indented by two spaces. Verified equal to the builtins over a 17-text
   parse corpus (values + error codes) and 6 writer shapes.
-- Next for M6: port `date` / `regex` the same way (bigger: two mutually recursive nodes already helped for
-  json), then have the `json`/`csv`/`ini` builtins delegate to (or be removed in favour of) the AIL modules
-  once they are the single source of truth.
+- `std/date.ail2` (M6 v4): `date_parse` (ISO 8601 incl. fractions/offsets/space separator + RFC 2822 with
+  zones), `date_parts` / `date_parts_tz`, `date_from_parts` (incl. `tz` for `UTC`/`Z`/`GMT`/`UTC±N`),
+  `date_format` / `date_format_fmt` / `date_format_tz` (all `%Y %y %C %m %d %e %H %I %M %S %.3f %p %a %A
+  %b %B %F %T %R %s %j %u %w %z %:z %n %t %%`, unknown `%c` passes through), `date_add`, `date_diff`.
+  Built on the Hinnant civil-day algorithms in pure AIL (`dt_days_from_civil` / `dt_civil_from_days`),
+  with `floor`-based integer division for negative timestamps. Verified equal to the builtin `date_*`
+  over 30 ISO/RFC strings, 8 timestamps × 4 offsets, 10 format strings, 9 `from_parts` maps, add/diff.
+  Limit: **IANA zone names need the builtin** (tzdata lives in Rust); `tz_offset_min` covers fixed offsets.
+- Next for M6: port `regex` the same way (the big one — mutually recursive nodes will carry the
+  backtracking matcher), then have the `json`/`csv`/`ini`/`date` builtins delegate to (or be removed in
+  favour of) the AIL modules once they are the single source of truth.
 
 ## Acceptance for the program
 

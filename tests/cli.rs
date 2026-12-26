@@ -2958,3 +2958,47 @@ verify(attempt(fn() => i::ini_write(1), e => e["code"]) == "E_TYPE", "ini_write 
     let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
     assert_eq!(code, 0, "std/ini flat stderr: {err}");
 }
+
+#[test]
+fn self_hosted_std_date_module_matches_builtins() {
+    let dir = tmp_dir("stddate");
+    let src = r#"
+use "std/date" as d
+isos = ["2024-07-15", "2024-07-15T12:34:56Z", "2024-07-15T12:34:56.789Z", "2024-07-15 12:34:56+02:00", "2024-07-15T00:00:00-0530", "1970-01-01T00:00:00Z", "1969-12-31T23:59:59.999Z", "2024-02-29", "2023-02-29", "2024-13-01", "2024-00-10", "2024-01-32", "bad", "2024-07-15T25:00:00Z", "2024-07-15T12:60:00Z", "2024-07-15T12:34:56+99:00", "2024-07-15T12:34:56.1Z", "2024-07-15T12:34:56.12Z", "2024-07-15T12:34:56.1234Z", "  2024-07-15T12:34:56Z  ", "2024-07-15T12:34Z", "Mon, 15 Jul 2024 12:34:56 +0200", "15 Jul 2024 12:34:56 GMT", "Tue, 15 Jul 2024 12:34:56 UTC", "bad rfc", "15 Jul 2024 12:34:56 -0430", "15 Jul 2024 12:34:56.5 +00:00", "2000-01-01", "1900-02-28", "2024-01-01T00:00:00+14:00"]
+pa = map(isos, fn(s) => attempt(fn() => d::date_parse(s), e => "ERR:" + e["code"]))
+pb = map(isos, fn(s) => attempt(fn() => date_parse(s), e => "ERR:" + e["code"]))
+verify(pa == pb, "date_parse matches builtin across ISO + RFC2822 corpus (values and E_DATE errors)")
+mss = [0, 1737000000000, -1, -86400000, 1700000000123, -1700000000123, 1600000000000, 999999999999]
+offs = [0, 330, -300, 0]
+p1 = map(mss, fn(m) => map(offs, fn(o) => d::date_parts_tz(m, o) == date_parts(m, o)))
+p2 = map(mss, fn(m) => d::date_parts(m) == date_parts(m))
+verify(all(p1, fn(r) => all(r, fn(b) => b)) and all(p2, fn(b) => b), "date_parts matches builtin (incl. negative timestamps and offsets)")
+fmts = ["%Y-%m-%dT%H:%M:%S%.3fZ", "%F %T", "%Y/%m/%d %H:%M", "%b %d %Y %I:%M %p", "%a %A %e %j %u %w", "%s %z %:z", "%C %y %n%t%%", "%Q", "%R", "lit"]
+f1 = map(mss, fn(m) => map(fmts, fn(f) => d::date_format_fmt(m, f) == date_format(m, f)))
+f2 = map(mss, fn(m) => map([330, -300], fn(o) => d::date_format_tz(m, "%F %T %z %:z", o) == date_format(m, "%F %T %z %:z", o)))
+verify(all(f1, fn(r) => all(r, fn(b) => b)) and all(f2, fn(r) => all(r, fn(b) => b)), "date_format matches builtin across specifiers")
+verify(d::date_format(1737000000000) == date_format(1737000000000), "default date_format format")
+parts = [{year: 2024, month: 7, day: 15}, {year: 2024, month: 7, day: 15, hour: 12, minute: 34, second: 56, ms: 789, tz_offset_min: 120}, {year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59, ms: 999, tz_offset_min: -300}, {year: 2024, month: 2, day: 30}, {year: 2024, month: 7}, {year: 2024, month: 7, day: 15, tz: "UTC"}, {year: 2024, month: 7, day: 15, hour: 25}, {year: 2024, month: 7, day: 15, tz_offset_min: 2000}, {year: 2000, month: 2, day: 29}]
+fa = map(parts, fn(m) => attempt(fn() => d::date_from_parts(m), e => "ERR:" + e["code"]))
+fb = map(parts, fn(m) => attempt(fn() => date_from_parts(m), e => "ERR:" + e["code"]))
+verify(fa == fb, "date_from_parts matches builtin (values and E_DATE errors)")
+verify(d::date_add(0, 5, "d") == date_add(0, 5, "d") and d::date_add(1000, -2, "s") == date_add(1000, -2, "s") and attempt(fn() => d::date_add(0, 1, "x"), e => e["code"]) == "E_DATE", "date_add matches builtin")
+verify(d::date_diff(1000, 9000, "s") == date_diff(1000, 9000, "s") and d::date_diff(9000, 1000, "ms") == date_diff(9000, 1000, "ms") and d::date_diff(0, 3600000, "h") == date_diff(0, 3600000, "h"), "date_diff matches builtin")
+verify(attempt(fn() => d::date_from_parts({year: 2024, month: 7, day: 15, tz: "America/New_York"}), e => e["code"]) == "E_DATE", "IANA zone names are a documented std/date limit (E_DATE), builtin still handles them")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/date interp stderr: {err}");
+    let out = dir.join("stddate_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/date build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "std/date aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+
+    let flat = dir.join("flat.ail2");
+    fs::write(&flat, "use \"std/date\"\nms = date_parse(\"2024-07-15T12:34:56Z\")\nverify(ms == 1721046896000 and date_parts(ms)[\"year\"] == 2024 and date_format(ms) == \"2024-07-15T12:34:56.000Z\" and date_add(ms, 1, \"h\") - ms == 3600000, \"flat import shadows builtins\")\n").unwrap();
+    let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/date flat stderr: {err}");
+}
