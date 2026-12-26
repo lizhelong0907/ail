@@ -6062,6 +6062,134 @@ print("ssh-pk-ok", ok and pk_ok and fm)
 }
 
 #[test]
+fn self_hosted_amqp_module_interoperates() {
+    let dir = tmp_dir("amqp");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = manifest.join("tests/fixtures/amqp_fake.py").to_str().unwrap().to_string();
+    let pp = alloc_ports(2);
+    let (p1, p1b) = (pp[0], pp[1]);
+    let mut guard = ChildGuard::new();
+    guard.spawn_py(vec![fx.clone(), p1.to_string(), "guest".into(), "guest".into()]);
+    guard.spawn_py(vec![fx, p1b.to_string(), "guest".into(), "guest".into()]);
+    wait_ports(&[p1, p1b], "amqp");
+    let mk_src = |port: u16| r#"use "std/amqp" as amqp
+main = fn() => (
+  let h = amqp::amqp_connect({host: "127.0.0.1", port: 25701, user: "guest", password: "guest"}) in
+  let q1 = amqp::amqp_queue_declare(h, "q1", {durable: true}) in
+  let ex = amqp::amqp_exchange_declare(h, "ex1", "direct", {}) in
+  let bd = amqp::amqp_queue_bind(h, "q1", "ex1", "rk1", {}) in
+  let big = fold(range(4000), "", fn(acc, i) => acc + "payload-" + str(i) + "\n") in
+  let p1 = amqp::amqp_basic_publish(h, "ex1", "rk1", "hello amqp", {content_type: "text/plain", headers: {"x-n": 42, "x-s": "v", "x-b": true, "x-f": 1.5, "x-l": [1, 2]}, delivery_mode: 2, correlation_id: "cid-1", reply_to: "rq", message_id: "m1"}) in
+  let p2 = amqp::amqp_basic_publish(h, "", "q1", bytes_from_ints([0, 1, 2, 250]), {content_type: "application/octet-stream"}) in
+  let p3 = amqp::amqp_basic_publish(h, "", "q1", big, {content_type: "text/plain"}) in
+  let p4 = amqp::amqp_basic_publish(h, "", "q1", "", {content_type: "text/plain"}) in
+  let dq = amqp::amqp_queue_declare(h, "q1", {passive: true}) in
+  let m1 = amqp::amqp_basic_get(h, "q1", {}) in
+  let m2 = amqp::amqp_basic_get(h, "q1", {}) in
+  let m3 = amqp::amqp_basic_get(h, "q1", {}) in
+  let m4 = amqp::amqp_basic_get(h, "q1", {}) in
+  let m5 = amqp::amqp_basic_get(h, "q1", {}) in
+  let fa = amqp::amqp_exchange_declare(h, "fx", "fanout", {}) in
+  let qa = amqp::amqp_queue_declare(h, "qa", {}) in
+  let qb = amqp::amqp_queue_declare(h, "qb", {}) in
+  let ba = amqp::amqp_queue_bind(h, "qa", "fx", "", {}) in
+  let bb = amqp::amqp_queue_bind(h, "qb", "fx", "", {}) in
+  let pf = amqp::amqp_basic_publish(h, "fx", "", "fanout msg", {content_type: "text/plain"}) in
+  let ga = amqp::amqp_basic_get(h, "qa", {}) in
+  let gb = amqp::amqp_basic_get(h, "qb", {}) in
+  let tx = amqp::amqp_exchange_declare(h, "tx", "topic", {}) in
+  let qt = amqp::amqp_queue_declare(h, "qt", {}) in
+  let bt = amqp::amqp_queue_bind(h, "qt", "tx", "a.*.c", {}) in
+  let pt1 = amqp::amqp_basic_publish(h, "tx", "a.b.c", "hit", {content_type: "text/plain"}) in
+  let pt2 = amqp::amqp_basic_publish(h, "tx", "a.b.d", "miss", {content_type: "text/plain"}) in
+  let gt = amqp::amqp_basic_get(h, "qt", {}) in
+  let gt2 = amqp::amqp_basic_get(h, "qt", {}) in
+  let ct = amqp::amqp_basic_consume(h, "qa", {consumer_tag: "ct1", no_ack: false}) in
+  let pc = amqp::amqp_basic_publish(h, "", "qa", "live", {content_type: "text/plain"}) in
+  let dl = amqp::amqp_read_delivery(h, 2000) in
+  let ack = amqp::amqp_basic_ack(h, dl["delivery_tag"], false) in
+  let pn = amqp::amqp_basic_publish(h, "", "qa", "requeue me", {content_type: "text/plain"}) in
+  let dl2 = amqp::amqp_read_delivery(h, 2000) in
+  let nk = amqp::amqp_basic_nack(h, dl2["delivery_tag"], {requeue: true}) in
+  let gq = amqp::amqp_basic_get(h, "qa", {}) in
+  let pb1 = amqp::amqp_basic_publish(h, "", "qb", "purge1", {content_type: "text/plain"}) in
+  let pb2 = amqp::amqp_basic_publish(h, "", "qb", "purge2", {content_type: "text/plain"}) in
+  let qos = amqp::amqp_basic_qos(h, 10, {}) in
+  let pg = amqp::amqp_queue_purge(h, "qb") in
+  let qd = amqp::amqp_queue_delete(h, "qt", {}) in
+  let er = attempt(fn() => amqp::amqp_queue_declare(h, "nope", {passive: true}), e => e["code"]) in
+  let cl = amqp::amqp_close(h) in
+  let bad = attempt(fn() => amqp::amqp_connect({host: "127.0.0.1", port: 25701, user: "guest", password: "nope"}), e => e["code"]) in
+  let v1 = verify(m1["content_type"] == "text/plain" and bytes_to_text(m1["body"]) == "hello amqp" and m1["headers"]["x-n"] == 42 and m1["headers"]["x-s"] == "v" and m1["headers"]["x-b"] == true and abs(m1["headers"]["x-f"] - 1.5) < 1e-9 and m1["headers"]["x-l"] == [1, 2] and m1["delivery_mode"] == 2 and m1["correlation_id"] == "cid-1" and m1["reply_to"] == "rq" and m1["message_id"] == "m1", "amqp props") in
+  let v2 = verify(m2["body"] == bytes_from_ints([0, 1, 2, 250]) and m2["content_type"] == "application/octet-stream" and bytes_to_text(m3["body"]) == big and bytes_to_text(m4["body"]) == "" and m5 == nil, "amqp bodies") in
+  let v3 = verify(dq["messages"] == 4 and q1["queue"] == "q1" and bytes_to_text(ga["body"]) == "fanout msg" and bytes_to_text(gb["body"]) == "fanout msg" and bytes_to_text(gt["body"]) == "hit" and gt2 == nil and dl["consumer_tag"] == "ct1" and bytes_to_text(dl["body"]) == "live" and bytes_to_text(gq["body"]) == "requeue me" and pg["messages"] == 2 and qd["messages"] == 0, "amqp routing/consume") in
+  let v4 = verify(er == "E_AMQP" and bad == "E_AMQP" and cl == true and ct == "ct1" and qos == true and bd == true and ba == true and bb == true and bt == true, "amqp errors") in
+  {ok: v1 and v2 and v3 and v4})
+print("amqp-mod-ok", main())
+"#.replace("__P1__", &port.to_string()).replace("25701", &port.to_string());
+    let src = mk_src(p1);
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "amqp interp stderr: {ierr}\nstdout: {iout}");
+    assert!(iout.contains("amqp-mod-ok{ok: true}"), "amqp stdout: {iout}");
+    let src_aot = mk_src(p1b);
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src_aot, &[]);
+    assert_eq!(bcode, 0, "amqp build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "amqp aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert!(String::from_utf8_lossy(&aout.stdout).contains("amqp-mod-ok{ok: true}"), "aot stdout: {}", String::from_utf8_lossy(&aout.stdout));
+}
+
+#[test]
+fn self_hosted_kafka_module_interoperates() {
+    let dir = tmp_dir("kafka");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fx = manifest.join("tests/fixtures/kafka_fake.py").to_str().unwrap().to_string();
+    let pp = alloc_ports(2);
+    let (p2, p2b) = (pp[0], pp[1]);
+    let mut guard = ChildGuard::new();
+    guard.spawn_py(vec![fx.clone(), p2.to_string()]);
+    guard.spawn_py(vec![fx, p2b.to_string()]);
+    wait_ports(&[p2, p2b], "kafka");
+    let mk_src = |port: u16| r#"use "std/kafka" as kafka
+main = fn() => (
+  let h = kafka::kafka_connect({host: "127.0.0.1", port: 29101}) in
+  let c1 = kafka::kafka_create_topic(h, "t1", 2, 1, {}) in
+  let c2 = kafka::kafka_create_topic(h, "t1", 2, 1, {}) in
+  let c3 = kafka::kafka_create_topic(h, "t2", nil, nil, {}) in
+  let md = kafka::kafka_metadata(h, ["t1", "nope"], {}) in
+  let big = fold(range(2000), "", fn(acc, i) => acc + "row-" + str(i) + "\n") in
+  let pr = kafka::kafka_produce(h, "t1", 1, ["alpha", {key: "k1", value: "beta"}, bytes_from_ints([9, 8, 7])], {}) in
+  let pr0 = kafka::kafka_produce(h, "t1", 1, ["fire and forget"], {acks: 0}) in
+  let f1 = kafka::kafka_fetch(h, "t1", 1, 0, {}) in
+  let f2 = kafka::kafka_fetch(h, "t1", 1, 2, {}) in
+  let pbig = kafka::kafka_produce(h, "t2", 0, [big], {}) in
+  let fbig = kafka::kafka_fetch(h, "t2", 0, 0, {}) in
+  let eo = kafka::kafka_earliest_offset(h, "t1", 1) in
+  let lo = kafka::kafka_latest_offset(h, "t1", 1) in
+  let fe = attempt(fn() => kafka::kafka_fetch(h, "nope", 0, 0, {}), e => e["code"]) in
+  let lo2 = kafka::kafka_latest_offset(h, "t2", 0) in
+  let cl = kafka::kafka_close(h) in
+  let v0 = verify(crc32("123456789") == 3421780262 and crc32(bytes_from_ints([1, 2, 3])) == 1438416925, "crc32 check") in
+  let v1 = verify(c1["error_code"] == 0 and c2["error_code"] == 36 and c3["error_code"] == 0 and len(md["brokers"]) == 1 and md["brokers"][0]["port"] == 29101 and md["topics"][0]["name"] == "t1" and len(md["topics"][0]["partitions"]) == 2 and md["topics"][0]["partitions"][0]["leader"] == 1 and md["topics"][1]["error_code"] == 3, "kafka metadata") in
+  let v2 = verify(pr["offset"] == 0 and pr["count"] == 3 and pr0["offset"] == nil and f1["high_watermark"] == 4 and len(f1["messages"]) == 4 and bytes_to_text(f1["messages"][0]["value"]) == "alpha" and bytes_to_text(f1["messages"][1]["key"]) == "k1" and bytes_to_text(f1["messages"][1]["value"]) == "beta" and f1["messages"][2]["value"] == bytes_from_ints([9, 8, 7]) and bytes_to_text(f1["messages"][3]["value"]) == "fire and forget" and f2["messages"][0]["offset"] == 2 and len(f2["messages"]) == 2 and bytes_to_text(fbig["messages"][0]["value"]) == big and eo == 0 and lo == 4 and lo2 == 1 and fe == "E_KAFKA" and kafka::kafka_error_name(3) == "UNKNOWN_TOPIC_OR_PARTITION" and cl == true, "kafka produce/fetch") in
+  {ok: v0 and v1 and v2})
+print("kafka-mod-ok", main())
+"#.replace("29101", &port.to_string());
+    let src = mk_src(p2);
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "kafka interp stderr: {ierr}\nstdout: {iout}");
+    assert!(iout.contains("kafka-mod-ok{ok: true}"), "kafka stdout: {iout}");
+    let src_aot = mk_src(p2b);
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src_aot, &[]);
+    assert_eq!(bcode, 0, "kafka build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "kafka aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert!(String::from_utf8_lossy(&aout.stdout).contains("kafka-mod-ok{ok: true}"), "aot stdout: {}", String::from_utf8_lossy(&aout.stdout));
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

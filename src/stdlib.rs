@@ -190,6 +190,7 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "chacha20_xor" => Some(b_chacha20_xor(args, node)),
         "chacha20_poly1305_encrypt" => Some(b_chacha20_poly1305_encrypt(args, node)),
         "chacha20_poly1305_decrypt" => Some(b_chacha20_poly1305_decrypt(args, node)),
+        "crc32" => Some(b_crc32(args, node)),
         "x25519" => Some(b_x25519(args, node)),
         "ed25519_public" => Some(b_ed25519_public(args, node)),
         "ed25519_sign" => Some(b_ed25519_sign(args, node)),
@@ -1043,7 +1044,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some("smtp") => "E_SMTP", Some("redis") => "E_REDIS", Some("mqtt") => "E_MQTT", Some("net") => "E_NET",
         Some("ftp") => "E_FTP", Some("pop3") => "E_POP3", Some("imap") => "E_IMAP",
         Some("protobuf") => "E_PROTOBUF", Some("grpc") => "E_GRPC",
-        Some("ssh") => "E_SSH", Some("sftp") => "E_SFTP",
+        Some("ssh") => "E_SSH", Some("sftp") => "E_SFTP", Some("amqp") => "E_AMQP", Some("kafka") => "E_KAFKA",
         Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL", Some("mongo") => "E_MONGO",
         Some(_) => "E_USER",
     };
@@ -2130,6 +2131,12 @@ fn b_chacha20_poly1305_decrypt(args: &[Value], node: &str) -> Result<Value, AilE
     } else { Vec::new() };
     let pt = chacha20_poly1305_decrypt_raw(key, nonce, ct, tag, &aad).map_err(|e| err("E_CRYPTO", e, node))?;
     Ok(Value::bytes(pt))
+}
+
+fn b_crc32(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("crc32", args, 1, 1, node)?;
+    let data = bytes_arg("crc32", args, 0, node)?;
+    Ok(Value::Int(crc32_bytes(data) as i64))
 }
 
 // ---- public-key crypto builtins: X25519, Ed25519, Poly1305, RSA/ECDSA verify ----

@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AMQP 0-9-1 and Kafka client modules, `crc32` builtin
+- **New module `std/amqp.ail2`** (AIL-written AMQP 0-9-1 / RabbitMQ wire protocol over `net_*` + TLS):
+  handshake (PLAIN auth, Tune, Open, channel 1), field tables (nil/bool/int/double/string/bytes/list/map),
+  content properties, `amqp_queue_declare/bind`, `amqp_exchange_declare` (direct/fanout/topic),
+  `amqp_basic_publish` (4096-byte body chunking), `amqp_basic_get`, `amqp_basic_consume` +
+  `amqp_read_delivery`, `amqp_basic_ack`/`nack`, `amqp_basic_qos`, `amqp_queue_purge/delete`, `amqp_close`.
+  Broker Close frames acknowledged and raised as `E_AMQP`. Fixture: `tests/fixtures/amqp_fake.py`.
+- **New module `std/kafka.ail2`** (Kafka classic protocol v0 over `net_*` + TLS): Metadata, Produce
+  (legacy MessageSet magic 0, key/value, acks 0/1/-1), Fetch, ListOffsets (+ earliest/latest helpers),
+  CreateTopics, `kafka_error_name`; CRC-32 IEEE validated per message; errors `E_KAFKA`.
+  Fixture: `tests/fixtures/kafka_fake.py`.
+- **New builtin (count 334 → 335)**: `crc32(data) -> int` (CRC-32 IEEE 802.3, string or bytes; same as zlib).
+- **Tests**: `self_hosted_amqp_module_interoperates` and `self_hosted_kafka_module_interoperates`
+  (interp + AOT parity, dedicated fixture process per run) → integration tests 126.
+
 ### SSH-2 + SFTP v3 module (`std/ssh`), public-key builtins, `flat_map` typed-list fix
 - **New module `std/ssh.ail2`** (AIL-written, over `net_*` + builtin crypto; embedded via `include_str!`):
   - SSH-2 transport: ident exchange, `curve25519-sha256` / `-@libssh.org` KEX, `ssh-ed25519` host key
