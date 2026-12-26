@@ -59,6 +59,7 @@ pub const BUILTINS: &[&str] = &[
     // stdlib (src/stdlib.rs)
     "args", "cli", "arg", "read_stdin", "read_line", "eprint", "debug", "log", "fail", "exit",
     "ffi_open", "ffi_call", "ffi_close",
+    "buf_new", "buf_from_bytes", "buf_to_bytes", "buf_len", "buf_get", "buf_set", "buf_push", "buf_fill", "buf_slice", "buf_copy",
     "append_file", "list_dir", "remove_file", "remove_dir_all", "rename", "copy_file", "copy_tree", "temp_dir", "file_size",
     "bytes_from_text", "bytes_to_text", "bytes_to_text_lossy", "bytes_from_ints", "bytes_to_ints",
     "bytes_slice", "bytes_concat", "read_bytes", "write_bytes", "append_bytes", "read_stdin_bytes",
@@ -361,6 +362,7 @@ fn simple_kind(t: &TypeExpr) -> Option<&'static str> {
         TypeExpr::Number => Some("number"),
         TypeExpr::String => Some("string"),
         TypeExpr::Bytes => Some("bytes"),
+        TypeExpr::Buffer => Some("buffer"),
         TypeExpr::Bool => Some("bool"),
         TypeExpr::Nil => Some("nil"),
         TypeExpr::List(_) => Some("list"),
@@ -1342,6 +1344,7 @@ fn validate_value(v: &Value, schema: &Value, path: &str, errs: &mut Vec<String>)
             "any" => true,
             "string" => v.as_str_ref().is_some(),
             "bytes" => v.as_bytes_ref().is_some(),
+            "buffer" => v.as_buf_ref().is_some(),
             "number" => v.as_int().is_some() || v.as_num().is_some(),
             "bool" => v.as_bool().is_some(),
             "nil" => v.is_nil(),
@@ -1452,6 +1455,7 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         return x.len() == y.len() && x.iter().zip(y.iter()).all(|(f, v)| values_equal(&Value::Num(*f), v));
     }
     if let (Some(x), Some(y)) = (a.as_bytes_ref(), b.as_bytes_ref()) { return x == y; }
+    if let (Some(x), Some(y)) = (a.as_buf_ref(), b.as_buf_ref()) { return Arc::ptr_eq(x, y); }
     if let (Some(x), Some(y)) = (a.as_matrix_ref(), b.as_matrix_ref()) {
         return x.width == y.width && x.flat.len() == y.flat.len() && x.flat.iter().zip(y.flat.iter()).all(|(a, b)| values_equal(a, b));
     }

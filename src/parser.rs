@@ -135,6 +135,7 @@ impl Parser {
             "number" => TypeExpr::Number,
             "string" => TypeExpr::String,
             "bytes" => TypeExpr::Bytes,
+            "buffer" => TypeExpr::Buffer,
             "bool" => TypeExpr::Bool,
             "nil" => TypeExpr::Nil,
             "list" => {

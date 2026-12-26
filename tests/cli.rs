@@ -2522,9 +2522,65 @@ verify(closed == nil && closed2 == nil && used_after_close == "E_FFI", "close se
     let plan = write_plan(&dir, src);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "ffi interp stderr: {err}");
+    let src2 = r#"
+h2 = ffi_open("")
+src = buf_from_bytes(bytes_from_text("hello"))
+dst = buf_new(5, 0)
+r = ffi_call(h2, "memcpy", "ptr(buffer, buffer, ulong)", [dst, src, 5])
+after = bytes_to_text(buf_to_bytes(when r { _ => dst }))
+verify(after == "hello", "libc memcpy wrote into the buffer")
+"#;
+    let plan2 = dir.join("plan2.ail2");
+    fs::write(&plan2, src2).unwrap();
+    let (c2, _, e2) = run(&["run", plan2.to_str().unwrap()]);
+    assert_eq!(c2, 0, "ffi buffer interp stderr: {e2}");
+    let out2 = dir.join("ffi_buf_bin");
+    let (c2, _, e2) = run(&["build", plan2.to_str().unwrap(), "-o", out2.to_str().unwrap()]);
+    assert_eq!(c2, 0, "ffi buffer build stderr: {e2}");
+    let o2 = Command::new(&out2).output().unwrap();
+    assert_eq!(o2.status.code().unwrap_or(-1), 0, "ffi buffer aot stderr: {}", String::from_utf8_lossy(&o2.stderr));
     let out = dir.join("ffi_bin");
     let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
     assert_eq!(code, 0, "ffi build stderr: {err}");
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "ffi aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn mutable_buffer_ops_work_in_interp_and_aot() {
+    let dir = tmp_dir("buf");
+    let src = r#"
+b0: buffer = buf_new(4, 1)
+s0 = bytes_to_ints(buf_to_bytes(b0))
+c1 = buf_copy(when s0 { _ => b0 }, 1, bytes_from_text("Hi"), 0, 2)
+s1 = bytes_to_ints(buf_to_bytes(c1))
+ok = buf_set(when s1 { _ => c1 }, 0, 255)
+g = buf_get(when s1 { _ => c1 }, 1)
+s2 = bytes_to_ints(buf_to_bytes(ok))
+sl = buf_slice(ok, 1, 3)
+s3 = bytes_to_ints(sl)
+b2 = buf_from_bytes(bytes_from_text("abc"))
+p2 = buf_push(b2, 100)
+s4 = bytes_to_text(buf_to_bytes(p2))
+n = buf_len(p2)
+kind = type(b0)
+e1 = attempt(fn() => buf_get(b0, 99), e => e["code"])
+e2 = attempt(fn() => buf_set(b0, 0, 300), e => e["code"])
+e3 = attempt(fn() => buf_new(-1), e => e["code"])
+e4 = attempt(fn() => buf_len(bytes_from_text("x")), e => e["code"])
+verify(s0 == [1, 1, 1, 1], "new filled")
+verify(s1 == [1, 72, 105, 1], "copy bytes into buffer")
+verify(g == 72 && s2 == [255, 72, 105, 1], "set + shared handle mutation")
+verify(s3 == [72, 105] && s2 == [255, 72, 105, 1], "slice snapshot does not mutate")
+verify(s4 == "abcd" && n == 4 && kind == "buffer", "from_bytes/push/len/type")
+verify(e1 == "E_INDEX" && e2 == "E_ARGS" && e3 == "E_ARGS" && e4 == "E_TYPE", "errors")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "buffer interp stderr: {err}");
+    let out = dir.join("buf_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "buffer build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "buffer aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }

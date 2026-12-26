@@ -510,6 +510,27 @@ entities decoded) both return a document node:
   (drops tags, script/style contents, decodes common/numeric entities),
   `html_links(html) -> list<href>`. These are lightweight string helpers; use the DOM functions above when structure matters.
 
+## Mutable byte buffer (`buffer`)
+
+A `buffer` is a shared mutable handle over a byte vector (contract type `buffer`, `type(b) == "buffer"`).
+Every clone of the value sees the same bytes; snapshots copy.
+
+| builtin | behavior |
+|---|---|
+| `buf_new(size [, fill])` | new buffer of `size` bytes (default fill 0); size 0..=256 MiB |
+| `buf_from_bytes(bytes)` / `buf_to_bytes(buf)` | mutable buffer from bytes / immutable snapshot copy (`bytes`) |
+| `buf_len(buf)` | current length |
+| `buf_get(buf, i)` | byte at `i` as Int 0..255; out of range `E_INDEX` |
+| `buf_set(buf, i, v)` | write byte `v` (0..255) at `i`; returns the buffer |
+| `buf_push(buf, v)` | append byte; returns the buffer |
+| `buf_fill(buf, v)` | set every byte to `v`; returns the buffer |
+| `buf_slice(buf, start [, end])` | copy range to `bytes` (negative indices clamp like `bytes_slice`) |
+| `buf_copy(dst, dst_off, src, src_off, n)` | copy from buffer or bytes (overlaps well-defined via snapshot); returns `dst` |
+
+Mutation is immediate and visible through every handle. Nodes with no data path between them may run in
+the same parallel layer — chain the returned value or use `seq([...])` when order matters. A `buffer`
+parameter in an FFI signature passes the buffer's data pointer to C (lock held during the call).
+
 ## FFI (C ABI)
 
 `ffi_open(path?) -> handle`, `ffi_call(handle, symbol, signature, args?) -> value`, `ffi_close(handle)`

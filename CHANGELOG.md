@@ -2,6 +2,20 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M2 — mutable byte buffer (`buffer`)
+- New first-class contract type `buffer` (parse/type/validate/equality by handle identity; `type(b) == "buffer"`,
+  `json(b)` is a base64 snapshot, `str(b)` is `buf<len>`). Implemented inside the existing 0xFFF0 matrix/bytes
+  tag with a `MatrixData.buf: Option<Arc<Mutex<Vec<u8>>>>` discriminator (`as_buf_ref`), so the 8-byte NaN-boxed
+  `Value` and every existing tag/dispatch path are untouched; matrix/bytes accessors exclude buffer values.
+- Builtins: `buf_new(size [, fill])`, `buf_from_bytes`, `buf_to_bytes`, `buf_len`, `buf_get`, `buf_set`,
+  `buf_push`, `buf_fill`, `buf_slice`, `buf_copy` (boundaries `E_INDEX`/`E_ARGS`/`E_TYPE`). Mutators return the
+  buffer so nodes chain by dataflow; shared handle means every clone sees mutations; snapshot via `buf_to_bytes`.
+- FFI: `buffer` (alias `buf`) parameter type in `ffi_call` signatures passes the buffer's data pointer (lock
+  held during the call) — e.g. `ffi_call(h, "memcpy", "ptr(buffer, buffer, ulong)", [dst, src, 5])`. Return type
+  `buffer` is rejected (`E_FFI`).
+- Tests: `mutable_buffer_ops_work_in_interp_and_aot` (fill/copy/get/set/slice/len/from_bytes/push/type +
+  error codes) and an FFI `memcpy`-into-buffer case in `ffi_calls_libc_symbols_in_interp_and_aot`; interp + AOT.
+
 ### AI CORE M1 — FFI (C ABI): call anything
 - New builtins `ffi_open(path?)`, `ffi_call(handle, symbol, signature, args?)`, `ffi_close(handle)`:
   `dlopen`/`dlsym` on Unix (macOS-safe), `LoadLibraryA`/`GetProcAddress` on Windows — libc, system APIs and

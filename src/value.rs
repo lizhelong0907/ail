@@ -175,6 +175,7 @@ pub struct MatrixData {
     pub width: usize,
     pub flat: Vec<Value>,
     pub bytes: Option<Vec<u8>>,
+    pub buf: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
 }
 impl MatrixData {
     pub fn nrows(&self) -> usize { if self.width == 0 { 0 } else { self.flat.len() / self.width } }
@@ -458,10 +459,15 @@ impl Value {
         Value::Recs(Arc::new(RecsData { keys, ncols, flat }))
     }
     pub fn matrix(width: usize, flat: Vec<Value>) -> Value {
-        Value::Matrix(Arc::new(MatrixData { width, flat, bytes: None }))
+        Value::Matrix(Arc::new(MatrixData { width, flat, bytes: None, buf: None }))
     }
     pub fn bytes(data: Vec<u8>) -> Value {
-        Value::Matrix(Arc::new(MatrixData { width: 0, flat: Vec::new(), bytes: Some(data) }))
+        Value::Matrix(Arc::new(MatrixData { width: 0, flat: Vec::new(), bytes: Some(data), buf: None }))
+    }
+    /// Mutable byte buffer: a shared handle (Arc<Mutex<Vec<u8>>>). Mutation is visible through every
+    /// clone of the value; snapshot with `buf_to_bytes` / `bytes` when an immutable copy is needed.
+    pub fn buffer(data: Vec<u8>) -> Value {
+        Value::Matrix(Arc::new(MatrixData { width: 0, flat: Vec::new(), bytes: None, buf: Some(Arc::new(std::sync::Mutex::new(data))) }))
     }
     pub fn recs_row_value(keys: &[Arc<String>], vals: &[Value]) -> Value {
         let entries: Vec<(Arc<String>, Value)> = keys.iter().cloned().zip(vals.iter().cloned()).collect();
@@ -612,9 +618,17 @@ impl Value {
     pub fn as_matrix_ref(&self) -> Option<&MatrixData> {
         if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 {
             let m = arc_raw::<MatrixData>(self.0);
-            if m.bytes.is_none() { Some(m) } else { None }
+            if m.bytes.is_none() && m.buf.is_none() { Some(m) } else { None }
         } else { None }
     }
+    #[inline(always)]
+    pub fn as_buf_ref(&self) -> Option<&Arc<std::sync::Mutex<Vec<u8>>>> {
+        if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 {
+            arc_raw::<MatrixData>(self.0).buf.as_ref()
+        } else { None }
+    }
+    #[inline(always)]
+    pub fn is_buf(&self) -> bool { self.as_buf_ref().is_some() }
     #[inline(always)]
     pub fn as_matrix(&self) -> Option<Arc<MatrixData>> {
         if tag_of(self.0) == T_MATRIX && (self.0 & PAYLOAD_MASK) != 0 {
@@ -678,6 +692,7 @@ impl Value {
     }
 
     pub fn type_name(&self) -> &'static str {
+        if self.as_buf_ref().is_some() { return "buffer"; }
         if self.as_bytes_ref().is_some() { return "bytes"; }
         match tag_of(self.0) {
             T_NIL => "nil",
@@ -700,6 +715,7 @@ impl Value {
         }
         if let Some(s) = self.as_str_ref() { return s.to_string(); }
         if let Some(b) = self.as_bytes_ref() { return format!("b\"{}\"", base64_encode(b)); }
+        if let Some(b) = self.as_buf_ref() { return format!("buf<{}>", b.lock().map(|g| g.len()).unwrap_or(0)); }
         if let Some(xs) = self.as_list_ref() {
             return format!("[{}]", xs.iter().map(|v| v.display()).collect::<Vec<_>>().join(", "));
         }
@@ -746,6 +762,7 @@ impl Value {
         }
         if let Some(s) = self.as_str_ref() { return Ok(json_quote(s)); }
         if let Some(b) = self.as_bytes_ref() { return Ok(json_quote(&base64_encode(b))); }
+        if let Some(b) = self.as_buf_ref() { return Ok(json_quote(&base64_encode(&b.lock().unwrap()))); }
         if let Some(xs) = self.as_list_ref() {
             let mut parts = Vec::new();
             for x in xs.iter() { parts.push(x.to_json()?); }
@@ -943,6 +960,7 @@ impl TypeExpr {
             TypeExpr::Number => v.as_int().is_some() || v.as_num().is_some(),
             TypeExpr::String => v.as_str_ref().is_some(),
             TypeExpr::Bytes => v.as_bytes_ref().is_some(),
+            TypeExpr::Buffer => v.as_buf_ref().is_some(),
             TypeExpr::Bool => v.as_bool().is_some(),
             TypeExpr::Nil => v.is_nil(),
             TypeExpr::List(None) => v.is_list(),

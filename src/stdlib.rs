@@ -251,6 +251,16 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "http_serve" => Some(b_http_serve(args, node, holes)),
         "ws_exchange" => Some(b_ws_exchange(args, node)),
         "ws_serve" => Some(b_ws_serve(args, node, holes)),
+        "buf_new" => Some(b_buf_new(args, node)),
+        "buf_from_bytes" => Some(b_buf_from_bytes(args, node)),
+        "buf_to_bytes" => Some(b_buf_to_bytes(args, node)),
+        "buf_len" => Some(b_buf_len(args, node)),
+        "buf_get" => Some(b_buf_get(args, node)),
+        "buf_set" => Some(b_buf_set(args, node)),
+        "buf_push" => Some(b_buf_push(args, node)),
+        "buf_fill" => Some(b_buf_fill(args, node)),
+        "buf_slice" => Some(b_buf_slice(args, node)),
+        "buf_copy" => Some(b_buf_copy(args, node)),
         "ffi_open" => Some(b_ffi_open(args, node)),
         "ffi_call" => Some(b_ffi_call(args, node)),
         "ffi_close" => Some(b_ffi_close(args, node)),
@@ -14614,7 +14624,7 @@ fn b_ffi_close(args: &[Value], node: &str) -> Result<Value, AilError> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum FfiTy { Void, Int, UInt, Long, ULong, Double, Str, Ptr }
+enum FfiTy { Void, Int, UInt, Long, ULong, Double, Str, Ptr, Buf }
 
 fn parse_ffi_ty(raw: &str, is_return: bool, node: &str) -> Result<FfiTy, AilError> {
     let scrubbed = raw.trim().trim_start_matches("const ").trim();
@@ -14628,10 +14638,14 @@ fn parse_ffi_ty(raw: &str, is_return: bool, node: &str) -> Result<FfiTy, AilErro
         "double" | "f64" => FfiTy::Double,
         "string" | "str" | "char*" | "cstr" => FfiTy::Str,
         "ptr" | "pointer" | "void*" | "handle" => FfiTy::Ptr,
+        "buffer" | "buf" => FfiTy::Buf,
         _ => return Err(err("E_FFI", format!("ffi_call: unknown C type {scrubbed:?} in signature (v1 supports: void, int, uint, long, ulong, double, string/char*, ptr/void*)"), node)),
     };
     if ty == FfiTy::Void && !is_return {
         return Err(err("E_FFI", "ffi_call: void is only allowed as the return type", node));
+    }
+    if ty == FfiTy::Buf && is_return {
+        return Err(err("E_FFI", "ffi_call: buffer is only allowed as an argument type (passes the buffer's data pointer)", node));
     }
     Ok(ty)
 }
@@ -14675,6 +14689,7 @@ fn ffi_result_word(ret: FfiTy, raw: u64) -> Value {
             else { unsafe { Value::str(std::ffi::CStr::from_ptr(raw as *const core::ffi::c_char).to_string_lossy().into_owned()) } }
         }
         FfiTy::Double => Value::Num(f64::from_bits(raw)),
+        FfiTy::Buf => Value::Nil, // rejected as a return type by parse_ffi_ty
     }
 }
 
@@ -14712,6 +14727,7 @@ fn b_ffi_call(args: &[Value], node: &str) -> Result<Value, AilError> {
         return Err(err("E_FFI", "ffi_call: at most 6 integer/pointer/string arguments supported", node));
     }
     let mut c_strings: Vec<std::ffi::CString> = Vec::new();
+    let mut buf_guards: Vec<std::sync::MutexGuard<'_, Vec<u8>>> = Vec::new();
     let mut words = [0u64; 6];
     for (i, ty) in arg_tys.iter().enumerate() {
         let v = &call_args[i];
@@ -14725,11 +14741,161 @@ fn b_ffi_call(args: &[Value], node: &str) -> Result<Value, AilError> {
                 c_strings.push(c);
                 p
             }
+            FfiTy::Buf => {
+                let a = v.as_buf_ref().ok_or_else(|| err("E_TYPE", format!("ffi_call: argument {} must be a buffer for a buffer parameter", i + 1), node))?;
+                let g = a.lock().map_err(|_| err("E_RUNTIME", "ffi_call: buffer lock poisoned", node))?;
+                let p = g.as_ptr() as u64;
+                buf_guards.push(g);
+                p
+            }
             FfiTy::Double | FfiTy::Void => unreachable!(),
         };
     }
     let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
     let raw = f(words[0], words[1], words[2], words[3], words[4], words[5]);
-    let _keep = &c_strings; // keep CStrings alive across the call
+    let _keep = &c_strings; // keep CStrings / buffer guards alive across the call
+    let _keep_bufs = &buf_guards;
     Ok(ffi_result_word(ret, raw))
+}
+
+// ---------------- Mutable byte buffer (AI CORE M2) ----------------
+// A `buffer` is a shared mutable handle (Arc<Mutex<Vec<u8>>>): every clone of the value sees the same
+// bytes. Mutating ops return the buffer itself, so nodes can be chained by dataflow; two nodes that
+// mutate the same buffer with no value path between them may run in the same parallel layer — use
+// seq([...]) or chain the returned value when order matters. Snapshots (`buf_to_bytes`) copy.
+
+const BUF_MAX: usize = 256 * 1024 * 1024;
+
+fn buf_arg<'a>(name: &str, args: &'a [Value], i: usize, node: &str) -> Result<&'a Arc<std::sync::Mutex<Vec<u8>>>, AilError> {
+    args.get(i).and_then(|v| v.as_buf_ref()).ok_or_else(|| err("E_TYPE", format!("{name}: argument {} must be a buffer (from buf_new/buf_from_bytes)", i + 1), node))
+}
+
+fn byte_arg(name: &str, args: &[Value], i: usize, node: &str) -> Result<u8, AilError> {
+    let v = iarg(name, args, i, node)?;
+    if !(0..=255).contains(&v) {
+        return Err(err("E_ARGS", format!("{name}: byte value must be 0..=255, got {v}"), node));
+    }
+    Ok(v as u8)
+}
+
+fn b_buf_new(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_new", args, 1, 2, node)?;
+    let n = iarg("buf_new", args, 0, node)?;
+    if n < 0 || (n as usize) > BUF_MAX {
+        return Err(err("E_ARGS", format!("buf_new: size must be 0..={BUF_MAX}, got {n}"), node));
+    }
+    let fill = if args.len() == 2 { byte_arg("buf_new", args, 1, node)? } else { 0 };
+    Ok(Value::buffer(vec![fill; n as usize]))
+}
+
+fn b_buf_from_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_from_bytes", args, 1, 1, node)?;
+    let b = bytes_only_arg("buf_from_bytes", args, 0, node)?;
+    Ok(Value::buffer(b.to_vec()))
+}
+
+fn b_buf_to_bytes(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_to_bytes", args, 1, 1, node)?;
+    let g = buf_arg("buf_to_bytes", args, 0, node)?.lock().map_err(|_| err("E_RUNTIME", "buf_to_bytes: buffer lock poisoned", node))?;
+    Ok(Value::bytes(g.clone()))
+}
+
+fn b_buf_len(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_len", args, 1, 1, node)?;
+    let g = buf_arg("buf_len", args, 0, node)?.lock().map_err(|_| err("E_RUNTIME", "buf_len: buffer lock poisoned", node))?;
+    Ok(Value::Int(g.len() as i64))
+}
+
+fn b_buf_get(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_get", args, 2, 2, node)?;
+    let b = buf_arg("buf_get", args, 0, node)?;
+    let i = iarg("buf_get", args, 1, node)?;
+    let g = b.lock().map_err(|_| err("E_RUNTIME", "buf_get: buffer lock poisoned", node))?;
+    if i < 0 || i as usize >= g.len() {
+        return Err(err("E_INDEX", format!("buf_get: index {i} out of range (len {})", g.len()), node));
+    }
+    Ok(Value::Int(g[i as usize] as i64))
+}
+
+fn b_buf_set(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_set", args, 3, 3, node)?;
+    let b = buf_arg("buf_set", args, 0, node)?;
+    let i = iarg("buf_set", args, 1, node)?;
+    let v = byte_arg("buf_set", args, 2, node)?;
+    {
+        let mut g = b.lock().map_err(|_| err("E_RUNTIME", "buf_set: buffer lock poisoned", node))?;
+        if i < 0 || i as usize >= g.len() {
+            return Err(err("E_INDEX", format!("buf_set: index {i} out of range (len {})", g.len()), node));
+        }
+        g[i as usize] = v;
+    }
+    Ok(args[0].clone())
+}
+
+fn b_buf_push(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_push", args, 2, 2, node)?;
+    let b = buf_arg("buf_push", args, 0, node)?;
+    let v = byte_arg("buf_push", args, 1, node)?;
+    {
+        let mut g = b.lock().map_err(|_| err("E_RUNTIME", "buf_push: buffer lock poisoned", node))?;
+        if g.len() >= BUF_MAX { return Err(err("E_ARGS", "buf_push: buffer size limit reached", node)); }
+        g.push(v);
+    }
+    Ok(args[0].clone())
+}
+
+fn b_buf_fill(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_fill", args, 2, 2, node)?;
+    let b = buf_arg("buf_fill", args, 0, node)?;
+    let v = byte_arg("buf_fill", args, 1, node)?;
+    {
+        let mut g = b.lock().map_err(|_| err("E_RUNTIME", "buf_fill: buffer lock poisoned", node))?;
+        g.iter_mut().for_each(|x| *x = v);
+    }
+    Ok(args[0].clone())
+}
+
+fn b_buf_slice(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_slice", args, 2, 3, node)?;
+    let b = buf_arg("buf_slice", args, 0, node)?;
+    let g = b.lock().map_err(|_| err("E_RUNTIME", "buf_slice: buffer lock poisoned", node))?;
+    let len = g.len() as i64;
+    let norm = |mut i: i64| -> usize { if i < 0 { i += len; } (if i < 0 { 0 } else if i > len { len } else { i }) as usize };
+    let st = norm(iarg("buf_slice", args, 1, node)?);
+    let en = if args.len() == 3 { norm(iarg("buf_slice", args, 2, node)?) } else { g.len() };
+    if st >= en { Ok(Value::bytes(Vec::new())) } else { Ok(Value::bytes(g[st..en].to_vec())) }
+}
+
+fn b_buf_copy(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("buf_copy", args, 5, 5, node)?;
+    let dst = buf_arg("buf_copy", args, 0, node)?;
+    let dst_off = iarg("buf_copy", args, 1, node)?;
+    let src_off = iarg("buf_copy", args, 3, node)?;
+    let n = iarg("buf_copy", args, 4, node)?;
+    if dst_off < 0 || src_off < 0 || n < 0 {
+        return Err(err("E_ARGS", "buf_copy: offsets and length must be >= 0", node));
+    }
+    // snapshot source first so overlapping src/dst regions (or src == dst) are well-defined
+    let src_copy: Vec<u8> = match args.get(2) {
+        Some(v) if v.as_buf_ref().is_some() => {
+            let g = v.as_buf_ref().unwrap().lock().map_err(|_| err("E_RUNTIME", "buf_copy: buffer lock poisoned", node))?;
+            let end = (src_off as usize).checked_add(n as usize).ok_or_else(|| err("E_ARGS", "buf_copy: range overflow", node))?;
+            if end > g.len() { return Err(err("E_INDEX", format!("buf_copy: source range {src_off}+{n} out of range (len {})", g.len()), node)); }
+            g[src_off as usize..end].to_vec()
+        }
+        Some(v) if v.as_bytes_ref().is_some() => {
+            let s = v.as_bytes_ref().unwrap();
+            let end = (src_off as usize).checked_add(n as usize).ok_or_else(|| err("E_ARGS", "buf_copy: range overflow", node))?;
+            if end > s.len() { return Err(err("E_INDEX", format!("buf_copy: source range {src_off}+{n} out of range (len {})", s.len()), node)); }
+            s[src_off as usize..end].to_vec()
+        }
+        _ => return Err(err("E_TYPE", "buf_copy: source (argument 3) must be a buffer or bytes", node)),
+    };
+    {
+        let mut g = dst.lock().map_err(|_| err("E_RUNTIME", "buf_copy: buffer lock poisoned", node))?;
+        let end = (dst_off as usize).checked_add(n as usize).ok_or_else(|| err("E_ARGS", "buf_copy: range overflow", node))?;
+        if end > g.len() { return Err(err("E_INDEX", format!("buf_copy: destination range {dst_off}+{n} out of range (len {})", g.len()), node)); }
+        g[dst_off as usize..end].copy_from_slice(&src_copy);
+    }
+    Ok(args[0].clone())
 }
