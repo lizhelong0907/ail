@@ -782,6 +782,30 @@ total = loop_while(0, fn(s) => true, fn(s) => when recv(ch) { {value: v} => s + 
 r = await(t)
 ```
 
+## System integration (`signal_*`, `watch_*`, `pid`)
+
+- `pid() -> int` (current process id), `pid_alive(pid) -> bool` (`kill(pid, 0)`; EPERM counts as alive).
+- Signals (Unix; plain handles + builtins, no callbacks in signal context):
+  `signal_subscribe(names) -> handle` installs handlers for the given signals — names like `"int"`,
+  `"SIGTERM"`, `"hup"`, `"usr1"`, `"usr2"`, `"alrm"`, `"chld"`, `"pipe"`, `"winch"` or numbers 1..=64,
+  a single name/number or a list (`SIGKILL`/`SIGSTOP` are rejected: they cannot be caught). Installed
+  handlers use `SA_RESTART` and only increment per-signal counters, so the rest of the program keeps
+  running; `signal_next(handle, timeout_ms?) -> "SIGINT" | nil` blocks (or waits up to `timeout_ms`,
+  `-1`/`nil`/omitted = forever) and consumes one pending signal, returning its canonical name
+  (`SIGUSR1`, `SIGTERM`, ...); `nil` on timeout. `signal_send(sig, pid?) -> bool` sends a signal (default
+  target: the current process) and raises `E_IO` if `kill` fails.
+- File watching (Linux inotify; `E_IO` on other platforms): `watch_dir(path, {recursive: true}) -> handle`
+  watches a directory for `create`, `modify`, `close_write`, `attrib`, `delete`, `moved_from`, `moved_to`,
+  `delete_self` and `move_self`; with `recursive: true` every existing subdirectory is watched and new
+  subdirectories are added when a directory `create`/`moved_to` event is processed. `watch_next(handle,
+  timeout_ms?) -> {path, events: [...]} | nil` returns one event record per call (`path` is absolute,
+  `events` is a list such as `["create"]` or `["modify", "close_write"]`), `nil` on timeout (`-1`/`nil`
+  blocks); events already read from the kernel are queued so none are lost between calls.
+  `watch_close(handle) -> bool`. Note the inotify limitation: files created inside a freshly created
+  subdirectory before the watcher has processed the directory's own `create` event can be missed.
+- `sh(cmd)` waits for stdout/stderr pipes to close, so a background child that inherits them keeps `sh`
+  blocked until it exits — redirect its stdio (`"sleep 30 >/dev/null 2>&1 & echo $!"`).
+
 ## Testing
 
 AIL-2 plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`

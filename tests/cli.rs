@@ -4624,6 +4624,69 @@ print("evclient-ok", v, txt)
 }
 
 #[test]
+fn signal_and_file_watch_builtins_work() {
+    let dir = tmp_dir("syswatch");
+    let wdir1 = dir.join("watched1");
+    let wdir2 = dir.join("watched2");
+    fs::create_dir_all(&wdir1).unwrap();
+    fs::create_dir_all(&wdir2).unwrap();
+    let w = wdir1.to_str().unwrap().to_string();
+    let w2 = wdir2.to_str().unwrap().to_string();
+    let plan_src = r#"me = pid()
+sig_h = signal_subscribe(["usr1", "int"])
+sender = when sig_h { _ => task(fn() => seq([fn() => sleep_ms(50), fn() => signal_send("usr1")])) }
+got = when sender { _ => seq([
+  fn() => signal_next(sig_h, 2000),
+  fn() => signal_send("int"),
+  fn() => signal_next(sig_h, 2000),
+  fn() => signal_next(sig_h, 40)
+]) }
+wd = when got { _ => seq([fn() => watch_dir("__DIR__", {recursive: true}), fn() => dict_new(), fn() => 0]) }
+wh = wd[0]
+hits = wd[1]
+writer = when wh { hh => task(fn() => seq([
+  fn() => sleep_ms(60),
+  fn() => write_file("__DIR__/a.txt", "one"),
+  fn() => write_file("__DIR__/a.txt", "one two"),
+  fn() => mkdir("__DIR__/sub"),
+  fn() => sleep_ms(60),
+  fn() => write_file("__DIR__/sub/b.txt", "bee"),
+  fn() => sleep_ms(150)
+])) }
+loopv = when writer { _ => loop_while({n: 0}, fn(st) => st["n"] < 30, fn(st) => when watch_next(wh, 250) {
+  nil => stop(st),
+  ev => when fold_while(ev["events"], st["n"], fn(acc, e) => when dict_set(hits, ev["path"] + ":" + e, true) { _ => acc + 1 }) {
+    n2 => {n: n2}
+  }
+}) }
+closed = when loopv { _ => watch_close(wh) }
+sh_out = sh("sleep 30 >/dev/null 2>&1 & echo $!")
+child = int(trim(sh_out["out"]))
+sent = signal_send("term", child)
+dead = loop_while(pid_alive(child), fn(ok) => ok, fn(_) => when sleep_ms(20) { _ => pid_alive(child) })
+d = "__DIR__"
+ok = verify(
+  me > 0 and pid_alive(me) == true and
+  got[0] == "SIGUSR1" and got[2] == "SIGINT" and got[3] == nil and
+  dict_has(hits, d + "/a.txt:create") and dict_has(hits, d + "/a.txt:close_write") and
+  dict_has(hits, d + "/sub:create") and dict_has(hits, d + "/sub/b.txt:close_write") and
+  closed == true and sent == true and dead == false,
+  "signal subscribe/next/send + recursive inotify watch")
+print("syswatch-ok", ok, sent, dead)
+"#.replace("__DIR__", &w);
+    let plan = write_plan(&dir, &plan_src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "syswatch interp stderr: {ierr}");
+    assert!(iout.contains("syswatch-oktruetruefalse"), "stdout: {iout}");
+    let aot_src = plan_src.replace(&w, &w2);
+    let (bcode, aot_bin, berr) = build_aot(&dir, &aot_src, &[]);
+    assert_eq!(bcode, 0, "syswatch build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "syswatch aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
+}
+
+#[test]
 fn ffi_v2_structs_callbacks_and_variadics() {
     let dir = tmp_dir("ffi2");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

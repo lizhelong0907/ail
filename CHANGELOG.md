@@ -2,6 +2,23 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### System integration: signals, inotify file watching, pid helpers
+- `pid()`, `pid_alive(pid)` (`kill(pid, 0)`, EPERM = alive).
+- Signals: `signal_subscribe(name|list|number) -> handle` installs `sigaction` handlers with `SA_RESTART`
+  that only bump per-signal atomics (async-signal-safe); `signal_next(handle, timeout_ms?) -> "SIGUSR1"|nil`
+  consumes a pending signal (2 ms poll slices, `-1`/`nil` blocks); `signal_send(sig, pid?) -> bool` calls
+  `kill` (default self, `E_IO` on failure). `SIGKILL`/`SIGSTOP` are rejected with `E_ARGS`.
+- File watching: `watch_dir(path, {recursive}) -> handle` (inotify: `create`, `modify`, `close_write`,
+  `attrib`, `delete`, `moved_from`, `moved_to`, `delete_self`, `move_self`; recursive walk + dynamic
+  watches for newly created subdirectories), `watch_next(handle, timeout_ms?) -> {path, events} | nil`
+  (poll + queued pending events so no event is lost between calls), `watch_close(handle)`. `E_IO` on
+  non-Linux.
+- Builtin inventory 310 → 318. Test `signal_and_file_watch_builtins_work` (interp + AOT parity):
+  self-signals USR1/INT/TERM, timeout yields nil, `sh("sleep 30 >/dev/null 2>&1 & echo $!")` +
+  `signal_send("term", pid)` + `pid_alive` transition, recursive watch capturing
+  `a.txt:create/modify/close_write`, `sub:create` and `sub/b.txt:close_write` (events stored in a dict
+  handle so duplicates collapse).
+
 ### FFI v2: structs, callbacks, variadic and mixed arguments (libffi at runtime)
 - `ffi_call` now goes through the system libffi (dlopen `libffi.so.8/.so.7/.so`, default ABI probed at
   load; closures resolved optionally) so arbitrary arg counts, mixed integer/float/pointer kinds,

@@ -299,6 +299,14 @@ pub fn dispatch(name: &str, args: &[Value], node: &str, holes: &HashMap<String, 
         "poll_del" => Some(b_poll_del(args, node)),
         "poll_wait" => Some(b_poll_wait(args, node)),
         "poll_close" => Some(b_poll_close(args, node)),
+        "pid" => Some(b_pid(args, node)),
+        "pid_alive" => Some(b_pid_alive(args, node)),
+        "signal_subscribe" => Some(b_signal_subscribe(args, node)),
+        "signal_next" => Some(b_signal_next(args, node)),
+        "signal_send" => Some(b_signal_send(args, node)),
+        "watch_dir" => Some(b_watch_dir(args, node)),
+        "watch_next" => Some(b_watch_next(args, node)),
+        "watch_close" => Some(b_watch_close(args, node)),
         "net_accept" => Some(b_net_accept(args, node)),
         "net_read" => Some(b_net_read(args, node)),
         "net_read_exact" => Some(b_net_read_exact(args, node)),
@@ -16877,10 +16885,10 @@ extern "C" {
     fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 #[repr(C)]
 struct PollFd { fd: i32, events: i16, revents: i16 }
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 }
@@ -17152,6 +17160,412 @@ fn b_poll_close(args: &[Value], node: &str) -> Result<Value, AilError> {
             }
             Ok(Value::Bool(true))
         }
+        None => Ok(Value::Bool(false)),
+    }
+}
+
+// ---------------- system integration: signals, file watching, process helpers ----------------
+
+#[cfg(unix)]
+extern "C" {
+    fn getpid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn sigaction(sig: i32, act: *const AilSigAction, old: *mut AilSigAction) -> i32;
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct AilSigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    _pad: i32,
+    restorer: usize,
+}
+
+const SA_RESTART: i32 = 0x10000000;
+
+static SIGNAL_COUNTS: [std::sync::atomic::AtomicUsize; 65] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const ZERO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    [ZERO; 65]
+};
+
+#[cfg(unix)]
+extern "C" fn ail_signal_handler(sig: i32) {
+    if sig > 0 && sig < 65 {
+        SIGNAL_COUNTS[sig as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn sig_number(v: &Value, fname: &str, node: &str) -> Result<i32, AilError> {
+    if let Some(i) = v.as_int() {
+        if !(1..=64).contains(&i) { return Err(err("E_ARGS", format!("{fname}: signal number {i} out of range 1..=64"), node)); }
+        return Ok(i as i32);
+    }
+    let Some(s) = v.as_str_ref() else {
+        return Err(err("E_TYPE", format!("{fname}: signal must be a name like \"SIGINT\"/\"int\" or a number, got {}", v.type_name()), node));
+    };
+    let name = s.trim().trim_start_matches("SIG").trim_start_matches("sig").to_uppercase();
+    let n = match name.as_str() {
+        "HUP" => 1, "INT" => 2, "QUIT" => 3, "ILL" => 4, "TRAP" => 5, "ABRT" => 6, "BUS" => 7,
+        "FPE" => 8, "KILL" => 9, "USR1" => 10, "SEGV" => 11, "USR2" => 12, "PIPE" => 13,
+        "ALRM" => 14, "TERM" => 15, "STKFLT" => 16, "CHLD" => 17, "CONT" => 18, "STOP" => 19,
+        "TSTP" => 20, "TTIN" => 21, "TTOU" => 22, "URG" => 23, "XCPU" => 24, "XFSZ" => 25,
+        "VTALRM" => 26, "PROF" => 27, "WINCH" => 28, "IO" => 29, "PWR" => 30, "SYS" => 31,
+        other => match other.parse::<i32>() {
+            Ok(i) if (1..=64).contains(&i) => i,
+            _ => return Err(err("E_ARGS", format!("{fname}: unknown signal name {s:?}"), node)),
+        },
+    };
+    Ok(n)
+}
+
+fn sig_name(num: i32) -> String {
+    let n = match num {
+        1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 5 => "SIGTRAP", 6 => "SIGABRT",
+        7 => "SIGBUS", 8 => "SIGFPE", 9 => "SIGKILL", 10 => "SIGUSR1", 11 => "SIGSEGV", 12 => "SIGUSR2",
+        13 => "SIGPIPE", 14 => "SIGALRM", 15 => "SIGTERM", 16 => "SIGSTKFLT", 17 => "SIGCHLD",
+        18 => "SIGCONT", 19 => "SIGSTOP", 20 => "SIGTSTP", 21 => "SIGTTIN", 22 => "SIGTTOU",
+        23 => "SIGURG", 24 => "SIGXCPU", 25 => "SIGXFSZ", 26 => "SIGVTALRM", 27 => "SIGPROF",
+        28 => "SIGWINCH", 29 => "SIGIO", 30 => "SIGPWR", 31 => "SIGSYS",
+        other => return format!("SIG{other}"),
+    };
+    n.to_string()
+}
+
+fn b_pid(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("pid", args, 0, 0, node)?;
+    #[cfg(unix)]
+    let p = unsafe { getpid() };
+    #[cfg(not(unix))]
+    let p = std::process::id() as i32;
+    Ok(Value::Int(p as i64))
+}
+
+/// pid_alive(pid) -> bool (kill(pid, 0): false only when the process does not exist).
+fn b_pid_alive(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("pid_alive", args, 1, 1, node)?;
+    let p = iarg("pid_alive", args, 0, node)?;
+    if p <= 0 { return Err(err("E_ARGS", "pid_alive: pid must be > 0", node)); }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { kill(p as i32, 0) };
+        if rc == 0 { return Ok(Value::Bool(true)); }
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        // EPERM (1) means the process exists but belongs to another user.
+        Ok(Value::Bool(e == 1))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        Err(err("E_IO", "pid_alive: not supported on this platform", node))
+    }
+}
+
+/// signal_subscribe(["int", "term", "hup"]) -> handle; signal_next(handle, timeout_ms?) -> "SIGINT" | nil
+fn b_signal_subscribe(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("signal_subscribe", args, 1, 1, node)?;
+    let mut nums: Vec<i32> = Vec::new();
+    match &args[0] {
+        v if v.as_list_ref().is_some() => {
+            for x in v.as_list_ref().unwrap().iter() { nums.push(sig_number(&x, "signal_subscribe", node)?); }
+        }
+        v => nums.push(sig_number(v, "signal_subscribe", node)?),
+    }
+    if nums.is_empty() { return Err(err("E_ARGS", "signal_subscribe: empty signal list", node)); }
+    for n in &nums {
+        if *n == 9 || *n == 19 {
+            return Err(err("E_ARGS", format!("signal_subscribe: {} cannot be caught or ignored", sig_name(*n)), node));
+        }
+    }
+    #[cfg(unix)]
+    {
+        for n in &nums {
+            let act = AilSigAction { handler: ail_signal_handler as usize, mask: [0u64; 16], flags: SA_RESTART, _pad: 0, restorer: 0 };
+            let rc = unsafe { sigaction(*n, &act, std::ptr::null_mut()) };
+            if rc != 0 {
+                return Err(err("E_IO", format!("signal_subscribe: sigaction({}) failed: {}", sig_name(*n), std::io::Error::last_os_error()), node));
+            }
+        }
+        let mut t = signal_table().lock().unwrap();
+        t.push(Some(Arc::new(nums)));
+        Ok(Value::Int((t.len() - 1) as i64))
+    }
+    #[cfg(not(unix))]
+    { Err(err("E_IO", "signal_subscribe: not supported on this platform", node)) }
+}
+
+static SIGNAL_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<Vec<i32>>>>>> = OnceLock::new();
+fn signal_table() -> &'static std::sync::Mutex<Vec<Option<Arc<Vec<i32>>>>> {
+    SIGNAL_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn signal_handle(name: &str, args: &[Value], node: &str) -> Result<Arc<Vec<i32>>, AilError> {
+    let id = match args.get(0).and_then(|v| v.as_int()) {
+        Some(i) if i >= 0 => i as usize,
+        _ => return Err(err("E_TYPE", format!("{name}: handle must be an integer from signal_subscribe()"), node)),
+    };
+    let t = signal_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.clone()) {
+        Some(h) => Ok(h),
+        None => Err(err("E_IO", format!("{name}: unknown signal handle {id}"), node)),
+    }
+}
+
+fn b_signal_next(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("signal_next", args, 1, 2, node)?;
+    let sigs = signal_handle("signal_next", args, node)?;
+    let timeout: i64 = match args.get(1) {
+        None => -1,
+        Some(v) if v.is_nil() => -1,
+        Some(v) => match v.as_int() {
+            Some(i) => i,
+            None => return Err(err("E_TYPE", "signal_next: timeout_ms must be an integer (or -1/nil to block)", node)),
+        },
+    };
+    if timeout < -1 { return Err(err("E_ARGS", "signal_next: timeout_ms must be >= 0 or -1", node)); }
+    let deadline = if timeout < 0 { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64)) };
+    loop {
+        for &n in sigs.iter() {
+            let c = &SIGNAL_COUNTS[n as usize];
+            let mut cur = c.load(std::sync::atomic::Ordering::Relaxed);
+            while cur > 0 {
+                match c.compare_exchange_weak(cur, cur - 1, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+                    Ok(_) => return Ok(Value::str(sig_name(n))),
+                    Err(now) => cur = now,
+                }
+            }
+        }
+        if let Some(dl) = deadline {
+            if std::time::Instant::now() >= dl { return Ok(Value::Nil); }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// signal_send(sig, pid?) -> bool: send a signal to a process (default: self).
+fn b_signal_send(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("signal_send", args, 1, 2, node)?;
+    let sig = sig_number(&args[0], "signal_send", node)?;
+    #[cfg(unix)]
+    {
+        let pid = match args.get(1) {
+            None => unsafe { getpid() },
+            Some(v) if v.is_nil() => unsafe { getpid() },
+            Some(v) => match v.as_int() {
+                Some(i) if i > 0 => i as i32,
+                _ => return Err(err("E_ARGS", "signal_send: pid must be a positive integer", node)),
+            },
+        };
+        let rc = unsafe { kill(pid, sig) };
+        if rc != 0 {
+            return Err(err("E_IO", format!("signal_send: {} to pid {pid} failed: {}", sig_name(sig), std::io::Error::last_os_error()), node));
+        }
+        Ok(Value::Bool(true))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sig;
+        Err(err("E_IO", "signal_send: not supported on this platform", node))
+    }
+}
+
+// ---- file watching: inotify on Linux ----
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn inotify_init1(flags: i32) -> i32;
+    fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
+    fn read(fd: i32, buf: *mut core::ffi::c_void, count: usize) -> isize;
+}
+
+#[cfg(target_os = "linux")]
+const IN_MODIFY: u32 = 0x0000_0002;
+#[cfg(target_os = "linux")]
+const IN_ATTRIB: u32 = 0x0000_0004;
+#[cfg(target_os = "linux")]
+const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+#[cfg(target_os = "linux")]
+const IN_MOVED_FROM: u32 = 0x0000_0040;
+#[cfg(target_os = "linux")]
+const IN_MOVED_TO: u32 = 0x0000_0080;
+#[cfg(target_os = "linux")]
+const IN_CREATE: u32 = 0x0000_0100;
+#[cfg(target_os = "linux")]
+const IN_DELETE: u32 = 0x0000_0200;
+#[cfg(target_os = "linux")]
+const IN_DELETE_SELF: u32 = 0x0000_0400;
+#[cfg(target_os = "linux")]
+const IN_MOVE_SELF: u32 = 0x0000_0800;
+#[cfg(target_os = "linux")]
+const IN_ISDIR: u32 = 0x4000_0000;
+
+#[cfg(target_os = "linux")]
+const WATCH_MASK: u32 = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
+
+#[cfg(target_os = "linux")]
+struct WatchEntry {
+    fd: i32,
+    recursive: bool,
+    wd_paths: HashMap<i32, String>,
+    pending: std::collections::VecDeque<Value>,
+}
+
+#[cfg(target_os = "linux")]
+static WATCH_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<WatchEntry>>>>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+fn watch_table() -> &'static std::sync::Mutex<Vec<Option<Arc<std::sync::Mutex<WatchEntry>>>>> {
+    WATCH_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn watch_add_watch(fd: i32, path: &str, recursive: bool, wd_paths: &mut HashMap<i32, String>) -> Result<(), String> {
+    let c = std::ffi::CString::new(path).map_err(|_| "watch: path contains NUL".to_string())?;
+    let wd = unsafe { inotify_add_watch(fd, c.as_ptr(), WATCH_MASK) };
+    if wd < 0 { return Err(format!("inotify_add_watch({path}): {}", std::io::Error::last_os_error())); }
+    wd_paths.insert(wd, path.to_string());
+    if recursive {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if let Some(p) = entry.path().to_str() { watch_add_watch(fd, p, recursive, wd_paths)?; }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn b_watch_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("watch_dir", args, 1, 2, node)?;
+    let path = sarg("watch_dir", args, 0, node)?.to_string();
+    let recursive = args.get(1).and_then(|v| v.as_map_ref()).and_then(|m| m.get("recursive")).map(|v| v.truthy()).unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    {
+        let canonical = std::fs::canonicalize(&path).map_err(|e| err("E_IO", format!("watch_dir {path}: {e}"), node))?;
+        let cpath = canonical.to_str().ok_or_else(|| err("E_IO", "watch_dir: non-UTF-8 path", node))?.to_string();
+        // IN_CLOEXEC (0x80000) | IN_NONBLOCK (0x800) for the fd itself; poll() provides the waiting.
+        let fd = unsafe { inotify_init1(0x800 | 0x80000) };
+        if fd < 0 { return Err(err("E_IO", format!("watch_dir: inotify_init1 failed: {}", std::io::Error::last_os_error()), node)); }
+        let mut wd_paths: HashMap<i32, String> = HashMap::new();
+        if let Err(e) = watch_add_watch(fd, &cpath, recursive, &mut wd_paths) {
+            unsafe { close(fd); }
+            return Err(err("E_IO", format!("watch_dir: {e}"), node));
+        }
+        let entry = Arc::new(std::sync::Mutex::new(WatchEntry { fd, recursive, wd_paths, pending: std::collections::VecDeque::new() }));
+        let mut t = watch_table().lock().unwrap();
+        t.push(Some(entry));
+        Ok(Value::Int((t.len() - 1) as i64))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, recursive);
+        Err(err("E_IO", "watch_dir: file watching requires Linux inotify on this build", node))
+    }
+}
+
+fn watch_handle(name: &str, args: &[Value], node: &str) -> Result<Arc<std::sync::Mutex<WatchEntry>>, AilError> {
+    let id = match args.get(0).and_then(|v| v.as_int()) {
+        Some(i) if i >= 0 => i as usize,
+        _ => return Err(err("E_TYPE", format!("{name}: handle must be an integer from watch_dir()"), node)),
+    };
+    let t = watch_table().lock().unwrap();
+    match t.get(id).and_then(|e| e.clone()) {
+        Some(w) => Ok(w),
+        None => Err(err("E_IO", format!("{name}: unknown or closed watch handle {id}"), node)),
+    }
+}
+
+fn watch_event_names(mask: u32) -> Vec<Value> {
+    let mut ev = Vec::with_capacity(4);
+    if mask & IN_CREATE != 0 { ev.push(Value::str("create")); }
+    if mask & IN_MODIFY != 0 { ev.push(Value::str("modify")); }
+    if mask & IN_CLOSE_WRITE != 0 { ev.push(Value::str("close_write")); }
+    if mask & IN_ATTRIB != 0 { ev.push(Value::str("attrib")); }
+    if mask & IN_DELETE != 0 { ev.push(Value::str("delete")); }
+    if mask & IN_MOVED_FROM != 0 { ev.push(Value::str("moved_from")); }
+    if mask & IN_MOVED_TO != 0 { ev.push(Value::str("moved_to")); }
+    if mask & IN_DELETE_SELF != 0 { ev.push(Value::str("delete_self")); }
+    if mask & IN_MOVE_SELF != 0 { ev.push(Value::str("move_self")); }
+    ev
+}
+
+fn b_watch_next(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("watch_next", args, 1, 2, node)?;
+    let w = watch_handle("watch_next", args, node)?;
+    let timeout: i32 = match args.get(1) {
+        None => -1,
+        Some(v) if v.is_nil() => -1,
+        Some(v) => match v.as_int() {
+            Some(i) => i.clamp(-1, i32::MAX as i64) as i32,
+            None => return Err(err("E_TYPE", "watch_next: timeout_ms must be an integer (or -1/nil to block)", node)),
+        },
+    };
+    let mut g = w.lock().map_err(|_| err("E_IO", "watch_next: watch lock poisoned", node))?;
+    if let Some(ev) = g.pending.pop_front() { return Ok(ev); }
+    loop {
+        let mut pfd = PollFd { fd: g.fd, events: 1, revents: 0 };
+        let rc = unsafe { poll(&mut pfd, 1, timeout) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted { continue; }
+            return Err(err("E_IO", format!("watch_next: poll failed: {e}"), node));
+        }
+        if rc == 0 { return Ok(Value::Nil); }
+        let mut buf = [0u8; 16384];
+        let n = unsafe { read(g.fd, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len()) };
+        if n <= 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted { continue; }
+            return Err(err("E_IO", format!("watch_next: read failed: {e}"), node));
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        while off + 16 <= n {
+            let wd = i32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+            let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+            let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+            off += 16;
+            if off + len > n { break; }
+            let raw_name = &buf[off..off + len];
+            let name_len = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+            let name = String::from_utf8_lossy(&raw_name[..name_len]).to_string();
+            let dir = g.wd_paths.get(&wd).cloned().unwrap_or_default();
+            let path = if name.is_empty() { dir.clone() } else if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
+            // Recursive watch: a new directory created/moved in gets watched immediately.
+            if g.recursive && mask & IN_ISDIR != 0 && (mask & (IN_CREATE | IN_MOVED_TO) != 0) && !path.is_empty() {
+                let mut wd_paths = std::mem::take(&mut g.wd_paths);
+                let r = watch_add_watch(g.fd, &path, true, &mut wd_paths);
+                let _ = r;
+                g.wd_paths = wd_paths;
+            }
+            let ev = watch_event_names(mask);
+            if !ev.is_empty() {
+                g.pending.push_back(Value::record(vec![
+                    (Arc::new("path".to_string()), Value::str(path)),
+                    (Arc::new("events".to_string()), Value::list(ev)),
+                ]));
+            }
+            off += len;
+        }
+        if let Some(ev) = g.pending.pop_front() { return Ok(ev); }
+    }
+}
+
+fn b_watch_close(args: &[Value], node: &str) -> Result<Value, AilError> {
+    need("watch_close", args, 1, 1, node)?;
+    let id = match args[0].as_int() { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "watch_close: handle must be an integer from watch_dir()", node)) };
+    let entry = { let mut t = watch_table().lock().unwrap(); t.get_mut(id).and_then(|e| e.take()) };
+    match entry {
+        #[cfg(target_os = "linux")]
+        Some(e) => {
+            let fd = e.lock().map_err(|_| err("E_IO", "watch_close: watch lock poisoned", node))?.fd;
+            unsafe { close(fd); }
+            Ok(Value::Bool(true))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => Ok(Value::Bool(true)),
         None => Ok(Value::Bool(false)),
     }
 }
