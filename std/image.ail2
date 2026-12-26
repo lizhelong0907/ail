@@ -1,0 +1,414 @@
+# std/image.ail2 — 8-bit RGBA image toolkit with PNG / BMP / PPM codecs (pure AIL).
+#
+# Image value: {w, h, pix: [r, g, b, a, r, g, b, a, ...]} (row-major RGBA bytes as ints 0..255).
+#   use "std/image" as img
+#   img::image_new(w, h, color)             color = [r, g, b] or [r, g, b, a]
+#   img::image_pixel(im, x, y) -> [r,g,b,a]
+#   img::image_set_pixel(im, x, y, color) -> image
+#   img::image_fill(im, color) -> image
+#   img::image_crop(im, x, y, w, h) -> image
+#   img::image_flip_h(im) / image_flip_v(im) / image_rotate90(im) -> image
+#   img::image_resize_nearest(im, nw, nh) -> image
+#   img::image_grayscale(im) -> image
+#   img::image_blend(a, b, alpha) -> image        alpha 0..1 blends a -> b
+#   img::image_diff(a, b) -> max |channel delta| (0 = identical)
+#   img::png_encode(im) -> bytes, png_decode(bytes) -> image   (8-bit gray/RGB/RGBA, non-interlaced)
+#   img::bmp_encode(im) -> bytes, bmp_decode(bytes) -> image   (24/32-bit BI_RGB, top-down/bottom-up)
+#   img::ppm_encode(im) -> bytes, ppm_decode(bytes) -> image   (P6 RGB binary)
+#   img::image_encode(im, "png"|"bmp"|"ppm") -> bytes
+#   img::image_decode(bytes) -> image             (auto-detects PNG/BMP/PPM magic)
+# Errors: fail(..., "image") -> E_IMAGE; bad arguments -> E_ARGS/E_TYPE.
+
+_img_norm_color = color => when color {
+  [r, g, b, a] => [r % 256, g % 256, b % 256, a % 256],
+  [r, g, b] => [r % 256, g % 256, b % 256, 255],
+  _ => fail("image: color must be [r, g, b] or [r, g, b, a]", "image")
+}
+
+_img_clamp = v => when v < 0 { true => 0, _ => when v > 255 { true => 255, _ => v } }
+
+_img_u16le = n => bytes_from_ints([n % 256, floor(n / 256) % 256])
+_img_u32le = n => bytes_from_ints([n % 256, floor(n / 256) % 256, floor(n / 65536) % 256, floor(n / 16777216) % 256])
+_img_i32le = n => _img_u32le(when n < 0 { true => n + 4294967296, _ => n })
+_img_u32be = n => bytes_from_ints([floor(n / 16777216) % 256, floor(n / 65536) % 256, floor(n / 256) % 256, n % 256])
+_img_u16be = n => bytes_from_ints([floor(n / 256) % 256, n % 256])
+
+_img_rd_u16le = (bs, off) => when slice(bs, off, off + 2) { [a, b] => [a + b * 256, off + 2] }
+_img_rd_u32le = (bs, off) => when slice(bs, off, off + 4) { [a, b, c, d] => [a + b * 256 + c * 65536 + d * 16777216, off + 4] }
+_img_rd_i32le = (bs, off) => (let r = _img_rd_u32le(bs, off) in when r { [v, o] => [when v >= 2147483648 { true => v - 4294967296, _ => v }, o] })
+_img_rd_u32be = (bs, off) => when slice(bs, off, off + 4) { [a, b, c, d] => [((a * 256 + b) * 256 + c) * 256 + d, off + 4] }
+_img_rd_u16be = (bs, off) => when slice(bs, off, off + 2) { [a, b] => [a * 256 + b, off + 2] }
+
+_img_check = (im, who) => when im {
+  m: map => when has(m, "w") and has(m, "h") and has(m, "pix") {
+    true => (when m["w"] > 0 and m["h"] > 0 { true => im, false => fail(who + ": width/height must be > 0", "image") }),
+    false => fail(who + ": not an image map {w, h, pix}", "image")
+  },
+  _ => fail(who + ": not an image map {w, h, pix}", "image")
+}
+
+image_new = (w, h, color) => (
+  let wh = when w <= 0 or h <= 0 { true => fail("image_new: width/height must be > 0", "image"), _ => [w, h] } in
+  let c = _img_norm_color(color) in
+  {w: wh[0], h: wh[1], pix: flat_map(range(wh[0] * wh[1]), fn(_) => c)}
+)
+
+image_from_pixels = (w, h, pix) => (
+  when len(pix) == w * h * 4 {
+    true => {w: w, h: h, pix: pix},
+    false => fail("image_from_pixels: pixel list length must be w*h*4", "image")
+  }
+)
+
+image_pixel = (im, x, y) => (
+  let img = _img_check(im, "image_pixel") in
+  when x < 0 or y < 0 or x >= img["w"] or y >= img["h"] {
+    true => fail("image_pixel: coordinates out of bounds", "image"),
+    false => (let i = (y * img["w"] + x) * 4 in [img["pix"][i], img["pix"][i + 1], img["pix"][i + 2], img["pix"][i + 3]])
+  }
+)
+
+image_set_pixel = (im, x, y, color) => (
+  let img = _img_check(im, "image_set_pixel") in
+  let c = _img_norm_color(color) in
+  when x < 0 or y < 0 or x >= img["w"] or y >= img["h"] {
+    true => fail("image_set_pixel: coordinates out of bounds", "image"),
+    false => (
+      let idx = y * img["w"] + x in
+      {w: img["w"], h: img["h"], pix: flat_map(range(img["w"] * img["h"]), fn(i) => when i == idx { true => c, _ => slice(img["pix"], i * 4, i * 4 + 4) })}
+    )
+  }
+)
+
+image_fill = (im, color) => (
+  let img = _img_check(im, "image_fill") in
+  let c = _img_norm_color(color) in
+  {w: img["w"], h: img["h"], pix: flat_map(range(img["w"] * img["h"]), fn(_) => c)}
+)
+
+image_crop = (im, x, y, w, h) => (
+  let img = _img_check(im, "image_crop") in
+  when x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > img["w"] or y + h > img["h"] {
+    true => fail("image_crop: rectangle out of bounds", "image"),
+    false => (
+      let W = img["w"] in
+      {w: w, h: h, pix: flat_map(range(h), fn(r) => (let start = ((y + r) * W + x) * 4 in slice(img["pix"], start, start + w * 4)))}
+    )
+  }
+)
+
+image_flip_h = im => (
+  let img = _img_check(im, "image_flip_h") in
+  let W = img["w"] in
+  let H = img["h"] in
+  {w: W, h: H, pix: flat_map(range(H), fn(r) => flat_map(range(W), fn(c) => (let sx = W - 1 - c in slice(img["pix"], (r * W + sx) * 4, (r * W + sx) * 4 + 4))))}
+)
+
+image_flip_v = im => (
+  let img = _img_check(im, "image_flip_v") in
+  let W = img["w"] in
+  let H = img["h"] in
+  {w: W, h: H, pix: flat_map(range(H), fn(r) => slice(img["pix"], ((H - 1 - r) * W) * 4, ((H - r) * W) * 4))}
+)
+
+image_rotate90 = im => (
+  let img = _img_check(im, "image_rotate90") in
+  let W = img["w"] in
+  let H = img["h"] in
+  {w: H, h: W, pix: flat_map(range(W), fn(np_y) => flat_map(range(H), fn(np_x) => (let oy = H - 1 - np_x in let ox = np_y in slice(img["pix"], (oy * W + ox) * 4, (oy * W + ox) * 4 + 4))))}
+)
+
+image_resize_nearest = (im, nw, nh) => (
+  let img = _img_check(im, "image_resize_nearest") in
+  when nw <= 0 or nh <= 0 { true => fail("image_resize_nearest: size must be > 0", "image"), _ => (
+    let W = img["w"] in
+    let H = img["h"] in
+    {w: nw, h: nh, pix: flat_map(range(nh), fn(r) => (let sy = floor(r * H / nh) in flat_map(range(nw), fn(c) => (let sx = floor(c * W / nw) in slice(img["pix"], (sy * W + sx) * 4, (sy * W + sx) * 4 + 4)))))}
+  )}
+)
+
+image_grayscale = im => (
+  let img = _img_check(im, "image_grayscale") in
+  {w: img["w"], h: img["h"], pix: flat_map(range(img["w"] * img["h"]), fn(i) => (
+    let o = i * 4 in
+    let r = img["pix"][o] in
+    let g = img["pix"][o + 1] in
+    let b = img["pix"][o + 2] in
+    let a = img["pix"][o + 3] in
+    let v = _img_clamp(round(0.299 * r + 0.587 * g + 0.114 * b)) in
+    [v, v, v, a]
+  ))}
+)
+
+image_blend = (a, b, alpha) => (
+  let ia = _img_check(a, "image_blend") in
+  let ib = _img_check(b, "image_blend") in
+  when ia["w"] != ib["w"] or ia["h"] != ib["h"] {
+    true => fail("image_blend: images must have the same dimensions", "image"),
+    false => (
+      let t = when alpha < 0 { true => 0.0, _ => when alpha > 1 { true => 1.0, _ => alpha } } in
+      {w: ia["w"], h: ia["h"], pix: flat_map(range(ia["w"] * ia["h"]), fn(i) => (
+        let o = i * 4 in
+        map(range(4), fn(k) => _img_clamp(round(ia["pix"][o + k] * (1.0 - t) + ib["pix"][o + k] * t)))
+      ))}
+    )
+  }
+)
+
+image_diff = (a, b) => (
+  let ia = _img_check(a, "image_diff") in
+  let ib = _img_check(b, "image_diff") in
+  when ia["w"] != ib["w"] or ia["h"] != ib["h"] {
+    true => fail("image_diff: images must have the same dimensions", "image"),
+    false => fold(range(len(ia["pix"])), 0, fn(acc, i) => (let d = abs(ia["pix"][i] - ib["pix"][i]) in when d > acc { true => d, _ => acc }))
+  }
+)
+
+# ---------------- PPM (P6 RGB binary) ----------------
+
+ppm_encode = im => (
+  let img = _img_check(im, "ppm_encode") in
+  let header = bytes_from_text("P6\n" + str(img["w"]) + " " + str(img["h"]) + "\n255\n") in
+  let rgb = flat_map(range(img["w"] * img["h"]), fn(i) => (let o = i * 4 in [img["pix"][o], img["pix"][o + 1], img["pix"][o + 2]])) in
+  bytes_concat(header, bytes_from_ints(rgb))
+)
+
+_img_ppm_token = (bs, off) => (
+  let n = len(bs) in
+  let skip = loop_while([off, nil], fn(s) => s[0] < n and (bs[s[0]] == 35 or bs[s[0]] <= 32), fn(s) => when bs[s[0]] == 35 {
+    true => (let j = loop_while(s[0], fn(i) => i < n and bs[i] != 10, fn(i) => i + 1) in [j + 1, nil]),
+    false => [s[0] + 1, nil]
+  }) in
+  let start = skip[0] in
+  when start >= n { true => fail("ppm_decode: unexpected end of header", "image"), _ => (
+    let end = loop_while(start, fn(i) => i < n and bs[i] > 32 and bs[i] != 35, fn(i) => i + 1) in
+    let text = bytes_to_text(bytes_from_ints(slice(bs, start, end))) in
+    let val = when text == "P6" { true => "P6", false => int(text) } in
+    when val == nil { true => fail("ppm_decode: bad header token", "image"), _ => [val, end] }
+  )}
+)
+
+ppm_decode = data => (
+  let bs = bytes_to_ints(data) in
+  when len(bs) < 4 or bs[0] != 80 or bs[1] != 54 { true => fail("ppm_decode: not a P6 PPM", "image"), false => (
+    let t1 = _img_ppm_token(bs, 2) in
+    let w = t1[0] in
+    let t2 = _img_ppm_token(bs, t1[1]) in
+    let h = t2[0] in
+    let t3 = _img_ppm_token(bs, t2[1]) in
+    let maxv = t3[0] in
+    let sep = t3[1] in
+    let off = when sep < len(bs) and bs[sep] == 13 and sep + 1 < len(bs) and bs[sep + 1] == 10 { true => sep + 2, _ => sep + 1 } in
+    when maxv != 255 { true => fail("ppm_decode: only maxval 255 supported", "image"), false => (
+      when len(bs) < off + w * h * 3 { true => fail("ppm_decode: truncated pixel data", "image"), false => (
+        {w: w, h: h, pix: flat_map(range(w * h), fn(i) => (let o = off + i * 3 in [bs[o], bs[o + 1], bs[o + 2], 255]))}
+      )}
+    )}
+  )}
+)
+
+# ---------------- BMP (24-bit BGR, BI_RGB) ----------------
+
+bmp_encode = im => (
+  let img = _img_check(im, "bmp_encode") in
+  let W = img["w"] in
+  let H = img["h"] in
+  let row_raw = W * 3 in
+  let pad = (4 - (row_raw % 4)) % 4 in
+  let row_len = row_raw + pad in
+  let pixel_bytes = flat_map(range(H), fn(r) => (
+    let y = H - 1 - r in
+    let row = flat_map(range(W), fn(x) => (let o = (y * W + x) * 4 in [img["pix"][o + 2], img["pix"][o + 1], img["pix"][o]])) in
+    flat_map([row, flat_map(range(pad), fn(_) => 0)], fn(x) => x)
+  )) in
+  let pix = bytes_from_ints(pixel_bytes) in
+  let fsize = 54 + H * row_len in
+  let file_hdr = bytes_concat(bytes_from_text("BM"), _img_u32le(fsize), _img_u32le(0), _img_u32le(54)) in
+  let dib = bytes_concat(_img_u32le(40), _img_i32le(W), _img_i32le(H), _img_u16le(1), _img_u16le(24), _img_u32le(0), _img_u32le(H * row_len), _img_u32le(2835), _img_u32le(2835), _img_u32le(0), _img_u32le(0)) in
+  bytes_concat(file_hdr, dib, pix)
+)
+
+bmp_decode = data => (
+  let bs = bytes_to_ints(data) in
+  when len(bs) < 54 or bs[0] != 66 or bs[1] != 77 { true => fail("bmp_decode: not a BMP", "image"), false => (
+    let off_r = _img_rd_u32le(bs, 10) in
+    let off = off_r[0] in
+    let w_r = _img_rd_i32le(bs, 18) in
+    let W = w_r[0] in
+    let h_r = _img_rd_i32le(bs, 22) in
+    let rawH = h_r[0] in
+    let bpp = (_img_rd_u16le(bs, 28))[0] in
+    let comp = (_img_rd_u32le(bs, 30))[0] in
+    when comp != 0 or (bpp != 24 and bpp != 32) or W <= 0 or rawH == 0 {
+      true => fail("bmp_decode: only uncompressed 24/32-bit BMP supported", "image"),
+      false => (
+        let top_down = rawH < 0 in
+        let H = when top_down { true => -rawH, _ => rawH } in
+        let bytes_pp = floor(bpp / 8) in
+        let row_len = floor((W * bytes_pp + 3) / 4) * 4 in
+        when len(bs) < off + H * row_len { true => fail("bmp_decode: truncated pixel data", "image"), false => (
+          {w: W, h: H, pix: flat_map(range(H), fn(r) => (
+            let y = when top_down { true => r, false => H - 1 - r } in
+            let base = off + y * row_len in
+            flat_map(range(W), fn(x) => (
+              let o = base + x * bytes_pp in
+              when bytes_pp == 3 {
+                true => [bs[o + 2], bs[o + 1], bs[o], 255],
+                false => (let a = bs[o + 3] in [bs[o + 2], bs[o + 1], bs[o], when a == 0 { true => 255, _ => a }])
+              }
+            ))
+          ))}
+        )}
+      )
+    }
+  )}
+)
+
+# ---------------- PNG (8-bit gray/RGB/RGBA, non-interlaced) ----------------
+
+_img_png_chunk = (typ, data) => (
+  let tb = bytes_from_text(typ) in
+  let td = bytes_concat(tb, data) in
+  bytes_concat(_img_u32be(len(data)), td, _img_u32be(crc32(td)))
+)
+
+png_encode = im => (
+  let img = _img_check(im, "png_encode") in
+  let W = img["w"] in
+  let H = img["h"] in
+  let raw = flat_map(range(H), fn(r) => flat_map([[0], slice(img["pix"], r * W * 4, (r + 1) * W * 4)], fn(x) => x)) in
+  let ihdr = bytes_concat(_img_u32be(W), _img_u32be(H), bytes_from_ints([8, 6, 0, 0, 0])) in
+  let idat = zlib_compress_bytes(bytes_from_ints(raw)) in
+  bytes_concat(bytes_from_ints([137, 80, 78, 71, 13, 10, 26, 10]), _img_png_chunk("IHDR", ihdr), _img_png_chunk("IDAT", idat), _img_png_chunk("IEND", bytes_from_ints([])))
+)
+
+_img_paeth = (a, b, c) => (
+  let p = a + b - c in
+  let pa = abs(p - a) in
+  let pb = abs(p - b) in
+  let pc = abs(p - c) in
+  when pa <= pb and pa <= pc { true => a, false => when pb <= pc { true => b, _ => c } }
+)
+
+_img_unfilter_row = (cur_ints, prev, r, row_len, bpp, filter) => (
+  let v = vec_new() in
+  let i = 0 in
+  let out = loop_while(0, fn(i) => i < row_len, fn(i) => (
+    let raw = cur_ints[i] in
+    let left = when i >= bpp { true => vec_get(v, i - bpp), false => 0 } in
+    let up = when r > 0 { true => prev[i], false => 0 } in
+    let upleft = when r > 0 and i >= bpp { true => prev[i - bpp], false => 0 } in
+    let val = when filter {
+      0 => raw,
+      1 => (raw + left) % 256,
+      2 => (raw + up) % 256,
+      3 => (raw + floor((left + up) / 2)) % 256,
+      4 => (raw + _img_paeth(left, up, upleft)) % 256,
+      _ => fail("png_decode: unknown PNG row filter " + str(filter), "image")
+    } in
+    let _ = vec_push(v, val) in
+    i + 1
+  )) in
+  vec_to_list(v)
+)
+
+png_decode = data => (
+  let bs = bytes_to_ints(data) in
+  when len(bs) < 8 or slice(bs, 0, 8) != [137, 80, 78, 71, 13, 10, 26, 10] {
+    true => fail("png_decode: bad PNG signature", "image"),
+    false => (
+      let state = loop_while(
+        {off: 8, w: 0, h: 0, bpp: 0, ct: -1, idat: bytes_from_ints([]), done: false},
+        fn(s) => s["off"] < len(bs) and not s["done"],
+        fn(s) => (
+          let o = s["off"] in
+          let len_r = _img_rd_u32be(bs, o) in
+          let clen = len_r[0] in
+          let typ = bytes_to_text(bytes_from_ints(slice(bs, o + 4, o + 8))) in
+          let data_bytes = bytes_from_ints(slice(bs, o + 8, o + 8 + clen)) in
+          let crc_at = o + 8 + clen in
+          let stored = when crc_at + 4 <= len(bs) { true => (_img_rd_u32be(bs, crc_at))[0], false => -1 } in
+          let want = crc32(bytes_concat(bytes_from_ints(slice(bs, o + 4, o + 8)), data_bytes)) in
+          when stored != want {
+            true => fail("png_decode: CRC mismatch in chunk " + typ, "image"),
+            false => (
+              let next_off = crc_at + 4 in
+              when typ {
+                "IHDR" => (
+                  let db = bytes_to_ints(data_bytes) in
+                  when len(db) < 13 { true => fail("png_decode: short IHDR", "image"), false => {
+                    off: next_off,
+                    w: (_img_rd_u32be(db, 0))[0],
+                    h: (_img_rd_u32be(db, 4))[0],
+                    bpp: db[8],
+                    ct: db[9],
+                    idat: s["idat"],
+                    done: false
+                  } }
+                ),
+                "IDAT" => {off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], idat: bytes_concat(s["idat"], data_bytes), done: false},
+                "IEND" => {off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], idat: s["idat"], done: true},
+                _ => {off: next_off, w: s["w"], h: s["h"], bpp: s["bpp"], ct: s["ct"], idat: s["idat"], done: false}
+              }
+            )
+          }
+        )
+      ) in
+      when state["w"] <= 0 or state["h"] <= 0 { true => fail("png_decode: missing IHDR", "image"), false => (
+        when state["bpp"] != 8 or state["ct"] == 3 or state["ct"] > 6 {
+          true => fail("png_decode: only 8-bit gray/RGB/RGBA non-paletted PNG supported", "image"),
+          false => (
+            let W = state["w"] in
+            let H = state["h"] in
+            let ct = state["ct"] in
+            let ch = when ct { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => fail("png_decode: unsupported color type " + str(ct), "image") } in
+            let row_len = W * ch in
+            let raw = bytes_to_ints(zlib_decompress_bytes(state["idat"])) in
+            when len(raw) < H * (row_len + 1) { true => fail("png_decode: truncated image data", "image"), false => (
+              let out = vec_new() in
+              let acc = loop_while(
+                {r: 0, prev: flat_map(range(row_len), fn(_) => 0)},
+                fn(s) => s["r"] < H,
+                fn(s) => (
+                  let r = s["r"] in
+                  let base = r * (row_len + 1) in
+                  let filter = raw[base] in
+                  let cur = _img_unfilter_row(slice(raw, base + 1, base + 1 + row_len), s["prev"], r, row_len, ch, filter) in
+                  let row_px = when ct {
+                    6 => cur,
+                    2 => flat_map(range(W), fn(x) => (let o = x * 3 in [cur[o], cur[o + 1], cur[o + 2], 255])),
+                    0 => flat_map(range(W), fn(x) => (let v = cur[x] in [v, v, v, 255])),
+                    4 => flat_map(range(W), fn(x) => (let v = cur[x * 2] in let a = cur[x * 2 + 1] in [v, v, v, a])),
+                    _ => fail("png_decode: unsupported color type", "image")
+                  } in
+                  let _ = vec_extend(out, row_px) in
+                  {r: r + 1, prev: cur}
+                )
+              ) in
+              {w: W, h: H, pix: vec_to_list(out)}
+            ) }
+          ) }
+        ) }
+      ) }
+  )
+
+image_encode = (im, format) => when format {
+  f if f == "png" or f == "PNG" => png_encode(im),
+  f if f == "bmp" or f == "BMP" => bmp_encode(im),
+  f if f == "ppm" or f == "PPM" => ppm_encode(im),
+  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/ppm)", "image")
+}
+
+image_decode = data => (
+  let bs = bytes_to_ints(data) in
+  when len(bs) >= 8 and slice(bs, 0, 8) == [137, 80, 78, 71, 13, 10, 26, 10] {
+    true => png_decode(data),
+    false => when len(bs) >= 2 and bs[0] == 66 and bs[1] == 77 {
+      true => bmp_decode(data),
+      false => when len(bs) >= 2 and bs[0] == 80 and bs[1] == 54 {
+        true => ppm_decode(data),
+        false => fail("image_decode: unknown image format (PNG/BMP/PPM)", "image")
+      }
+    }
+  }
+)

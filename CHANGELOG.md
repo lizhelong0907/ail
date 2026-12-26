@@ -2,6 +2,28 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Multimedia + data-science/ML: `std/image`, `std/linalg`, `std/stats`, `std/ml` (pure AIL)
+- `std/image.ail2`: 8-bit RGBA image toolkit (`{w, h, pix}`), pixel get/set/fill/crop/flip/rotate90/
+  resize_nearest/grayscale/blend/diff; PNG encode/decode (non-interlaced 8-bit gray/RGB/RGBA, row
+  filters 0–4 incl. Paeth, CRC32 check, zlib via builtins; validated against externally generated
+  filtered PNGs), BMP 24/32-bit BI_RGB (top-down/bottom-up), PPM P6 binary; `image_encode/decode`
+  with format/magic detection; `E_IMAGE` errors.
+- `std/linalg.ail2`: dense matrices/vectors — zeros/full/identity/diag/transpose/add/sub/scale/
+  hadamard/matmul/matvec/vecmat/dot/outer/norm/distance/normalize/trace/det/solve/inverse/pow
+  (Gaussian elimination with partial pivoting; singular/wrong dims → `E_LINALG`).
+- `std/stats.ail2`: sum/mean/median/mode/quantile/percentile/variance/stddev/covariance/
+  correlation/linreg/histogram/zscore/moving_average/erf/normal_pdf/normal_cdf
+  (`E_STATS` on empty/constant data).
+- `std/ml.ail2`: sigmoid/relu/tanh/softmax, layer_forward/mlp_forward (linear/relu/sigmoid/tanh/
+  softmax), knn majority vote, logistic_fit (full-batch GD with l2), kmeans (deterministic init,
+  inertia/labels), confusion_matrix; `E_ML` errors.
+- Registered as embedded modules in `src/main.rs` (`STD_IMAGE`/`STD_LINALG`/`STD_STATS`/`STD_ML`),
+  usable as `use "std/image" as img` etc. in interpreter and AOT; new `fail` code mappings
+  `"image"→E_IMAGE`, `"linalg"→E_LINALG`, `"stats"→E_STATS`, `"ml"→E_ML` (builtin count unchanged 357).
+- Test `image_linalg_stats_ml_modules_work_in_interp_and_aot` (interp + AOT parity, codec roundtrips,
+  filtered PNG fixtures, image ops, matrix solve/det/inverse/pow, stats/linreg/histogram/distributions,
+  knn/logistic_fit/kmeans/confusion_matrix, error paths) → integration 137.
+
 ### Sandbox / capability policy (`sandbox_set`, `sandbox_get`, `--sandbox`, `AIL2_SANDBOX`)
 - New builtins `sandbox_set(policy) -> status` and `sandbox_get() -> status` (count 355 → 357):
   gates filesystem read/write paths (`read`/`write`, absolute + `~` normalization, existing-ancestor

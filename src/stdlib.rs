@@ -1565,7 +1565,7 @@ fn b_fail(args: &[Value], node: &str) -> Result<Value, AilError> {
         Some("ftp") => "E_FTP", Some("pop3") => "E_POP3", Some("imap") => "E_IMAP",
         Some("protobuf") => "E_PROTOBUF", Some("grpc") => "E_GRPC",
         Some("ssh") => "E_SSH", Some("sftp") => "E_SFTP", Some("amqp") => "E_AMQP", Some("kafka") => "E_KAFKA",
-        Some("sandbox") => "E_SANDBOX",
+        Some("sandbox") => "E_SANDBOX", Some("image") => "E_IMAGE", Some("linalg") => "E_LINALG", Some("stats") => "E_STATS", Some("ml") => "E_ML",
         Some("postgres") => "E_POSTGRES", Some("mysql") => "E_MYSQL", Some("mongo") => "E_MONGO",
         Some(_) => "E_USER",
     };

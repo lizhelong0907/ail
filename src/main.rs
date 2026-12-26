@@ -114,6 +114,10 @@ const STD_SSH: &str = include_str!("../std/ssh.ail2");
 const STD_TCP_SERVER: &str = include_str!("../std/tcp_server.ail2");
 const STD_AMQP: &str = include_str!("../std/amqp.ail2");
 const STD_KAFKA: &str = include_str!("../std/kafka.ail2");
+const STD_IMAGE: &str = include_str!("../std/image.ail2");
+const STD_LINALG: &str = include_str!("../std/linalg.ail2");
+const STD_STATS: &str = include_str!("../std/stats.ail2");
+const STD_ML: &str = include_str!("../std/ml.ail2");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -138,6 +142,10 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "tcp_server" => Some(STD_TCP_SERVER),
         "amqp" => Some(STD_AMQP),
         "kafka" => Some(STD_KAFKA),
+        "image" => Some(STD_IMAGE),
+        "linalg" => Some(STD_LINALG),
+        "stats" => Some(STD_STATS),
+        "ml" => Some(STD_ML),
         _ => None,
     }
 }
