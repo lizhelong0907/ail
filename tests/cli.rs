@@ -3046,3 +3046,32 @@ verify(r::re_find_all("\\d+", big) == re_find_all("\\d+", big) and r::re_replace
     let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
     assert_eq!(code, 0, "std/regex flat stderr: {err}");
 }
+
+#[test]
+fn tail_calls_are_eliminated_in_interp_and_aot() {
+    let dir = tmp_dir("tco");
+    let src = r#"
+cnt = n => when n { 0 => 0, _ => cnt(n - 1) }
+sum = (n, acc) => when n { 0 => acc, _ => sum(n - 1, acc + n) }
+is_even = n => when n { 0 => true, _ => is_odd(n - 1) }
+is_odd = n => when n { 0 => false, _ => is_even(n - 1) }
+verify(cnt(500000) == 0, "self tail recursion 500k")
+verify(sum(100000, 0) == 5000050000, "two-arg tail recursion with accumulator")
+verify(is_even(200001) == false and is_even(200000) == true and is_odd(200000) == false, "mutual tail recursion 200k")
+fib = n => when n { 0 => 0, 1 => 1, _ => fib(n - 1) + fib(n - 2) }
+verify(fib(20) == 6765, "non-tail recursion still works")
+deep = n => when n { 0 => 0, _ => 1 + deep(n - 1) }
+verify(deep(100) == 100, "shallow non-tail recursion ok")
+verify(attempt(fn() => deep(5000), e => e["code"]) == "E_DEPTH", "non-tail overflow is a catchable E_DEPTH, not a crash")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "tco interp stderr: {err}");
+    let out = dir.join("tco_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "tco build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "tco aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+}

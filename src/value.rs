@@ -25,6 +25,8 @@ pub enum Op {
     Pop,
     Call(u32),
     CallBuiltin(u32, u32),
+    TailSelf(u32),      // tail call to this lambda: reuse the frame (args count)
+    TailRec(u32, u32),  // tail call to group member index: reuse the frame
     Hole(TypeExpr),
     WhenEnter,
     WhenEnd(u32),

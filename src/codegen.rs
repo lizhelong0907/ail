@@ -969,94 +969,58 @@ fn is_recursive_lambda(node: &crate::ast::Node) -> bool {
     false
 }
 
-fn recursive_lambda_code(g: &mut Gen, params: &[String], body: &Expr, scope: &HashMap<String, String>, node: &str) -> Result<String, AilError> {
-    let mut free = BTreeSet::new();
-    let mut bound: Vec<String> = params.to_vec();
-    collect_refs(body, &mut bound, &mut free);
-    let mut cap_lets = Vec::new();
-    let mut inner_scope: HashMap<String, String> = scope.clone();
-    if let Some(h) = scope.get("__holes") {
-        let cap = g.fresh("cap");
-        cap_lets.push(format!("let {cap} = ({h}).clone();"));
-        inner_scope.insert("__holes".into(), cap);
+fn pattern_lit_code(p: &Pattern) -> String {
+    match p {
+        Pattern::Wild => "ast::Pattern::Wild".into(),
+        Pattern::Bind(n, t) => format!("ast::Pattern::Bind({}.to_string(), {})", rust_str(n), match t { Some(t) => format!("Some({})", type_code(t)), None => "None".into() }),
+        Pattern::Num(n) => format!("ast::Pattern::Num({n:?})"),
+        Pattern::Str(s) => format!("ast::Pattern::Str({}.to_string())", rust_str(s)),
+        Pattern::Bool(b) => format!("ast::Pattern::Bool({b})"),
+        Pattern::Nil => "ast::Pattern::Nil".into(),
+        Pattern::List(xs) => format!("ast::Pattern::List(vec![{}])", xs.iter().map(pattern_lit_code).collect::<Vec<_>>().join(", ")),
+        Pattern::Map(fs) => format!("ast::Pattern::Map(vec![{}])", fs.iter().map(|(k, p)| format!("({}.to_string(), {})", rust_str(k), pattern_lit_code(p))).collect::<Vec<_>>().join(", ")),
     }
-    for name in &free {
-        if params.contains(name) || name == node { continue; }
-        if let Some(outer) = scope.get(name) {
-            let cap = g.fresh("cap");
-            cap_lets.push(format!("let {cap} = ({outer}).clone();"));
-            inner_scope.insert(name.clone(), cap);
-        }
-    }
-    let selfv = g.fresh("selfv");
-    inner_scope.insert(node.to_string(), selfv.clone());
-    let mut param_binds = Vec::new();
-    let mut param_names = Vec::new();
-    for (i, p) in params.iter().enumerate() {
-        let pv = format!("p{i}");
-        inner_scope.insert(p.clone(), pv.clone());
-        param_names.push((pv.clone(), format!("args[{i}].clone()")));
-    }
-    let body_code = expr_code(g, body, &inner_scope, node)?;
-    let n = params.len();
-    for (pv, src) in param_names {
-        param_binds.push(format!("let {pv}: Value = {src};"));
-    }
-    Ok(format!(
-        "{{ let __self_cell = std::sync::Arc::new(std::sync::OnceLock::<Value>::new()); {} let __self_cell_in = std::sync::Arc::clone(&__self_cell); let __made = Value::native(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} let {selfv}: Value = __self_cell_in.get().cloned().unwrap_or(Value::Nil); {} {body_code} }}); let _ = __self_cell.set(__made.clone()); Ok(__made) }}",
-        cap_lets.join(" "), param_binds.join(" ")
-    ))
 }
 
-fn group_lambda_code(g: &mut Gen, params: &[String], body: &Expr, scope: &HashMap<String, String>, node: &str, cells: &HashMap<String, String>) -> Result<String, AilError> {
-    let mut free = BTreeSet::new();
-    let mut bound: Vec<String> = params.to_vec();
-    collect_refs(body, &mut bound, &mut free);
-    let mut cap_lets: Vec<String> = Vec::new();
-    let mut rec_inner: Vec<String> = Vec::new();
-    let mut inner_scope: HashMap<String, String> = scope.clone();
-    if let Some(h) = scope.get("__holes") {
-        let cap = g.fresh("cap");
-        cap_lets.push(format!("let {cap} = ({h}).clone();"));
-        inner_scope.insert("__holes".into(), cap);
+fn expr_lit_code(e: &Expr) -> String {
+    match e {
+        Expr::Nil => "ast::Expr::Nil".into(),
+        Expr::Bool(b) => format!("ast::Expr::Bool({b})"),
+        Expr::Int(i) => format!("ast::Expr::Int({i})"),
+        Expr::Num(n) => format!("ast::Expr::Num({n:?})"),
+        Expr::Str(s) => format!("ast::Expr::Str({}.to_string())", rust_str(s)),
+        Expr::Ident(n) => format!("ast::Expr::Ident({}.to_string())", rust_str(n)),
+        Expr::List(xs) => format!("ast::Expr::List(vec![{}])", xs.iter().map(expr_lit_code).collect::<Vec<_>>().join(", ")),
+        Expr::Map(ps) => format!("ast::Expr::Map(vec![{}])", ps.iter().map(|(k, v)| format!("(std::sync::Arc::new({}.to_string()), {})", rust_str(k), expr_lit_code(v))).collect::<Vec<_>>().join(", ")),
+        Expr::Call(f, args) => format!("ast::Expr::Call(Box::new({}), vec![{}])", expr_lit_code(f), args.iter().map(expr_lit_code).collect::<Vec<_>>().join(", ")),
+        Expr::Index(a, b) => format!("ast::Expr::Index(Box::new({}), Box::new({}))", expr_lit_code(a), expr_lit_code(b)),
+        Expr::Unary(op, x) => format!("ast::Expr::Unary({}.to_string(), Box::new({}))", rust_str(op), expr_lit_code(x)),
+        Expr::Binary(op, a, b) => format!("ast::Expr::Binary({}.to_string(), Box::new({}), Box::new({}))", rust_str(op), expr_lit_code(a), expr_lit_code(b)),
+        Expr::Lambda { params, body } => format!("ast::Expr::Lambda {{ params: vec![{}], body: Box::new({}) }}", params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "), expr_lit_code(body)),
+        Expr::Hole { contract, hint, must } => format!("ast::Expr::Hole {{ contract: {}, hint: {}, must: {} }}", type_code(contract), match hint { Some(h) => format!("Some({}.to_string())", rust_str(h)), None => "None".into() }, match must { Some(m) => format!("Some(Box::new({}))", expr_lit_code(m)), None => "None".into() }),
+        Expr::When { subject, arms } => format!("ast::Expr::When {{ subject: Box::new({}), arms: vec![{}] }}", expr_lit_code(subject), arms.iter().map(|a| format!("ast::Arm {{ pattern: {}, guard: {}, body: {} }}", pattern_lit_code(&a.pattern), match &a.guard { Some(g) => format!("Some({})", expr_lit_code(g)), None => "None".into() }, expr_lit_code(&a.body))).collect::<Vec<_>>().join(", ")),
+        Expr::Let(n, v, b) => format!("ast::Expr::Let({}.to_string(), Box::new({}), Box::new({}))", rust_str(n), expr_lit_code(v), expr_lit_code(b)),
     }
-    for (mname, cell) in cells {
-        if mname == node || free.contains(mname) {
-            let cap = g.fresh("rcap");
-            cap_lets.push(format!("let {cap} = std::sync::Arc::clone(&{cell});"));
-            let rv = g.fresh("rec");
-            rec_inner.push(format!("let {rv}: Value = {cap}.get().cloned().unwrap_or(Value::Nil);"));
-            inner_scope.insert(mname.clone(), rv);
-        }
-    }
-    for name in &free {
-        if params.contains(name) || cells.contains_key(name) { continue; }
-        if let Some(outer) = scope.get(name) {
-            let cap = g.fresh("cap");
-            cap_lets.push(format!("let {cap} = ({outer}).clone();"));
-            inner_scope.insert(name.clone(), cap);
-        }
-    }
-    let mut param_binds = Vec::new();
-    let mut param_names = Vec::new();
-    for (i, p) in params.iter().enumerate() {
-        let pv = format!("p{i}");
-        inner_scope.insert(p.clone(), pv.clone());
-        param_names.push((pv.clone(), format!("args[{i}].clone()")));
-    }
-    let body_code = expr_code(g, body, &inner_scope, node)?;
-    let n = params.len();
-    for (pv, src) in param_names { param_binds.push(format!("let {pv}: Value = {src};")); }
-    Ok(format!(
-        "{{ {} let __made = Value::native(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }} {} {} {body_code} }}); Ok(__made) }}",
-        cap_lets.join(" "), rec_inner.join(" "), param_binds.join(" ")
-    ))
+}
+
+fn scope_globals_code(scope: &HashMap<String, String>) -> String {
+    let mut parts: Vec<String> = scope.iter()
+        .filter(|(k, _)| k.as_str() != "__holes")
+        .map(|(k, v)| format!("({}.to_string(), ({v}).clone())", rust_str(k)))
+        .collect();
+    parts.sort();
+    format!("vec![{}]", parts.join(", "))
 }
 
 fn node_expr_code(g: &mut Gen, node: &crate::ast::Node, scope: &HashMap<String, String>) -> Result<String, AilError> {
     if is_recursive_lambda(node) {
         if let Expr::Lambda { params, body } = &node.expr {
-            return recursive_lambda_code(g, params, body, scope, &node.name);
+            // recursive lambda node -> VM lambda (same Proto/TCO/depth guard as the interpreter)
+            return Ok(format!("Ok::<Value, eval::AilError>(eval::rt::make_rec_lambda(vec![{}], {}, {}, Some({}.to_string())))",
+                params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "),
+                expr_lit_code(body),
+                scope_globals_code(scope),
+                rust_str(&node.name)));
         }
     }
     expr_code(g, &node.expr, scope, &node.name)
@@ -1180,28 +1144,27 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>) -> Result<String, A
             ));
             node_vars.insert(node.name.clone(), var);
         } else if groups.contains_key(&plan.nodes[layer[0]].name) {
-            // mutually recursive lambda group: shared cells, sequential binding
-            let cells: HashMap<String, String> = layer.iter().map(|i| (plan.nodes[*i].name.clone(), format!("__cell_{i}"))).collect();
-            for i in layer {
-                body_code.push_str(&format!("    let __cell_{i} = std::sync::Arc::new(std::sync::OnceLock::<Value>::new());\n"));
-            }
+            // mutually recursive lambda group -> VM lambdas sharing a group cell (TCO + depth guard)
+            let mut scope = top_scope.clone();
+            for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
+            let members_code: Vec<String> = layer.iter().map(|&idx| {
+                let node = &plan.nodes[idx];
+                let (params, body) = match &node.expr {
+                    Expr::Lambda { params, body } => (params, body),
+                    _ => unreachable!(),
+                };
+                format!("({}.to_string(), vec![{}], {})", rust_str(&node.name), params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "), expr_lit_code(body))
+            }).collect();
+            body_code.push_str(&format!("    let __grp = eval::rt::make_lambda_group(vec![{}], {})?;\n", members_code.join(", "), scope_globals_code(&scope)));
             for &idx in layer {
                 let node = &plan.nodes[idx];
-                let mut scope = top_scope.clone();
-                for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
-                let (params, lbody) = match &node.expr {
-                    Expr::Lambda { params, body } => (params, body),
-                    _ => return Err(AilError::new("E_CYCLE", format!("node `{}` is not a lambda; cannot join a mutually recursive group", node.name))),
-                };
-                let ec = group_lambda_code(&mut g, params, lbody, &scope, &node.name, &cells)?;
                 let var = format!("v_{idx}");
                 let line = node.line;
                 let nd = deps_for(node);
                 let dcode = deps_vec_code(&dep_closure(&node.name));
                 let dlit = trace_deps_lit(&nd);
                 body_code.push_str(&format!("    let __t_{idx} = std::time::Instant::now();\n"));
-                body_code.push_str(&format!("    let {var}: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n"));
-                body_code.push_str(&format!("    let _ = __cell_{idx}.set({var}.clone());\n"));
+                body_code.push_str(&format!("    let {var}: Value = __grp.iter().find(|(n, _)| n == {}).map(|(_, v)| v.clone()).unwrap_or(Value::Nil);\n", rust_str(&node.name)));
                 if let Some(ct) = &node.contract {
                     body_code.push_str(&format!(
                         "    eval::rt::check_contract(&{var}, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n",

@@ -47,7 +47,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 |---|---|---|---|
 | M1 | **FFI (C ABI)** | call any shared library: libc, syscalls, system & third-party APIs | **Done (v1)** — `ffi_open`/`ffi_call`/`ffi_close`, interp + AOT |
 | M2 | **Mutable buffer** | in-place work: parsers, state machines, hash maps, encoders | **Done (v1)** — `buffer` type + `buf_*` builtins, FFI `buffer` arg |
-| M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH` | **Done (v1)** — TCO not done (`loop_while` is the loop) |
+| M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH`; tail calls reuse the frame | **Done (v1)** — self + mutual tail recursion, interp + AOT |
 | M3b | **Mutual recursion** | lambda nodes that reference each other form a group and are evaluated together | **Done (v1)** — interp + AOT |
 | M3c | **Thicker static checks** | lambda-call arity, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v1)** — types beyond primitive kinds still runtime |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
@@ -194,6 +194,27 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 Deliberately still runtime (not inferred statically): contracts on non-primitive shapes (records/unions beyond
 the kind), lambda parameter types (there is no fn type annotation), `when` over values of unknown kind
 (a dynamic subject still raises catchable `E_MATCH` via `attempt`), builtin argument counts.
+
+## M3d: Tail-call elimination (interp + AOT)
+
+Tail calls to the same lambda or to a member of its mutual-recursion group reuse the frame:
+
+```
+cnt = n => when n { 0 => 0, _ => cnt(n - 1) }                       # 500k deep, O(1) stack
+sum = (n, acc) => when n { 0 => acc, _ => sum(n - 1, acc + n) }     # accumulator style
+is_even = n => when n { 0 => true, _ => is_odd(n - 1) }             # mutual tail recursion
+is_odd  = n => when n { 0 => false, _ => is_even(n - 1) }
+```
+
+- Bytecode VM: the proto compiler tracks tail position (lambda body + `when` arm bodies); a tail call to
+  `self_name` compiles to `Op::TailSelf(argc)`, to a group member to `Op::TailRec(group_idx, argc)`.
+  `run_proto_stack` is a restart loop — a tail op drains the args from the stack, swaps `cur_l` /
+  `cur_proto` (group member) and jumps back to `ip = 0` without growing the Rust stack.
+- AOT: recursive lambda nodes and lambda groups are no longer native closures; the generated code calls
+  `eval::rt::make_rec_lambda` / `make_lambda_group` with the AST literal, so AOT recursive calls run the
+  same VM lambda (identical TCO and depth guard). Non-recursive lambdas stay native closures (fast paths).
+- Non-tail recursion still uses the depth guard: depth > 1000 is a catchable `E_DEPTH` (in AOT too — before,
+  native closure recursion in AOT had no guard).
 
 ## M3b: Mutual recursion — lambda groups
 

@@ -1930,7 +1930,9 @@ impl<'a> Compiler<'a> {
         }
         None
     }
-    fn compile(&mut self, e: &Expr) -> Option<()> {
+    fn compile(&mut self, e: &Expr) -> Option<()> { self.compile_t(e, false) }
+
+    fn compile_t(&mut self, e: &Expr, tail: bool) -> Option<()> {
         match e {
             Expr::Nil => { let i = self.const_idx(Value::Nil); self.ops.push(Op::Const(i)); }
             Expr::Bool(b) => { let i = self.const_idx(Value::Bool(*b)); self.ops.push(Op::Const(i)); }
@@ -1939,82 +1941,100 @@ impl<'a> Compiler<'a> {
             Expr::Str(s) => { let i = self.const_idx(Value::str(s.clone())); self.ops.push(Op::Const(i)); }
             Expr::Ident(name) => { let op = self.resolve_ident(name)?; self.ops.push(op); }
             Expr::List(xs) => {
-                for x in xs.iter() { self.compile(x)?; }
+                for x in xs.iter() { self.compile_t(x, false)?; }
                 self.ops.push(Op::List(xs.len() as u32));
             }
             Expr::Map(ps) => {
                 for (k, v) in ps.iter() {
                     let ki = self.const_idx(Value::str(k.clone()));
                     self.ops.push(Op::Const(ki));
-                    self.compile(v)?;
+                    self.compile_t(v, false)?;
                 }
                 self.ops.push(Op::Map(ps.len() as u32));
             }
             Expr::Index(a, b) => {
-                self.compile(a)?; self.compile(b)?;
+                self.compile_t(a, false)?; self.compile_t(b, false)?;
                 self.ops.push(Op::Index);
             }
             Expr::Unary(op, e) => {
                 let s = match op.as_str() { "!" => "!", "-" => "-", _ => return None };
-                self.compile(e)?;
+                self.compile_t(e, false)?;
                 self.ops.push(Op::Unary(s));
             }
             Expr::Binary(op, a, b) => {
                 if op == "&&" {
-                    self.compile(a)?;
+                    self.compile_t(a, false)?;
                     let j = self.ops.len();
                     self.ops.push(Op::JumpIfFalse(0));
                     self.ops.push(Op::Pop);
-                    self.compile(b)?;
+                    self.compile_t(b, false)?;
                     let end = self.ops.len() as u32;
                     self.ops[j] = Op::JumpIfFalse(end);
                     return Some(());
                 }
                 if op == "||" {
-                    self.compile(a)?;
+                    self.compile_t(a, false)?;
                     let j = self.ops.len();
                     self.ops.push(Op::JumpIfTrue(0));
                     self.ops.push(Op::Pop);
-                    self.compile(b)?;
+                    self.compile_t(b, false)?;
                     let end = self.ops.len() as u32;
                     self.ops[j] = Op::JumpIfTrue(end);
                     return Some(());
                 }
                 let sop = static_op(op)?;
-                self.compile(a)?;
-                self.compile(b)?;
+                self.compile_t(a, false)?;
+                self.compile_t(b, false)?;
                 self.ops.push(Op::Binary(sop));
             }
             Expr::Call(callee, args) => {
+                if tail {
+                    if let Expr::Ident(name) = &**callee {
+                        if !self.params.iter().any(|p| p == name) && !self.locals.iter().any(|(k, _)| k == name) && !self.globals.contains_key(name) {
+                            if let Some(sn) = &self.self_name {
+                                if sn == name && args.len() == self.params.len() {
+                                    for a in args { self.compile_t(a, false)?; }
+                                    self.ops.push(Op::TailSelf(args.len() as u32));
+                                    return Some(());
+                                }
+                            }
+                            if let Some(gi) = self.group.iter().position(|g| g == name) {
+                                for a in args { self.compile_t(a, false)?; }
+                                self.ops.push(Op::TailRec(gi as u32, args.len() as u32));
+                                return Some(());
+                            }
+                        }
+                    }
+                }
                 if let Expr::Ident(name) = &**callee {
                     if !self.params.iter().any(|p| p == name)
                         && !self.locals.iter().any(|(k, _)| k == name)
                         && !self.globals.contains_key(name)
                         && is_builtin(name)
                     {
-                        for a in args { self.compile(a)?; }
+                        for a in args { self.compile_t(a, false)?; }
                         let idx = self.name_idx(name);
                         self.ops.push(Op::CallBuiltin(idx, args.len() as u32));
                         return Some(());
                     }
                 }
-                self.compile(callee)?;
-                for a in args { self.compile(a)?; }
+                self.compile_t(callee, false)?;
+                for a in args { self.compile_t(a, false)?; }
                 self.ops.push(Op::Call(args.len() as u32));
             }
             Expr::Hole { contract, hint, must } => {
                 if hint.is_some() || must.is_some() { return None; }
                 self.ops.push(Op::Hole(contract.clone()));
             }
-            Expr::When { subject, arms } => self.compile_when(subject, arms)?,
+            Expr::When { subject, arms } => self.compile_when(subject, arms, tail)?,
             Expr::Let(..) => return None,
             Expr::Lambda { .. } => return None,
         }
         Some(())
     }
 
-    fn compile_when(&mut self, subject: &Expr, arms: &[crate::ast::Arm]) -> Option<()> {
-        self.compile(subject)?;
+    fn compile_when(&mut self, subject: &Expr, arms: &[crate::ast::Arm], tail: bool) -> Option<()> {
+        self.compile_t(subject, false)?;
         self.ops.push(Op::WhenEnter);
         let mut end_jumps: Vec<usize> = Vec::new();
         for arm in arms {
@@ -2034,12 +2054,12 @@ impl<'a> Compiler<'a> {
 
             let mut guard_fail_jump: Option<usize> = None;
             if let Some(g) = &arm.guard {
-                self.compile(g)?;
+                self.compile_t(g, false)?;
                 guard_fail_jump = Some(self.ops.len());
                 self.ops.push(Op::JumpIfFalse(0));
                 self.ops.push(Op::Pop);
             }
-            self.compile(&arm.body)?;
+            self.compile_t(&arm.body, tail)?;
             self.ops.push(Op::WhenEnd(n));
             let jend = self.ops.len();
             self.ops.push(Op::Jump(0));
@@ -2087,34 +2107,41 @@ fn compile_lambda(params: &[String], locals: &[(&str, Value)], body: &Expr, glob
         patterns: Vec::new(), pattern_vars: Vec::new(), binding_depth: 0,
         self_name: self_name.map(|s| s.to_string()),
     };
-    c.compile(body)?;
+    c.compile_t(body, true)?;
     Some(Proto { ops: c.ops, consts: c.consts, names: c.names, patterns: c.patterns })
 }
 
-fn run_proto(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+fn run_proto(proto: &Arc<Proto>, l: &Arc<crate::value::Lambda>, args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
     let mut stack: Vec<Value> = Vec::with_capacity(16);
     run_proto_stack(proto, &l, args, &mut stack, node, holes)
 }
 
-fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value], stack: &mut Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+fn run_proto_stack(proto: &Arc<Proto>, l: &Arc<crate::value::Lambda>, args: &[Value], stack: &mut Vec<Value>, node: &str, holes: &HashMap<String, Value>) -> Result<Value, AilError> {
+    let mut cur_l: Arc<crate::value::Lambda> = Arc::clone(l);
+    let mut cur_proto: Arc<Proto> = Arc::clone(proto);
+    let mut owned: Option<Vec<Value>> = None;
+    'restart: loop {
+    let l2 = Arc::clone(&cur_l);
+    let proto2 = Arc::clone(&cur_proto);
+    let args: &[Value] = match &owned { Some(v) => v.as_slice(), None => args };
     stack.clear();
-    let ops = &proto.ops;
+    let ops = &proto2.ops;
     let mut ip: usize = 0;
     let mut when_stack: Vec<Value> = Vec::new();
     let mut bindings: Vec<Value> = Vec::new();
     while ip < ops.len() {
         match &ops[ip] {
-            Op::Const(i) => stack.push(proto.consts[*i as usize].clone()),
+            Op::Const(i) => stack.push(proto2.consts[*i as usize].clone()),
             Op::Param(i) => stack.push(args[*i as usize].clone()),
-            Op::Captured(i) => stack.push(l.locals[*i as usize].1.clone()),
+            Op::Captured(i) => stack.push(l2.locals[*i as usize].1.clone()),
             Op::Global(i) => {
-                let name = &proto.names[*i as usize];
-                match l.globals.get(name) {
+                let name = &proto2.names[*i as usize];
+                match l2.globals.get(name) {
                     Some(v) => stack.push(v.clone()),
                     None => return Err(err("E_UNBOUND", format!("unbound name: {name}"), node)),
                 }
             }
-            Op::Builtin(i) => stack.push(Value::builtin(proto.names[*i as usize].clone())),
+            Op::Builtin(i) => stack.push(Value::builtin(proto2.names[*i as usize].clone())),
             Op::List(n) => {
                 let n = *n as usize;
                 if n <= SMALL_LIST_CAP {
@@ -2202,15 +2229,15 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
                 let n = *argc as usize;
                 let start = stack.len() - n;
                 let args: Vec<Value> = stack.drain(start..).collect();
-                let name = proto.names[*name_i as usize].clone();
+                let name = proto2.names[*name_i as usize].clone();
                 stack.push(call_builtin(&name, args, node, holes)?);
             }
             Op::Jump(target) => { ip = *target as usize; continue; }
             Op::SelfRef => {
-                stack.push(Value::Lambda(Arc::clone(l)));
+                stack.push(Value::Lambda(Arc::clone(&l2)));
             }
             Op::Rec(i) => {
-                let lam = l.group.as_ref().and_then(|g| g.get()).and_then(|ms| ms.get(*i as usize)).map(|(_, m)| m.clone());
+                let lam = l2.group.as_ref().and_then(|g| g.get()).and_then(|ms| ms.get(*i as usize)).map(|(_, m)| m.clone());
                 match lam {
                     Some(m) => stack.push(Value::Lambda(m)),
                     None => return Err(err("E_UNBOUND", "recursive group member is not initialized", node)),
@@ -2238,7 +2265,7 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
             }
             Op::Pattern(idx, fail, n) => {
                 let subject = when_stack.last().cloned().unwrap_or(Value::Nil);
-                match try_match(&proto.patterns[*idx as usize], &subject) {
+                match try_match(&proto2.patterns[*idx as usize], &subject) {
                     Some(binds) => {
                         if binds.len() as u32 != *n {
                             return Err(err("E_RUNTIME", "internal: pattern binding count mismatch", node));
@@ -2273,10 +2300,44 @@ fn run_proto_stack(proto: &Proto, l: &Arc<crate::value::Lambda>, args: &[Value],
     }
 }
             }
+            Op::TailSelf(argc) => {
+                let n = *argc as usize;
+                let start = stack.len() - n;
+                let new_args: Vec<Value> = stack.drain(start..).collect();
+                owned = Some(new_args);
+                ip = 0;
+                continue 'restart;
+            }
+            Op::TailRec(gi, argc) => {
+                let n = *argc as usize;
+                let start = stack.len() - n;
+                let new_args: Vec<Value> = stack.drain(start..).collect();
+                let member = l2.group.as_ref().and_then(|g| g.get()).and_then(|ms| ms.get(*gi as usize)).map(|(_, m)| m.clone());
+                match member {
+                    Some(m) => {
+                        if new_args.len() != m.params.len() {
+                            return Err(err("E_ARITY", format!("lambda expects {} args, got {}", m.params.len(), new_args.len()), node));
+                        }
+                        let p = m.proto.clone();
+                        match p {
+                            Some(p) => {
+                                cur_l = m;
+                                cur_proto = p;
+                                owned = Some(new_args);
+                                ip = 0;
+                                continue 'restart;
+                            }
+                            None => return call_lambda(&m, &new_args, node, holes),
+                        }
+                    }
+                    None => return Err(err("E_UNBOUND", "recursive group member is not initialized", node)),
+                }
+            }
         }
         ip += 1;
     }
-    stack.pop().ok_or_else(|| err("E_RUNTIME", "empty bytecode stack", node))
+    return stack.pop().ok_or_else(|| err("E_RUNTIME", "empty bytecode stack", node));
+    }
 }
 
 // ---------- builtins ----------
@@ -4814,6 +4875,21 @@ pub mod rt {
     }
 
     use super::*;
+
+    /// AOT: build a recursive lambda node as a VM lambda (shares Proto/TCO/depth guard with the interpreter).
+    pub fn make_rec_lambda(params: Vec<String>, body: crate::ast::Expr, globals: Vec<(String, Value)>, self_name: Option<String>) -> Value {
+        let g: Arc<BTreeMap<String, Value>> = Arc::new(globals.into_iter().collect());
+        let proto = compile_lambda(&params, &[], &body, &g, self_name.as_deref(), &[]).map(Arc::new);
+        Value::Lambda(Arc::new(crate::value::Lambda { params, body, globals: g, locals: Vec::new(), proto, self_name, group: None }))
+    }
+
+    /// AOT: build a mutually recursive lambda group as VM lambdas sharing one group cell.
+    pub fn make_lambda_group(members: Vec<(String, Vec<String>, crate::ast::Expr)>, globals: Vec<(String, Value)>) -> Result<Vec<(String, Value)>, AilError> {
+        let g: Arc<BTreeMap<String, Value>> = Arc::new(globals.into_iter().collect());
+        let nodes: Vec<Node> = members.into_iter().map(|(name, params, body)| Node { name, contract: None, expr: Expr::Lambda { params, body: Box::new(body) }, line: 0 }).collect();
+        let empty: HashMap<String, Value> = HashMap::new();
+        eval_lambda_group(&nodes, &g, &empty)
+    }
 
     pub fn binary(op: &str, a: Value, b: Value, node: &str) -> Result<Value, AilError> { eval_binary(op, a, b, node) }
     pub fn int_or_num_pub(i: i128) -> Value { int_or_num(i) }

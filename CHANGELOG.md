@@ -46,6 +46,18 @@
 - Test: `self_hosted_std_csv_module_matches_builtins` (parse corpus × options incl. error codes equal to
   builtin, records, writers, flat-import shadowing, interp + AOT). Total **2 unit + 72 integration**.
 
+### AI CORE M3d — tail-call elimination (interp + AOT)
+- Proto VM: tail position tracked by the compiler (lambda body + `when` arm bodies); `Op::TailSelf` /
+  `Op::TailRec` reuse the frame (`run_proto_stack` became a restart loop swapping `cur_l`/`cur_proto`/args).
+  500k-deep self tail recursion, accumulator tail recursion, and 200k-deep mutual tail recursion run in O(1)
+  stack.
+- AOT: recursive lambda nodes and mutually recursive groups now build VM lambdas via
+  `eval::rt::make_rec_lambda` / `make_lambda_group` (AST literal codegen `expr_lit_code` /
+  `pattern_lit_code` in codegen.rs; removed the old `recursive_lambda_code` / `group_lambda_code`). AOT
+  therefore gets the same TCO and the same depth guard (deep non-tail recursion is a catchable `E_DEPTH`
+  instead of a native stack overflow).
+- Test: `tail_calls_are_eliminated_in_interp_and_aot`. Total **2 unit + 76 integration**.
+
 ### AI CORE M3c — thicker static checks (`ail2 check` / `E_STATIC`)
 - `static_check` now also reports: **lambda-call arity** (call to a lambda node with the wrong number of
   args; param/`let`/pattern shadowing respected), **`when` on a literal with no matching arm** (e.g.
