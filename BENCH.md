@@ -61,10 +61,16 @@ Median of 7 runs, process-inclusive ms, 1e6 iterations.
 | loop | AOT before | AOT now | interpreter |
 |---|---|---|---|
 | scalar `loop_while(0, i => i < 1e6, i => i + 1)` | 16.5 ms (inlined) / 158 ms (builtin) | **1.09 ms** (i128 fast path) | 76 ms |
-| list state `loop_while([a, i], s => s[1] < 1e6, s => [s[0]+s[1], s[1]+1])` | 158 ms (builtin) | 110 ms (allocation-bound: one 2-element list per iteration) | 207 ms |
+| tuple state `loop_while([a, i], s => s[1] < 1e6, s => [s[0] + s[1] % 7, s[1] + 1])` | 158 ms (builtin) / 110 ms (1 list per iteration) | **≤5 ms** (state unboxed into i128 registers `__lwv0..`) | 270 ms |
+| list state with non-int / nested fields | 158 ms (builtin) | 110–210 ms (Value-bound: one list per iteration) | 207 ms |
 
 AOT inlines literal-lambda `loop_while` into a native Rust `loop`; pure-int cond/body shapes run as an i128
-register loop with checked overflow → fallback. State allocating per iteration (list/record) stays Value-bound.
+register loop with checked overflow → fallback. Fixed-length int list states (`[a, b, ...]`, 1..=8 elements,
+indexing `s[k]` only) are unboxed into `__lwv0..` i128 registers, so two/three-variable accumulator loops
+never allocate a list per iteration. Other list/record states, non-int inits, `stop()`/`continue()` bodies
+and index shapes the compiler cannot see statically fall back to the generic loop. Large loops that call
+builtins (`vec_push`/`dict_set`) run through the VM in AOT (~90–200 ns/iter) but build containers in O(n)
+(see `vec_*`/`dict_*` handles in `docs/STDLIB.md`); scalar dataflow loops stay in registers.
 
 ## Known limits
 

@@ -2,6 +2,17 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Performance (v1, part 2) — AOT `loop_while` tuple-state register fast path
+- `codegen.rs`: new `st_num`/`st_bool` compilers for loop states; literal-lambda `loop_while` whose state is
+  a fixed-length int list (`[a, b, ...]`, 1..=8) with `s[k]` indexing is unboxed into i128 registers
+  `__lwv0..`; overflow/out-of-range/non-int init/opaque shapes fall back to the generic Value loop, so
+  semantics are unchanged (`stop()`/`continue()`/float promotion/nested states all take the generic path).
+- AOT `loop_while([a, i], s => s[1] < 1e6, s => [s[0] + s[1] % 7, s[1] + 1])`: 110 ms → ≤5 ms (1e6 iters;
+  interp unchanged 270 ms). Scalar int loop stays 1.09 ms.
+- Test: `aot_loop_while_tuple_state_register_fast_path_matches_interp` — interp output == AOT output for the
+  fast path (1e6 iters, equals `fold` result), 3-register tuple, and the fallbacks (float init, i64 overflow,
+  string state, `stop()` body, scalar loop). Total **2 unit + 78 integration**.
+
 ### Performance (v1) — mutable `vec_*` / `dict_*` handles, copy-on-write `put`
 - New handle builtins mirroring `cell` (integer id into a thread-safe table): `vec_new`/`vec_from`/`vec_push`/
   `vec_get`/`vec_set`/`vec_pop`/`vec_len`/`vec_slice`/`vec_extend`/`vec_clear`/`vec_to_list` and

@@ -3127,3 +3127,31 @@ verify(len(big) == 2000 and big["k1999"] == 1999, "put still works on growing ma
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "vec/dict aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn aot_loop_while_tuple_state_register_fast_path_matches_interp() {
+    let dir = tmp_dir("tupleloop");
+    let src = r#"
+a = loop_while([0, 0], fn(s) => s[1] < 1000000, fn(s) => [s[0] + s[1] % 7, s[1] + 1])
+b = fold(range(1000000), 0, fn(acc, x) => acc + x % 7)
+verify(a == [b, 1000000], "tuple fast path matches fold")
+t3 = loop_while([1, 2, 0], fn(s) => s[2] < 100, fn(s) => [s[0] + s[1], s[0] * 2 % 1000, s[2] + 1])
+f = loop_while([0.5, 0], fn(s) => s[1] < 5, fn(s) => [s[0] * 2, s[1] + 1])
+o = loop_while([9223372036854775800, 0], fn(s) => s[1] < 4, fn(s) => [s[0] + 1000, s[1] + 1])
+st = loop_while(["x", 0], fn(s) => s[1] < 5, fn(s) => [s[0] + "y", s[1] + 1])
+br = loop_while([0, 0], fn(s) => s[1] < 100, fn(s) => when s[1] == 10 { true => stop([s[0], -1]), _ => [s[0] + s[1], s[1] + 1] })
+nx = loop_while(0, fn(i) => i < 10, fn(i) => when i == 7 { true => stop(i * 100), _ => i + 1 })
+print(a[0], a[1], t3, f, o, st, br, nx)
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "tuple loop interp stderr: {ierr}");
+    let out = dir.join("tupleloop_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "tuple loop build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "tuple loop aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert_eq!(iout.trim(), aout, "AOT tuple fast path must match interp");
+    assert!(aout.starts_with("29999971000000"), "unexpected output: {aout}");
+}

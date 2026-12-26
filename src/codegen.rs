@@ -238,6 +238,53 @@ fn compile_bool2(e: &Expr, params: &[String], vars: &[&str]) -> Option<String> {
     }
 }
 
+/// Numeric/bool expression compiler for inlined `loop_while` state: scalar state is a single i128
+/// register (`__lwv`), tuple state is fixed list state `[a, b, ...]` unboxed into `__lwv0..` registers
+/// (index `st[k]` reads `__lwvK`), so multi-variable loops never allocate a list per iteration.
+fn st_num(e: &Expr, params: &[String], tuple_n: Option<usize>) -> Option<String> {
+    match e {
+        Expr::Int(i) => Some(format!("({i}i128)")),
+        Expr::Ident(n) => {
+            if tuple_n.is_none() && params.len() == 1 && &params[0] == n { Some("(__lwv)".to_string()) } else { None }
+        }
+        Expr::Index(base, idx) => {
+            let n = tuple_n?;
+            if let (Expr::Ident(bn), Expr::Int(k)) = (&**base, &**idx) {
+                if params.len() == 1 && &params[0] == bn && *k >= 0 && (*k as usize) < n {
+                    return Some(format!("(__lwv{k} as i128)"));
+                }
+            }
+            None
+        }
+        Expr::Unary(op, x) if op == "-" => Some(format!("eval::rt::fast_neg({})?", st_num(x, params, tuple_n)?)),
+        Expr::Binary(op, a, b) => {
+            let fname = match op.as_str() { "+" => "add", "-" => "sub", "*" => "mul", "%" => "rem", _ => return None };
+            let av = st_num(a, params, tuple_n)?;
+            let bv = st_num(b, params, tuple_n)?;
+            Some(format!("eval::rt::fast_{fname}(({av}), ({bv}))?"))
+        }
+        _ => None,
+    }
+}
+
+fn st_bool(e: &Expr, params: &[String], tuple_n: Option<usize>) -> Option<String> {
+    match e {
+        Expr::Bool(b) => Some(b.to_string()),
+        Expr::Unary(op, x) if op == "!" => Some(format!("(!({}))", st_bool(x, params, tuple_n)?)),
+        Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
+            let av = st_bool(a, params, tuple_n)?;
+            let bv = st_bool(b, params, tuple_n)?;
+            Some(format!("(({av}) {op} ({bv}))"))
+        }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+            let av = st_num(a, params, tuple_n)?;
+            let bv = st_num(b, params, tuple_n)?;
+            Some(format!("(({av}) {op} ({bv}))"))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum FType { Int, Float }
 
@@ -537,13 +584,35 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                     "{{ let mut {st} = __lw_init; let {nlv} = loop {{ let {sp1} = {st}.clone(); let __lwc = ({condc})?; if !__lwc.truthy() {{ break {st}; }} let {sp2} = {st}.clone(); let __lwb = ({bodyc})?; if let Some(__lwm) = __lwb.as_map_ref() {{ if __lwm.len() == 1 {{ if let Some(__lws) = __lwm.get(\"__ail2_stop__\") {{ break __lws.clone(); }} if let Some(__lwc2) = __lwm.get(\"__ail2_continue__\") {{ {st} = __lwc2.clone(); continue; }} }} }} if __lwb.is_nil() {{ break {st}; }} {st} = __lwb; }}; Ok({nlv}) }}"
                                 );
                                 // Numeric fast path: pure-int cond/body lambdas run as an i128 register loop.
-                                if let (Some(cb), Some(nb)) = (
-                                    compile_bool2(cbody, cparams, &["__lwv"]),
-                                    compile_num2(bbody, bparams, &["__lwv"]),
-                                ) {
-                                    return Ok(format!(
-                                        "{{ let __lw_init = ({initc})?; let __lw_fast = if let Some(__lw_i0) = __lw_init.as_int() {{ let mut __lw_i: i128 = __lw_i0 as i128; let mut __lw_ok = true; loop {{ let __lwv: i128 = __lw_i; let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => {{ __lw_ok = false; break; }} }} let __lw_n = (|| -> Option<i128> {{ Some({nb}) }})(); match __lw_n {{ Some(__nv) => {{ if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __lw_ok = false; break; }} __lw_i = __nv; }}, None => {{ __lw_ok = false; break; }} }} }} if __lw_ok {{ Some(eval::rt::int_or_num_pub(__lw_i)) }} else {{ None }} }} else {{ None }}; match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
-                                    ));
+                                if let Some(cb) = st_bool(cbody, cparams, None) {
+                                    if let Some(nb) = st_num(bbody, bparams, None) {
+                                        return Ok(format!(
+                                            "{{ let __lw_init = ({initc})?; let __lw_fast = if let Some(__lw_i0) = __lw_init.as_int() {{ let mut __lw_i: i128 = __lw_i0 as i128; let mut __lw_ok = true; loop {{ let __lwv: i128 = __lw_i; let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => {{ __lw_ok = false; break; }} }} let __lw_n = (|| -> Option<i128> {{ Some({nb}) }})(); match __lw_n {{ Some(__nv) => {{ if __nv < i64::MIN as i128 || __nv > i64::MAX as i128 {{ __lw_ok = false; break; }} __lw_i = __nv; }}, None => {{ __lw_ok = false; break; }} }} }} if __lw_ok {{ Some(eval::rt::int_or_num_pub(__lw_i)) }} else {{ None }} }} else {{ None }}; match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                        ));
+                                    }
+                                }
+                                // Tuple fast path: fixed-length int list state `[a, b, ...]` unboxed into
+                                // `__lwv0..` i128 registers (no list allocation per iteration).
+                                if let Expr::List(items) = &**bbody {
+                                    let n = items.len();
+                                    if (1..=8).contains(&n) {
+                                        if let Some(cb) = st_bool(cbody, cparams, Some(n)) {
+                                            let mut bexprs = Vec::new();
+                                            let mut ok = true;
+                                            for it in items {
+                                                match st_num(it, bparams, Some(n)) { Some(x) => bexprs.push(x), None => { ok = false; break; } }
+                                            }
+                                            if ok {
+                                                let decls: String = (0..n).map(|k| format!("let mut __lwv{k}: i128 = match __lw_xs[{k}].as_int() {{ Some(__x) => __x as i128, None => return None }};")).collect();
+                                                let assign: String = (0..n).map(|k| format!("if __lw_arr[{k}] < i64::MIN as i128 || __lw_arr[{k}] > i64::MAX as i128 {{ return None; }} __lwv{k} = __lw_arr[{k}];")).collect();
+                                                let ret: String = (0..n).map(|k| format!("__lwv{k} as i64")).collect::<Vec<_>>().join(", ");
+                                                let arr: String = bexprs.join(", ");
+                                                return Ok(format!(
+                                                    "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_xs = __lw_init.as_list_ref()?; if __lw_xs.len() != {n} {{ return None; }} {decls} loop {{ let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} let __lw_arr = (|| -> Option<[i128; {n}]> {{ Some([{arr}]) }})(); match __lw_arr {{ Some(__lw_arr) => {{ {assign} }}, None => return None }} }} Some(Value::ints(vec![{ret}])) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                                ));
+                                            }
+                                        }
+                                    }
                                 }
                                 return Ok(format!("{{ let __lw_init = ({initc})?; {generic} }}"));
                             }
