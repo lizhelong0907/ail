@@ -7731,7 +7731,29 @@ jpg_enc_ok = verify(
   and bytes_to_ints(bytes_slice(img::image_encode(jpg_orig, "jpg"), 0, 2)) == [255, 216],
   "jpeg encode"
 )
-print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, pngv_ok, lin_ok, st_ok, ml_ok)
+bmp1 = img::image_decode(read_bytes("__B1__"))
+bmp4 = img::image_decode(read_bytes("__B4__"))
+bmp8 = img::image_decode(read_bytes("__B8__"))
+bmp16 = img::image_decode(read_bytes("__B16__"))
+bmpr8 = img::image_decode(read_bytes("__BR8__"))
+bmpr4 = img::image_decode(read_bytes("__BR4__"))
+bmp_pil8 = img::image_decode(read_bytes("__BP8__"))
+bmp_pil1 = img::image_decode(read_bytes("__BP1__"))
+bmp_exp8 = [0, 0, 0, 255, 30, 70, 110, 255, 60, 140, 220, 255, 90, 210, 74, 255, 90, 210, 74, 255, 60, 140, 220, 255, 30, 70, 110, 255, 0, 0, 0, 255]
+bmp_ok = verify(
+  bmp1["w"] == 8 and bmp1["h"] == 2 and bmp1["pix"][0] == 0 and bmp1["pix"][4] == 255 and len(bmp1["pix"]) == 64
+  and bmp4["w"] == 4 and bmp4["h"] == 2 and bmp4["pix"][0] == 255 and bmp4["pix"][2] == 0 and len(bmp4["pix"]) == 32
+  and bmp8["w"] == 4 and bmp8["h"] == 2 and len(bmp8["pix"]) == 32
+  and slice(bmp_pil8["pix"], 0, 16) == [10, 20, 30, 255, 200, 100, 50, 255, 50, 180, 70, 255, 240, 240, 240, 255]
+  and bmp_pil1["w"] == 7 and bmp_pil1["h"] == 2 and bmp_pil1["pix"][0] == 255 and bmp_pil1["pix"][4] == 0
+  and bmp16["w"] == 2 and bmp16["h"] == 2 and bmp16["pix"] == [0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255]
+  and bmpr8["w"] == 4 and bmpr8["h"] == 3 and len(bmpr8["pix"]) == 48
+  and bmpr8["pix"][0] == 60 and bmpr8["pix"][4] == 90 and bmpr8["pix"][16] == 30 and bmpr8["pix"][32] == 0 and bmpr8["pix"][40] == 30
+  and bmpr4["w"] == 4 and bmpr4["h"] == 3 and bmpr4["pix"] == [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255]
+  and attempt(fn() => img::bmp_decode(bytes_from_text("BM")), e => e["code"]) == "E_IMAGE",
+  "bmp variants"
+)
+print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, pngv_ok, bmp_ok, lin_ok, st_ok, ml_ok)
 "##;
     let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let src = src
@@ -7739,11 +7761,19 @@ print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, pngv_ok, lin_ok, st_
         .replace("__JC__", fixdir.join("jpeg_color444.jpg").to_str().unwrap())
         .replace("__J420__", fixdir.join("jpeg_color420.jpg").to_str().unwrap())
         .replace("__JR__", fixdir.join("jpeg_restart.jpg").to_str().unwrap())
-        .replace("__JP__", fixdir.join("jpeg_progressive.jpg").to_str().unwrap());
+        .replace("__JP__", fixdir.join("jpeg_progressive.jpg").to_str().unwrap())
+        .replace("__B1__", fixdir.join("bmp_1bit.bmp").to_str().unwrap())
+        .replace("__B4__", fixdir.join("bmp_4bit.bmp").to_str().unwrap())
+        .replace("__B8__", fixdir.join("bmp_8bit.bmp").to_str().unwrap())
+        .replace("__B16__", fixdir.join("bmp_16bit.bmp").to_str().unwrap())
+        .replace("__BR8__", fixdir.join("bmp_rle8.bmp").to_str().unwrap())
+        .replace("__BR4__", fixdir.join("bmp_rle4.bmp").to_str().unwrap())
+        .replace("__BP8__", fixdir.join("bmp_pil8.bmp").to_str().unwrap())
+        .replace("__BP1__", fixdir.join("bmp_pil1.bmp").to_str().unwrap());
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "dsml interp failed: {ierr}");
-    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 9, "dsml stdout: {iout}");
+    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 10, "dsml stdout: {iout}");
     let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "dsml AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();

@@ -13,7 +13,7 @@
 #   img::image_blend(a, b, alpha) -> image        alpha 0..1 blends a -> b
 #   img::image_diff(a, b) -> max |channel delta| (0 = identical)
 #   img::png_encode(im) -> bytes, png_decode(bytes) -> image   (1/2/4/8/16-bit gray/palette/RGB/RGBA, Adam7 interlace)
-#   img::bmp_encode(im) -> bytes, bmp_decode(bytes) -> image   (24/32-bit BI_RGB, top-down/bottom-up)
+#   img::bmp_encode(im) -> bytes, bmp_decode(bytes) -> image   (encode 24-bit; decode 1/4/8/16/24/32-bit BI_RGB + RLE8/RLE4 palette)
 #   img::ppm_encode(im) -> bytes, ppm_decode(bytes) -> image   (P6 RGB binary)
 #   img::gif_decode(bytes) -> image               (GIF87a/89a first frame; palette/LZW/transparency/interlace)
 #   img::gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]  (composited animation frames)
@@ -233,6 +233,78 @@ bmp_encode = im => (
   bytes_concat(file_hdr, dib, pix)
 )
 
+_img_bmp_palette = (bs, off, count) => flat_map(range(count), fn(i) => (
+  let o = off + i * 4 in
+  when o + 3 < len(bs) {
+    true => [bs[o + 2], bs[o + 1], bs[o]],
+    false => [0, 0, 0]
+  }
+))
+
+_img_bmp_color = (pal, idx) => (
+  let o = idx * 3 in
+  when o + 2 < len(pal) {
+    true => [pal[o], pal[o + 1], pal[o + 2], 255],
+    false => [0, 0, 0, 255]
+  }
+)
+
+_img_bmp_put = (out, W, H, x, ry, top_down, pix) => (
+  let y = when top_down { true => ry, false => H - 1 - ry } in
+  when x >= 0 and x < W and y >= 0 and y < H {
+    true => _img_gif_set4(out, (y * W + x) * 4, pix),
+    false => out
+  }
+)
+
+_img_bmp_rle = (bs, off, W, H, top_down, bpp, pal) => (
+  let out = vec_new() in
+  let _ = fold(range(W * H * 4), out, fn(v, _) => (let _ = vec_push(v, 0) in v)) in
+  let st = loop_while({pos: off, x: 0, y: 0, done: false}, fn(s) => s["pos"] + 1 < len(bs) and not s["done"], fn(s) => (
+    let pos = s["pos"] in
+    let count = bs[pos] in
+    let val = bs[pos + 1] in
+    when count > 0 {
+      true => (
+        let _ = fold(range(count), nil, fn(_, i) => (
+          let idx = when bpp == 8 { true => val, false => when i % 2 == 0 { true => floor(val / 16), false => val % 16 } } in
+          let _ = _img_bmp_put(out, W, H, s["x"] + i, s["y"], top_down, _img_bmp_color(pal, idx)) in
+          nil
+        )) in
+        {pos: pos + 2, x: s["x"] + count, y: s["y"], done: false}
+      ),
+      false => when val {
+        0 => (
+          let ny = s["y"] + 1 in
+          {pos: pos + 2, x: 0, y: ny, done: ny >= H}
+        ),
+        1 => {pos: pos + 2, x: s["x"], y: s["y"], done: true},
+        2 => (
+          let dx = when pos + 3 < len(bs) { true => bs[pos + 2], false => 0 } in
+          let dy = when pos + 3 < len(bs) { true => bs[pos + 3], false => 0 } in
+          {pos: pos + 4, x: s["x"] + dx, y: s["y"] + dy, done: s["y"] + dy >= H}
+        ),
+        n => (
+          let nbytes = when bpp == 8 { true => n, false => n } in
+          let _ = when pos + 2 + nbytes > len(bs) { true => _img_bmp_fail(), _ => nil } in
+          let raw = slice(bs, pos + 2, pos + 2 + nbytes) in
+          let np = when bpp == 8 { true => n, false => n * 2 } in
+          let _ = fold(range(np), nil, fn(_, i) => (
+            let idx = when bpp == 8 { true => raw[i], false => (let byte = raw[floor(i / 2)] in when i % 2 == 0 { true => floor(byte / 16), false => byte % 16 }) } in
+            let _ = _img_bmp_put(out, W, H, s["x"] + i, s["y"], top_down, _img_bmp_color(pal, idx)) in
+            nil
+          )) in
+          let adv = nbytes + (nbytes % 2) in
+          {pos: pos + 2 + adv, x: s["x"] + np, y: s["y"], done: false}
+        )
+      }
+    }
+  )) in
+  {w: W, h: H, pix: vec_to_list(out)}
+)
+
+_img_bmp_fail = fn() => fail("bmp_decode: truncated RLE stream", "image")
+
 bmp_decode = data => (
   let bs = bytes_to_ints(data) in
   when len(bs) < 54 or bs[0] != 66 or bs[1] != 77 { true => fail("bmp_decode: not a BMP", "image"), false => (
@@ -244,26 +316,77 @@ bmp_decode = data => (
     let rawH = h_r[0] in
     let bpp = (_img_rd_u16le(bs, 28))[0] in
     let comp = (_img_rd_u32le(bs, 30))[0] in
-    when comp != 0 or (bpp != 24 and bpp != 32) or W <= 0 or rawH == 0 {
-      true => fail("bmp_decode: only uncompressed 24/32-bit BMP supported", "image"),
+    let dib = (_img_rd_u32le(bs, 14))[0] in
+    let clr_used = when len(bs) >= 50 { true => (_img_rd_u32le(bs, 46))[0], false => 0 } in
+    let top_down = rawH < 0 in
+    let H = when top_down { true => -rawH, _ => rawH } in
+    when W <= 0 or H <= 0 {
+      true => fail("bmp_decode: invalid dimensions", "image"),
       false => (
-        let top_down = rawH < 0 in
-        let H = when top_down { true => -rawH, _ => rawH } in
-        let bytes_pp = floor(bpp / 8) in
-        let row_len = floor((W * bytes_pp + 3) / 4) * 4 in
-        when len(bs) < off + H * row_len { true => fail("bmp_decode: truncated pixel data", "image"), false => (
-          {w: W, h: H, pix: flat_map(range(H), fn(r) => (
-            let y = when top_down { true => r, false => H - 1 - r } in
-            let base = off + y * row_len in
-            flat_map(range(W), fn(x) => (
-              let o = base + x * bytes_pp in
-              when bytes_pp == 3 {
-                true => [bs[o + 2], bs[o + 1], bs[o], 255],
-                false => (let a = bs[o + 3] in [bs[o + 2], bs[o + 1], bs[o], when a == 0 { true => 255, _ => a }])
-              }
-            ))
-          ))}
-        )}
+        let palette = when bpp <= 8 {
+          true => (
+            let ncolors = when clr_used > 0 and clr_used <= 256 { true => clr_used, false => _img_pow2(bpp) } in
+            _img_bmp_palette(bs, 14 + dib, ncolors)
+          ),
+          false => []
+        } in
+        when comp == 1 and bpp == 8 {
+          true => _img_bmp_rle(bs, off, W, H, top_down, 8, palette),
+          false => when comp == 2 and bpp == 4 {
+            true => _img_bmp_rle(bs, off, W, H, top_down, 4, palette),
+            false => when comp != 0 or (bpp != 1 and bpp != 4 and bpp != 8 and bpp != 16 and bpp != 24 and bpp != 32) {
+              true => fail("bmp_decode: unsupported BMP compression/bit depth", "image"),
+              false => (
+                let bytes_pp = floor(bpp / 8) in
+                let row_len = when bpp <= 8 {
+                  true => floor((W * bpp + 31) / 32) * 4,
+                  false => floor((W * bytes_pp + 3) / 4) * 4
+                } in
+                when len(bs) < off + H * row_len {
+                  true => fail("bmp_decode: truncated pixel data", "image"),
+                  false => (
+                    {w: W, h: H, pix: flat_map(range(H), fn(r) => (
+                      let y = when top_down { true => r, false => H - 1 - r } in
+                      let base = off + y * row_len in
+                      flat_map(range(W), fn(x) => (
+                        when bpp {
+                          1 => (
+                            let byte = bs[base + floor(x / 8)] in
+                            let idx = floor(byte / _img_pow2(7 - (x % 8))) % 2 in
+                            _img_bmp_color(palette, idx)
+                          ),
+                          4 => (
+                            let byte = bs[base + floor(x / 2)] in
+                            let idx = when x % 2 == 0 { true => floor(byte / 16), false => byte % 16 } in
+                            _img_bmp_color(palette, idx)
+                          ),
+                          8 => _img_bmp_color(palette, bs[base + x]),
+                          16 => (
+                            let o = base + x * 2 in
+                            let v = bs[o] + bs[o + 1] * 256 in
+                            let r = floor(v / 1024) % 32 in
+                            let g = floor(v / 32) % 32 in
+                            let b = v % 32 in
+                            [floor(r * 255 / 31), floor(g * 255 / 31), floor(b * 255 / 31), 255]
+                          ),
+                          24 => (
+                            let o = base + x * 3 in
+                            [bs[o + 2], bs[o + 1], bs[o], 255]
+                          ),
+                          _ => (
+                            let o = base + x * 4 in
+                            let a = bs[o + 3] in
+                            [bs[o + 2], bs[o + 1], bs[o], when a == 0 { true => 255, false => a }]
+                          )
+                        }
+                      ))
+                    ))}
+                  )
+                }
+              )
+            }
+          }
+        }
       )
     }
   )}

@@ -2,6 +2,15 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### BMP palette, 16-bit and RLE decoding
+- Extended `bmp_decode` in `std/image.ail2`: 1/4/8-bit palette BI_RGB (BITMAPINFOHEADER `clr_used` palette
+  extraction, DWORD-aligned rows, MSB-first 1-bit and nibble 4-bit unpacking), 16-bit 5-5-5 BI_RGB, existing
+  24/32-bit, and RLE8/RLE4 streams (run packets, absolute runs with odd-byte padding, delta/EOL/EOB escapes,
+  bottom-up/top-down row placement). BMP encoder remains 24-bit BI_RGB.
+- Fixtures `tests/fixtures/bmp_1bit.bmp`, `bmp_4bit.bmp`, `bmp_8bit.bmp`, `bmp_16bit.bmp`, `bmp_rle8.bmp`,
+  `bmp_rle4.bmp`, `bmp_pil8.bmp`, `bmp_pil1.bmp`; image integration test asserts exact pixels for all
+  variants (interp + AOT).
+
 ### `std/dataframe` — pure-AIL table (DataFrame) toolkit
 - New embedded module `std/dataframe` (`STD_DATAFRAME`, `use "std/dataframe" as df`, `fail(..., "dataframe")` →
   `E_DATAFRAME`): table value `{columns: [...], rows: [[...]]}`.
