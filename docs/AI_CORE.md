@@ -50,7 +50,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH` | **Done (v1)** — TCO not done (`loop_while` is the loop) |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
-| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | todo |
+| M6 | **Self-hosted stdlib** | migrate builtins to AIL files, shrink the kernel | **In progress** — `std/json` ported (v1), embedded module loader done |
 
 M1–M5 are the precondition for M6: you cannot write an AIL stdlib without loops, mutable state,
 types and FFI.
@@ -173,6 +173,30 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 - A value that fails an aliased contract is still `E_CONTRACT` (exit 10). `ail2 fmt` round-trips type lines.
 - v1 limits (deliberately not OOP): aliases only — no generic type parameters (`Pair<A, B>`), no nominal
   distinct types (an alias is structural: a bare `{x: 1, y: 2}` map matches `Point`), no methods.
+
+## M6: Self-hosted stdlib — first module (`std/json`)
+
+`use "std/json"` (or `use "std/json" as j`) loads `std/json.ail2` — a JSON encoder/decoder written in
+AIL only, embedded into the binary with `include_str!` so it needs no files on disk and works from any
+directory (a local `std/json.ail2` next to the plan still wins if present). Unknown `std/<name>` is
+`E_IMPORT`. AOT builds compile the module exactly like user code (no builtin fast path).
+
+- `json_encode(v)` — matches the builtin `json(x)` on the corpus (sorted map keys, `str(n)` numbers,
+  base64 for `bytes`, `\"` `\\` `\n` `\r` `\t` `\b` `\f` `\u00XX` escaping, UTF-8 passed through);
+  unsupported types (fn/buffer) `fail(..., "json")`.
+- `json_decode(s)` — recursive-descent over `bytes_from_text(s)` bytes: nested arrays/objects, whitespace,
+  `true/false/null`, Int vs Num (fraction/exponent → Num), `\uXXXX` incl. surrogate pairs → UTF-8;
+  clean `fail(..., "json")` (E_USER, catchable) for bad input: `expected string at N`, `unterminated
+  string`, `unexpected end of input`, `trailing characters at N`, `bad escape at N`, `expected , or ] at N`.
+- Only kernel primitives used: `bytes_from_text`, `bytes_slice`, `bytes_to_text`, `buf_new`/`buf_push`/
+  `buf_to_bytes`, `loop_while` + `stop`, `flat_map` (list append), `put`, `floor`, `pow`, `split`, `int`.
+- One AIL-2 language constraint shaped the code: **mutual recursion between two lambda nodes is still
+  rejected** (it is a cycle), so the decoder is a single self-recursive `json_p(bs, i)` with the
+  array/object loops inlined. Self-recursion is fine; splitting a parser into several mutually recursive
+  function nodes needs `let ... in` helpers or an explicit stack.
+- Also fixed while porting: numeric literals now accept exponents (`1.5e3`, `2e-3`), lexer.rs.
+- Next for M6: port `csv` / `ini` / `date` / `regex` the same way, then have `json`/`parse_json` builtins
+  delegate to the AIL module (or be removed) once the AIL version is the single source of truth.
 
 ## Acceptance for the program
 

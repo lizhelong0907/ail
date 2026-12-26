@@ -33,6 +33,17 @@ available in both the interpreter and AOT binaries (the runtime embeds
   `ail2.json` is consulted during `use` resolution. There is intentionally no
   central package registry or network fetch.
 
+## Self-hosted stdlib modules (`use "std/<name>"`)
+
+Embedded AIL-source modules (AI CORE M6) — loaded like any module, no files needed:
+
+| module | exports | notes |
+|---|---|---|
+| `use "std/json"` | `json_encode(v)`, `json_decode(s)` | AIL-written JSON codec; `json_encode` matches builtin `json(x)`, `json_decode` matches `parse_json(s)` (numbers Int unless fraction/exponent). Bad input: catchable `E_USER` via `fail(..., "json")`. `use "std/json" as j` → `j::json_encode`. |
+| `use "std/<unknown>"` | — | `E_IMPORT` (`unknown stdlib module: std/<name>`) |
+
+Number literals accept exponents (`1.5e3`, `2e-3`) — lexed as `Num`.
+
 ## CLI, stdin, logging, debugging
 
 | builtin | behavior |

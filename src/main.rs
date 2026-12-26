@@ -75,7 +75,25 @@ fn resolve_import(from: &Path, rel: &str) -> PathBuf {
             }
         }
     }
+    if let Some(name) = std_module_name(rel) {
+        return PathBuf::from(format!("<std:{name}>"));
+    }
     base.join(rel)
+}
+
+/// Self-hosted stdlib modules (`use "std/json"`) are embedded into the binary (AI CORE M6).
+const STD_JSON: &str = include_str!("../std/json.ail2");
+
+fn embedded_std_module(name: &str) -> Option<&'static str> {
+    match name {
+        "json" => Some(STD_JSON),
+        _ => None,
+    }
+}
+
+fn std_module_name(rel: &str) -> Option<&str> {
+    let r = rel.strip_prefix("std/").or_else(|| rel.strip_prefix("std:"))?;
+    Some(r.strip_suffix(".ail2").unwrap_or(r))
 }
 
 fn rename_pattern_binds(p: &ast::Pattern, out: &mut Vec<String>) {
@@ -149,8 +167,15 @@ fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collectio
     if visited.contains(&canon) {
         return Ok(ast::Plan { uses: Vec::new(), nodes: Vec::new(), types: Vec::new() });
     }
-    let src = std::fs::read_to_string(path)
-        .map_err(|e| AilError::new("E_IO", format!("cannot read {}: {e}", path.display())))?;
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => match path.to_str().and_then(|p| p.strip_prefix("<std:")).and_then(|x| x.strip_suffix(">")) {
+            Some(name) => embedded_std_module(name)
+                .map(|s| s.to_string())
+                .ok_or_else(|| AilError::new("E_IMPORT", format!("unknown stdlib module: std/{name}")))?,
+            None => return Err(AilError::new("E_IO", format!("cannot read {}: {e}", path.display()))),
+        },
+    };
     let plan = parser::parse(&src)
         .map_err(|msg| AilError::new("E_PARSE", format!("{}: {msg}", path.display())))?;
     stack.push(canon.clone());

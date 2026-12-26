@@ -2750,3 +2750,39 @@ verify(s1["kind"] == "dot" && s1["at"]["x"] == 1 && s2["r"] == 5 && opt == nil, 
     assert_eq!(code, 15, "duplicate type should be exit 15, stderr: {err}");
     assert!(err.contains("declared twice"), "stderr: {err}");
 }
+
+#[test]
+fn self_hosted_std_json_module_works_in_interp_and_aot() {
+    let dir = tmp_dir("stdjson");
+    let src = r#"
+use "std/json"
+use "std/json" as j
+a = {k: [1, 2.5, "x\"y", nil, true], z: {n: -300}, big: 1.5e3}
+enc = json_encode(a)
+verify(enc == json(a), "self-hosted encoder matches builtin json()")
+verify(json_decode(enc) == a, "self-hosted decoder round-trips")
+verify(json_decode("{\"a\":[1,2,{\"b\":\"\\u0041\\ud83d\\ude00\"}]}") == {a: [1, 2, {b: "A😀"}]}, "escapes and surrogate pairs")
+verify(attempt(fn() => json_decode("{bad}"), e => e["code"]) == "E_USER", "bad json is a catchable E_USER")
+verify(attempt(fn() => json_decode("[1,"), e => e["code"]) == "E_USER", "truncated array is a catchable E_USER")
+verify(attempt(fn() => json_decode("1 2"), e => e["code"]) == "E_USER", "trailing data rejected")
+verify(j::json_encode([1, {b: nil}]) == "[1,{\"b\":null}]" and j::json_decode("[1, 2]") == [1, 2], "aliased module namespace")
+verify(1073741824 == 2 * 512 * 1024 * 1024 and 1.5e3 == 1500 and 2e-3 == 0.002, "exponent literals")
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check stderr: {err}");
+    let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/json interp stderr: {err}");
+    let out = dir.join("stdjson_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "std/json build stderr: {err}");
+    let o = Command::new(&out).output().unwrap();
+    assert_eq!(o.status.code().unwrap_or(-1), 0, "std/json aot stderr: {}", String::from_utf8_lossy(&o.stderr));
+
+    // unknown embedded module name is E_IMPORT (exit 13)
+    let unk = dir.join("unk.ail2");
+    fs::write(&unk, "use \"std/nope\"\nx = 1\n").unwrap();
+    let (code, _, err) = run(&["check", unk.to_str().unwrap()]);
+    assert_eq!(code, 13, "unknown std module should be exit 13, stderr: {err}");
+    assert!(err.contains("E_IMPORT"), "stderr: {err}");
+}

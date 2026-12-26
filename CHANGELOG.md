@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI CORE M6 (v1) — self-hosted stdlib: embedded `std/json` + exponent literals
+- New `std/json.ail2`: JSON encoder + decoder written purely in AIL (`json_encode`/`json_decode`,
+  recursive-descent over bytes, buffers, `loop_while`/`stop`; escapes, `\uXXXX` + surrogate pairs,
+  clean catchable `fail(..., "json")` errors with offsets). Matches builtin `json(x)` / `parse_json(s)`
+  on the test corpus.
+- Embedded std module loader: `use "std/json"` (or `as j` for `j::json_*`) resolves to `include_str!`
+  content compiled into the binary — no files on disk, works in interp and AOT the same way. A local
+  `std/json.ail2` next to the plan still takes precedence; unknown `std/<name>` → `E_IMPORT`.
+- Lexer: numeric literals accept exponents (`1.5e3`, `2e-3`).
+- Test: `self_hosted_std_json_module_works_in_interp_and_aot` (encode == `json()`, round-trip, escapes +
+  surrogate pairs, `E_USER` error paths, aliased namespace, exponent literals, `E_IMPORT` for unknown std).
+  Total **2 unit + 69 integration**.
+
 ### AI CORE M5 — named types (`type Name = <type>`)
 - Top-level declarative type aliases (`type Point = record{x: number, y: number}`, unions, optionals,
   `list<T>`/`map<K,V>`/`record{...}` nesting). Usable in node contracts, `when` pattern bindings (`q: Point`)

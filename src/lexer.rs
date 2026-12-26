@@ -45,8 +45,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             '0'..='9' => {
                 let st = i;
                 while i < b.len() && (b[i].is_ascii_digit() || b[i] == '.') { i += 1; }
+                let mut has_exp = false;
+                if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+                    let mut j = i + 1;
+                    if j < b.len() && (b[j] == '+' || b[j] == '-') { j += 1; }
+                    if j < b.len() && b[j].is_ascii_digit() {
+                        while j < b.len() && b[j].is_ascii_digit() { j += 1; }
+                        i = j;
+                        has_exp = true;
+                    }
+                }
                 let t: String = b[st..i].iter().collect();
-                if !t.contains('.') {
+                if !t.contains('.') && !has_exp {
                     if let Ok(v) = t.parse::<i64>() { out.push(Tok::Int(v)); continue; }
                 }
                 out.push(Tok::Num(t.parse::<f64>().map_err(|_| format!("line {line}: bad number: {t}"))?));
