@@ -116,6 +116,327 @@ pub fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
 }
 
+/// Static arity table for builtins: `(min_args, max_args)`, `usize::MAX` = variadic.
+/// Derived from the runtime `need`/`need_args` checks so the static check never rejects a
+/// call the runtime would accept. Used by `static_check` to turn wrong-arity builtin calls
+/// into compile-time `E_STATIC` errors instead of runtime `E_ARITY`/`E_ARGS`.
+/// Argument kind constraints for builtins whose runtime check is strictly one kind
+/// (wrong literal/known-kind argument would be a runtime `E_TYPE`). `None` = unchecked.
+pub fn builtin_arg_accepts(name: &str, idx: usize) -> Option<&'static [&'static str]> {
+    match (name, idx) {
+        ("upper" | "lower" | "trim" | "parse_json" | "read_file" | "write_file", 0) => Some(&["string"]),
+        ("split" | "contains", 0) | ("split" | "contains", 1) => Some(&["string"]),
+        ("replace", 0) | ("replace", 1) | ("replace", 2) => Some(&["string"]),
+        ("join", 0) => Some(&["string"]),
+        ("join", 1) => Some(&["list"]),
+        ("int", 0) => Some(&["string", "number"]),
+        ("map" | "filter" | "all" | "any" | "fold" | "fold_while" | "sort" | "sum" | "min" | "max", 0) => Some(&["list"]),
+        ("values", 0) => Some(&["map", "list"]),
+        ("keys" | "entries" | "put" | "get_or" | "update", 0) => Some(&["map"]),
+        ("merge", _) => Some(&["map"]),
+        ("range", 0) | ("range", 1) => Some(&["number"]),
+        ("abs" | "floor" | "ceil" | "round" | "sqrt", 0) => Some(&["number"]),
+        _ => None,
+    }
+}
+
+pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
+    Some(match name {
+        "len" => (1, 1),
+        "str" => (1, 1),
+        "int" => (1, 1),
+        "type" => (1, 1),
+        "read_file" => (1, 1),
+        "write_file" => (2, 2),
+        "file_exists" => (1, 1),
+        "glob" => (1, 2),
+        "lines" => (1, 1),
+        "split" => (2, 2),
+        "join" => (2, 2),
+        "json" => (1, 1),
+        "parse_json" => (1, 1),
+        "map" => (2, 2),
+        "filter" => (2, 2),
+        "fold" => (3, 3),
+        "range" => (1, 2),
+        "get" => (2, 2),
+        "keys" => (1, 1),
+        "has" => (2, 2),
+        "put" => (3, 3),
+        "merge" => (2, usize::MAX),
+        "entries" => (1, 1),
+        "values" => (1, 1),
+        "get_or" => (3, 3),
+        "update" => (4, 4),
+        "stop" => (1, 1),
+        "continue" => (1, 1),
+        "fold_while" => (3, 4),
+        "verify" => (2, 2),
+        "verify_eq" => (2, 3),
+        "validate" => (2, 2),
+        "gather" => (1, 2),
+        "transaction" => (2, 2),
+        "attempt" => (2, 2),
+        "print" => (0, usize::MAX),
+        "join_path" => (2, 2),
+        "sh" => (1, 1),
+        "exec" => (1, 2),
+        "sleep_ms" => (1, 1),
+        "trim" => (1, 1),
+        "contains" => (2, 2),
+        "all" => (2, 2),
+        "any" => (2, 2),
+        "loop_while" => (3, 3),
+        "sum" => (1, 1),
+        "min" => (1, 1),
+        "max" => (1, 1),
+        "sort" => (1, 1),
+        "sort_by" => (2, 2),
+        "find" => (2, 2),
+        "find_index" => (2, 2),
+        "flat_map" => (2, 2),
+        "zip" => (2, 2),
+        "uniq" => (1, 1),
+        "slice" => (3, 3),
+        "replace" => (3, 3),
+        "count" => (2, 2),
+        "rev" => (1, 1),
+        "count_lines" => (1, 1),
+        "mkdir" => (1, 1),
+        "parent" => (1, 1),
+        "read_json" => (1, 1),
+        "write_json" => (2, 2),
+        "env" => (1, 2),
+        "cwd" => (0, 0),
+        "http_get" => (1, 2),
+        "http_post" => (2, 3),
+        "startswith" => (2, 2),
+        "endswith" => (2, 2),
+        "upper" => (1, 1),
+        "lower" => (1, 1),
+        "now" => (0, 0),
+        "abs" => (1, 1),
+        "sqrt" => (1, 1),
+        "pow" => (2, 2),
+        "floor" => (1, 1),
+        "ceil" => (1, 1),
+        "round" => (1, 2),
+        "ln" => (1, 1),
+        "log_base" => (2, 2),
+        "log2" => (1, 1),
+        "log10" => (1, 1),
+        "exp" => (1, 1),
+        "sin" => (1, 1),
+        "cos" => (1, 1),
+        "tan" => (1, 1),
+        "asin" => (1, 1),
+        "acos" => (1, 1),
+        "atan" => (1, 1),
+        "atan2" => (2, 2),
+        "hypot" => (2, 2),
+        "is_nan" => (1, 1),
+        "is_inf" => (1, 1),
+        "random_float" => (0, 0),
+        "pi" => (0, 0),
+        "e" => (0, 0),
+        "basename" => (1, 1),
+        "extension" => (1, 1),
+        "args" => (0, 0),
+        "cli" => (0, 1),
+        "arg" => (1, 2),
+        "read_stdin" => (0, 0),
+        "read_line" => (0, 1),
+        "eprint" => (1, 1),
+        "debug" => (1, 2),
+        "log" => (2, 3),
+        "fail" => (1, 2),
+        "exit" => (1, 1),
+        "ffi_open" => (0, 1),
+        "ffi_call" => (3, 4),
+        "ffi_close" => (1, 1),
+        "buf_new" => (1, 2),
+        "buf_from_bytes" => (1, 1),
+        "buf_to_bytes" => (1, 1),
+        "buf_len" => (1, 1),
+        "buf_get" => (2, 2),
+        "buf_set" => (3, 3),
+        "buf_push" => (2, 2),
+        "buf_fill" => (2, 2),
+        "buf_slice" => (2, 3),
+        "buf_copy" => (5, 5),
+        "task" => (1, 1),
+        "await" => (1, 1),
+        "channel" => (0, 1),
+        "send" => (2, 2),
+        "recv" => (1, 1),
+        "try_recv" => (1, 1),
+        "close" => (1, 1),
+        "cell" => (1, 1),
+        "cell_get" => (1, 1),
+        "cell_set" => (2, 2),
+        "cell_update" => (2, 2),
+        "vec_new" => (0, 0),
+        "vec_from" => (1, 1),
+        "vec_push" => (2, 2),
+        "vec_get" => (2, 2),
+        "vec_set" => (3, 3),
+        "vec_len" => (1, 1),
+        "vec_pop" => (1, 1),
+        "vec_to_list" => (1, 1),
+        "vec_slice" => (3, 3),
+        "vec_extend" => (2, 2),
+        "vec_clear" => (1, 1),
+        "dict_new" => (0, 0),
+        "dict_from" => (1, 1),
+        "dict_set" => (3, 3),
+        "dict_get" => (2, 2),
+        "dict_has" => (2, 2),
+        "dict_del" => (2, 2),
+        "dict_len" => (1, 1),
+        "dict_keys" => (1, 1),
+        "dict_to_map" => (1, 1),
+        "dict_extend" => (2, 2),
+        "dict_clear" => (1, 1),
+        "net_resolve" => (1, 2),
+        "net_tcp_connect" => (2, 3),
+        "net_tcp_listen" => (2, 3),
+        "net_accept" => (1, 2),
+        "net_read" => (2, 3),
+        "net_read_exact" => (2, 3),
+        "net_read_all" => (1, 2),
+        "net_write" => (2, 3),
+        "net_close" => (1, 1),
+        "net_peer" => (1, 1),
+        "net_local" => (1, 1),
+        "net_udp_bind" => (2, 2),
+        "net_udp_send" => (4, 4),
+        "net_udp_recv" => (1, 2),
+        "net_unix_connect" => (1, 2),
+        "net_unix_listen" => (1, 2),
+        "net_tls_connect" => (2, 3),
+        "net_tls_accept" => (3, 4),
+        "append_file" => (2, 2),
+        "list_dir" => (1, 1),
+        "remove_file" => (1, 1),
+        "remove_dir_all" => (1, 1),
+        "rename" => (2, 2),
+        "copy_file" => (2, 2),
+        "copy_tree" => (2, 2),
+        "temp_dir" => (0, 0),
+        "file_size" => (1, 1),
+        "bytes_from_text" => (1, 1),
+        "bytes_to_text" => (1, 1),
+        "bytes_to_text_lossy" => (1, 1),
+        "bytes_from_ints" => (1, 1),
+        "bytes_to_ints" => (1, 1),
+        "bytes_slice" => (2, 3),
+        "bytes_concat" => (1, 64),
+        "read_bytes" => (1, 1),
+        "write_bytes" => (2, 2),
+        "append_bytes" => (2, 2),
+        "read_stdin_bytes" => (0, 1),
+        "b64_decode_bytes" => (1, 1),
+        "hex_decode_bytes" => (1, 1),
+        "zlib_compress_bytes" => (1, 1),
+        "zlib_decompress_bytes" => (1, 1),
+        "sha512" => (1, 1),
+        "random_bytes" => (1, 1),
+        "random_int" => (2, 2),
+        "uuid" => (0, 0),
+        "pbkdf2_hmac" => (4, 5),
+        "ct_equal" => (2, 2),
+        "aes_gcm_encrypt" => (2, 3),
+        "aes_gcm_decrypt" => (4, 5),
+        "aes_cbc_encrypt" => (3, 3),
+        "aes_cbc_decrypt" => (3, 3),
+        "gzip_compress" => (1, 1),
+        "gzip_decompress" => (1, 1),
+        "gzip_compress_bytes" => (1, 1),
+        "gzip_decompress_bytes" => (1, 1),
+        "zip_list" => (1, 1),
+        "zip_read" => (2, 3),
+        "zip_extract" => (2, 3),
+        "zip_create" => (2, 3),
+        "tar_list" => (1, 1),
+        "tar_read" => (2, 2),
+        "tar_extract" => (2, 2),
+        "tar_create" => (2, 2),
+        "file_stat" => (1, 1),
+        "read_bytes_range" => (2, 3),
+        "write_bytes_at" => (3, 3),
+        "read_lines" => (1, 1),
+        "exec_stream" => (1, 3),
+        "sh_stream" => (1, 2),
+        "http_download" => (2, 3),
+        "multipart_encode" => (1, 2),
+        "multipart_parse" => (2, 2),
+        "b64_encode" => (1, 1),
+        "b64_decode" => (1, 1),
+        "hex_encode" => (1, 1),
+        "hex_decode" => (1, 1),
+        "sha256" => (1, 1),
+        "sha512" => (1, 1),
+        "md5" => (1, 1),
+        "sha1" => (1, 1),
+        "hmac_sha256" => (2, 2),
+        "hmac_sha512" => (2, 2),
+        "zlib_compress" => (1, 1),
+        "zlib_decompress" => (1, 1),
+        "html_escape" => (1, 1),
+        "html_unescape" => (1, 1),
+        "html_text" => (1, 1),
+        "html_links" => (1, 1),
+        "html_parse" => (1, 1),
+        "xml_parse" => (1, 1),
+        "html_select" => (2, 2),
+        "xml_find" => (2, 2),
+        "node_text" => (1, 1),
+        "node_attr" => (2, 2),
+        "html_serialize" => (1, 1),
+        "xml_serialize" => (1, 1),
+        "http_request" => (1, 2),
+        "url_encode" => (1, 1),
+        "url_decode" => (1, 1),
+        "url_build_query" => (1, 1),
+        "parse_query" => (1, 1),
+        "parse_url" => (1, 1),
+        "now_ms" => (0, 0),
+        "date_parse" => (1, 1),
+        "date_format" => (1, 3),
+        "date_parts" => (1, 2),
+        "date_from_parts" => (1, 1),
+        "date_add" => (3, 3),
+        "date_diff" => (2, 3),
+        "tz_offset" => (2, 2),
+        "csv_parse" => (1, 2),
+        "csv_records" => (1, 2),
+        "csv_write" => (1, 2),
+        "toml_parse" => (1, 1),
+        "toml_write" => (1, 1),
+        "yaml_parse" => (1, 1),
+        "yaml_write" => (1, 1),
+        "yaml_parse_all" => (1, 1),
+        "yaml_write_all" => (1, 1),
+        "ini_parse" => (1, 1),
+        "ini_write" => (1, 1),
+        "re_test" => (2, 2),
+        "re_find" => (2, 2),
+        "re_find_all" => (2, 2),
+        "re_match" => (2, 2),
+        "re_replace" => (3, 3),
+        "re_split" => (2, 2),
+        "sqlite_query" => (2, 3),
+        "sqlite_exec" => (2, 3),
+        "sqlite_batch" => (2, 3),
+        "seq" => (1, 1),
+        "http_serve" => (2, 3),
+        "ws_exchange" => (2, 3),
+        "ws_serve" => (2, 3),
+        _ => return None,
+    })
+}
+
+
 // ---------- static analysis ----------
 /// References of a node used for scheduling: a lambda node may reference itself (recursion).
 pub fn node_dep_refs(n: &Node) -> BTreeSet<String> {
@@ -352,6 +673,33 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
                         if args.len() != *ar {
                             errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to lambda `{n}` expects {ar} args, got {}", args.len())).with_node(node).with_line(line));
                         }
+                    } else if is_builtin(n) {
+                        if let Some((lo, hi)) = builtin_arity(n) {
+                            let got = args.len();
+                            if got < lo || got > hi {
+                                let want = if hi == usize::MAX {
+                                    format!("at least {lo} arg{}", if lo == 1 { "" } else { "s" })
+                                } else if lo == hi {
+                                    format!("{lo} arg{}", if lo == 1 { "" } else { "s" })
+                                } else {
+                                    format!("{lo}-{hi} args")
+                                };
+                                errors.push(AilError::new("E_STATIC", format!("node `{node}`: builtin `{n}` expects {want}, got {got}")).with_node(node).with_line(line));
+                            }
+                        }
+                        for (i, a) in args.iter().enumerate() {
+                            if let Some(allowed) = builtin_arg_accepts(n, i) {
+                                if let Expr::Ident(v) = a {
+                                    if bound.iter().any(|b| b == v) { continue; }
+                                }
+                                if let Some(k) = infer_kind(a, contracts) {
+                                    if !allowed.contains(&k) {
+                                        let want = if allowed.len() == 1 { allowed[0].to_string() } else { allowed.join(" or ") };
+                                        errors.push(AilError::new("E_STATIC", format!("node `{node}`: builtin `{n}` argument {} expects {want}, got {k}", i + 1)).with_node(node).with_line(line));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -553,6 +901,10 @@ fn infer_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Op
         Expr::Let(_, _, body) => infer_kind(body, contracts),
         Expr::Call(f, _) => match &**f {
             Expr::Ident(n) if matches!(n.as_str(), "read_bytes" | "read_bytes_range" | "bytes_from_text" | "bytes_slice" | "read_stdin_bytes" | "b64_decode_bytes" | "hex_decode_bytes" | "zlib_compress_bytes" | "zlib_decompress_bytes" | "sha512" | "random_bytes" | "aes_cbc_encrypt" | "aes_cbc_decrypt" | "gzip_compress_bytes" | "gzip_decompress_bytes") => Some("bytes"),
+            Expr::Ident(n) if matches!(n.as_str(), "str" | "json" | "type" | "upper" | "lower" | "trim" | "replace" | "join" | "read_file" | "b64_encode" | "hex_encode" | "url_encode") => Some("string"),
+            Expr::Ident(n) if matches!(n.as_str(), "len" | "sum" | "file_size" | "abs" | "floor" | "ceil" | "round" | "sqrt" | "int" | "count_lines") => Some("number"),
+            Expr::Ident(n) if matches!(n.as_str(), "split" | "lines" | "keys" | "entries" | "values" | "range" | "sort" | "map" | "filter" | "glob" | "args" | "uniq" | "rev" | "flat_map") => Some("list"),
+            Expr::Ident(n) if matches!(n.as_str(), "put" | "merge") => Some("map"),
             _ => None,
         },
         _ => None,
@@ -5012,5 +5364,21 @@ pub mod rt {
                 Err(AilError::new("E_HOLE", format!("unresolved hole in node `{node}` (contract {}){h}", contract.show())).with_node(node))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod arity_tests {
+    #[test]
+    fn every_builtin_has_a_static_arity() {
+        let missing: Vec<&str> = super::BUILTINS.iter().copied().filter(|n| super::builtin_arity(n).is_none()).collect();
+        assert!(missing.is_empty(), "builtins missing from builtin_arity(): {missing:?}");
+        // spot checks: variadic + optional-arg forms
+        assert_eq!(super::builtin_arity("print"), Some((0, usize::MAX)));
+        assert_eq!(super::builtin_arity("merge"), Some((2, usize::MAX)));
+        assert_eq!(super::builtin_arity("len"), Some((1, 1)));
+        assert_eq!(super::builtin_arity("http_get"), Some((1, 2)));
+        assert_eq!(super::builtin_arity("fold_while"), Some((3, 4)));
+        assert_eq!(super::builtin_arity("not_a_builtin"), None);
     }
 }

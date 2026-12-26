@@ -50,7 +50,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M2b | **Mutable containers** | O(n) incremental build of big lists/maps (`vec_*` / `dict_*` handles, like `cell`); immutable append/`put` cost O(n) per step | **Done (v1)** — interp + AOT, `put` is copy-on-write |
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH`; tail calls reuse the frame | **Done (v1)** — self + mutual tail recursion, interp + AOT |
 | M3b | **Mutual recursion** | lambda nodes that reference each other form a group and are evaluated together | **Done (v1)** — interp + AOT |
-| M3c | **Thicker static checks** | lambda-call arity, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v1)** — types beyond primitive kinds still runtime |
+| M3c | **Thicker static checks** | lambda-call and builtin arity, builtin strict arg kinds, builtin return kind vs contract, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v2)** — types beyond primitive kinds still runtime |
 | M4 | **Concurrency primitives** | `task`/`await`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v1)** |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
 | M7 | **Raw sockets + DNS** | TCP/UDP/Unix/IPv6 handles, own DNS client (A/AAAA/CNAME, TCP fallback) | **Done (v1)** — `net_*` builtins, interp + AOT |
@@ -194,10 +194,14 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 | `when` over bool not exhaustive | `b: bool = …; when b { true => 1 }` | `when over bool is not exhaustive: missing false arm` |
 | `when` over nil without `nil =>`/catch-all | `when nil { 1 => 2 }` | `when over nil needs a nil => or catch-all arm` |
 | file effect conflict | write then read same literal path, unordered | `effect conflict: …` |
+| builtin argument count | `len()`, `get(m)`, `vec_push(v)`, `merge({a: 1})` | `builtin `len` expects 1 arg, got 0` / `builtin `merge` expects at least 2 args, got 1` (table derived from runtime `need`/`need_args`, 290 names, variadic `print`/`merge` handled) |
+| builtin argument kind (strict builtins) | `upper(5)`, `keys([1,2])`, `map(fn(y) => y, xs)`, `join("-", "ab")`, `range("a")`, `int(true)` | `builtin `upper` argument 1 expects string, got number` (`map` swapped-args gives `argument 1 expects list, got fn`) |
+| contract vs builtin return kind | `x: number = upper("a")`, `y: string = len("a")` | `contract number wants number, expression is string` (`str/json/upper/...` → string, `len/sum/int/...` → number, `split/keys/map/...` → list, `put/merge` → map) |
 
 Deliberately still runtime (not inferred statically): contracts on non-primitive shapes (records/unions beyond
 the kind), lambda parameter types (there is no fn type annotation), `when` over values of unknown kind
-(a dynamic subject still raises catchable `E_MATCH` via `attempt`), builtin argument counts.
+(a dynamic subject still raises catchable `E_MATCH` via `attempt`), argument kinds of builtins called with
+unknown-kind values or lexically shadowed names (node contracts do not leak into lambda params/`let` binds).
 
 ## M3d: Tail-call elimination (interp + AOT)
 

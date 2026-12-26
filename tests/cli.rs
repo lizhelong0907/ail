@@ -676,8 +676,8 @@ fn wrong_argument_order_error_includes_signature() {
     let dir = tmp_dir("sig");
     let plan = write_plan(&dir, "xs = [1, 2]\nys = map(x => x * 2, xs)\n");
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
-    assert_eq!(code, 13, "stderr: {err}");
-    assert!(err.contains("map(xs, fn)"), "stderr: {err}");
+    assert_eq!(code, 15, "wrong argument order is caught statically: {err}");
+    assert!(err.contains("builtin `map` argument 1 expects list, got fn"), "stderr: {err}");
 }
 
 #[test]
@@ -993,18 +993,18 @@ v8 = verify(s3 == 6, "fold_while full fold")
     let bad2 = dir.join("bad2.ail2");
     fs::write(&bad2, "x = put(1, \"a\", 2)\nprint(x)\n").unwrap();
     let (code, _, err) = run(&["run", bad2.to_str().unwrap()]);
-    assert_eq!(code, 13, "stderr: {err}");
-    assert!(err.contains("put: expects put(map, key, value)"), "stderr: {err}");
+    assert_eq!(code, 15, "wrong literal kind is caught statically: {err}");
+    assert!(err.contains("builtin `put` argument 1 expects map, got number"), "stderr: {err}");
     let bad3 = dir.join("bad3.ail2");
     fs::write(&bad3, "x = merge({a: 1}, 2)\nprint(x)\n").unwrap();
     let (code, _, err) = run(&["run", bad3.to_str().unwrap()]);
-    assert_eq!(code, 13, "stderr: {err}");
-    assert!(err.contains("merge: map expected as argument 2"), "stderr: {err}");
+    assert_eq!(code, 15, "wrong literal kind is caught statically: {err}");
+    assert!(err.contains("builtin `merge` argument 2 expects map, got number"), "stderr: {err}");
     let bad4 = dir.join("bad4.ail2");
     fs::write(&bad4, "x = fold_while([1, 2], 0)\nprint(x)\n").unwrap();
     let (code, _, err) = run(&["run", bad4.to_str().unwrap()]);
-    assert_eq!(code, 13, "stderr: {err}");
-    assert!(err.contains("fold_while: expects"), "stderr: {err}");
+    assert_eq!(code, 15, "wrong builtin arity is caught statically: {err}");
+    assert!(err.contains("builtin `fold_while` expects 3-4 args, got 2"), "stderr: {err}");
 }
 
 
@@ -3565,4 +3565,115 @@ print("fuzz ok", len(flat), len(filter(flat, fn(r) => r["ok"] == false)))
     let o = Command::new(&bin).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "fuzz aot stderr: {}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(iout.trim(), String::from_utf8_lossy(&o.stdout).trim(), "fuzz counts must match between interp and AOT");
+}
+
+#[test]
+fn static_checks_catch_builtin_arity_errors() {
+    let dir = tmp_dir("static_arity");
+    let bad = [
+        ("a = len()\n", "builtin `len` expects 1 arg, got 0"),
+        ("m = {a: 1}\nb = get(m)\n", "builtin `get` expects 2 args, got 1"),
+        ("v = vec_new()\nw = vec_push(v)\n", "builtin `vec_push` expects 2 args, got 1"),
+        ("r = range()\n", "builtin `range` expects 1-2 args, got 0"),
+        ("x = split(\"a\", \"b\", \"c\")\n", "builtin `split` expects 2 args, got 3"),
+        ("x = merge({a: 1})\n", "builtin `merge` expects at least 2 args, got 1"),
+        ("x = fold_while([1, 2], 0)\n", "builtin `fold_while` expects 3-4 args, got 2"),
+        ("x = attempt(fn() => 1, (e) => 2, 3)\n", "builtin `attempt` expects 2 args, got 3"),
+        ("x = len(1, 2)\n", "builtin `len` expects 1 arg, got 2"),
+    ];
+    for (i, (src, want)) in bad.iter().enumerate() {
+        let p = dir.join(format!("bad{i}.ail2"));
+        fs::write(&p, src).unwrap();
+        let (code, out, err) = run(&["check", p.to_str().unwrap()]);
+        assert_eq!(code, 15, "check must reject wrong builtin arity ({src}): out={out} err={err}");
+        assert!(out.contains("E_STATIC"), "diagnostic code missing ({src}): {out}");
+        assert!(out.contains(want) || err.contains(want), "expected `{want}` for `{src}`, got out={out} err={err}");
+    }
+    // valid forms (variadic, optional args, shadowing) must still pass `check`
+    let good = r#"a = print()
+print(1, 2, 3)
+m = merge({x: 1}, {y: 2}, {z: 3})
+u = http_get("http://127.0.0.1:1/")
+w = get_or({a: 1}, "b", 7)
+xs = [1, 2, 3]
+f3 = fold_while(xs, 0, fn(st, x) => continue(st + x))
+f4 = fold_while(xs, 0, fn(st, x) => st < 5, fn(st, x) => continue(st + x))
+g = attempt(fn() => 1, (e) => 2)
+h = gather([fn() => 1, fn() => 2])
+v = vec_new()
+v2 = vec_push(v, 1)
+n = len("abc")
+sh = fn(len) => len + 1
+k = sh(4)
+s = slice("abcdef", 1, 3)
+"#;
+    let gp = dir.join("good.ail2");
+    fs::write(&gp, good).unwrap();
+    let (code, out, err) = run(&["check", gp.to_str().unwrap()]);
+    assert_eq!(code, 0, "valid builtin calls must pass check: out={out} err={err}");
+    // module-defined functions shadowing builtin names keep their own arity
+    let shadow = "use \"std/json\" as j\nx = j::json_encode({a: 1})\ny = j::json_decode(x)\nverify(y[\"a\"] == 1, \"shadow ok\")\n";
+    let sp = dir.join("shadow.ail2");
+    fs::write(&sp, shadow).unwrap();
+    let (code, out, err) = run(&["check", sp.to_str().unwrap()]);
+    assert_eq!(code, 0, "qualified module calls unaffected: out={out} err={err}");
+}
+
+#[test]
+fn static_checks_catch_builtin_argument_kinds() {
+    let dir = tmp_dir("static_kinds");
+    let bad = [
+        ("x = upper(5)\n", "builtin `upper` argument 1 expects string, got number"),
+        ("x = join(1, [\"a\"])\n", "builtin `join` argument 1 expects string, got number"),
+        ("x = join(\"-\", \"ab\")\n", "builtin `join` argument 2 expects list, got string"),
+        ("x = keys([1, 2])\n", "builtin `keys` argument 1 expects map, got list"),
+        ("x = entries([1, 2])\n", "builtin `entries` argument 1 expects map, got list"),
+        ("xs = [1, 2]\nx = map(fn(y) => y, xs)\n", "builtin `map` argument 1 expects list, got fn"),
+        ("xs = [1, 2]\nx = filter(\"ab\", fn(y) => true)\n", "builtin `filter` argument 1 expects list, got string"),
+        ("x = range(\"a\")\n", "builtin `range` argument 1 expects number, got string"),
+        ("x = int(true)\n", "builtin `int` argument 1 expects string or number, got bool"),
+        ("x = put(1, \"a\", 2)\n", "builtin `put` argument 1 expects map, got number"),
+        ("x = merge({a: 1}, 2)\n", "builtin `merge` argument 2 expects map, got number"),
+        ("x: number = upper(\"a\")\n", "contract number wants number, expression is string"),
+        ("x: string = len(\"a\")\n", "contract string wants string, expression is number"),
+        ("x: map = join(\"-\", [\"a\"])\n", "contract map wants map, expression is string"),
+        ("x: list = str(1)\n", "contract list wants list, expression is string"),
+    ];
+    for (i, (src, want)) in bad.iter().enumerate() {
+        let p = dir.join(format!("kbad{i}.ail2"));
+        fs::write(&p, src).unwrap();
+        let (code, out, err) = run(&["check", p.to_str().unwrap()]);
+        assert_eq!(code, 15, "check must reject wrong arg kind ({src}): out={out} err={err}");
+        assert!(out.contains("E_STATIC"), "diagnostic code missing ({src}): {out}");
+        assert!(out.contains(want) || err.contains(want), "expected `{want}` for `{src}`, got out={out} err={err}");
+    }
+    let good = r#"s: string = "abc"
+n: number = 42
+m = {a: 1, b: 2}
+xs = [1, 2, 3]
+u = upper(s)
+j = join("-", split(s, "b"))
+ks = keys(m)
+vs = values(xs)
+vm = values(m)
+r = range(n)
+i = int(s)
+i2 = int(3.5)
+mk = merge(m, {c: 3})
+ps = put(m, "d", 4)
+so = sum(xs)
+srt = sort(xs)
+lines_count = count_lines("a\nb")
+# lambda params are lexically scoped: a shadowed node contract must not leak in
+f = fn(n) => n + 1
+k = f(n)
+# unknown-kind values pass through
+dyn = parse_json("{\"a\": 1}")
+u2 = upper(get(dyn, "a"))
+g = map([1, 2], fn() => {x: 1})
+"#;
+    let gp = dir.join("kgood.ail2");
+    fs::write(&gp, good).unwrap();
+    let (code, out, err) = run(&["check", gp.to_str().unwrap()]);
+    assert_eq!(code, 0, "valid kinds must pass check: out={out} err={err}");
 }

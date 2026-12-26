@@ -2,6 +2,24 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Static checks (v2) — builtin arity, strict argument kinds, return-kind inference
+- `builtin_arity(name) -> Option<(min, max)>` for all 290 builtins, derived mechanically from the runtime
+  `need`/`need_args` checks (10 manual entries: `print` 0..n, `merge` 2..n, `stop`/`continue` 1, `fold_while` 3-4,
+  `bytes_to_text(_lossy)` 1, `xml_find` 2, `html_serialize`/`xml_serialize` 1). Wrong-arity builtin calls are now
+  compile-time `E_STATIC` (`builtin `len` expects 1 arg, got 0`), no longer runtime `E_ARITY`.
+- `builtin_arg_accepts(name, idx)`: strict argument kinds for upper/lower/trim/parse_json/read_file/write_file,
+  split/contains/replace/join, int, map/filter/all/any/fold/fold_while/sort/sum/min/max, keys/entries/put/get_or/
+  update/merge, range, abs/floor/ceil/round/sqrt (`values` accepts map or list). Wrong literal/known-kind argument
+  becomes `E_STATIC` (`builtin `upper` argument 1 expects string, got number`; swapped `map(fn, xs)` gives
+  `builtin `map` argument 1 expects list, got fn`). Lexically shadowed names (lambda params, `let`, pattern binds)
+  and unknown kinds are skipped — no false positives.
+- `infer_kind` now knows builtin return kinds (str/json/type/upper/... → string; len/sum/int/... → number;
+  split/lines/keys/map/filter/... → list; put/merge → map), so `x: number = upper("a")` and
+  `y: string = len("a")` are `E_STATIC`.
+- Unit test `every_builtin_has_a_static_arity` (guards future builtins), integration test
+  `static_checks_catch_builtin_arity_errors` + `static_checks_catch_builtin_argument_kinds`; updated three legacy
+  tests that asserted runtime `E_TYPE`/`E_ARITY` for statically-detectable mistakes to expect `E_STATIC`.
+
 ### Performance (v2) — cached AOT runtime rlib + hot-builtin direct calls
 - AOT builds no longer recompile the ~24k-line embedded runtime every time: `codegen::runtime_source()` emits it as
   crate `ail2rt`, compiled once per runtime hash into a cached rlib (`librt_<hash>.rlib` in `$XDG_CACHE_HOME/ail2`,
