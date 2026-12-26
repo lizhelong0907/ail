@@ -13,6 +13,8 @@ cert = sys.argv[3] if len(sys.argv) > 3 else None
 key = sys.argv[4] if len(sys.argv) > 4 else None
 USER = "u"
 PASSWORD = "secret"
+MIGRATIONS = []
+MIG_LOCK = threading.Lock()
 
 
 def send_msg(c, tag, body=b""):
@@ -186,7 +188,22 @@ def handle_conn(c, tls_cert, tls_key):
         if tag == b"Q":
             sql = body[:-1].decode()
             low = sql.strip().lower()
-            if low.startswith("select id, name"):
+            if low.startswith("select version from schema_migrations"):
+                with MIG_LOCK:
+                    vers = sorted(MIGRATIONS)
+                send_msg(c, b"T", row_desc(["version"]))
+                for v in vers:
+                    send_msg(c, b"D", data_row([v]))
+                send_msg(c, b"C", ("SELECT %d\0" % len(vers)).encode())
+            elif low.startswith("create table"):
+                send_msg(c, b"C", b"CREATE TABLE\0")
+            elif low.startswith("begin"):
+                send_msg(c, b"C", b"BEGIN\0")
+            elif low.startswith("commit"):
+                send_msg(c, b"C", b"COMMIT\0")
+            elif low.startswith("rollback"):
+                send_msg(c, b"C", b"ROLLBACK\0")
+            elif low.startswith("select id, name"):
                 send_msg(c, b"T", row_desc(["id", "name"]))
                 send_msg(c, b"D", data_row(["1", "alice"]))
                 send_msg(c, b"D", data_row(["2", None]))
@@ -228,7 +245,9 @@ def handle_conn(c, tls_cert, tls_key):
                     off += ln
             send_msg(c, b"2")
         elif tag == b"D":
-            if b"$2" in parsed_sql.encode():
+            if parsed_sql.strip().lower().startswith("insert into schema_migrations"):
+                desc_cols = []
+            elif b"$2" in parsed_sql.encode():
                 desc_cols = ["a", "b"]
             elif b"$1" in parsed_sql.encode():
                 desc_cols = ["a"]
@@ -244,6 +263,11 @@ def handle_conn(c, tls_cert, tls_key):
                 send_msg(c, b"D", data_row(vals))
                 send_msg(c, b"C", b"SELECT 1\0")
             else:
+                if parsed_sql.strip().lower().startswith("insert into schema_migrations"):
+                    with MIG_LOCK:
+                        MIGRATIONS.append(bound_params[0] if bound_params else "")
+                    if len(desc_cols) == 0:
+                        desc_cols = []
                 send_msg(c, b"C", b"INSERT 0 1\0")
         elif tag == b"S":
             send_msg(c, b"Z", b"I")

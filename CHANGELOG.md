@@ -2,6 +2,18 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### PostgreSQL — connection pool, migrations, error-drain fix
+- `std/postgres` fix: an ErrorResponse (`E`) used to raise immediately, leaving the trailing
+  `ReadyForQuery` unread so the next query on the same connection got an empty result. The loop now
+  records the error body, drains to `Z`, then raises (verified by reusing a pooled connection right after
+  an error).
+- `pg_pool(cfg)` (channel-backed, `pool_size` default 4), `pg_pool_acquire`, `pg_pool_release`,
+  `pg_pool_with(pool, fn(h) => …)` (releases on success and failure), `pg_pool_close`.
+- `pg_migrate(h, dir)`: sorted `*.sql`, skips versions already in `schema_migrations`, each file in
+  BEGIN/COMMIT, rollback + `E_POSTGRES` on failure (version not recorded → next call retries).
+  Extended `tests/fixtures/postgres_fake.py` (schema_migrations queries, extended INSERT, BEGIN/COMMIT)
+  and test `postgres_pool_migrations_and_error_drain_work`.
+
 ### Performance (v5) — interpreter side-effect hot builtin calls inside `loop_while`
 - `fn try_loop_while_fast` now accepts one `when <hot builtin>(args) { _ => pure }` item per body
   (`vec_push`/`vec_set`/`dict_set`/`buf_push`/`vec_clear`/`dict_clear`) with state/tuple/outer/literal

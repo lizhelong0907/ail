@@ -3684,6 +3684,76 @@ print("pg-real-ok")
 }
 
 #[test]
+fn postgres_pool_migrations_and_error_drain_work() {
+    let dir = tmp_dir("pgpool");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fake = manifest.join("tests/fixtures/postgres_fake.py");
+    let port: u16 = 48600 + (std::process::id() % 300) as u16;
+    let mut srv = Command::new("python3").args([fake.to_str().unwrap(), &port.to_string(), "trust"])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut ok = false;
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() { ok = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ok, "postgres fake did not start");
+    let mig1 = dir.join("mig1");
+    fs::create_dir_all(&mig1).unwrap();
+    fs::write(mig1.join("0001_init.sql"), "CREATE TABLE ail_mig_items (id int);\nINSERT INTO ail_mig_items VALUES (1);\n").unwrap();
+    fs::write(mig1.join("0002_more.sql"), "INSERT INTO ail_mig_items VALUES (2);\n").unwrap();
+    let src = r#"use "std/postgres" as pg
+pool = pg::pg_pool({host: "127.0.0.1", port: __P__, user: "u", pool_size: 2})
+rs = seq([
+  fn() => pg::pg_pool_with(pool, fn(c) => pg::pg_query(c, "SELECT 1")),
+  fn() => attempt(fn() => pg::pg_pool_with(pool, fn(c) => pg::pg_query(c, "ERROR boom")), e => e["code"]),
+  fn() => pg::pg_pool_with(pool, fn(c) => pg::pg_query(c, "SELECT 1")),
+  fn() => pg::pg_pool_with(pool, fn(c) => pg::pg_query(c, "SELECT 1")),
+  fn() => pg::pg_pool_with(pool, fn(c) => pg::pg_query(c, "SELECT 1")),
+  fn() => pg::pg_pool_with(pool, fn(c) => pg::pg_query(c, "SELECT 1"))
+])
+v1 = verify(rs[0]["rows"] == [["1"]] and rs[1] == "E_POSTGRES" and rs[2]["rows"] == [["1"]] and rs[3]["rows"] == [["1"]] and rs[4]["rows"] == [["1"]] and rs[5]["rows"] == [["1"]], "pool queries + error drain keeps the connection usable")
+pair = seq([fn() => task(fn() => pg::pg_pool_with(pool, fn(c) => pg::pg_query(c, "SELECT 1")["rows"])), fn() => task(fn() => pg::pg_pool_with(pool, fn(c) => pg::pg_query(c, "SELECT 1")["rows"]))])
+both = seq([fn() => await(pair[0]), fn() => await(pair[1])])
+v2 = verify(both == [[["1"]], [["1"]]], "pool with two concurrent tasks")
+closed = when [rs, both] { _ => pg::pg_pool_close(pool) }
+v3 = verify(closed == 2, "pool close closes both connections")
+h = when closed { _ => pg::pg_connect({host: "127.0.0.1", port: __P__, user: "u"}) }
+mig = seq([
+  fn() => pg::pg_migrate(h, "__MIG1__"),
+  fn() => pg::pg_migrate(h, "__MIG1__"),
+  fn() => attempt(fn() => pg::pg_migrate(h, "__MIG2__"), e => e["code"]),
+  fn() => pg::pg_close(h)
+])
+v4 = verify(mig[0] == ["0001_init", "0002_more"] and mig[1] == [] and mig[2] == "E_POSTGRES" and mig[3], "migrations apply once and a bad file fails with E_POSTGRES")
+print("pgpool-ok", v1, v2, v3, v4)
+"#;
+    let mig2 = dir.join("mig2");
+    fs::create_dir_all(&mig2).unwrap();
+    fs::write(mig2.join("0001_init.sql"), "INSERT INTO ail_mig_items VALUES (10);\n").unwrap();
+    fs::write(mig2.join("0002_bad.sql"), "ERROR boom\n").unwrap();
+    let plan = dir.join("pgpool.ail2");
+    let body = src.replace("__P__", &port.to_string()).replace("__MIG1__", mig1.to_str().unwrap()).replace("__MIG2__", mig2.to_str().unwrap());
+    fs::write(&plan, &body).unwrap();
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "pgpool stderr: {err}");
+    assert!(out.contains("pgpool-oktrue") && out.contains("true"), "stdout: {out}");
+    // second run: 0001_init is already recorded, fix the bad file -> only 0002_bad applies
+    fs::write(mig2.join("0002_bad.sql"), "INSERT INTO ail_mig_items VALUES (20);\n").unwrap();
+    let src2 = r#"use "std/postgres" as pg
+h = pg::pg_connect({host: "127.0.0.1", port: __P__, user: "u"})
+m = seq([fn() => pg::pg_migrate(h, "__MIG2__"), fn() => pg::pg_migrate(h, "__MIG2__"), fn() => pg::pg_close(h)])
+v = verify(m[0] == ["0002_bad"] and m[1] == [] and m[2], "migration retry only applies the previously failed file")
+print("pgretry-ok", v)
+"#.replace("__P__", &port.to_string()).replace("__MIG2__", mig2.to_str().unwrap());
+    let plan2 = dir.join("pgretry.ail2");
+    fs::write(&plan2, src2).unwrap();
+    let (code, out, err) = run(&["run", plan2.to_str().unwrap()]);
+    let _ = srv.kill(); let _ = srv.wait();
+    assert_eq!(code, 0, "pgretry stderr: {err}");
+    assert!(out.contains("pgretry-oktrue"), "stdout: {out}");
+}
+
+#[test]
 fn concurrency_recv_timeout_and_async_module_work() {
     let dir = tmp_dir("asyncmod");
     let src = r#"use "std/async" as a

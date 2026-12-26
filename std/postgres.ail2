@@ -124,8 +124,11 @@ pg_response_loop = (h, tmo, st) => when pg_read_msg(h, tmo) {
     "T" => pg_response_loop(h, tmo, put(st, "columns", pg_row_desc(m["body"]))),
     "D" => pg_response_loop(h, tmo, put(st, "rows", flat_map([st["rows"], [pg_data_row(m["body"])]], fn(v) => v))),
     "C" => pg_response_loop(h, tmo, put(st, "tag", bytes_to_text(bytes_slice(m["body"], 0, len(m["body"]) - 1)))),
-    "E" => pg_raise(m["body"]),
-    "Z" => {columns: st["columns"], rows: st["rows"], tag: st["tag"]},
+    "E" => pg_response_loop(h, tmo, put(st, "errbody", m["body"])),
+    "Z" => when st["errbody"] {
+      nil => {columns: st["columns"], rows: st["rows"], tag: st["tag"]},
+      b => pg_raise(b)
+    },
     "I" => pg_response_loop(h, tmo, st),
     "N" => pg_response_loop(h, tmo, st),
     "1" => pg_response_loop(h, tmo, st),
@@ -138,7 +141,7 @@ pg_response_loop = (h, tmo, st) => when pg_read_msg(h, tmo) {
 }
 
 pg_query = (h, sql) => let tmo = 30000 in when pg_write(h, pg_msg("Q", bytes_concat(bytes_from_text(sql), bytes_from_ints([0]))), tmo) {
-  _ => pg_response_loop(h, tmo, {columns: [], rows: [], tag: ""})
+  _ => pg_response_loop(h, tmo, {columns: [], rows: [], tag: "", errbody: nil})
 }
 
 pg_param_bytes = v => when type(v) {
@@ -155,7 +158,49 @@ pg_bind_params = params => let n = len(params) in let body = fold(range(n), byte
 }) in bytes_concat(pg_u16(n), body)
 
 pg_exec = (h, sql, params) => let tmo = 30000 in let p = pg_msg("P", bytes_concat(bytes_concat(bytes_from_ints([0]), pg_zstr(sql)), bytes_from_ints([0, 0]))) in let b = pg_msg("B", bytes_concat(bytes_concat(bytes_from_ints([0, 0]), bytes_from_ints([0, 0])), bytes_concat(pg_bind_params(params), bytes_from_ints([0, 0])))) in let d = pg_msg("D", bytes_from_ints([80, 0])) in let e = pg_msg("E", bytes_from_ints([0, 0, 0, 0, 0])) in let s = pg_msg("S", bytes_from_ints([])) in when pg_write(h, bytes_concat(bytes_concat(p, b), bytes_concat(bytes_concat(d, e), s)), tmo) {
-  _ => pg_response_loop(h, tmo, {columns: [], rows: [], tag: ""})
+  _ => pg_response_loop(h, tmo, {columns: [], rows: [], tag: "", errbody: nil})
 }
 
 pg_close = h => when net_write(h, pg_msg("X", bytes_from_ints([])), {timeout_ms: 5000}) { _ => net_close(h) }
+
+# ---- connection pool (channel-backed; no background threads) ----
+# pg_pool(cfg) -> {channel, size, cfg}    cfg["pool_size"] (default 4) connections opened up front
+#   Prefer pg_pool_with(pool, fn(conn) => ...) — it returns the connection to the pool even when the
+#   callback raises, and re-raises the error as E_POSTGRES. Or use pg_pool_acquire / pg_pool_release.
+pg_pool = cfg => let n = when cfg["pool_size"] { nil => 4, p => p } in let n = when n < 1 { true => fail("postgres: pool_size must be >= 1", "postgres"), _ => n } in let ch = channel(n) in let opened = map(range(n), fn(k) => pg_connect(cfg)) in let queued = fold(opened, 0, fn(acc, c) => when send(ch, c) { _ => acc + 1 }) in {channel: ch, size: queued, cfg: cfg}
+
+pg_pool_acquire = pool => when recv(pool["channel"]) {
+  {value: c} => c,
+  nil => fail("postgres: pool is closed", "postgres")
+}
+
+pg_pool_release = (pool, c) => when send(pool["channel"], c) { _ => true }
+
+pg_pool_with = (pool, f) => let c = pg_pool_acquire(pool) in let r = attempt(fn() => {ok: true, value: f(c)}, e => {ok: false, error: e}) in let rel = pg_pool_release(pool, c) in when r {
+  {ok: true, value: v} => v,
+  {ok: false, error: e} => fail(e["msg"], "postgres")
+}
+
+# close(ch) first, then drain the buffered connections and close each one; returns how many were closed
+pg_pool_close = pool => let ch = pool["channel"] in when close(ch) { _ => loop_while(0, fn(k) => true, fn(k) => when recv(ch) {
+  {value: c} => when pg_close(c) { _ => k + 1 },
+  nil => stop(k)
+}) }
+
+# ---- migrations ----
+# pg_migrate(h, dir) -> list of versions applied by this call (file names minus ".sql", lexical order).
+# *.sql files in dir are applied in sorted order, each in BEGIN/COMMIT, recorded in
+# schema_migrations(version text primary key, applied_at timestamptz). Already applied versions are
+# skipped; a failing file is rolled back (attempt ROLLBACK), its version is NOT recorded, and the
+# error is re-raised as E_POSTGRES so the next call retries that file.
+pg_migrate = (h, dir) => let q = sql => pg_query(h, sql) in when q("CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())") {
+  _ => let applied = map(q("SELECT version FROM schema_migrations ORDER BY version")["rows"], fn(row) => row[0]) in let files = filter(list_dir(dir), fn(name) => endswith(name, ".sql")) in let pending = filter(files, fn(name) => when any(applied, fn(v) => v == replace(name, ".sql", "")) { true => false, _ => true }) in fold(pending, [], fn(acc, name) => let version = replace(name, ".sql", "") in let sql = read_file(join_path(dir, name)) in let step = attempt(fn() => seq([
+    fn() => q("BEGIN"),
+    fn() => q(sql),
+    fn() => pg_exec(h, "INSERT INTO schema_migrations (version) VALUES ($1)", [version]),
+    fn() => q("COMMIT")
+  ]), e => {ok: false, error: e}) in when step {
+    {ok: false, error: e} => when attempt(fn() => q("ROLLBACK"), _ => "rollback-failed") { _ => fail("postgres: migration " + name + " failed: " + e["msg"], "postgres") },
+    _ => flat_map([acc, [version]], fn(v) => v)
+  })
+}
