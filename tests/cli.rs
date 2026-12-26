@@ -16,6 +16,16 @@ fn tmp_dir(tag: &str) -> PathBuf {
     p
 }
 
+static PORT_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Allocate `n` consecutive TCP ports from a per-process window (no overlap between tests that run
+/// in parallel in the same test binary, and outside the ranges used by the remaining fixed-port tests).
+fn alloc_ports(n: usize) -> Vec<u16> {
+    let base = 22000usize + (std::process::id() as usize % 500) * 70;
+    let start = PORT_NEXT.fetch_add(n, Ordering::SeqCst);
+    (0..n).map(|k| (base + start + k) as u16).collect()
+}
+
 fn write_plan(dir: &Path, src: &str) -> PathBuf {
     let p = dir.join("plan.ail2");
     fs::write(&p, src).unwrap();
@@ -309,7 +319,7 @@ fn dns_resolve_mx_srv_txt_records_and_tcp_fallback() {
     let dir = tmp_dir("dnsrec");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fake = manifest.join("tests/fixtures/dns_fake.py");
-    let port: u16 = 48200 + (std::process::id() % 400) as u16;
+    let port: u16 = alloc_ports(1)[0];
     let mut spawn_srv = || Command::new("python3").args([fake.to_str().unwrap(), &port.to_string()])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     let mut c1 = spawn_srv();
@@ -1752,7 +1762,7 @@ cleanup = seq([fn() => v_file, fn() => remove_file(r), fn() => remove_file(a)])
     let (code, _, err) = run(&["run", fileplan.to_str().unwrap()]);
     assert_eq!(code, 0, "file ops stderr: {err}");
     // HTTP server: GET, POST with headers, 404, handler error -> 500
-    let port: u16 = 20000 + (std::process::id() % 10000) as u16;
+    let port: u16 = alloc_ports(1)[0];
     let dl_src = dir.join("dl_source.bin");
     let dl_pat: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
     fs::write(&dl_src, &dl_pat).unwrap();
@@ -1994,7 +2004,7 @@ fn builtin_tls_https_client_verifies_and_streams() {
     let cert = manifest.join("tests/fixtures/tls_cert.pem");
     let key = manifest.join("tests/fixtures/tls_key.pem");
     let server_py = manifest.join("tests/fixtures/https_server.py");
-    let port: u16 = 30000 + (std::process::id() % 10000) as u16;
+    let port: u16 = alloc_ports(1)[0];
     let mut srv = Command::new("python3").args([server_py.to_str().unwrap(), &port.to_string(), cert.to_str().unwrap(), key.to_str().unwrap()])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     let mut ready = false;
@@ -2473,7 +2483,7 @@ v4 = verify(len(res) == 15, "zip steps")
 #[test]
 fn websocket_deflate_and_subprotocols_work_in_interp_and_aot() {
     let dir = tmp_dir("wsdef");
-    let port: u16 = 50000 + (std::process::id() % 4000) as u16;
+    let port: u16 = alloc_ports(1)[0];
     let src = r#"
 srv = ws_serve(__PORT__, msg => when msg["type"] {
   "binary" => {type: "binary", data: bytes_concat(bytes_from_text("B:"), msg["data"]), protocol: msg["protocol"]},
@@ -2508,8 +2518,9 @@ fn http2_client_server_tls_alpn_and_curl_interop_work_in_interp_and_aot() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cert = manifest.join("tests/fixtures/tls_cert.pem");
     let key = manifest.join("tests/fixtures/tls_key.pem");
-    let port: u16 = 55000 + (std::process::id() % 3000) as u16;
-    let curl_port = port + 2;
+    let hp = alloc_ports(3);
+    let port: u16 = hp[0];
+    let curl_port = hp[2];
     let big_file = dir.join("bigpost.bin");
     fs::write(&big_file, vec![b'Q'; 70000]).unwrap();
     let curl_src = r#"
@@ -3460,8 +3471,8 @@ fn pure_rust_tls_ecdsa_mtls_and_hostname_checks() {
         fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"),
         fx("pure_tls_cli.pem"), fx("pure_tls_cli.key"), fx("pure_tls_peer.py"),
     );
-    let base: u16 = 45000 + (std::process::id() % 1000) as u16;
-    let (p1, p2, p3) = (base, base + 1, base + 2);
+    let pp = alloc_ports(3);
+    let (p1, p2, p3) = (pp[0], pp[1], pp[2]);
     let mut s1 = Command::new("python3").args([peer.as_str(), "server", &p1.to_string(), &srvpem, &srvkey])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     let mut s2 = Command::new("python3").args([peer.as_str(), "server_mtls", &p2.to_string(), &srvpem, &srvkey, &ca])
@@ -3513,8 +3524,8 @@ fn self_hosted_redis_smtp_mqtt_modules_interoperate() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
     let (ca, srvpem, srvkey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"));
-    let base: u16 = 47000 + (std::process::id() % 500) as u16;
-    let (p1, p2, p3, p4, p5, p6, p7) = (base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6);
+    let pp = alloc_ports(7);
+    let (p1, p2, p3, p4, p5, p6, p7) = (pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6]);
     let smtp_out = dir.join("smtp_out.txt");
     let smtp_out_s = smtp_out.to_str().unwrap().to_string();
     let mut children: Vec<std::process::Child> = Vec::new();
@@ -3630,8 +3641,8 @@ fn self_hosted_postgres_module_interoperates() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
     let (ca, srvpem, srvkey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"));
-    let base: u16 = 47500 + (std::process::id() % 400) as u16;
-    let (p_scram, p_md5, p_clear, p_trust, p_tls) = (base, base + 1, base + 2, base + 3, base + 4);
+    let pp = alloc_ports(5);
+    let (p_scram, p_md5, p_clear, p_trust, p_tls) = (pp[0], pp[1], pp[2], pp[3], pp[4]);
     let spawn_servers = |children: &mut Vec<std::process::Child>| {
         let spawn = |args: Vec<String>, children: &mut Vec<std::process::Child>| {
             let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
@@ -3729,7 +3740,7 @@ fn postgres_pool_migrations_and_error_drain_work() {
     let dir = tmp_dir("pgpool");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fake = manifest.join("tests/fixtures/postgres_fake.py");
-    let port: u16 = 48600 + (std::process::id() % 300) as u16;
+    let port: u16 = alloc_ports(1)[0];
     let mut srv = Command::new("python3").args([fake.to_str().unwrap(), &port.to_string(), "trust"])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     let mut ok = false;
@@ -3800,8 +3811,8 @@ fn self_hosted_mysql_module_interoperates() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
     let (ca, srvpem, srvkey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"));
-    let base: u16 = 49000 + (std::process::id() % 150) as u16 * 5;
-    let (p_nat, p_cache, p_switch, p_full_tls, p_full_plain) = (base, base + 1, base + 2, base + 3, base + 4);
+    let pp = alloc_ports(5);
+    let (p_nat, p_cache, p_switch, p_full_tls, p_full_plain) = (pp[0], pp[1], pp[2], pp[3], pp[4]);
     let spawn_servers = |children: &mut Vec<std::process::Child>| {
         let spawn = |args: Vec<String>, children: &mut Vec<std::process::Child>| {
             let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
@@ -3874,7 +3885,7 @@ fn mysql_pool_and_migrations_work() {
     let dir = tmp_dir("mypool");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fake = manifest.join("tests/fixtures/mysql_fake.py");
-    let port: u16 = 50600 + (std::process::id() % 300) as u16;
+    let port: u16 = alloc_ports(1)[0];
     let mut srv = Command::new("python3").args([fake.to_str().unwrap(), &port.to_string(), "native"])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     let mut ok = false;
@@ -3939,8 +3950,8 @@ fn tls12_client_interoperates_with_legacy_servers() {
     let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
     let (rsa_cert, rsa_key) = (fx("tls_cert.pem"), fx("tls_key.pem"));
     let (ca, srvpem, srvkey, clipem, clikey) = (fx("pure_tls_ca.pem"), fx("pure_tls_srv.pem"), fx("pure_tls_srv.key"), fx("pure_tls_cli.pem"), fx("pure_tls_cli.key"));
-    let base: u16 = 51200 + (std::process::id() % 300) as u16;
-    let (p1, p2, p3, p4, p5) = (base, base + 1, base + 2, base + 3, base + 4);
+    let pp = alloc_ports(5);
+    let (p1, p2, p3, p4, p5) = (pp[0], pp[1], pp[2], pp[3], pp[4]);
     let mut children: Vec<std::process::Child> = Vec::new();
     let mut spawn = |args: Vec<String>, children: &mut Vec<std::process::Child>| {
         let c = Command::new("python3").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
