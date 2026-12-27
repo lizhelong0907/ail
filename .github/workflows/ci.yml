@@ -38,3 +38,20 @@ jobs:
         run: cargo check --target x86_64-pc-windows-msvc
       - name: Check macOS (aarch64)
         run: cargo check --target aarch64-apple-darwin
+
+  native-portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (release)
+        run: cargo build --release
+      - name: Unit tests
+        run: cargo test --release --bin ail2
+      - name: Portable CLI runtime tests
+        run: cargo test --release --test portable

@@ -2,6 +2,13 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Portable runtime tests on Windows/macOS CI
+- Added `tests/portable.rs`: OS-agnostic CLI runtime tests (`ail2 check`/`ail2 run` with
+  read/write_file, parse_json, upper/trim, sha256, b64_encode, sqlite_query; `AIL2_WATCH_POLL=1`
+  watcher create/modify event and `watch_close`). Added CI `native-portable` matrix job on
+  `windows-latest` and `macos-latest` running `cargo test --release --lib --test portable`
+  (real runtime execution on those OS runners, complementing the cross-check compile job).
+
 ### GUI accessibility tree
 - New `gui_accessibility(app)` in `std/gui.ail2`: flat pre-order list of accessibility nodes
   `{role, name, ...}` for window/group/list/heading/statictext/button/textbox/checkbox/slider/

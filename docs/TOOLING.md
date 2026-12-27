@@ -196,3 +196,7 @@ profile trace.jsonl: 3 entries, 3 nodes, 30 ms total node time
 `--json` emits `{trace, entries, nodes, total_node_ms, top: [{node, total_ms, max_ms, calls, avg_ms,
 contract_failures}]}` (`-n N` limits `top`, default 20). Lines with `"contract": false` are counted as
 `contract_failures` and flagged in the text table. Bad JSON / missing file are `E_PARSE` / `E_IO` (exit 13).
+
+## Native OS CI
+
+`.github/workflows/ci.yml` has a `native-portable` matrix job on `windows-latest` and `macos-latest` that builds release and runs `cargo test --release --bin ail2` and `cargo test --release --test portable` (portable CLI core + polling watcher runtime tests on those OSes; cross-check job still runs compile-only checks for three targets).
