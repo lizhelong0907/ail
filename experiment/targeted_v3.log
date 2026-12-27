@@ -1,9 +1,0 @@
-[22:10:01] 1/4 deepseek-flash           t2_file      ail2   ok=True attempts=1 ctok=167
-[22:10:07] 2/4 deepseek-v4-pro          t2_file      ail2   ok=True attempts=1 ctok=395
-[22:10:10] 3/4 kimi-k2.7-code           t2_file      ail2   ok=True attempts=1 ctok=203
-[22:10:15] 4/4 MiniMax-M3.1-Flash       t2_file      ail2   ok=True attempts=1 ctok=549
-done 4
-[22:11:27] 1/2 deepseek-v4-pro          t1_primes    ail2   ok=True attempts=1 ctok=4627
-[22:12:09] 2/2 deepseek-v4-pro          t5_glob      ail2   ok=True attempts=1 ctok=2854
-done 2
-ALLDONE

@@ -23,6 +23,12 @@
   tensor autograd, local HTTPS), core builtin/module API index by task, and the common failure table from
   eval v4–v7; all recipes checked with `ail2 check` + `ail2 run`. Linked from `AI_PROMPT.md`, `README.md`,
   `STDLIB.md`, `AI_CORE.md`; fixed the stale token-count note in `AI_PROMPT.md`.
+- Repository/workspace cleanup (no functional change): extended `.gitignore` for `__pycache__/`, `*.pyc`
+  and `bench/native/native_c`/`native_rust`; untracked the historical pyc, removed compiled benchmark
+  binaries (sources kept) and unreferenced one-off experiment outputs (kept all scripts, RESULTS files and
+  JSONs referenced by docs); removed ~100 GB of `/tmp` test/scratch directories, stopped orphaned fixture /
+  Xvfb / weston test processes, and removed the `C:\ail2win` scratch directory after preserving
+  `ail2.exe`, `libffi-8.dll`, `native_driver.ps1` and `accept.ps1` in `/mnt/d/test/wow`.
 - Final documentation/gap checklist closeout: corrected stale entries (TLS 1.0/1.1 already done,
   DataFrame/autodiff/stdlib done, error registry 70 codes, builtin count 358), recorded Step 6 status
   and remaining external/deferred items in `/home/lizhe/ail2-gap-checklist.md` and `ail2-finish-plan.md`.

@@ -1,9 +1,0 @@
-classify = n => when n {
-  x: number if x < 0 => "neg",
-  x if x == 0 => "zero",
-  x if x < 10 => "small",
-  _ => "big"
-}
-labels = map([-5, 0, 3, 12], classify)
-verify(labels == ["neg", "zero", "small", "big"], "labels")
-print(labels)

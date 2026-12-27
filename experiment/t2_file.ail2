@@ -1,5 +1,0 @@
-dir = mkdir("/tmp/ail-exp")
-out = write_file(join_path(dir, "out.txt"), "sum=15")
-got = read_file(out)
-verify(got == "sum=15", "file must contain sum=15")
-print("written: " + got)

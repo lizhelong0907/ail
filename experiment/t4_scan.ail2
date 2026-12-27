@@ -1,8 +1,0 @@
-dir = "/tmp/ail-exp/data"
-files = glob("*.txt", {root: dir})
-verify(len(files) == 2, "expected 2 txt files")
-report = map(files, f => {file: f, lines: count_lines(read_file(f))})
-write_json("/tmp/ail-exp/report.json", report)
-verify(report[0]["lines"] == 3, "a.txt has 3 lines")
-verify(report[1]["lines"] == 5, "b.txt has 5 lines")
-print(json(report))

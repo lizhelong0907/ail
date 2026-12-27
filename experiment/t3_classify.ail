@@ -1,8 +1,0 @@
-(let classify (fn (n)
-  (if (< n 0) "neg"
-    (if (= n 0) "zero"
-      (if (< n 10) "small" "big")))))
-(let nums [-5 0 3 12])
-(let labels (map classify nums))
-(verify (= labels ["neg" "zero" "small" "big"]) "labels")
-(print labels)

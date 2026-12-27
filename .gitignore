@@ -2,3 +2,9 @@ target/
 
 # migration script outputs
 examples/migrations/out/
+
+# local Python/build artifacts
+__pycache__/
+*.pyc
+bench/native/native_c
+bench/native/native_rust
