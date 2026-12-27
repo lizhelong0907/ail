@@ -1,6 +1,6 @@
 #!/bin/sh
 # AIL one-command installer (Linux/macOS).
-# Release download:  ./install.sh [--version X.Y.Z]   (GitHub origin or AIL_RELEASE_BASE_URL)
+# Release download:  ./install.sh [--version X.Y.Z]   (GitHub origin, AIL_RELEASE_BASE_URL, or the built-in repo)
 # Local checkout:    ./install.sh --local [BINARY]    (default target/release/ail; builds if missing)
 set -eu
 
@@ -28,8 +28,8 @@ Options:
                        /usr/local/bin for root; AIL_INSTALL_DIR overrides).
   --sha256 HEX         Expected sha256 for the release archive (optional;
                        SHA256SUMS is downloaded and checked by default).
-  --release-url URL    Base URL of releases (default: GitHub origin, or
-                       AIL_RELEASE_BASE_URL). URL layout: URL/vX.Y.Z/<asset>.
+  --release-url URL    Base URL of releases (default: GitHub origin, built-in
+                       project repo, or AIL_RELEASE_BASE_URL). URL layout: URL/vX.Y.Z/<asset>.
   -h, --help           Show this help.
 
 Environment:
@@ -137,7 +137,9 @@ else
         RELEASE_BASE="https://github.com/$repo/releases/download" ;;
     esac
   fi
-  [ -n "$RELEASE_BASE" ] || die "no release URL: add a GitHub origin, set AIL_RELEASE_BASE_URL, or use --local"
+  if [ -z "$RELEASE_BASE" ]; then
+    RELEASE_BASE="https://github.com/lizhelong0907/ail/releases/download"
+  fi
 
   if [ -z "$VERSION" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ]; then
     VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$SCRIPT_DIR/Cargo.toml" | head -n 1)

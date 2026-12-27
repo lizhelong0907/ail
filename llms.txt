@@ -1,0 +1,46 @@
+# AIL
+
+> AIL is a plan-graph programming language where programs describe themselves
+> to both humans and AI. One source produces a human CLI/GUI, JSON Schemas,
+> an MCP server, and a standalone AOT binary. Rust runtime, zero Cargo
+> dependencies, MIT licensed.
+
+## Start here
+- README: https://github.com/lizhelong0907/ail/blob/master/README.md
+- Model system prompt: https://github.com/lizhelong0907/ail/blob/master/docs/AI_PROMPT.md
+- Task-oriented manual for models: https://github.com/lizhelong0907/ail/blob/master/docs/AI_MANUAL.md
+- Standard library reference: https://github.com/lizhelong0907/ail/blob/master/docs/STDLIB.md
+- Tooling and CLI reference: https://github.com/lizhelong0907/ail/blob/master/docs/TOOLING.md
+- Dual-use protocol (JSON Schema / MCP / GUI bridge / std/app):
+  https://github.com/lizhelong0907/ail/blob/master/docs/DUAL_USE.md
+- Language design notes: https://github.com/lizhelong0907/ail/blob/master/docs/DESIGN.md
+
+## Machine interfaces
+- `ail manifest <file.ail>`: top-level `fn(...) => ...` nodes become actions
+  with inputSchema/outputSchema (format `ail.manifest.v1`).
+- `ail doc <file.ail> --json`: docs + contracts + deps + schemas (format `ail.doc.v1`).
+- `ail mcp <file.ail>`: stdio MCP (JSON-RPC 2.0) server exposing actions as tools.
+- `use "std/app" as app` + `app_main(spec, dispatch)`: compiled/interp CLIs with
+  `--describe`, `--json`, `--mcp`, and human modes from one spec.
+- `std/gui`: `gui_manifest(app)`, `gui_serve` (`GET /manifest`,
+  `GET /state.json`, `POST /event`), `gui_native_run(app, {bridge_port: N})`.
+- Errors are JSON lines `{code,node,line,msg,deps,hint?}`; exit classes:
+  10 verify/contract, 13 runtime/parse/IO, 15 static/effect.
+- `ail errors --json`: full 70-code registry.
+
+## Core model
+- No statements, no `if`/`while`: nodes are named values; dependencies come
+  from names used in expressions; ready nodes run in parallel.
+- Contracts: `name: Contract = expr`; structural records/interfaces, lists,
+  maps, optional/union, function types; violations are `E_CONTRACT`.
+- Holes: `?{Type, hint?, must?}` resolved via `--holes` or `--resolve-cmd`
+  (a model can be the resolver) and checked before use.
+- `when` is pattern dispatch with guards; `attempt(fn() => ..., e => ...)`
+  is error recovery; `verify` is a first-class assertion.
+- `ail build` AOT-compiles to one native binary that embeds the runtime.
+
+## Honest status
+- 0.1.0 prototype; broad stdlib and AOT backend, not a general-purpose
+  replacement for Python/Rust/Go.
+- Early AI evaluation v7: 12/16 tasks passed, 6/16 first-attempt (before the
+  latest static arity checks); see experiment/RESULTS_V7.md.

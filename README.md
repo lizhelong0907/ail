@@ -1,70 +1,145 @@
 # AIL
 
-Tooling: `ail test <files-or-dirs>`, `ail fmt [--write|--check] <file>`, `ail repl`, JSON errors with `deps` provenance, and AOT traces via `AIL_TRACE=out.jsonl` (see `docs/TOOLING.md`).
+**A language whose programs describe themselves — to the people who use them, and to the AI that builds them.**
 
-A plan-graph language for AI: **no statements, no `if`/`while`, no type-annotation system** — just nodes, dataflow, executable contracts, holes, and provenance. Rust runtime, zero dependencies, parallel by default.
+[![CI](https://github.com/lizhelong0907/ail/actions/workflows/ci.yml/badge.svg)](https://github.com/lizhelong0907/ail/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lizhelong0907/ail)](https://github.com/lizhelong0907/ail/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-zero%20cargo%20deps-orange)
 
-> v0 (S-expression Python implementation, 64 tests) lives in `../ailang` and stays as the reference semantics + benchmark baseline.
+AIL turns a program into a **plan graph**: named values connected by dataflow, with executable contracts,
+explicit holes, and provenance. Every contract doubles as JSON Schema, so **one source** can produce:
 
-## Install
+- a **human CLI or native GUI**,
+- a **JSON API / MCP server** an AI can call without hand-written glue,
+- a **single standalone native binary** (AOT, no runtime, no `ail`, no interpreter at run time).
 
-One binary, no runtime dependencies for the core language (no SQLite/OpenSSL/Python needed):
+No statements. No `if`/`while`. No separate type-annotation layer. Just nodes, dataflow, contracts, and a
+zero-dependency Rust runtime.
+
+[中文说明](README.zh-CN.md)
+
+---
+
+## Why AIL?
+
+Most languages were designed for humans to write code, then adapted for tools. AIL was designed for the
+case where **an AI writes a program and both a human and another AI operate it**:
+
+|  | **AIL** | Python | Rust | Go |
+|---|---|---|---|---|
+| **Program model** | Plan graph of named values; dependencies come from names; ready nodes run in parallel | Statements, explicit control flow | Statements, explicit ownership/concurrency | Statements, explicit goroutines |
+| **Describing itself** | Contracts are the interface: `ail manifest` / `ail doc --json` / `ail mcp` built in | Wire together Pydantic/FastAPI/Typer/argparse + MCP SDK | serde/OpenAPI/clap + MCP SDK | structs/OpenAPI/clap + MCP SDK |
+| **Machine interface** | One `dispatch` → CLI, `--json`, stdio MCP, HTTP JSON state | Rewrite per surface | Rewrite per surface | Rewrite per surface |
+| **Deployment** | `ail build` → one native binary with runtime embedded | CPython or a packager | Native binary | Native binary |
+| **Best at** | AI-authored tools, automation, data plans, self-describing local apps | Glue code, ML/data, web ecosystem | Systems, performance, safety | Services, CLIs, concurrency |
+| **Maturity** | 0.1.0 prototype | Huge | Huge | Large |
+
+AIL is **not** a general-purpose replacement for Python, Rust, or Go. It is a small domain language for
+programs that need to be **verifiable, parallel by construction, easy for a model to generate, and
+automatically usable by both people and agents**.
+
+## Quick start
+
+Linux / macOS release install (one binary, core has no runtime dependencies):
 
 ```bash
-# from a checkout: installs target/release/ail (builds with cargo if needed)
-./install.sh --local
-
-# release install (needs a GitHub origin or AIL_RELEASE_BASE_URL; Linux/macOS)
-./install.sh --version 0.1.0
+curl -fsSL https://raw.githubusercontent.com/lizhelong0907/ail/master/install.sh | sh -s -- --version 0.1.0
+ail --version
 ```
 
-`install.sh` defaults to `~/.local/bin/ail` (or `/usr/local/bin/ail` as root), downloads the release archive,
-verifies `SHA256SUMS`, installs atomically and checks `ail --version`; use `--prefix DIR` or
-`AIL_INSTALL_DIR` to change location, `--help` for all options.
+Windows PowerShell: download [install.ps1](https://raw.githubusercontent.com/lizhelong0907/ail/master/install.ps1) and run
+`powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.0`
+(installs `%LOCALAPPDATA%\ail\bin\ail.exe` and updates user PATH).
 
-Windows (PowerShell 5.1+ / 7+; installs `%LOCALAPPDATA%\ail\bin\ail.exe` and updates user PATH):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Local
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.0
-```
-
-`install.ps1` supports `-Help`, `-Local [BINARY]`, `-Binary PATH`, `-Source`, `-InstallDir`/`-Prefix`,
-`-Sha256`, `-ReleaseUrl` and `-NoPath`; it verifies `SHA256SUMS` and uses .NET SHA256/ZipFile for
-compatibility with stock Windows PowerShell.
-
-Optional capabilities dynamically probe their external tools at runtime (only install them if you use them):
-ffmpeg/ffprobe (AAC/video), libwebp (WebP), libffi (FFI/native GUI), libX11 or libwayland-client (native GUI),
-Chrome/Edge (browser module). Build/test-from-source only needs the Rust toolchain (and its platform linker):
-`cargo install --path .` or `cargo build --release`; `ail build` native AOT also calls `rustc` (the produced binary
-does not need Rust). There are zero Cargo dependencies, no `build.rs` and no C sources in the project.
-
-## Build & run
+Or build from source (Rust toolchain only; zero Cargo dependencies):
 
 ```bash
+git clone https://github.com/lizhelong0907/ail.git
+cd ail
 cargo build --release
-# Windows cross-compile from Linux (needs mingw-w64):
-cargo build --release --target x86_64-pc-windows-gnu   # -> target/x86_64-pc-windows-gnu/release/ail.exe
-./target/release/ail check examples/scan_report.ail
-./target/release/ail run examples/scan_report.ail --show
-./target/release/ail run examples/hole_plan.ail --holes examples/hole_values.json
-./target/release/ail run plan.ail --trace trace.jsonl
-./target/release/ail run plan.ail -- --port=8080 input.json   # script args
-./target/release/ail run examples/windows_demo.ail   # Windows build; sh() uses cmd /C
-./target/release/ail build examples/hole_plan.ail -o plan --emit-rs plan.rs   # AOT standalone binary
-./target/release/ail build app.ail -o app.exe --target x86_64-pc-windows-gnu --gui --icon app.ico
-./target/release/ail errors --json            # machine-readable E_* registry
+./target/release/ail --version
 ```
 
-Release builds: pushing a `v*` tag runs `.github/workflows/release.yml` (Ubuntu / Windows / macOS
-release binary; archives `ail-<tag>-<platform>.tar.gz` or `.zip` plus `SHA256SUMS`, attached to a GitHub
-Release). No signing/notarization is done. `ail build` is self-contained: `--opt-level 0..3`/`--fast`,
-`--target TRIPLE`, `--gui`/`--windows-subsystem`, `--icon FILE.ico`, and `--emit-rs FILE`; runtime rlibs are
-cached per target under `~/.cache/ail` (override `AIL_CACHE_DIR`).
+Run something real:
+
+```bash
+# Scan text files, write+verify a JSON report
+ail run examples/scan_report.ail --show
+
+# One spec, two audiences: human CLI, AI JSON, machine manifest, MCP server
+ail run examples/dual_use.ail -- stats '{"text":"one two\nthree"}'
+ail run examples/dual_use.ail -- --json stats '{"text":"one two\nthree"}'
+ail run examples/dual_use.ail -- --describe
+ail run examples/dual_use.ail -- --mcp
+
+# AOT: standalone native binary (rustc needed only at build time)
+ail build examples/dual_use.ail -o textkit
+./textkit --json slug '{"text":"Hello AIL"}'
+```
+
+## Dual-use by default: human + AI from one source
+
+An AIL app declares its contract once. The same contract drives the human interface and the machine
+interface — no second hand-written API to drift out of sync.
+
+```ail
+use "std/app" as app
+
+spec = {
+  name: "textkit",
+  version: "0.1.0",
+  description: "Tiny text toolkit",
+  actions: [
+    {name: "stats", description: "Count lines, words and characters",
+     inputSchema: {type: "object", properties: {text: {type: "string"}}, required: ["text"]}}
+  ]
+}
+
+dispatch = (action, payload) => when action {
+  "stats" => {lines: len(split(payload["text"], "\n")), chars: len(payload["text"])},
+  _ => fail("unknown action: " + str(action), "args")
+}
+
+app::app_main(spec, dispatch)
+```
+
+From one binary:
+
+```bash
+textkit stats '{"text":"hello"}'                  # human-friendly CLI
+textkit --json stats '{"text":"hello"}'           # one-line JSON envelope {ok,result}
+textkit --describe                                # manifest (JSON Schema per action)
+textkit --mcp                                     # stdio MCP server: every action is a tool
+```
+
+For plain AIL files (no `std/app`), the contract itself is the interface:
+
+```bash
+ail manifest tool.ail                             # top-level fn(...) => ... nodes become actions
+ail doc tool.ail --json                           # types, nodes, deps, sources, schemas
+ail mcp tool.ail                                  # stdio MCP (JSON-RPC 2.0) server
+```
+
+- **`ail manifest`** (`ail.manifest.v1`): action `inputSchema`/`outputSchema` generated from contracts.
+  Single object parameters are flattened; positional parameters are wrapped by name (`x-ail-bind`).
+- **`ail doc --json`** (`ail.doc.v1`): full reference with types, node contracts, deps, source lines,
+  schemas and `$defs`.
+- **`ail mcp`**: `initialize`, `ping`, `tools/list`, `tools/call`. Calls execute only the action's pruned
+  dependency closure; failures return structured `isError` results. Compiled binaries use `std/app --mcp`.
+- **`std/gui`**: `gui_manifest(app)` summarizes actions and inferred state schema; `gui_serve` exposes
+  `GET /manifest`, `GET /state.json`, `POST /event` alongside the human HTML UI; `gui_native_run(app,
+  {bridge_port: 8080})` runs the same HTTP bridge over a native window's shared state (Win32/X11/Wayland/Cocoa).
+- **Errors are structured**: one JSON line `{code,node,line,msg,deps?,hint?}` with stable exit classes
+  (10 verify/contract, 13 runtime/parse/IO, 15 static/effect). `ail errors --json` prints the 70-code registry.
+- **Holes**: `?{Type, hint?, must?}` is an explicit "not known yet"; a model or script can be the resolver via
+  `--resolve-cmd`, and every resolved value is contract-checked and traced.
+
+See [`docs/DUAL_USE.md`](docs/DUAL_USE.md) for protocols, schema mapping, and the extension roadmap.
 
 ## The language in one plan
 
-```
+```ail
 dir = "/tmp/demo"
 files: list<string> = glob("**/*.txt", {root: dir})
 rows = map(files, fn(f) => {file: f, lines: len(lines(read_file(f)))})
@@ -74,98 +149,117 @@ total: number = fold(map(back, fn(r) => r["lines"]), 0, fn(acc, x) => acc + x)
 ok = verify(total == 3, "expected 3 lines")
 ```
 
-- `use "lib"` merges another plan's nodes into this one: relative to the importing file (`.ail` added when no extension), then `AIL_PATH` directories; diamond imports load once, cycles are `E_IMPORT`.
-- One node per line: `name [: contract] = expr`. Bare expressions (`verify(...)`, `print(...)`, `write_file(...)`) become anonymous sink nodes — no need to invent names.
-- Lambdas: `x => expr`, `(a, b) => expr`, or `fn(x) => expr`; zero-arg thunks are `fn() => expr`. A lambda node may call itself recursively (`fact = n => when n { 0 => 1, _ => n * fact(n - 1) }`).
-- Order in the file does not matter.
-- **Dependencies are the names an expression mentions.** Nodes in the same ready layer run concurrently on OS threads (`sleep_ms` / `sh` / `read_file` overlap).
-- **Effects are ordered by dataflow only** — there is no implicit statement order. `write_file` returns the path it wrote, so `read_file(report)` is a real dependency. Use data edges to sequence effects.
-- **Operators** include `&& || !` and the keyword aliases `and or not`.
-- **Error recovery**: `attempt(fn() => expr, e => fallback)` catches any runtime/verify/contract/IO/match error; `e` is `{code, msg, node}`. Without `attempt`, errors exit with JSON as before.
-- **No `if`**: `when` is pattern dispatch with guards — `when n { 0 => "zero", x: number if x > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings with optional `: contract`, `[...]`, `{k: p, ...}`; unmatched = `E_MATCH` (exit 13).
-- **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`, function types `fn(number) => string`, and structural interfaces `interface{handle: fn(Request) => Response}` (function-typed record fields; plain map values, extra fields allowed, call with `h["handle"](req)`). Interfaces compose by embedding: `interface{Reader, Writer, close: fn() => bool}` flattens fields (same-name same-contract merges; conflict/cycle/non-interface `E_STATIC`). Violations exit 10 with `E_CONTRACT`; statically known mismatches exit 15 with `E_STATIC`.
-- **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` or `--resolve-cmd CMD` (annotations `?{T, hint: "...", must: expr}` are supported: hint goes to the resolver as `AIL_HINT` and into errors, `must` is checked with the node value bound to its name; a model/script is invoked with `AIL_NODE`/`AIL_CONTRACT`/`AIL_HINT` env vars and JSON on stdin containing node/contract/hint; it must print a JSON value). Every resolved value is verified against the contract before use and written back to `--holes` as a cache. The resolver may answer `{"value": ..., "confidence": 0.0-1.0, "source": "..."}`; confidence/source land in the trace for that node. Missing hole = `E_HOLE` exit 13; wrong contract = `E_CONTRACT` exit 10.
-- **Provenance**: `--trace trace.jsonl` writes one record per node (`node`, `deps`, `ms`, `contract`).
+- **Nodes, not statements**: `name [: Contract] = expr`. Order in the file doesn't matter; dependencies are
+  the names an expression mentions. All ready nodes run in parallel on OS threads.
+- **Effects follow dataflow**: `write_file` returns the path it wrote, so a downstream `read_file` is a real
+  dependency. Use `seq([fn() => ..., ...])` for explicit ordering and `transaction([...], {rollback: fn})`
+  for rollback. The static checker rejects unordered writes to the same path (`E_EFFECT`).
+- **No `if`, no `while`**: `when` is pattern dispatch with guards and typed bindings; `loop_while` covers
+  loops when needed; recursion works via self-referencing lambdas.
+- **Contracts**: structural `record{...}`, `interface{...}` (with embedding/composition), `list<T>`,
+  `map<K,V>`, `T?`, `T | U`, and function types `fn(...) => ...`. Violations raise `E_CONTRACT` (exit 10);
+  statically known mismatches fail `ail check` (`E_STATIC`, exit 15).
+- **Errors are values**: `attempt(fn() => expr, e => fallback)` catches runtime/verify/contract/IO/match
+  errors; `gather` runs thunks in parallel and can collect per-item errors.
+- **Holes & provenance**: leave a value as `?{number}`; supply it with `--holes file.json` or
+  `--resolve-cmd CMD` (the resolver receives node/contract/hint metadata); cache resolved values and verify
+  them against the contract. `--trace trace.jsonl` records `{node, deps, ms, contract}` per node.
+- **Modules**: `use "lib"` resolves relative to the importing file, then `AIL_PATH`, with diamond dedup and
+  cycle detection (`E_IMPORT`). No central registry required; `ail add` / `ail pack` handle vendoring if you
+  want it.
+- **Static checks**: duplicates, unbound names with suggestions, effect conflicts, contract-kind mismatches,
+  builtin arity/kinds, immediate and `let`-bound lambda arity, interface-field calls, and `gui_dispatch`
+  arity — all with JSON diagnostics and optional `hint`.
 
-## CLI & exit codes
+## For AI agents and model authors
 
-| command | description |
-|---|---|
-| `ail check FILE` | parse + static check (duplicate/unbound names); JSON on stdout |
-| `ail build FILE -o OUT [--holes holes.json] [--sandbox POLICY] [--opt-level 0..3\|--fast] [--target TRIPLE] [--windows-subsystem\|--gui] [--icon FILE.ico] [--emit-rs FILE]` | AOT: compile the plan to a standalone native executable (needs `rustc` at build time; uses `AIL_RUSTC` to override). `--opt-level` defaults to 3 (`--fast` = 1); `--target` cross-compiles (runtime rlib cached per target); `--gui`/`--windows-subsystem` sets the Windows GUI subsystem; `--icon` embeds an `.ico` via windres/llvm-rc; `--emit-rs` saves generated Rust |
-| `ail run FILE [--holes F] [--resolve-cmd CMD] [--trace F] [--show] [-- script-args...]` | evaluate graph; `--show` prints final node values as JSON; arguments after `--` go to `args()`/`cli()` |
-| `ail --version` | version |
+AIL is designed to be learned from a small system prompt and a task manual, not from a 500-page spec:
 
-| exit | meaning |
-|---|---|
-| 0 | ok |
-| 10 | `E_VERIFY` / `E_CONTRACT` violation |
-| 13 | parse / unbound / IO / hole / cycle / import / runtime error |
-| 15 | `E_STATIC` / `E_EFFECT` (from `check`, also blocks `run`) |
+- [`docs/AI_PROMPT.md`](docs/AI_PROMPT.md) — compact system prompt / cheat sheet for models.
+- [`docs/AI_MANUAL.md`](docs/AI_MANUAL.md) — task-oriented recipes with verified examples.
+- [`docs/STDLIB.md`](docs/STDLIB.md) — exact signatures and errors for builtins and self-hosted `std/*` modules.
+- [`docs/TOOLING.md`](docs/TOOLING.md) — CLI, JSON errors, tests, tracing, GUI, MCP and dual-use tooling.
+- [`llms.txt`](llms.txt) — machine-friendly index for agents and crawlers.
 
-Static checks include: duplicate/unbound names (with `did you mean` suggestions), effect conflicts (`E_EFFECT` for two `write_file` nodes with the same literal path and no data edge between them), and conservative contract-vs-literal kind mismatches (e.g. `x: number = "s"` fails at `check` time with exit 15).
+Workflow that works well for models: write a plan → `ail check` (JSON errors, non-zero exit on failure) →
+`ail run` / `ail test` → `ail manifest` or `ail mcp` to expose it. `ail errors CODE` explains any `E_*`
+code. `ail fmt --write` canonicalizes formatting; `ail lsp` gives diagnostics/completion/hover to editors.
 
-All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","line":12,"msg":"..."}` (source line included; lexer errors add `line L col C`).
+Early evaluation (v7, 8 tasks × 2 models, `experiment/RESULTS_V7.md`): **12/16 passed**, **6/16 first
+attempt**. Those runs predate the latest static-arity/hint checks; we report both numbers deliberately and
+will publish fresh numbers rather than cherry-pick.
 
-## AOT native binaries
+## Performance
 
-`ail build plan.ail -o mytool` generates Rust (plan nodes, lambdas, `when`, contracts and parallel layers compiled to native code, runtime embedded; literal `map`/`filter`/`fold`/`all`/`any`/`find`/`find_index`/`flat_map` callbacks inlined, `sum(range)`, `fold(range)` and `map/filter(range)` fused with checked overflow fallback) and compiles it with `rustc -C opt-level=3` (override with `--opt-level 0..3` or `--fast` = opt-level 1). Generated output is split into per-node `fn node_<i>` and per-layer `fn layer_<i>` functions so large plans compile linearly (see `BENCH.md`). The result is a standalone executable: no `ail`, no parser, no bytecode VM at runtime. `--holes holes.json` bakes resolved hole values in at build time. Exit codes and JSON errors are identical to `ail run`. Parallel layers stay parallel via scoped threads.
+Measured on the development machine; see [`BENCH.md`](BENCH.md) for methodology and full tables.
 
-Windows packaging: on a Linux host cross-compile with
-`ail build app.ail -o app.exe --target x86_64-pc-windows-gnu --gui --icon app.ico`
-(adds `-mwindows` and embeds the icon resource, producing a GUI-subsystem PE with a `.rsrc` section; needs the
-Rust `x86_64-pc-windows-gnu` target, `x86_64-w64-mingw32-gcc` and `x86_64-w64-mingw32-windres`/`windres`/
-`llvm-rc`, override the resource compiler with `AIL_WINDRES`). On a non-Windows target `--gui`/`--icon` are
-`E_ARGS`. `--emit-rs FILE` keeps the generated Rust source for inspection/benchmarking. `--target TRIPLE` also
-cross-compiles the runtime rlib (cached separately per target in `AIL_CACHE_DIR`); if you use `AIL_RUSTC`
-wrapper, it should not add `--target`/`-mwindows`/icon link args when you pass these options explicitly.
+- **Startup**: AIL interpreter ~0.6 ms vs CPython ~12.9 ms; file-IO task ~8× faster than Python.
+- **AOT numeric kernels** are close to C/Rust: `sum(range(0, 1_000_000))` **0.58 ms** vs C 0.70 ms / Rust
+  0.58 ms / Python 26.9 ms (equivalent); `fold(range, x*x)` **1.02 ms** vs C 0.78 / Rust 0.54.
+- **Interpreter**: beats CPython on lambda loops (`fold` squares 16.2 vs 41.9 ms; `map+filter` 7.3 vs
+  19.2 ms) and matches/beats it on startup and IO.
+- **AOT compile time**: warm build ~0.7 s for small plans; a 120-node dependent plan builds in ~44.6 s cold
+  / ~14.3 s warm (per-node/per-layer codegen; see `BENCH.md`). Build-time only: the output binary runs without
+  rustc or AIL.
+- **Output**: a standalone native binary (~12 MB for a representative AOT plan); zero Cargo dependencies in
+  the compiler/runtime.
 
-`ail errors [--json] [CODE...]` prints the complete 70-code registry (`src/errors.rs`: code, exit code, category, summary; unknown filter is `E_ARGS`); interpreter and AOT binaries map every registered code to the same exit status (5/10/13/15).
-
-## Asking a model to write AIL
-
-Start with `docs/AI_MANUAL.md` (task-oriented guide: mental model, workflow, tested recipes and common
-mistakes), then use `docs/AI_PROMPT.md` as the system prompt and `docs/STDLIB.md` for exact signatures.
-
-## Builtins
-
-Capabilities: built-in `bytes`, DOM/selectors + serialization, regex, CSV/TOML/YAML/INI, built-in pure-Rust SQLite engine (real SQLite 3 file format), math, HTTPS/mTLS + HTTP/2 client/server, WebSocket client+server (permessage-deflate/subprotocols), gzip/zlib (pure-Rust fallback), ZIP64 + encrypted ZIP + TAR archives, embedded IANA tzdata (works on Windows), multipart, PBKDF2/UUID.
-
-Core: `len str int type json parse_json read_file write_file read_json write_json append_file list_dir remove_file rename copy_file temp_dir file_size file_exists mkdir parent glob lines split join replace map filter fold fold_while all any sum min max sort sort_by find find_index flat_map zip uniq slice count count_lines rev range get keys has put merge entries values get_or update stop continue verify verify_eq validate gather transaction attempt print join_path env cwd sh exec sleep_ms trim contains startswith endswith upper lower now`
-
-Stdlib (full reference with signatures/errors in `docs/STDLIB.md`): `args cli arg read_stdin read_line read_stdin_bytes eprint debug log fail exit seq` · `re_test re_find re_find_all re_match re_replace re_split` · `date_parse date_format date_parts date_from_parts date_add date_diff now_ms` · `csv_parse csv_records csv_write` · `sqlite_query sqlite_exec sqlite_batch` · `http_get http_post http_request http_download http_serve` (native http + built-in TLS https/mTLS via dynamic OpenSSL, HTTP decompress) · `bytes_from_text bytes_to_text bytes_to_text_lossy bytes_from_ints bytes_to_ints bytes_slice bytes_concat read_bytes write_bytes append_bytes zlib_compress zlib_decompress zlib_compress_bytes zlib_decompress_bytes sha256 hmac_sha256 b64_encode b64_decode b64_decode_bytes hex_encode hex_decode hex_decode_bytes` · `url_encode url_decode parse_query parse_url html_escape html_unescape html_text html_links html_parse xml_parse html_select xml_find node_text node_attr`
-
-Local bindings: `let x = expr in body` works anywhere an expression is allowed (including inside lambdas).
-
-Map/list helpers: `put(m, k, v)` and `merge(m1, m2, ...)` return new maps (right side wins); `get_or(m, k, default)` reads with a default; `update(m, k, default, fn)` sets `k` to `fn(old_or_default)` and returns the new map; `entries(m)` returns `[[key, value], ...]` sorted by key; `values(m)` returns values in key order (and `values(list)` returns the list). `fold_while(xs, init, (acc, x) => next)` continues with `continue(new_acc)` and stops with `stop(value)` (returning `value`); returning `nil` still stops and keeps the previous accumulator; `fold_while(xs, init, (acc, x) => pred, (acc, x) => next)` checks `pred` before each step.
-
-Side effects run in parallel unless connected by dataflow; use `seq([fn() => a, fn() => b])` for explicit order (returns results in order), or `transaction([...], {rollback: fn})` for rollback-on-error semantics. `cli(spec?)` parses arguments into `{positional, flags}`; `http_serve(port, handler, {max_requests})` serves requests until stopped; SQLite (`sqlite_query`/`sqlite_exec`/`sqlite_batch`) is a built-in pure-Rust engine that reads and writes real SQLite 3 database files (rowid tables, autoindexes for UNIQUE/PK, overflow pages, AUTOINCREMENT/`sqlite_sequence`, multi-page B-trees) with transactions/parameters/BLOB — no C compiler, no amalgamation, no runtime library.
-
-`verify_eq(actual, expected, opts?)` fails with `expected <json>, got <json>` (optional string or `{hint}`); `validate(value, schema)` checks type strings / `{type:"list", items:...}` / `{type:"map", values:...}` / record schemas and returns `{ok, errors}` with paths like `$[1].file`; `gather([fn() => ...], {on_error:"fail"|"collect"})` runs thunks in parallel (order preserved, collect returns `{ok, value}`/`{ok, error}`); `transaction([fn() => ...], {rollback: fn})` runs actions sequentially and calls rollback with the error map on failure.
-
-Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold(xs, init, fn(acc, x) => ...)`.
-
-## Tests
+## Tooling
 
 ```bash
-cargo test --release   # full suite: 16 bin unit + 161 integration + 3 portable on Linux (7 on Windows)
+ail check plan.ail              # parse + static checks, JSON diagnostics
+ail run plan.ail --show         # evaluate the graph, print final values as JSON
+ail build plan.ail -o mytool    # AOT to a standalone native executable
+ail test tests/                 # run plans as a suite, JSON summary
+ail fmt [--write|--check] ...   # canonical formatter
+ail repl                        # interactive expression/assignment REPL
+ail profile trace.jsonl --json  # summarize --trace timings
+ail manifest / doc --json / mcp # machine-readable interfaces
+ail errors --json               # 70-code error registry
+ail lsp                         # Language Server (stdio JSON-RPC)
+ail add / pack / service        # vendoring/packages, systemd unit generation
 ```
 
-Typical check/build loop: `ail check plan.ail` (static diagnostics), `ail run plan.ail` (interpreter),
-`ail build plan.ail -o app --fast` during iteration, then `ail build plan.ail -o app` (-C opt-level=3)
-for release; `ail errors CODE` explains any `E_*` error's exit class and category.
+Native GUI backends: X11, Win32, Wayland, Cocoa; `ail build --gui --icon app.ico` produces a Windows
+GUI-subsystem PE. Optional capabilities dynamically probe external tools only if used: ffmpeg/ffprobe,
+libwebp, libffi, libX11/libwayland-client, Chrome/Edge, OpenSSL-compatible TLS libraries.
 
-## Measured (see `BENCH.md`)
+## Install details
 
-- File-IO task (200 txt files × 50 lines → JSON report): AIL interpreter 2.5 ms / AOT **2.0 ms**, Python 20.1 ms, v0 AIL 74.2 ms; identical output.
-- Native comparison (`BENCH.md`): AOT fused loops are within ~1.5–2.5× of C/Rust (`sum(range 1e6)` 0.55 ms vs Rust 0.58 / C 0.70; squares 1.17 ms vs 0.54/0.78; fused map+filter 1.75 ms vs 0.69/0.87). Interpreter now beats CPython on lambda loops (fold-squares 16.2 vs 41.9 ms, map+filter 7.3 vs 19.2 ms) and matches/beats it on startup and IO.
-- Pure compute: AIL `sum(range(1e6))` 0.02 s (AOT fused: 0.9 ms), `fold` 0.07 s (AOT fused square-sum 0.7 ms), Python `sum` 0.009 s / loop 0.044 s, v0 2.51 s. Integers are exact i64.
-- Generic lambda sum of squares 1e6: AIL bytecode VM 0.08 s, AOT fused 0.7 ms; Python generator 0.03 s.
-- Token count on 5 equivalent tasks (`experiment/RESULTS.md`): AIL 433 vs Python 567 (0.76×), v0 581 (1.02×).
-- Large-plan AOT compile (`BENCH.md`, 120 dependent helpers): warm runtime-rlib build **36.66 s → 14.31 s** (-61.0%)
-  and cold **81.49 s → 44.60 s** after splitting generated code into per-node/per-layer functions; AOT runtime
-  unchanged within noise (15-run median 5.13 → 4.97 ms), output `725656` identical.
+- `install.sh` installs `~/.local/bin/ail` (or `/usr/local/bin/ail` as root); supports `--prefix DIR`,
+  `--version X.Y.Z`, `--sha256 HEX`, `--release-url URL`, `--local [BINARY]`, `--source`; verifies
+  `SHA256SUMS` and uses atomic replace.
+- `install.ps1` supports `-Version`, `-Prefix`/`-InstallDir`, `-Sha256`, `-ReleaseUrl`, `-Local`, `-Source`,
+  `-NoPath`; verifies `SHA256SUMS` with .NET SHA256/ZipFile.
+- Release assets are produced by [`.github/workflows/release.yml`](.github/workflows/release.yml) on `v*`
+  tags: Linux x86_64, Windows x86_64, macOS, `SHA256SUMS`, `install.sh`, `install.ps1`.
 
-## Status
+## Status, limits, and roadmap
 
-Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, per-node/per-layer AOT codegen, a CPU tensor graph + autograd (`std/tensor`), a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV/TOML/YAML/INI, pure-Rust SQLite, HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib, hashing, DOM/selectors, CLI/stdin/logging, local module search/dedup, vendored/remote packages via `ail add`/`ail pack`), native Windows packaging options (`--target`/`--gui`/`--icon`), hole resolvers (`--resolve-cmd`), the centralized `E_*` registry (`ail errors`), and a tag-driven release workflow (Linux/Windows/macOS). AI availability evaluation v7 (`experiment/RESULTS_V7.md`, 8 tasks × 2 models, 12/16 passed) and internal crypto malformed-input/TLS fuzz hardening are included; remaining non-goals/external items are tracked in `/home/lizhe/ail-gap-checklist.md` (mobile out of scope, no third-party crypto audit yet, Cocoa/macOS runtime verification via CI, no full `cargo test` on Windows/macOS locally). See `docs/DESIGN.md` and `../ailang/docs/AIL.md`.
+AIL 0.1.0 is a **working prototype**, not a polished 1.0:
+
+- Broad stdlib (`std/*` modules + builtins): regex, dates/tz, CSV/TOML/YAML/INI, pure-Rust SQLite,
+  HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib/gzip/ZIP/TAR, hashing/crypto, DOM/selectors,
+  SSH/SFTP, SMTP/IMAP/POP3, AMQP/Kafka/Redis/Postgres/MySQL/Mongo, protobuf/gRPC, image/audio/video,
+  dataframe/linalg/stats/ml/tensor, GUI, and more — see [`docs/STDLIB.md`](docs/STDLIB.md).
+- Known limits: native GUI has automated coverage on Linux/X11 (Xvfb); Win32/Wayland/Cocoa are implemented
+  but not runtime-verified in CI on this machine. AOT compile times grow with plan size. There is no
+  third-party security audit. The ecosystem and package registry are tiny by design. Early AI evaluation
+  numbers are small-sample.
+- Roadmap and deferred items: [`docs/ROADMAP.md`](docs/ROADMAP.md), design notes in
+  [`docs/DESIGN.md`](docs/DESIGN.md), change history in [`CHANGELOG.md`](CHANGELOG.md).
+
+## Development
+
+```bash
+cargo build --release
+cargo test --release              # unit + integration + portable tests
+./install.sh --local              # install target/release/ail
+```
+
+No Cargo dependencies, no `build.rs`, no C sources in the compiler. CI runs the full suite on Ubuntu and
+builds/tests portable runtime paths on Windows and macOS; pushing a `v*` tag triggers the release workflow.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

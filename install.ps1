@@ -1,6 +1,6 @@
 # AIL one-command installer for Windows (Windows PowerShell 5.1+ / PowerShell 7+).
 # Local:   .\install.ps1 -Local [path\to\ail.exe]
-# Release: .\install.ps1 -Version 0.1.0   (GitHub origin or -ReleaseUrl / AIL_RELEASE_BASE_URL)
+# Release: .\install.ps1 -Version 0.1.0   (GitHub origin, built-in repo, or -ReleaseUrl / AIL_RELEASE_BASE_URL)
 $ErrorActionPreference = 'Stop'
 
 function Get-Sha256Hex([string]$Path) {
@@ -156,7 +156,7 @@ try {
             }
         }
         if (-not $ReleaseBase) {
-            throw 'no release URL: add a GitHub origin, set AIL_RELEASE_BASE_URL, or use -Local'
+            $ReleaseBase = 'https://github.com/lizhelong0907/ail/releases/download'
         }
 
         if (-not $Version -and $ScriptDir) {
