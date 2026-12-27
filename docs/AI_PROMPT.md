@@ -34,3 +34,5 @@ print(json(rows))
 ```
 Return ONLY the complete program inside one fenced code block. No explanation.
 ```
+
+Sandbox: policy key `os: true` enables OS-level Linux Landlock+seccomp isolation (blocks FFI/syscall escapes; `sandbox_get()` reports `os`; cannot be disabled once active; non-Linux E_SANDBOX).

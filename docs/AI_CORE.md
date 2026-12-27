@@ -355,3 +355,11 @@ An AI, given only this repo's docs, should be able to write in AIL without leavi
 
 Eval target: a cross-domain task suite where **every task is solved in AIL with zero `sh`/python
 fallbacks**, first-try pass rate >= Python, output tokens <= Python.
+
+
+## Sandbox OS-level isolation
+
+Policy key `os: true` (alias `os_isolation`) hardens the in-process capability policy with OS-level
+isolation on Linux: a Landlock filesystem ruleset derived from the read/write/exec allowlists plus a
+seccomp-BPF filter refusing privileged syscalls (and socket syscalls when networking is denied).
+`os` is monotonic on an active sandbox (cannot be turned off) and is reported by `sandbox_get()`.

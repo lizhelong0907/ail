@@ -7520,6 +7520,59 @@ print("sandbox-ok", ok)
 }
 
 #[test]
+fn sandbox_os_isolation_landlock_seccomp_works_in_interp_and_aot() {
+    if !cfg!(target_os = "linux") { return; }
+    let dir = tmp_dir("sandbox_os");
+    let allowed = dir.join("allowed");
+    let outside = dir.join("outside");
+    fs::create_dir_all(&allowed).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(allowed.join("a.txt"), "hi\n").unwrap();
+    fs::write(outside.join("secret.txt"), "secret").unwrap();
+    let a = allowed.to_str().unwrap().to_string();
+    let o = outside.to_str().unwrap().to_string();
+    let src = format!(
+        r##"h = ffi_open("")
+r = seq([
+  fn() => sandbox_get(),
+  fn() => sandbox_set({{read: ["{a}"], write: ["{a}"], exec: ["echo"], env: false, net: false, ffi: true, os: true}}),
+  fn() => read_file("{a}/a.txt"),
+  fn() => write_file("{a}/w.txt", "ok"),
+  fn() => ffi_call(h, "open", "int(char*, int, int)", ["{a}/a.txt", 0, 0]),
+  fn() => ffi_call(h, "open", "int(char*, int, int)", ["{o}/secret.txt", 0, 0]),
+  fn() => ffi_call(h, "open", "int(char*, int, int)", ["{o}/x.txt", 577, 420]),
+  fn() => ffi_call(h, "syscall", "long(long,long,long,long,long,long)", [272, 0, 0, 0, 0, 0]),
+  fn() => ffi_call(h, "socket", "int(int, int, int)", [2, 1, 0]),
+  fn() => exec("echo", ["hi"])["out"],
+  fn() => attempt(fn() => read_file("{o}/secret.txt"), e => e["code"]),
+  fn() => attempt(fn() => sandbox_set({{os: false}}), e => e["code"]),
+  fn() => attempt(fn() => sandbox_set({{os: "yes"}}), e => e["code"])
+])
+ok = verify(
+  r[0]["active"] == false
+  and r[1]["active"] == true and r[1]["os"] == true and r[1]["read"] == ["{a}"]
+  and r[2] == "hi\n" and r[3] == "{a}/w.txt"
+  and r[4] >= 3 and r[5] == -1 and r[6] == -1
+  and r[7] == -1 and r[8] == -1
+  and r[9] == "hi\n"
+  and r[10] == "E_SANDBOX" and r[11] == "E_SANDBOX" and r[12] == "E_TYPE",
+  "os sandbox isolation"
+)
+print("sandbox-os-ok", ok)
+"##
+    );
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "sandbox os interp failed: {ierr}");
+    assert!(iout.contains("sandbox-os-oktrue"), "sandbox os interp stdout: {iout} {ierr}");
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "sandbox os AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "sandbox os AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "sandbox os interp/AOT mismatch");
+}
+
+#[test]
 fn image_linalg_stats_ml_modules_work_in_interp_and_aot() {
     let dir = tmp_dir("dsml");
     let src = r##"use "std/image" as img

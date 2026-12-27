@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Optional OS-level sandbox isolation (Landlock + seccomp)
+- New policy key `os: true` (alias `os_isolation`): on Linux, `sandbox_install` additionally installs
+  a Landlock filesystem ruleset derived from the read/write/exec allowlists (plus minimal loader/libc
+  read paths) and a seccomp-BPF filter that returns `EPERM` for privileged syscalls (`mount`, `ptrace`,
+  `unshare`, `bpf`, `kexec*`, `io_uring*`, ...) and all socket syscalls when `net` is denied. This blocks
+  FFI/syscall escapes that bypass the in-process capability checks.
+- `sandbox_get()` reports `os`; active sandbox merges reject disabling OS isolation with `E_SANDBOX` and
+  require boolean values (`E_TYPE`). Non-Linux platforms report `E_SANDBOX` (unsupported) instead of
+  silently skipping. AOT runtime embeds the same module (`src/sandbox_os.rs` via codegen).
+- New integration test `sandbox_os_isolation_landlock_seccomp_works_in_interp_and_aot` verifies allowed
+  read/write/exec, FFI `open` denial outside the allowlist, `unshare`/`socket` EPERM, monotonic `os`
+  rejection, and interp/AOT parity.
+
 ### BMP RLE4 and PNG RGBA16 encoders
 - `bmp_encode_rle4(im)` (4-bit palette RLE4 absolute rows, <=16 colors, 16-entry palette, EOL/EOB; PIL-readable
   and exact via `bmp_decode`) and `png_encode_rgba16(im)` (color type 6, 16-bit big-endian channels, exact

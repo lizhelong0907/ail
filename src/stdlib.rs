@@ -30,6 +30,7 @@ struct SandboxPolicy {
     net_ports: Option<Vec<String>>,
     env: Option<Vec<String>>,
     ffi: Option<Vec<String>>,
+    os: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -327,6 +328,7 @@ struct SandboxPatch {
     net_ports: Option<Option<Vec<String>>>,
     env: Option<Option<Vec<String>>>,
     ffi: Option<Option<Vec<String>>>,
+    os: Option<bool>,
 }
 
 fn sb_parse_policy(v: &Value, node: &str) -> Result<SandboxPatch, AilError> {
@@ -335,8 +337,8 @@ fn sb_parse_policy(v: &Value, node: &str) -> Result<SandboxPatch, AilError> {
         None => return Err(err("E_TYPE", "sandbox policy must be a map, e.g. {read: [\"/tmp/app\"], write: [\"/tmp/app\"], net: [\"api.example.com:443\"]}", node)),
     };
     for (k, _) in m.iter() {
-        if !matches!(k.as_str(), "read" | "write" | "exec" | "net" | "net_ports" | "env" | "ffi" | "fs_read" | "fs_write" | "net_hosts") {
-            return Err(err("E_ARGS", format!("sandbox: unknown policy key `{k}` (allowed: read, write, exec, net, net_ports, env, ffi)"), node));
+        if !matches!(k.as_str(), "read" | "write" | "exec" | "net" | "net_ports" | "env" | "ffi" | "os" | "os_isolation" | "fs_read" | "fs_write" | "net_hosts") {
+            return Err(err("E_ARGS", format!("sandbox: unknown policy key `{k}` (allowed: read, write, exec, net, net_ports, env, ffi, os)"), node));
         }
     }
     let read = match sb_field_patch(m, "read", node)? { Some(x) => Some(x), None => sb_field_patch(m, "fs_read", node)? };
@@ -346,7 +348,15 @@ fn sb_parse_policy(v: &Value, node: &str) -> Result<SandboxPatch, AilError> {
     let exec = sb_field_patch(m, "exec", node)?;
     let env = sb_field_patch(m, "env", node)?;
     let ffi = sb_field_patch(m, "ffi", node)?;
-    Ok(SandboxPatch { read, write, exec, net, net_ports, env, ffi })
+    let os = match m.get("os").or_else(|| m.get("os_isolation")) {
+        None => None,
+        Some(v) if v.is_nil() => Some(false),
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => return Err(err("E_TYPE", "sandbox: `os` must be a boolean", node)),
+        },
+    };
+    Ok(SandboxPatch { read, write, exec, net, net_ports, env, ffi, os })
 }
 
 fn sb_cover(old: &str, new: &str) -> bool {
@@ -397,6 +407,12 @@ fn sb_merge_policy(old: &SandboxPolicy, patch: &SandboxPatch, node: &str) -> Res
         ffi: sb_merge_cat(&old.ffi, &patch.ffi, "ffi", node)?,
         net: sb_merge_cat(&old.net, &patch.net, "net", node)?,
         net_ports: sb_merge_cat(&old.net_ports, &patch.net_ports, "net_ports", node)?,
+        os: match patch.os {
+            None => old.os,
+            Some(true) => true,
+            Some(false) if old.os => return Err(err("E_SANDBOX", "sandbox: cannot disable OS isolation on an active sandbox", node)),
+            Some(false) => false,
+        },
     })
 }
 
@@ -409,6 +425,7 @@ fn sb_initial_policy(patch: &SandboxPatch) -> SandboxPolicy {
         ffi: patch.ffi.clone().unwrap_or(None),
         net: patch.net.clone().unwrap_or(None),
         net_ports: patch.net_ports.clone().unwrap_or(None),
+        os: patch.os.unwrap_or(false),
     }
 }
 
@@ -433,6 +450,7 @@ fn sb_policy_value(st: &SandboxState) -> Value {
         ("ffi", sb_value_of_field(&st.policy.ffi)),
         ("net", sb_value_of_field(&st.policy.net)),
         ("net_ports", sb_value_of_field(&st.policy.net_ports)),
+        ("os", Value::Bool(st.policy.os)),
     ])
 }
 
@@ -446,7 +464,29 @@ pub fn sandbox_install_value(v: &Value, node: &str) -> Result<Value, AilError> {
         st.active = true;
         st.policy = sb_initial_policy(&patch);
     }
-    Ok(sb_policy_value(&st))
+    let out = sb_policy_value(&st);
+    let os_on = st.policy.os;
+    let os_pol = if os_on {
+        Some((
+            st.policy.read.clone(),
+            st.policy.write.clone(),
+            st.policy.exec.clone(),
+            st.policy.net.clone(),
+        ))
+    } else { None };
+    drop(st);
+    if let Some((read, write, exec, net)) = os_pol {
+        let pol = crate::sandbox_os::OsPolicy {
+            read: read.as_deref(),
+            write: write.as_deref(),
+            exec: exec.as_deref(),
+            net: net.as_deref(),
+        };
+        if let Err(e) = crate::sandbox_os::install(&pol) {
+            return Err(err("E_SANDBOX", e, node));
+        }
+    }
+    Ok(out)
 }
 
 pub fn sandbox_install_json(raw: &str, node: &str) -> Result<Value, AilError> {

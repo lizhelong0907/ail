@@ -4,6 +4,7 @@ mod chacha;
 mod ast;
 mod codegen;
 mod eval;
+mod sandbox_os;
 mod lexer;
 mod lsp;
 mod parser;

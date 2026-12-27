@@ -73,6 +73,7 @@ keys (all optional; on first install an absent category means **deny**):
 | `exec` | `true` \| program names/paths/globs | `exec`, `exec_stream`, `sh`/`sh_stream` (requires `sh`/`cmd` or `*`), `daemonize` (requires `daemonize` or `*`), CLI `resolve-cmd` not gated |
 | `env` | `true` \| variable-name globs | `env(name)` |
 | `ffi` | `true` \| library names/paths/globs | `ffi_open` (`""` = current process; use `true`/`"*"` to allow) |
+| `os` / `os_isolation` | boolean | optional OS-level hard isolation (Linux): `true` installs a Landlock filesystem ruleset derived from `read`/`write`/`exec` plus a seccomp-BPF filter denying privileged syscalls and (when `net` is denied) socket syscalls; blocks FFI/syscall escapes; monotonic on an active sandbox; non-Linux returns `E_SANDBOX` |
 | `net` / `net_hosts` | `true` \| host patterns, optional `:port`/`:lo-hi` suffix | `net_resolve`, `net_tcp_connect`, `net_tcp_listen`, `net_udp_bind`, `net_udp_send`, `net_tls_connect`, `http_*`, `ws_serve`, `http_serve`, `raw_socket_open` (host `raw`), `net_tls_accept` + server TLS cert reads, protocol modules via their `net_*` calls; `net_unix_*` match the socket path as host |
 | `net_ports` | list of ports/ranges (`443`, `8000-9000`, `"*"`) | global port allow-list applied on top of `net` |
 
