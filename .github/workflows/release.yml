@@ -69,9 +69,14 @@ jobs:
           cat SHA256SUMS
       - name: Include installers
         run: cp install.sh install.ps1 artifacts/
-      - name: Create GitHub release
+      - name: Create or update GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           cd artifacts
-          gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes ail-* SHA256SUMS install.sh install.ps1
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" --clobber ail-* SHA256SUMS install.sh install.ps1
+          else
+            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes ail-* SHA256SUMS install.sh install.ps1
+          fi
