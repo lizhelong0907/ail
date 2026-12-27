@@ -724,7 +724,7 @@ entities decoded) both return a document node:
   - `aes_gcm_encrypt(key, plaintext, opts?) -> {nonce, ciphertext, tag}`; opts
     `{nonce?: bytes, aad?: bytes|string}`; omitting `nonce` generates 12 random
     bytes; GCM tag is 16 bytes. `aes_gcm_decrypt(key, nonce, ciphertext, tag, aad?) -> bytes`,
-    authentication failure is `E_CRYPTO`.
+    authentication failure is `E_CRYPTO`; empty or >1 MiB nonces are rejected (`E_CRYPTO`) by both encrypt and decrypt.
   - `aes_cbc_encrypt(key, iv, plaintext) -> bytes` / `aes_cbc_decrypt(key, iv, ciphertext) -> bytes`
     (16-byte IV, PKCS#7 padding; bad padding/key is `E_CRYPTO`).
 - ChaCha20 / Poly1305 (RFC 8439, pure Rust; ChaCha20 uses AVX2 8-block parallelism (~3 GB/s) and
@@ -738,7 +738,8 @@ entities decoded) both return a document node:
     bad sizes is `E_CRYPTO` (tag compare constant-time).
 - Public-key primitives (all pure Rust, RFC vectors in tests):
   - `x25519(priv[, peer_pub]) -> bytes` — 32-byte private key; 1 arg derives the public key
-    (`x25519_base`), 2 args compute the shared secret (X25519 RFC 7748).
+    (`x25519_base`), 2 args compute the shared secret (X25519 RFC 7748); a low-order peer public key
+    producing the all-zero shared secret is rejected with `E_CRYPTO` (matching the TLS ECDHE checks).
   - `ed25519_public(seed) -> bytes` (32-byte seed -> 32-byte public key),
     `ed25519_sign(seed, msg) -> bytes` (64-byte signature), `ed25519_verify(pub, msg, sig) -> bool`
     (RFC 8032; wrong sizes `E_ARGS`).

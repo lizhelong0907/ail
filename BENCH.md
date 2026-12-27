@@ -336,3 +336,12 @@ Tensor graph (pure AIL, `std/tensor.ail2`): XOR MLP 2-4-2 (4 samples, 250 Adam s
 = **275.6 ms** interpreter / **57.7 ms** AOT (warm cached runtime build; identical loss 0.0001276);
 gradient checks vs finite differences max error ≤ 2e-8; OpenCL probe reports CPU fallback (no device).
 
+
+## Step 6 robustness verification (no performance change)
+- `crypto_malformed_inputs_and_tls_garbage_return_structured_errors` exercises ~2000 deterministic
+  malformed crypto inputs (AES-GCM/CBC, ChaCha20/Poly1305, X25519 low-order peer, Ed25519, ECDSA
+  P-256/P-521, RSA, hex/base64) plus a local malformed-TLS-record TCP server; every call yields a
+  structured `E_*` / boolean failure with no panic, interp and AOT outputs match. The test takes ~32.5 s
+  wall clock including one AOT build (not a hot-path benchmark).
+- `experiment/eval_v7.py` real run (2 models × 8 tasks, up to 3 attempts): 12/16 passed, completion
+  tokens 49,233 (deepseek-flash) + 30,241 (kimi-k2.7-code); see `experiment/RESULTS_V7.md`.

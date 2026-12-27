@@ -270,3 +270,17 @@ contract_failures}]}` (`-n N` limits `top`, default 20). Lines with `"contract":
 x11 uses libX11 directly (Xvfb/xdotool tested). Windows uses user32/gdi32 on Windows and requires libffi-8.dll for FFI/callbacks (Git for Windows ships it; set AIL2_LIBFFI if installed elsewhere; the loader also checks Program Files Git/MSYS2 paths). `gui_native_run(app, opts)` auto-selects Win32 on Windows and X11 elsewhere; opts `backend: "win32" | "x11"` overrides. Windows GUI test is in `tests/portable.rs` (Win32 message loop, real clicks, Esc close).
 
 Headless browser rendering/WebGL: `std/browser.ail2` drives installed Edge/Chrome/Chromium via headless mode (DOM bridge + PNG screenshot + WebGL readPixels); tested on Windows with Edge (HTML layout screenshot pixel check and WebGL clear/readPixels), Windows-only test `portable_browser_html_and_webgl_work`.
+
+
+## AI availability evaluation harnesses
+
+`experiment/eval_v4.py` is the shared provider/model/key layer (`~/.config/ail2/keys.json`; keys are
+never printed) and the original single-file evaluation. Later harnesses reuse its `api_chat`:
+
+- `experiment/eval_v5_projects.py` — multi-file projects (`filename -> source` JSON replies).
+- `experiment/eval_v6_modules.py` — domain modules (`std/dataframe`, `std/autodiff`, `std/audio`, `std/image`).
+- `experiment/eval_v7.py` — new capabilities (`std/ffi`, AAC/`std/video`, system signals/watcher, extended
+  `std/gui`, `std/tensor`, local HTTPS/TLS, algorithm, multi-file). `python3 experiment/eval_v7.py --selftest`
+  runs the 8 reference solutions through the same local validator without API calls; a real run uses
+  `python3 experiment/eval_v7.py --models deepseek-flash,kimi-k2.7-code --out experiment/eval_v7_results.json`.
+  Results and friction notes are in `experiment/RESULTS_V7.md` (12/16 passed in the recorded run).

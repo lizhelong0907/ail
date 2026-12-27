@@ -124,7 +124,7 @@ Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold
 ## Tests
 
 ```bash
-cargo test --release   # full suite: 16 bin unit + 152 integration + 2 portable tests
+cargo test --release   # full suite: 16 bin unit + 158 integration + 3 portable on Linux (7 on Windows)
 ```
 
 Typical check/build loop: `ail2 check plan.ail2` (static diagnostics), `ail2 run plan.ail2` (interpreter),
@@ -144,4 +144,4 @@ for release; `ail2 errors CODE` explains any `E_*` error's exit class and catego
 
 ## Status
 
-Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, per-node/per-layer AOT codegen, a CPU tensor graph + autograd (`std/tensor`), a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV/TOML/YAML/INI, pure-Rust SQLite, HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib, hashing, DOM/selectors, CLI/stdin/logging, local module search/dedup, vendored/remote packages via `ail2 add`/`ail2 pack`), native Windows packaging options (`--target`/`--gui`/`--icon`), hole resolvers (`--resolve-cmd`), the centralized `E_*` registry (`ail2 errors`), and a tag-driven release workflow (Linux/Windows/macOS). Remaining gaps are tracked in `/home/lizhe/ail2-gap-checklist.md` (e.g. mobile is out of scope; no full `cargo test` run on Windows/macOS yet). See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.
+Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, per-node/per-layer AOT codegen, a CPU tensor graph + autograd (`std/tensor`), a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV/TOML/YAML/INI, pure-Rust SQLite, HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib, hashing, DOM/selectors, CLI/stdin/logging, local module search/dedup, vendored/remote packages via `ail2 add`/`ail2 pack`), native Windows packaging options (`--target`/`--gui`/`--icon`), hole resolvers (`--resolve-cmd`), the centralized `E_*` registry (`ail2 errors`), and a tag-driven release workflow (Linux/Windows/macOS). AI availability evaluation v7 (`experiment/RESULTS_V7.md`, 8 tasks × 2 models, 12/16 passed) and internal crypto malformed-input/TLS fuzz hardening are included; remaining non-goals/external items are tracked in `/home/lizhe/ail2-gap-checklist.md` (mobile out of scope, no third-party crypto audit yet, Cocoa/macOS runtime verification via CI, no full `cargo test` on Windows/macOS locally). See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.

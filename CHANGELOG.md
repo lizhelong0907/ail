@@ -2,6 +2,25 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI availability evaluation v7, internal crypto hardening and final closeout
+- New `experiment/eval_v7.py` (8 tasks: FFI, AAC/video media, system signals+watcher, extended GUI
+  widgets/local state, tensor autograd fit, local HTTPS with `ca_file`, weighted-graph Dijkstra, 3-file
+  multi-file project) with deterministic local verifiers and `--selftest` reference solutions (8/8 pass).
+  Real run with `deepseek-flash` and `kimi-k2.7-code` (up to 3 repair attempts, real `ail2 run` feedback):
+  **12/16 passed** (first-attempt 6/16) — deepseek-flash 7/8, kimi-k2.7-code 5/8. Failures recorded
+  honestly in `experiment/RESULTS_V7.md` / `experiment/eval_v7_results.json` (GUI fixed-arity
+  `gui_dispatch` calls failed for both models; kimi also missed system/tensor programs). No keys printed.
+- Internal crypto malformed-input / fuzz hardening (no external audit; gap #17 remains an external
+  pre-release item): `x25519(priv, peer)` now rejects low-order peer keys producing the all-zero shared
+  secret (`E_CRYPTO`, matching TLS ECDHE checks); `aes_gcm_decrypt` rejects >1 MiB nonces like encrypt;
+  new `crypto_malformed_inputs_and_tls_garbage_return_structured_errors` runs ~2000 deterministic
+  malformed crypto inputs (AES-GCM/CBC, ChaCha20/Poly1305, X25519, Ed25519, ECDSA P-256/P-521, RSA,
+  hex/base64) plus a local TCP server sending malformed TLS records to `http_get` and asserts structured
+  `E_*` errors / no panics; interp+AOT parity.
+- Final documentation/gap checklist closeout: corrected stale entries (TLS 1.0/1.1 already done,
+  DataFrame/autodiff/stdlib done, error registry 70 codes, builtin count 358), recorded Step 6 status
+  and remaining external/deferred items in `/home/lizhe/ail2-gap-checklist.md` and `ail2-finish-plan.md`.
+
 ### ML tensor graph + interpreter register-loop performance
 - New `std/tensor.ail2` (embedded as `STD_TENSOR`, loaded with `use "std/tensor" as t`): pure-AIL CPU
   tensor graph with `{kind, shape, data}` leaves/ops, elementwise add/sub/mul/div (last-dim and scalar

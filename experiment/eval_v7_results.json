@@ -1,0 +1,217 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "f1_ffi",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 177,
+    "prompt_tokens": 2620,
+    "code": "h = ffi_open(\"\")\nn = ffi_call(h, \"strlen\", \"ulong(char*)\", [\"ail2-tensor\"])\ncmp_eq = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abc\"])\ncmp_ne = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abd\"])\n\nverify(n == 11, \"strlen should be 11\")\nverify(cmp_eq == 0, \"strcmp equal strings should be 0\")\nverify(cmp_ne != 0, \"strcmp different strings should be nonzero\")\n\nreport = {\"len\": 11, \"cmp\": 0, \"ne_nonzero\": true}\nw = write_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "m1_media",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 3971,
+    "prompt_tokens": 2783,
+    "code": "use \"std/audio\" as au\nuse \"std/video\" as vid\n\ntone = au::audio_tone(8000, 440, 0.1, 0.5)\naac_bytes = au::aac_encode(tone, {mux: \"adts\", bitrate: 32000})\ndec = au::aac_decode(aac_bytes)\n\nverify(dec[\"rate\"] == 8000, \"decoded AAC rate must be 8000\")\nverify(dec[\"channels\"] == 1, \"decoded AAC channels must be 1\")\n\nvbytes = read_bytes(\"sample.mp4\")\nvprobe = vid::video_probe(vbytes)\nvdec = vid::video_decode(vbytes, {max_frames: 1})\nea = vid::video_extract_audio(vbytes)\n\nverify(vprobe[\"width\"] > 0 && vprobe[\"height\"] > 0, \"probed video dimensions must be positive\")\nverify(vdec[\"width\"] > 0 && vdec[\"height\"] > 0, \"decoded video dimensions must be positive\")\nverify(len(vdec[\"frames\"]) == 1, \"exactly one video frame must be decoded\")\nverify(ea[\"rate\"] > 0, \"extracted audio rate must be positive\")\n\nreport = {\n  rate: 8000,\n  channels: 1,\n  aac_bytes: len(aac_bytes),\n  dec_frames: au::audio_frames(dec),\n  video_w: vdec[\"width\"],\n  video_h: vdec[\"height\"],\n  frames: len(vdec[\"frames\"]),\n  audio_rate: ea[\"rate\"]\n}\n\nout = seq([\n  fn() => write_bytes(\"tone.aac\", aac_bytes),\n  fn() => write_json(\"report.json\", report),\n  fn() => print(\"DONE\"),\n  fn() => print(json(report))\n])",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "s1_system",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 5922,
+    "prompt_tokens": 9496,
+    "code": "r = seq([\n  fn() => attempt(fn() => mkdir(\"watchdir\"), e => nil),\n  fn() =>\n    let h = signal_subscribe([\"usr1\"]) in\n    seq([\n      fn() => verify(pid_alive(pid()), \"pid not alive\"),\n      fn() => verify(signal_send(\"usr1\", pid()), \"signal send failed\"),\n      fn() => verify_eq(signal_next(h, 1000), \"SIGUSR1\"),\n      fn() =>\n        let wh = watch_dir(\"watchdir\", {recursive: false}) in\n        seq([\n          fn() => write_file(join_path(\"watchdir\", \"a.txt\"), \"hi\"),\n          fn() =>\n            let ev = watch_next(wh, 2000) in\n            seq([\n              fn() => watch_close(wh),\n              fn() => verify(ev != nil, \"no event\"),\n              fn() => verify(has(ev, \"events\"), \"no events key\"),\n              fn() => verify(any(ev[\"events\"], fn(e) => e == \"create\" || e == \"close_write\" || e == \"modify\"), \"event missing\"),\n              fn() =>\n                let report = {alive: true, sent: true, sig: \"SIGUSR1\", watch: true} in\n                seq([\n                  fn() => write_json(\"report.json\", report),\n                  fn() => print(\"DONE\"),\n                  fn() => print(json(report))\n                ])\n            ])\n        ])\n    ])\n])",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 1: unexpected token: RParen\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"r\",\"line\":1,\"deps\":[],\"msg\":\"seq[1]: seq[3]: seq[1]: seq[3]: contains: string expected, got list\",\"stack\":[],\"data\":null}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "g1_gui",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 22618,
+    "prompt_tokens": 11493,
+    "failure": "stdout missing DONE: ",
+    "errors": [
+      "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"a1\",\"line\":27,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_click\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_modal\",\"gui::gui_radio\",\"gui::gui_select\",\"gui::gui_state\",\"gui::gui_tabs\",\"gui::gui_textarea\",\"gui::gui_tooltip\",\"gui::gui_window\",\"initial\",\"update\",\"view\"],\"msg\":\"lambda expects 3 args, got 2\",\"stack\":[\"gui::gui_dispatch @ a1\",\"gui::gui_click @ a1\"],\"data\":null}",
+      "stdout missing DONE: ",
+      "stdout missing DONE: "
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t1_tensor",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 5782,
+    "prompt_tokens": 6345,
+    "code": "use \"std/tensor\" as t\n\nxs = t::tensor([4, 1], [0.0, 1.0, 2.0, 3.0])\nys = t::tensor([4, 1], [1.0, 3.0, 5.0, 7.0])\n\nparams0 = {\n  w: t::tensor_var(\"w\", [1, 1], [0.0]),\n  b: t::tensor_var(\"b\", [1], [0.0])\n}\n\ninitial_state = {i: 0, params: params0, loss: 0.0}\n\nfinal_state = loop_while(\n  initial_state,\n  fn(s) => s[\"i\"] < 200,\n  fn(s) =>\n    let p = s[\"params\"] in\n    let pred = t::tensor_add(t::tensor_matmul(xs, p[\"w\"]), p[\"b\"]) in\n    let loss = t::tensor_mse(pred, ys) in\n    let bd = t::tensor_backward(loss) in\n    let p2 = t::tensor_sgd(p, bd[\"grads\"], {lr: 0.05}) in\n    {\n      i: s[\"i\"] + 1,\n      params: p2,\n      loss: bd[\"loss\"]\n    }\n)\n\nscalar = p => when p {\n  x: number => x,\n  {data: d} => d[0],\n  [x] => x,\n  _ => 0.0\n}\n\nfinal_params = final_state[\"params\"]\nw_final = scalar(final_params[\"w\"])\nb_final = scalar(final_params[\"b\"])\nloss_final = scalar(final_state[\"loss\"])\n\nverify(w_final >= 1.98 && w_final <= 2.02, \"final w must be within 0.02 of 2.0\")\nverify(b_final >= 0.98 && b_final <= 1.02, \"final b must be within 0.02 of 1.0\")\nverify(loss_final < 0.001, \"final loss must be < 0.001\")\n\nprobe = t::tensor_opencl_probe()\nverify(has(probe, \"available\"), \"opencl probe missing available\")\nverify(has(probe, \"backend\"), \"opencl probe missing backend\")\nverify(has(probe, \"reason\"), \"opencl probe missing reason\")\n\nreport = {\n  w: w_final,\n  b: b_final,\n  loss: loss_final,\n  opencl_ok: true\n}\n\nseq([\n  fn() => write_json(\"report.json\", report),\n  fn() => print(\"DONE \" + json(report))\n])",
+    "errors": [
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"_7\",\"line\":57,\"deps\":[],\"msg\":\"node `_7`: builtin `join` argument 1 expects string, got list\",\"stack\":[],\"data\":null}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "n1_tls",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 1121,
+    "prompt_tokens": 5744,
+    "code": "srv = task(fn() => http_serve(18557, req => {status: 200, headers: {\"Content-Type\": \"text/plain\"}, body: \"secure ok\"}, {host: \"127.0.0.1\", max_requests: 1, timeout_ms: 8000, tls_cert: \"tls_cert.pem\", tls_key: \"tls_key.pem\"}))\n\nurl = \"https://127.0.0.1:18557/secure\"\n\nresp = loop_while(0, fn(r) => r == 0, fn(r) => when attempt(fn() => http_get(url, {ca_file: \"tls_cert.pem\"}), e => nil) {\n  nil => when sleep_ms(50) { _ => 0 },\n  v => stop(v)\n})\n\nverify(resp[\"status\"] == 200, \"expected status 200\")\nverify(contains(resp[\"body\"], \"secure ok\"), \"expected body to contain secure ok\")\n\nreport = {status: 200, secure: true}\nw = write_json(\"report.json\", report)\n\nawait(srv)\n\nprint(\"DONE\")\nprint(json(report))",
+    "errors": [
+      "report.json was not written"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "a1_algorithm",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 5339,
+    "prompt_tokens": 5987,
+    "code": "edges = [[0,1,4], [0,2,1], [2,1,2], [1,3,1], [2,3,5], [3,4,3]]\ninit = [0, 1000000, 1000000, 1000000, 1000000]\n\nrelax_node = (d, u, v, w, i) => when i {\n  x if x == u => min([d[u], d[v] + w]),\n  x if x == v => min([d[v], d[u] + w]),\n  _ => d[i]\n}\n\nrelax_edge = (d, e) => let u = e[0] in let v = e[1] in let w = e[2] in [\n  relax_node(d, u, v, w, 0),\n  relax_node(d, u, v, w, 1),\n  relax_node(d, u, v, w, 2),\n  relax_node(d, u, v, w, 3),\n  relax_node(d, u, v, w, 4)\n]\n\nrelax_all = d => let a = relax_edge(d, edges[0]) in let b = relax_edge(a, edges[1]) in let c = relax_edge(b, edges[2]) in let e1 = relax_edge(c, edges[3]) in let e2 = relax_edge(e1, edges[4]) in relax_edge(e2, edges[5])\n\nd = relax_all(relax_all(relax_all(relax_all(relax_all(init)))))\ns = d[1] + d[2] + d[3] + d[4]\n\nverify(d[0] == 0, \"d0 should be 0\")\nverify(d[1] == 3, \"d1 should be 3\")\nverify(d[2] == 1, \"d2 should be 1\")\nverify(d[3] == 4, \"d3 should be 4\")\nverify(d[4] == 7, \"d4 should be 7\")\nverify(s == 15, \"sum should be 15\")\n\nreport = {d1: d[1], d2: d[2], d3: d[3], d4: d[4], sum: s}\nw = write_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
+    "errors": [
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"relax_node\",\"line\":4,\"deps\":[],\"msg\":\"node `relax_node`: builtin `min` expects 1 arg, got 2\",\"stack\":[],\"data\":null}"
+    ]
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "p1_multifile",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 4303,
+    "prompt_tokens": 2686,
+    "files": {
+      "mathutil.ail2": "gcd = (a, b) => when loop_while([a, b], fn(s) => s[1] != 0, fn(s) => [s[1], s[0] % s[1]]) { r => r[0] }\nlcm = (a, b) => int((a / gcd(a, b)) * b)",
+      "stats.ail2": "mean = xs => sum(xs) / len(xs)\nvariance = xs => let m = mean(xs) in sum(map(xs, fn(x) => (x - m) * (x - m))) / len(xs)",
+      "main.ail2": "use \"mathutil.ail2\" as mu\nuse \"stats.ail2\" as st\n\nt = read_file(\"numbers.txt\")\nnums = map(filter(lines(t), fn(s) => trim(s) != \"\"), fn(s) => int(trim(s)))\ng = fold(nums, nums[0], fn(a, x) => mu::gcd(a, x))\nm = st::mean(nums)\nv = st::variance(nums)\nreport = {gcd: g, mean: m, variance: v}\nseq([fn() => write_json(\"report.json\", report), fn() => print(\"DONE\"), fn() => print(json(report))])"
+    },
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "f1_ffi",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 570,
+    "prompt_tokens": 2317,
+    "code": "h = ffi_open(\"\")\nn = ffi_call(h, \"strlen\", \"ulong(char*)\", [\"ail2-tensor\"])\ncmp_eq = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abc\"])\ncmp_ne = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abd\"])\nverify(n == 11, \"n == 11\")\nverify(cmp_eq == 0, \"cmp_eq == 0\")\nverify(cmp_ne != 0, \"cmp_ne != 0\")\nreport = {\"len\": n, \"cmp\": cmp_eq, \"ne_nonzero\": cmp_ne != 0}\nw = write_json(\"report.json\", report)\n_ = print(\"DONE \" + json(report))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "m1_media",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 691,
+    "prompt_tokens": 2471,
+    "code": "use \"std/audio\" as au\nuse \"std/video\" as vid\n\ntone = au::audio_tone(8000, 440, 0.1, 0.5)\naac_bytes = au::aac_encode(tone, {mux: \"adts\", bitrate: 32000})\nw = write_bytes(\"tone.aac\", aac_bytes)\ndec = au::aac_decode(aac_bytes)\nverify(dec[\"rate\"] == 8000, \"decoded AAC sample rate must be 8000\")\nverify(dec[\"channels\"] == 1, \"decoded AAC channels must be 1\")\n\nsample_bytes = read_bytes(\"sample.mp4\")\nprobe = vid::video_probe(sample_bytes)\nvdec = vid::video_decode(sample_bytes, {max_frames: 1})\nverify(vdec[\"width\"] > 0, \"video width must be positive\")\nverify(vdec[\"height\"] > 0, \"video height must be positive\")\nverify(len(vdec[\"frames\"]) == 1, \"must decode exactly one frame\")\n\nea = vid::video_extract_audio(sample_bytes)\nverify(ea[\"rate\"] > 0, \"extracted audio sample rate must be positive\")\n\nreport = {\n  \"rate\": 8000,\n  \"channels\": 1,\n  \"aac_bytes\": len(aac_bytes),\n  \"dec_frames\": au::audio_frames(dec),\n  \"video_w\": vdec[\"width\"],\n  \"video_h\": vdec[\"height\"],\n  \"frames\": len(vdec[\"frames\"]),\n  \"audio_rate\": ea[\"rate\"]\n}\nr = write_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "s1_system",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 3347,
+    "prompt_tokens": 8341,
+    "failure": "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"main\",\"line\":1,\"deps\":[],\"msg\":\"node `main`: builtin `any` expects 2 args, got 1\",\"stack\":[],\"data\":null}",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 2: unexpected token: Newline\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"main\",\"line\":1,\"deps\":[],\"msg\":\"contains: string expected, got list\",\"stack\":[],\"data\":null}",
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"main\",\"line\":1,\"deps\":[],\"msg\":\"node `main`: builtin `any` expects 2 args, got 1\",\"stack\":[],\"data\":null}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "g1_gui",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 4929,
+    "prompt_tokens": 10932,
+    "failure": "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"a1\",\"line\":34,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_modal\",\"gui::gui_radio\",\"gui::gui_select\",\"gui::gui_state\",\"gui::gui_tabs\",\"gui::gui_textarea\",\"gui::gui_tooltip\",\"gui::gui_window\",\"initial\",\"update\",\"view\"],\"msg\":\"lambda expects 3 args, got 2\",\"stack\":[\"gui::gui_dispatch @ a1\"],\"data\":null}",
+    "errors": [
+      "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"a1\",\"line\":34,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_click\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_modal\",\"gui::gui_radio\",\"gui::gui_select\",\"gui::gui_state\",\"gui::gui_tabs\",\"gui::gui_textarea\",\"gui::gui_tooltip\",\"gui::gui_window\",\"initial\",\"update\",\"view\"],\"msg\":\"lambda expects 1 args, got 2\",\"stack\":[\"gui::gui_dispatch @ a1\",\"gui::gui_click @ a1\"],\"data\":null}",
+      "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"a1\",\"line\":34,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_modal\",\"gui::gui_radio\",\"gui::gui_select\",\"gui::gui_state\",\"gui::gui_tabs\",\"gui::gui_textarea\",\"gui::gui_tooltip\",\"gui::gui_window\",\"initial\",\"update\",\"view\"],\"msg\":\"lambda expects 1 args, got 2\",\"stack\":[\"gui::gui_dispatch @ a1\"],\"data\":null}",
+      "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"a1\",\"line\":34,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_modal\",\"gui::gui_radio\",\"gui::gui_select\",\"gui::gui_state\",\"gui::gui_tabs\",\"gui::gui_textarea\",\"gui::gui_tooltip\",\"gui::gui_window\",\"initial\",\"update\",\"view\"],\"msg\":\"lambda expects 3 args, got 2\",\"stack\":[\"gui::gui_dispatch @ a1\"],\"data\":null}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t1_tensor",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 6958,
+    "prompt_tokens": 9210,
+    "failure": "exit code 13: {\"code\":\"E_INDEX\",\"node\":\"final\",\"line\":9,\"deps\":[\"params\",\"step_fn\",\"t::_t_back\",\"t::_t_bdata\",\"t::_t_bshape\",\"t::_t_fail\",\"t::_t_flat\",\"t::_t_gadd\",\"t::_t_gneg\",\"t::_t_grelu\",\"t::_t_gscale\",\"t::_t_gsigmoid\",\"t::_t_gtanh\",\"t::_t_is_num\",\"t::_t_ln_back\",\"t::_t_matmul_data\",\"t::_t_nums\",\"t::_t_prod\",\"t::_t_same_shape\",\"t::_t_shape\",\"t::_t_sm_row\",\"t::_t_softmax_back\",\"t::_t_softmax_back_row\",\"t::_t",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 12: expected map key, got LBrace\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 8: unexpected token: Newline\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_INDEX\",\"node\":\"final\",\"line\":9,\"deps\":[\"params\",\"step_fn\",\"t::_t_back\",\"t::_t_bdata\",\"t::_t_bshape\",\"t::_t_fail\",\"t::_t_flat\",\"t::_t_gadd\",\"t::_t_gneg\",\"t::_t_grelu\",\"t::_t_gscale\",\"t::_t_gsigmoid\",\"t::_t_gtanh\",\"t::_t_is_num\",\"t::_t_ln_back\",\"t::_t_matmul_data\",\"t::_t_nums\",\"t::_t_prod\",\"t::_t_same_shape\",\"t::_t_shape\",\"t::_t_sm_row\",\"t::_t_softmax_back\",\"t::_t_softmax_back_row\",\"t::_t"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "n1_tls",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 1691,
+    "prompt_tokens": 8213,
+    "code": "url = \"https://127.0.0.1:18557/secure\"\n\nsrv = task(fn() => http_serve(18557, req => {status: 200, headers: {\"Content-Type\": \"text/plain\"}, body: \"secure ok\"}, {host: \"127.0.0.1\", max_requests: 1, timeout_ms: 8000, tls_cert: \"tls_cert.pem\", tls_key: \"tls_key.pem\"}))\n\nresponse = loop_while(0, fn(r) => r == 0, fn(r) => when attempt(fn() => http_get(url, {ca_file: \"tls_cert.pem\"}), e => nil) {\n  nil => when sleep_ms(50) { _ => 0 },\n  v => stop(v)\n})\n\nverify(response[\"status\"] == 200, \"expected status 200\")\nverify(contains(response[\"body\"], \"secure ok\"), \"expected body to contain secure ok\")\n\nawait(srv)\n\nreport = {\"status\": 200, \"secure\": true}\n_ = write_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 10 col 1: unexpected character: '.'\",\"stack\":[],\"data\":null}",
+      "report.json was not written"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "a1_algorithm",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 8567,
+    "prompt_tokens": 8543,
+    "code": "edges = [[0,1,4],[0,2,1],[2,1,2],[1,3,1],[2,3,5],[3,4,3]]\nn = 5\ninf = 999999\ninit = {\"0\":0,\"1\":inf,\"2\":inf,\"3\":inf,\"4\":inf}\nrelax = (d, e) => let u = e[0] in let v = e[1] in let w = e[2] in let us = str(u) in let vs = str(v) in let du = d[us] in let dv = d[vs] in let d2 = put(d, us, min([du, dv + w])) in put(d2, vs, min([dv, du + w]))\ndist = fold([0,1,2,3], init, (d, i) => fold(edges, d, relax))\nd1 = dist[\"1\"]\nd2 = dist[\"2\"]\nd3 = dist[\"3\"]\nd4 = dist[\"4\"]\nsum = d1 + d2 + d3 + d4\nverify(d1 == 3, \"d1 mismatch\")\nverify(d2 == 1, \"d2 mismatch\")\nverify(d3 == 4, \"d3 mismatch\")\nverify(d4 == 7, \"d4 mismatch\")\nverify(sum == 15, \"sum mismatch\")\nreport = {\"d1\": d1, \"d2\": d2, \"d3\": d3, \"d4\": d4, \"sum\": sum}\nwrite_json(\"report.json\", report)\nprint(\"DONE \" + json(report))",
+    "errors": [
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"relax\",\"line\":5,\"deps\":[],\"msg\":\"node `relax`: builtin `min` expects 1 arg, got 2\",\"stack\":[],\"data\":null}",
+      "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"_7\",\"line\":19,\"deps\":[],\"msg\":\"node `_7`: builtin `join` argument 1 expects string, got list\",\"stack\":[],\"data\":null}"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "p1_multifile",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 3488,
+    "prompt_tokens": 2387,
+    "files": {
+      "mathutil.ail2": "gcd = (a, b) => loop_while([a, b], fn(p) => p[1] != 0, fn(p) => [p[1], p[0] % p[1]])[0]\n\nlcm = (a, b) => when b { 0 => 0, _ => (a / gcd(a, b)) * b }",
+      "stats.ail2": "mean = xs => sum(xs) / len(xs)\n\nvariance = xs => let m = mean(xs) in sum(map(xs, x => (x - m) * (x - m))) / len(xs)",
+      "main.ail2": "use \"mathutil.ail2\" as mu\nuse \"stats.ail2\" as st\n\nnums = map(lines(read_file(\"numbers.txt\")), s => int(trim(s)))\n\ng = fold(nums, nums[0], fn(a, x) => mu::gcd(a, x))\nm = st::mean(nums)\nv = st::variance(nums)\n\nreport = {\"gcd\": g, \"mean\": m, \"variance\": v}\n\nwrite_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))"
+    },
+    "errors": []
+  }
+]

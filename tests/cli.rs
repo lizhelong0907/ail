@@ -7317,6 +7317,86 @@ print("fuzz ok", len(flat), len(filter(flat, fn(r) => r["ok"] == false)))
 }
 
 #[test]
+fn crypto_malformed_inputs_and_tls_garbage_return_structured_errors() {
+    let dir = tmp_dir("crypto_fuzz");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        listener.set_nonblocking(true).unwrap();
+        let garbage = [0x16u8, 0x03, 0x03, 0x00, 0x05, 0xde, 0xad, 0xbe, 0xef, 0x00];
+        while !stop2.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(&garbage);
+                    let _ = s.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    });
+    let src = r#"mk = (n, salt) => bytes_from_ints(map(range(0, n), fn(i) => (i * 37 + salt * 11 + 5) % 256))
+safe = (f) => attempt(fn() => {ok: true, v: f()}, fn(e) => {ok: false, code: e["code"]})
+inlist = (xs, v) => any(xs, fn(x) => x == v)
+lens = [0, 1, 2, 15, 16, 17, 31, 32, 33, 48]
+gcm = flat_map(lens, fn(kl) => flat_map(lens, fn(nl) => map(lens, fn(tl) => safe(fn() => aes_gcm_decrypt(mk(kl, 1), mk(nl, 2), mk(17, 3), mk(tl, 4), "aad")))))
+verify(all(gcm, fn(r) => r["ok"] == false and inlist(["E_CRYPTO", "E_ARGS", "E_TYPE"], r["code"])), "gcm malformed inputs fail structured")
+cbc = flat_map(lens, fn(kl) => flat_map(lens, fn(il) => map(lens, fn(cl) => safe(fn() => aes_cbc_decrypt(mk(kl, 5), mk(il, 6), mk(cl, 7))))))
+verify(all(cbc, fn(r) => r["ok"] == true or inlist(["E_CRYPTO", "E_ARGS"], r["code"])), "cbc malformed inputs structured")
+cc = flat_map(lens, fn(kl) => flat_map(lens, fn(nl) => map([0, 1, 16, 17], fn(tl) => safe(fn() => chacha20_poly1305_decrypt(mk(kl, 8), mk(nl, 9), mk(5, 10), mk(tl, 11), "aad")))))
+verify(all(cc, fn(r) => r["ok"] == false and inlist(["E_CRYPTO", "E_ARGS"], r["code"])), "chacha aead malformed inputs structured")
+ccx = flat_map(lens, fn(kl) => flat_map(lens, fn(nl) => map([0, 1, 5], fn(dl) => safe(fn() => chacha20_xor(mk(kl, 12), mk(nl, 13), mk(dl, 14), 0)))))
+verify(all(ccx, fn(r) => r["ok"] == true or inlist(["E_CRYPTO", "E_ARGS"], r["code"])), "chacha xor malformed inputs structured")
+poly = map(lens, fn(kl) => safe(fn() => poly1305(mk(kl, 15), mk(7, 16))))
+verify(all(poly, fn(r) => r["ok"] == true or inlist(["E_ARGS", "E_CRYPTO"], r["code"])), "poly malformed key structured")
+xbad = map(lens, fn(kl) => safe(fn() => x25519(mk(kl, 17), mk(32, 18))))
+xzero = safe(fn() => x25519(mk(32, 19), bytes_from_ints(map(range(0, 32), fn(_) => 0))))
+xvalid = safe(fn() => x25519(mk(32, 20), mk(32, 21)))
+verify(all(xbad, fn(r) => r["ok"] == true or inlist(["E_ARGS", "E_CRYPTO"], r["code"])) and xzero["ok"] == false and xzero["code"] == "E_CRYPTO" and xvalid["ok"] == true, "x25519 malformed/low-order/valid")
+edpub = map(lens, fn(l) => safe(fn() => ed25519_public(mk(l, 22))))
+edsign = map(lens, fn(l) => safe(fn() => ed25519_sign(mk(l, 23), mk(5, 24))))
+edver = flat_map(lens, fn(l) => map([0, 1, 32, 64, 65], fn(sl) => safe(fn() => ed25519_verify(mk(l, 25), "m", mk(sl, 26)))))
+verify(all(edpub, fn(r) => r["ok"] == true or inlist(["E_ARGS", "E_CRYPTO"], r["code"])) and all(edsign, fn(r) => r["ok"] == true or inlist(["E_ARGS", "E_CRYPTO"], r["code"])) and all(edver, fn(r) => (r["ok"] == true and r["v"] == false) or (r["ok"] == false and inlist(["E_ARGS", "E_CRYPTO"], r["code"]))), "ed25519 malformed inputs")
+p256 = flat_map(lens, fn(xl) => map([0, 1, 16, 32, 33], fn(yl) => safe(fn() => ecdsa_p256_verify(mk(xl, 27), mk(yl, 28), "m", mk(1, 29), mk(1, 30)))))
+p521 = flat_map(lens, fn(xl) => map([0, 1, 66, 67], fn(yl) => safe(fn() => ecdsa_p521_verify(mk(xl, 31), mk(yl, 32), "m", mk(1, 33), mk(1, 34)))))
+rsa = flat_map([0, 1, 2, 16, 64, 256], fn(nl) => flat_map([0, 1, 2, 16], fn(el) => map([0, 1, 32, 256, 300], fn(sl) => safe(fn() => rsa_verify_sha256(mk(nl, 35), mk(el, 36), "m", mk(sl, 37))))))
+verify(all(p256, fn(r) => (r["ok"] == true and r["v"] == false) or (r["ok"] == false and inlist(["E_ARGS", "E_CRYPTO"], r["code"]))) and all(p521, fn(r) => (r["ok"] == true and r["v"] == false) or (r["ok"] == false and inlist(["E_ARGS", "E_CRYPTO"], r["code"]))) and all(rsa, fn(r) => (r["ok"] == true and r["v"] == false) or (r["ok"] == false and inlist(["E_ARGS", "E_CRYPTO", "E_TYPE"], r["code"]))), "ecdsa/rsa malformed inputs")
+badstrs = ["", "a", "abc", "zz", "!!!", "====", "AA=A", "0x12", " 12 "]
+hexr = map(badstrs, fn(s) => safe(fn() => hex_decode(s)))
+b64r = map(badstrs, fn(s) => safe(fn() => b64_decode(s)))
+verify(all(hexr, fn(r) => r["ok"] == true or r["code"] == "E_ENCODING") and all(b64r, fn(r) => r["ok"] == true or r["code"] == "E_ENCODING"), "encoding malformed strings")
+tlsr = safe(fn() => http_get("https://127.0.0.1:" + env("AIL2_BAD_TLS_PORT") + "/", {verify_tls: false, timeout_ms: 3000}))
+verify(tlsr["ok"] == false and tlsr["code"] == "E_TLS", "malformed TLS server rejected with E_TLS")
+print("crypto-fuzz-ok", len(gcm) + len(cbc) + len(cc) + len(ccx) + len(poly) + len(xbad) + len(edpub) + len(edsign) + len(edver) + len(p256) + len(p521) + len(rsa) + len(hexr) + len(b64r))
+"#;
+    let plan = write_plan(&dir, src);
+    let ires = Command::new(bin()).args(["run", plan.to_str().unwrap()])
+        .env("AIL2_BAD_TLS_PORT", &port).output().unwrap();
+    let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
+    let ares = if bc == 0 {
+        Some(Command::new(&aot_bin).env("AIL2_BAD_TLS_PORT", &port).output().unwrap())
+    } else { None };
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+    assert_eq!(bc, 0, "crypto fuzz AOT build failed: {be}");
+    let iout = String::from_utf8_lossy(&ires.stdout).to_string();
+    let ierr = String::from_utf8_lossy(&ires.stderr).to_string();
+    assert_eq!(ires.status.code(), Some(0), "crypto fuzz interp failed: out={iout} err={ierr}");
+    assert!(iout.contains("crypto-fuzz-ok"), "crypto fuzz interp output: {iout} {ierr}");
+    let ares = ares.unwrap();
+    let aout = String::from_utf8_lossy(&ares.stdout).to_string();
+    let aerr = String::from_utf8_lossy(&ares.stderr).to_string();
+    assert_eq!(ares.status.code(), Some(0), "crypto fuzz AOT failed: out={aout} err={aerr}");
+    assert_eq!(iout.trim(), aout.trim(), "crypto fuzz interp/AOT output mismatch");
+}
+
+#[test]
 fn static_checks_catch_builtin_arity_errors() {
     let dir = tmp_dir("static_arity");
     let bad = [

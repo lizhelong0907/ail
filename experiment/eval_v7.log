@@ -1,0 +1,17 @@
+[17:25:52] 1/16 deepseek-flash           f1_ffi         ok=True attempts=1 ctok=177
+[17:26:05] 2/16 deepseek-flash           m1_media       ok=True attempts=1 ctok=3971
+[17:26:22] 3/16 deepseek-flash           s1_system      ok=True attempts=3 ctok=5922
+[17:27:53] 4/16 deepseek-flash           g1_gui         ok=False attempts=3 ctok=22618 fail=stdout missing DONE: 
+[17:28:11] 5/16 deepseek-flash           t1_tensor      ok=True attempts=2 ctok=5782
+[17:28:15] 6/16 deepseek-flash           n1_tls         ok=True attempts=2 ctok=1121
+[17:28:31] 7/16 deepseek-flash           a1_algorithm   ok=True attempts=2 ctok=5339
+[17:28:53] 8/16 deepseek-flash           p1_multifile   ok=True attempts=1 ctok=4303
+[17:29:00] 9/16 kimi-k2.7-code           f1_ffi         ok=True attempts=1 ctok=570
+[17:29:08] 10/16 kimi-k2.7-code           m1_media       ok=True attempts=1 ctok=691
+[17:29:43] 11/16 kimi-k2.7-code           s1_system      ok=False attempts=3 ctok=3347 fail=exit code 15: {"code":"E_STATIC","node":"main","line":1,"deps":[],"msg":"node `main`: builtin `any` 
+[17:30:34] 12/16 kimi-k2.7-code           g1_gui         ok=False attempts=3 ctok=4929 fail=exit code 13: {"code":"E_ARITY","node":"a1","line":34,"deps":["app","gui::gui_app","gui::gui_dispatc
+[17:31:54] 13/16 kimi-k2.7-code           t1_tensor      ok=False attempts=3 ctok=6958 fail=exit code 13: {"code":"E_INDEX","node":"final","line":9,"deps":["params","step_fn","t::_t_back","t::
+[17:32:15] 14/16 kimi-k2.7-code           n1_tls         ok=True attempts=3 ctok=1691
+[17:33:48] 15/16 kimi-k2.7-code           a1_algorithm   ok=True attempts=3 ctok=8567
+[17:34:21] 16/16 kimi-k2.7-code           p1_multifile   ok=True attempts=1 ctok=3488
+done 16

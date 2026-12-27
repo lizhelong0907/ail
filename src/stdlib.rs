@@ -2614,6 +2614,7 @@ fn aes_gcm_encrypt_raw(key: &[u8], plaintext: &[u8], aad: &[u8], nonce: &[u8]) -
 fn aes_gcm_decrypt_raw(key: &[u8], nonce: &[u8], ciphertext: &[u8], tag: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
     if tag.len() != 16 { return Err(format!("aes_gcm: tag must be 16 bytes, got {}", tag.len())); }
     if nonce.is_empty() { return Err("aes_gcm: nonce must not be empty".into()); }
+    if nonce.len() > 1 << 20 { return Err("aes_gcm: nonce too long".into()); }
     let (w, nr) = aes_key_expand(key)?;
     let h = u128::from_be_bytes(aes_encrypt_block([0u8; 16], &w, nr));
     let j0 = gcm_j0(h, nonce);
@@ -2864,7 +2865,9 @@ fn b_x25519(args: &[Value], node: &str) -> Result<Value, AilError> {
         let ub = bytes_only_arg("x25519", args, 1, node)?;
         if ub.len() != 32 { return Err(err("E_ARGS", format!("x25519: peer public key must be 32 bytes, got {}", ub.len()), node)); }
         let mut u = [0u8; 32]; u.copy_from_slice(ub);
-        x25519_scalarmult(&k, &u)
+        let shared = x25519_scalarmult(&k, &u);
+        if shared.iter().all(|&b| b == 0) { return Err(err("E_CRYPTO", "x25519: peer public key is a low-order point (all-zero shared secret)", node)); }
+        shared
     } else {
         x25519_base(&k)
     };
