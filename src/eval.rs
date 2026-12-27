@@ -1277,13 +1277,13 @@ fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
                     }
                     (TypeExpr::Fn(..), _) => ShapeRes::Bad(format!("contract {} wants fn, expression is {}", ct.show(), other.show())),
                     (TypeExpr::Record(_) | TypeExpr::Interface(_), TypeExpr::Record(_) | TypeExpr::Interface(_)) => {
-                        let fields = record_fields(ct).unwrap();
-                        let ofields = record_fields(other).unwrap();
+                        let fields = type_fields(ct).unwrap();
+                        let ofields = type_fields(other).unwrap();
                         for (f, fty) in fields {
-                            match ofields.iter().find(|(k, _)| k == f) {
+                            match ofields.iter().find(|(k, _)| *k == f) {
                                 None => return ShapeRes::Bad(format!("contract {}: value is missing field `{}`", ct.show(), f)),
                                 Some((_, ofty)) => {
-                                    if let ShapeRes::Bad(m) = contract_compat(fty, ofty) {
+                                    if let ShapeRes::Bad(m) = contract_compat(fty, *ofty) {
                                         return ShapeRes::Bad(format!("contract {} at field `{}`: {m}", ct.show(), f));
                                     }
                                 }
@@ -1294,7 +1294,7 @@ fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
                     (TypeExpr::Record(_) | TypeExpr::Interface(_), TypeExpr::Map(kv)) => match kv.as_ref() {
                         Some((kt, vt)) => {
                             if !kt_is_string(kt) { return ShapeRes::Bad(format!("contract {}: map keys must be strings", ct.show())); }
-                            let fields = record_fields(ct).unwrap();
+                            let fields = type_fields(ct).unwrap();
                             for (f, fty) in fields {
                                 if let ShapeRes::Bad(m) = contract_compat(fty, vt) {
                                     return ShapeRes::Bad(format!("contract {} at field `{}`: {m}", ct.show(), f));
@@ -1307,7 +1307,7 @@ fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
                     (TypeExpr::Map(kv), TypeExpr::Record(_) | TypeExpr::Interface(_)) => match kv.as_ref() {
                         Some((kt, vt)) => {
                             if !kt_is_string(kt) { return ShapeRes::Bad(format!("contract {}: map keys must be strings", ct.show())); }
-                            let ofields = record_fields(other).unwrap();
+                            let ofields = type_fields(other).unwrap();
                             for (f, ofty) in ofields {
                                 if let ShapeRes::Bad(m) = contract_compat(vt, ofty) {
                                     return ShapeRes::Bad(format!("contract {} at key `{}`: {m}", ct.show(), f));
@@ -1326,8 +1326,16 @@ fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
 
 fn kt_is_string(t: &TypeExpr) -> bool { t.matches(&Value::str("k")) }
 
-fn record_fields(t: &TypeExpr) -> Option<&Vec<(String, TypeExpr)>> {
-    match t { TypeExpr::Record(f) | TypeExpr::Interface(f) => Some(f), _ => None }
+/// Flattened fields of a record/interface contract (resolved interfaces contain only fields).
+fn type_fields(t: &TypeExpr) -> Option<Vec<(&str, &TypeExpr)>> {
+    match t {
+        TypeExpr::Record(fs) => Some(fs.iter().map(|(k, v)| (k.as_str(), v)).collect()),
+        TypeExpr::Interface(ms) => Some(ms.iter().filter_map(|m| match m {
+            crate::ast::InterfaceMember::Field(k, v) => Some((k.as_str(), v)),
+            crate::ast::InterfaceMember::Embed(_) => None,
+        }).collect()),
+        _ => None,
+    }
 }
 
 enum ShapeRes { Ok, Unknown, Bad(String) }
@@ -1457,10 +1465,11 @@ fn contract_shape_check(ct: &TypeExpr, expr: &Expr, contracts: &BTreeMap<String,
                 None => ShapeRes::Unknown,
             }
         }
-        TypeExpr::Record(fields) | TypeExpr::Interface(fields) => {
+        TypeExpr::Record(_) | TypeExpr::Interface(_) => {
+            let fields = type_fields(ct).unwrap();
             if let Expr::Map(ps) = expr {
                 for (f, fty) in fields {
-                    match ps.iter().find(|(k, _)| k.as_str() == f.as_str()) {
+                    match ps.iter().find(|(k, _)| k.as_str() == f) {
                         None => return ShapeRes::Bad(format!("contract {}: record literal is missing field `{}`", ct.show(), f)),
                         Some((_, fv)) => {
                             if let ShapeRes::Bad(m) = contract_shape_check(fty, fv, contracts) {
@@ -1639,12 +1648,13 @@ fn infer_map_val_texpr(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr
         }
         Expr::Ident(n) => match contracts.get(n).and_then(|c| c.as_ref()) {
             Some(TypeExpr::Map(Some((_, vt)))) => Some((**vt).clone()),
-            Some(TypeExpr::Record(fields) | TypeExpr::Interface(fields)) => {
+            Some(t @ (TypeExpr::Record(_) | TypeExpr::Interface(_))) => {
+                let fields = type_fields(t)?;
                 let mut first: Option<TypeExpr> = None;
-                for (_, t) in fields {
+                for (_, ft) in fields {
                     match &first {
-                        None => first = Some(t.clone()),
-                        Some(prev) if *prev == *t => {}
+                        None => first = Some(ft.clone()),
+                        Some(prev) if *prev == *ft => {}
                         _ => return None,
                     }
                 }
@@ -1686,9 +1696,13 @@ fn infer_map_val_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>
 /// and nested `get` are followed.
 fn infer_map_lookup_texpr(m: &Expr, k: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<TypeExpr> {
     if let (Expr::Ident(n), Expr::Str(key)) = (m, k) {
-        if let Some(TypeExpr::Record(fields) | TypeExpr::Interface(fields)) = contracts.get(n).and_then(|c| c.as_ref()) {
-            if let Some((_, ft)) = fields.iter().find(|(f, _)| f == key) { return Some(ft.clone()); }
-            return None;
+        if let Some(ct) = contracts.get(n).and_then(|c| c.as_ref()) {
+            if matches!(ct, TypeExpr::Record(_) | TypeExpr::Interface(_)) {
+                if let Some(fields) = type_fields(ct) {
+                    if let Some((_, ft)) = fields.iter().find(|(f, _)| *f == key.as_str()) { return Some((*ft).clone()); }
+                }
+                return None;
+            }
         }
     }
     if let (Expr::Map(fields), Expr::Str(key)) = (m, k) {

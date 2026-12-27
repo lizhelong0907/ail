@@ -2,6 +2,23 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Interface embedding and composition
+- Go-style interface embedding: `interface{Reader, Writer}` / mixed `interface{ReadWriter, close: fn() => bool, read: fn() => string}`.
+  AST `InterfaceMember::{Field, Embed}`, parser accepts bare type names beside `name: fn(...) => ...`;
+  `resolve_type_expr` flattens embedded interfaces recursively into the field union: embedded names
+  must resolve to another interface (non-interface -> `E_STATIC`), same-name fields with equal contracts
+  merge (including explicit+embedded duplicates), conflicting contracts / cycles -> `E_STATIC`; checked
+  for unused type aliases too. No method promotion, default implementation, or behavior inheritance;
+  interface values remain plain maps and runtime/AOT consume the same flattened flat contract.
+- New integration test `interface_embedding_flattens_and_composes_fields_interp_and_aot`: multi-level
+  embedding, duplicate field merge, explicit+embedded mix, value satisfying base interface, nested
+  record field, typed param using embedded interface, runtime missing embedded field `E_TYPE`, 7 static
+  error cases (non-interface embed, unknown, conflict, two cycles, non-fn field, missing field) and
+  dynamic non-fn embedded field `E_CONTRACT` interp+AOT parity → integration 161. Also fixed the
+  formatter so zero-argument lambdas emit parseable `fn() => ...` instead of invalid `() => ...`
+  (round-trip regression assertion added to the embedding test). Docs updated in `docs/BNF.md`,
+  `docs/AI_MANUAL.md`, `docs/AI_PROMPT.md`, `docs/AI_CORE.md`, `README.md`.
+
 ### Function contracts and structural interfaces
 - New type syntax `fn(T1, T2) => R` and `interface{field: fn(...) => ...}` (Go-like structural contracts,
   no classes/inheritance/generics/methods): `interface{...}` is equivalent to a `record{...}` whose

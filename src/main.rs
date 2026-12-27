@@ -288,6 +288,25 @@ fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collectio
     Ok(out)
 }
 
+fn push_interface_field(out: &mut Vec<ast::InterfaceMember>, name: String, ty: ast::TypeExpr) -> Result<(), String> {
+    use ast::TypeExpr as T;
+    if !matches!(ty, T::Fn(..)) {
+        return Err(format!("interface field `{name}` must be a function type fn(...) => ..."));
+    }
+    for m in out.iter() {
+        if let ast::InterfaceMember::Field(prev_name, prev_ty) = m {
+            if prev_name == &name {
+                if prev_ty == &ty {
+                    return Ok(());
+                }
+                return Err(format!("interface field `{name}` conflicts: {} vs {}", prev_ty.show(), ty.show()));
+            }
+        }
+    }
+    out.push(ast::InterfaceMember::Field(name, ty));
+    Ok(())
+}
+
 /// Expand named type aliases (`type Point = record{...}`) everywhere in the plan.
 fn resolve_type_expr(ty: &ast::TypeExpr, defs: &std::collections::BTreeMap<String, ast::TypeExpr>, active: &mut Vec<String>) -> Result<ast::TypeExpr, String> {
     use ast::TypeExpr as T;
@@ -308,14 +327,29 @@ fn resolve_type_expr(ty: &ast::TypeExpr, defs: &std::collections::BTreeMap<Strin
             None => None,
         }),
         T::Record(fs) => T::Record(fs.iter().map(|(k, t)| Ok((k.clone(), resolve_type_expr(t, defs, active)?))).collect::<Result<Vec<_>, String>>()?),
-        T::Interface(fs) => {
-            let mut out = Vec::new();
-            for (k, t) in fs {
-                let rt = resolve_type_expr(t, defs, active)?;
-                if !matches!(rt, T::Fn(..)) {
-                    return Err(format!("interface field `{k}` must be a function type fn(...) => ..."));
+        T::Interface(members) => {
+            let mut out: Vec<ast::InterfaceMember> = Vec::new();
+            for m in members {
+                match m {
+                    ast::InterfaceMember::Field(k, t) => {
+                        let rt = resolve_type_expr(t, defs, active)?;
+                        push_interface_field(&mut out, k.clone(), rt)?;
+                    }
+                    ast::InterfaceMember::Embed(name) => {
+                        let target = resolve_type_expr(&T::Named(name.clone()), defs, active)?;
+                        match target {
+                            T::Interface(inner) => {
+                                for im in inner {
+                                    match im {
+                                        ast::InterfaceMember::Field(k, t) => push_interface_field(&mut out, k, t)?,
+                                        ast::InterfaceMember::Embed(_) => return Err(format!("unresolved interface embed `{name}`")),
+                                    }
+                                }
+                            }
+                            other => return Err(format!("interface embed `{name}` must be an interface type (got {})", other.show())),
+                        }
+                    }
                 }
-                out.push((k.clone(), rt));
             }
             T::Interface(out)
         }

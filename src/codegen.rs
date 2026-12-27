@@ -67,8 +67,11 @@ fn type_code(t: &TypeExpr) -> String {
             let items: Vec<String> = fs.iter().map(|(k, t)| format!("({}.into(), {})", rust_str(k), type_code(t))).collect();
             format!("ast::TypeExpr::Record(vec![{}])", items.join(", "))
         }
-        TypeExpr::Interface(fs) => {
-            let items: Vec<String> = fs.iter().map(|(k, t)| format!("({}.into(), {})", rust_str(k), type_code(t))).collect();
+        TypeExpr::Interface(members) => {
+            let items: Vec<String> = members.iter().map(|m| match m {
+                crate::ast::InterfaceMember::Field(k, t) => format!("ast::InterfaceMember::Field({}.into(), {})", rust_str(k), type_code(t)),
+                crate::ast::InterfaceMember::Embed(n) => format!("ast::InterfaceMember::Embed({}.into())", rust_str(n)),
+            }).collect();
             format!("ast::TypeExpr::Interface(vec![{}])", items.join(", "))
         }
         TypeExpr::Fn(args, ret) => {

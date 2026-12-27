@@ -204,14 +204,24 @@ Function contracts and structural interfaces (Go-like, deliberately small):
 ```
 type Request = record{path: string}
 type Handler = interface{handle: fn(Request) => string}
+type Reader = interface{read: fn() => string}
+type Writer = interface{write: fn(string) => number}
+type ReadWriter = interface{Reader, Writer}           # embedding
+type Service = interface{ReadWriter, close: fn() => bool, read: fn() => string}
 h: Handler = {handle: fn(req: Request) => req["path"]}
 s = h["handle"]({path: "x"})
 double: fn(number) => number = fn(x) => x * 2
 ```
 
-- `TypeExpr::Fn(Vec<TypeExpr>, Box<TypeExpr>)` and `TypeExpr::Interface(Vec<(String, TypeExpr)>)` in
-  the AST/parser (`fn(T1, ...) => R`, `interface{...}`); interface fields must resolve to `Fn` types, else
+- `TypeExpr::Fn(Vec<TypeExpr>, Box<TypeExpr>)` and `TypeExpr::Interface(Vec<InterfaceMember>)` in
+  the AST/parser (`fn(T1, ...) => R`, `interface{...}`, where `InterfaceMember::{Field, Embed}` allows
+  bare embedded interface names); interface fields must resolve to `Fn` types, else
   `E_STATIC` (checked for every type alias even if unused).
+- Embedding is flattened in `resolve_type_expr` (main): an embedded name resolves to another
+  `TypeExpr::Interface` (non-interface -> `E_STATIC`), fields are merged in order, duplicate names with
+  equal contracts are deduped, and conflicting contracts/cyclic embeds are `E_STATIC`. There is no
+  method promotion, default implementation, or inheritance of behavior; values remain plain maps and
+  runtime/AOT see the same flat interface.
 - Structural only: an `interface{...}` value is any map containing fields matching those function
   contracts; extra fields are allowed; there is no class/inheritance/method/generics support.
 - Static: `contract_compat` supports `Fn` (arity equal, contravariant parameter compatibility, covariant
@@ -222,8 +232,9 @@ double: fn(number) => number = fn(x) => x * 2
 - Runtime: `TypeExpr::matches` checks lambdas by `params.len()`, builtins by `builtin_arity`, and
   AOT/native lambdas by the arity metadata recorded on `NativeFn` (`native_lambda`; interpreter lambdas
   use `Value::Lambda`). Node contracts raise `E_CONTRACT`; typed lambda params raise `E_TYPE`.
-- AOT codegen emits `TypeExpr::Fn`/`Interface` via `type_code` and `Value::native_lambda`, so
-  interp/AOT contract behavior is identical; new tests cover both.
+- AOT codegen emits `TypeExpr::Fn`/`Interface` (including `InterfaceMember::Field`/`Embed`) via
+  `type_code` and `Value::native_lambda`, so interp/AOT contract behavior is identical; tests cover
+  both, including embedded-interface flattening and conflict/cycle/runtime error paths.
 
 ## M3c: Static checks — what `ail2 check` catches before running
 

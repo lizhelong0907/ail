@@ -60,7 +60,7 @@ ok = verify(total == 3, "expected 3 lines")
 - **Operators** include `&& || !` and the keyword aliases `and or not`.
 - **Error recovery**: `attempt(fn() => expr, e => fallback)` catches any runtime/verify/contract/IO/match error; `e` is `{code, msg, node}`. Without `attempt`, errors exit with JSON as before.
 - **No `if`**: `when` is pattern dispatch with guards — `when n { 0 => "zero", x: number if x > 0 => "pos", _ => "neg" }`. Patterns: literals, `_`, bindings with optional `: contract`, `[...]`, `{k: p, ...}`; unmatched = `E_MATCH` (exit 13).
-- **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`, function types `fn(number) => string`, and structural interfaces `interface{handle: fn(Request) => Response}` (function-typed record fields; plain map values, extra fields allowed, call with `h["handle"](req)`). Violations exit 10 with `E_CONTRACT`; statically known mismatches exit 15 with `E_STATIC`.
+- **Contracts** sit on the binding: `name: list<number> = ...`, `record{x: number, y: string}`, `T?`, `T | U`, `map<string, number>`, function types `fn(number) => string`, and structural interfaces `interface{handle: fn(Request) => Response}` (function-typed record fields; plain map values, extra fields allowed, call with `h["handle"](req)`). Interfaces compose by embedding: `interface{Reader, Writer, close: fn() => bool}` flattens fields (same-name same-contract merges; conflict/cycle/non-interface `E_STATIC`). Violations exit 10 with `E_CONTRACT`; statically known mismatches exit 15 with `E_STATIC`.
 - **Holes** `?{number}` leave a value to be supplied by `--holes holes.json` or `--resolve-cmd CMD` (annotations `?{T, hint: "...", must: expr}` are supported: hint goes to the resolver as `AIL2_HINT` and into errors, `must` is checked with the node value bound to its name; a model/script is invoked with `AIL2_NODE`/`AIL2_CONTRACT`/`AIL2_HINT` env vars and JSON on stdin containing node/contract/hint; it must print a JSON value). Every resolved value is verified against the contract before use and written back to `--holes` as a cache. The resolver may answer `{"value": ..., "confidence": 0.0-1.0, "source": "..."}`; confidence/source land in the trace for that node. Missing hole = `E_HOLE` exit 13; wrong contract = `E_CONTRACT` exit 10.
 - **Provenance**: `--trace trace.jsonl` writes one record per node (`node`, `deps`, `ms`, `contract`).
 
@@ -125,7 +125,7 @@ Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold
 ## Tests
 
 ```bash
-cargo test --release   # full suite: 16 bin unit + 160 integration + 3 portable on Linux (7 on Windows)
+cargo test --release   # full suite: 16 bin unit + 161 integration + 3 portable on Linux (7 on Windows)
 ```
 
 Typical check/build loop: `ail2 check plan.ail2` (static diagnostics), `ail2 run plan.ail2` (interpreter),

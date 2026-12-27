@@ -40,6 +40,14 @@ pub struct Arm {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum InterfaceMember {
+    /// A function-typed field: `name: fn(...) => ...`.
+    Field(String, TypeExpr),
+    /// An embedded interface reference: bare type name, flattened during resolution.
+    Embed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     Any,
     Number,
@@ -51,7 +59,7 @@ pub enum TypeExpr {
     List(Option<Box<TypeExpr>>),
     Map(Option<(Box<TypeExpr>, Box<TypeExpr>)>),
     Record(Vec<(String, TypeExpr)>),
-    Interface(Vec<(String, TypeExpr)>),
+    Interface(Vec<InterfaceMember>),
     Fn(Vec<TypeExpr>, Box<TypeExpr>),
     Union(Vec<TypeExpr>),
     Optional(Box<TypeExpr>),
@@ -76,8 +84,11 @@ impl TypeExpr {
                 let inner: Vec<String> = fs.iter().map(|(k, t)| format!("{}: {}", k, t.show())).collect();
                 format!("record{{{}}}", inner.join(", "))
             }
-            TypeExpr::Interface(fs) => {
-                let inner: Vec<String> = fs.iter().map(|(k, t)| format!("{}: {}", k, t.show())).collect();
+            TypeExpr::Interface(members) => {
+                let inner: Vec<String> = members.iter().map(|m| match m {
+                    InterfaceMember::Field(k, t) => format!("{}: {}", k, t.show()),
+                    InterfaceMember::Embed(n) => n.clone(),
+                }).collect();
                 format!("interface{{{}}}", inner.join(", "))
             }
             TypeExpr::Fn(args, ret) => {
@@ -177,7 +188,8 @@ pub fn format_expr(e: &Expr) -> String {
                     None => p.clone(),
                 }
             }).collect();
-            if ps.len() == 1 { format!("{} => ({})", ps[0], format_expr(body)) }
+            if ps.is_empty() { format!("fn() => ({})", format_expr(body)) }
+            else if ps.len() == 1 { format!("{} => ({})", ps[0], format_expr(body)) }
             else { format!("({}) => ({})", ps.join(", "), format_expr(body)) }
         }
         Expr::Hole { contract, hint, must } => {

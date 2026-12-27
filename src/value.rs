@@ -1009,8 +1009,16 @@ impl TypeExpr {
             TypeExpr::Map(Some((kt, vt))) => {
                 if let Some(m) = v.as_map_ref() { m.iter().all(|(k, val)| kt.matches(&Value::str(k.clone())) && vt.matches(val)) } else { false }
             }
-            TypeExpr::Record(fields) | TypeExpr::Interface(fields) => {
+            TypeExpr::Record(fields) => {
                 if let Some(m) = v.as_map_ref() { fields.iter().all(|(f, t)| m.get(f).map(|x| t.matches(x)).unwrap_or(false)) } else { false }
+            }
+            TypeExpr::Interface(members) => {
+                if let Some(m) = v.as_map_ref() {
+                    members.iter().all(|mem| match mem {
+                        crate::ast::InterfaceMember::Field(f, t) => m.get(f).map(|x| t.matches(x)).unwrap_or(false),
+                        crate::ast::InterfaceMember::Embed(_) => false,
+                    })
+                } else { false }
             }
             TypeExpr::Fn(params, _) => {
                 if let Some(l) = v.as_lambda_ref() {

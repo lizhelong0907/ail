@@ -18,14 +18,17 @@ type_atom   = "any" | "number" | "string" | "bytes" | "buffer" | "bool" | "nil"
             | "list" [ "<" type ">" ]
             | "map"  [ "<" type "," type ">" ]
             | "record" "{" [ record_field { "," record_field } [ "," ] ] "}"
-            | "interface" "{" [ record_field { "," record_field } [ "," ] ] "}"
+            | "interface" "{" [ interface_member { "," interface_member } [ "," ] ] "}"
             | "fn" "(" [ type { "," type } ] ")" "=>" type
             | ident                        (* named type alias *)
             | type_atom "?" ;              (* optional, may repeat *)
 record_field = ident ":" type ;
+interface_member = record_field | ident ;   (* field or embedded interface name *)
 (* interface fields must resolve to a fn(...) => ... type (E_STATIC otherwise).
-   Function contracts match callable values with the same fixed arity at runtime;
-   interface/record values are plain maps, extra fields are allowed. *)
+   Embedded names must resolve to another interface and are flattened into the field union
+   (same-name/same-contract fields merge; conflicts, cycles, non-interface embeds -> E_STATIC).
+   There is no behavior/method inheritance. Function contracts match callable values with the
+   same fixed arity at runtime; interface/record values are plain maps, extra fields are allowed. *)
 
 (* ---------- expressions (lowest to highest precedence) ---------- *)
 expr        = lambda | or ;

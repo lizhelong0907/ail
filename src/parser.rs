@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use crate::ast::{Arm, Expr, Node, Pattern, Plan, TypeDecl, TypeExpr};
+use crate::ast::{InterfaceMember, Arm, Expr, Node, Pattern, Plan, TypeDecl, TypeExpr};
 use crate::lexer::Tok;
 
 pub struct Parser {
@@ -176,17 +176,35 @@ impl Parser {
             "record" | "interface" => {
                 let is_iface = name == "interface";
                 self.expect(&Tok::LBrace)?;
-                let mut fields = Vec::new();
-                while !matches!(self.peek(), Tok::RBrace) {
-                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
-                    let f = self.ident()?;
-                    self.expect(&Tok::Colon)?;
-                    let t = self.parse_type()?;
-                    fields.push((f, t));
-                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; }
+                if is_iface {
+                    let mut members = Vec::new();
+                    while !matches!(self.peek(), Tok::RBrace) {
+                        if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+                        let f = self.ident()?;
+                        if matches!(self.peek(), Tok::Colon) {
+                            self.pos += 1;
+                            let t = self.parse_type()?;
+                            members.push(InterfaceMember::Field(f, t));
+                        } else {
+                            members.push(InterfaceMember::Embed(f));
+                        }
+                        if matches!(self.peek(), Tok::Comma) { self.pos += 1; }
+                    }
+                    self.expect(&Tok::RBrace)?;
+                    TypeExpr::Interface(members)
+                } else {
+                    let mut fields = Vec::new();
+                    while !matches!(self.peek(), Tok::RBrace) {
+                        if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+                        let f = self.ident()?;
+                        self.expect(&Tok::Colon)?;
+                        let t = self.parse_type()?;
+                        fields.push((f, t));
+                        if matches!(self.peek(), Tok::Comma) { self.pos += 1; }
+                    }
+                    self.expect(&Tok::RBrace)?;
+                    TypeExpr::Record(fields)
                 }
-                self.expect(&Tok::RBrace)?;
-                if is_iface { TypeExpr::Interface(fields) } else { TypeExpr::Record(fields) }
             }
             "fn" => {
                 self.expect(&Tok::LParen)?;

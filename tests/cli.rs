@@ -7493,6 +7493,84 @@ fn function_and_interface_contracts_static_and_runtime_errors() {
 }
 
 #[test]
+fn interface_embedding_flattens_and_composes_fields_interp_and_aot() {
+    let dir = tmp_dir("iface_embed");
+    let src = r#"type Reader = interface{read: fn() => string}
+type Writer = interface{write: fn(string) => number}
+type ReadWriter = interface{Reader, Writer}
+type Service = interface{ReadWriter, close: fn() => bool, Reader}
+type WithExplicit = interface{Reader, read: fn() => string, label: fn() => string}
+
+make = (prefix) => {read: fn() => prefix + "r", write: fn(s) => len(s), close: fn() => true, extra: "x"}
+svc: Service = make("x")
+r = svc["read"]()
+w = svc["write"]("abcd")
+c = svc["close"]()
+verify(r == "xr" and w == 4 and c == true and svc["extra"] == "x", "embedded interface")
+base: Reader = make("y")
+verify(base["read"]() == "yr", "embedded value satisfies base interface")
+rw: ReadWriter = {read: fn() => "r", write: fn(s) => len(s)}
+verify(rw["read"]() == "r" and rw["write"]("ab") == 2, "rw")
+we: WithExplicit = {read: fn() => "r", label: fn() => "l"}
+verify(we["read"]() == "r" and we["label"]() == "l", "explicit duplicate")
+box: record{svc: Service} = {svc: svc}
+verify(box["svc"]["close"](), "nested interface")
+use_svc = (s: Service) => s["read"]() + str(s["write"]("abc")) + str(s["close"]())
+verify(use_svc(svc) == "xr3true", "typed param embedded interface")
+e = attempt(fn() => use_svc({read: fn() => "a", write: fn(s) => 1}), fn(e) => e["code"])
+verify(e == "E_TYPE", "missing embedded field runtime")
+print("EMBED", json({ok: true, r: r, w: w, c: c, e: e, extra: svc["extra"]}))
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "embed interp failed: out={iout} err={ierr}");
+    assert!(iout.contains("EMBED") && iout.contains("\"ok\":true"), "embed stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "embed AOT build failed: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "embed AOT failed: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "embed interp/AOT parity");
+
+    let bad_cases: &[(&str, &str)] = &[
+        ("type P = record{x: number}\ntype X = interface{P}\n", "interface embed `P` must be an interface type"),
+        ("type X = interface{Nope}\n", "unknown type name: Nope"),
+        ("type A = interface{f: fn() => number}\ntype B = interface{f: fn() => string}\ntype C = interface{A, B}\n", "interface field `f` conflicts"),
+        ("type A = interface{B}\ntype B = interface{A}\n", "cyclic type alias"),
+        ("type A = interface{A}\n", "cyclic type alias"),
+        ("type R = interface{read: fn() => string}\ntype X = interface{R, bad: number}\n", "interface field `bad` must be a function type"),
+        ("type R = interface{read: fn() => string}\ntype RW = interface{R, write: fn(string) => number}\nx: RW = {read: fn() => \"a\"}\n", "missing field `write`"),
+    ];
+    for (i, (bad, needle)) in bad_cases.iter().enumerate() {
+        let f = dir.join(format!("bad{i}.ail2"));
+        fs::write(&f, bad).unwrap();
+        let (code, out, err) = run(&["check", f.to_str().unwrap()]);
+        assert_eq!(code, 15, "embed bad {i} should fail static check: out={out} err={err}");
+        let combined = format!("{out}{err}");
+        assert!(combined.contains("E_STATIC") && combined.contains(needle), "embed bad {i}: expected {needle:?} in {combined}");
+    }
+
+    let runtime_bad = "type Reader = interface{read: fn() => string}\ntype Service = interface{Reader, close: fn() => bool}\npick = (b) => when b { true => {read: fn() => \"a\", close: 5}, false => {read: fn() => \"b\", close: fn() => true} }\ns: Service = pick(true)\n";
+    let rplan = write_plan(&dir, runtime_bad);
+    let (code, out, err) = run(&["run", rplan.to_str().unwrap()]);
+    assert_eq!(code, 10, "embed runtime interp exit: out={out} err={err}");
+    assert!(format!("{out}{err}").contains("E_CONTRACT"), "embed runtime interp: {out}{err}");
+    let fmt_plan = write_plan(&dir, "f = fn() => \"r\"\nprint(f())\n");
+    let (fcode, fout, ferr) = run(&["fmt", fmt_plan.to_str().unwrap()]);
+    assert_eq!(fcode, 0, "fmt failed: {ferr}");
+    assert!(fout.contains("fn() =>"), "zero-arg lambda format must stay parseable: {fout}");
+    let ftmp = dir.join("fmt_out.ail2");
+    fs::write(&ftmp, &fout).unwrap();
+    let (cc, _, ce) = run(&["check", ftmp.to_str().unwrap()]);
+    assert_eq!(cc, 0, "formatted source must check: {ce}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, runtime_bad, &[]);
+    assert_eq!(bcode, 0, "embed runtime AOT build: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(10), "embed runtime AOT exit: {}", String::from_utf8_lossy(&o.stderr));
+    let ae = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(ae.contains("E_CONTRACT"), "embed runtime AOT missing E_CONTRACT: {ae}");
+}
+
+#[test]
 fn static_checks_catch_builtin_arity_errors() {
     let dir = tmp_dir("static_arity");
     let bad = [

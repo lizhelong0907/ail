@@ -111,6 +111,10 @@ print("DONE", json({sum: sum}))     # print concatenates args with NO spaces -> 
 type Request = record{path: string}
 type Response = record{status: number, body: string}
 type Handler = interface{handle: fn(Request) => Response}
+type Reader = interface{read: fn() => string}
+type Writer = interface{write: fn(string) => number}
+type ReadWriter = interface{Reader, Writer}      # embedding = flattened field union
+type Service = interface{ReadWriter, close: fn() => bool, read: fn() => string}
 
 make = (prefix) => {handle: fn(req: Request) => {status: 200, body: prefix + req["path"]}}
 app: Handler = make("/")
@@ -130,6 +134,12 @@ higher: fn(fn(number) => number) => number = fn(f) => f(10)
   types; a non-function field is rejected by `ail2 check` (`E_STATIC`). Values are ordinary maps, extra
   fields are allowed, and `h["f"](x)` calls a field. Missing fields/wrong field function arity fail
   statically when the literal/contract is known, otherwise at runtime with `E_CONTRACT`.
+- Interface composition uses Go-style embedding: a bare type name inside `interface{...}` (e.g.
+  `type ReadWriter = interface{Reader, Writer}`, or mixed `interface{ReadWriter, close: fn() => bool}`)
+  must resolve to another interface; its fields are flattened into the field union. Same-name fields
+  with the same contract merge (and an explicit field may repeat an embedded one), conflicting contracts
+  / cycles / embedding a non-interface type are `E_STATIC`. There is no method promotion, default
+  implementation, or inheritance of behavior — only required fields.
 - Annotate interface implementation parameters (e.g. `fn(req: Request) => ...`) when you want runtime
   `E_TYPE` enforcement for arguments; runtime function-contract checks otherwise only compare arity.
   Keep interfaces small and explicit; do not expect classes, `self`, inheritance, or generic parameters.
