@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL prototype
 
+### One-command installer script
+- Added root `install.sh` (Linux/macOS, POSIX sh): local checkout install (`--local [BINARY]`, builds with cargo if
+  missing), source build (`--source`), and release download (default GitHub origin derived base or
+  `AIL_RELEASE_BASE_URL`): detects OS/arch, downloads `ail-vX.Y.Z-<os>.tar.gz` + `SHA256SUMS`, verifies sha256
+  (`sha256sum`/`shasum`/`openssl`), atomically installs `ail` to `~/.local/bin` (or `/usr/local/bin` as root,
+  `--prefix`/`AIL_INSTALL_DIR` override), verifies `ail --version`, and prints a PATH hint; `--version`, `--sha256`,
+  `--release-url`, `--help`.
+- README install section now leads with `./install.sh --local` / `./install.sh --version 0.1.0` and separates core
+  install from optional runtime capabilities (ffmpeg/libwebp/libffi/X11/Wayland/Chrome); release workflow checks out
+  the repo and attaches `install.sh` to GitHub Releases.
+- Verified: local install, simulated release archive + SHA256SUMS over `file://`, tampered `--sha256` rejection;
+  `sh -n install.sh` clean.
+
 ### Renamed command and file extension to `ail` / `.ail`
 - Dropped the legacy "2" suffix across user-facing naming: Cargo package/binary is `ail` (`ail --version` prints
   `ail 0.1.0`), default source extension is `.ail` (`main.ail`/`mod.ail`/`lib.ail` module lookup,

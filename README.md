@@ -8,13 +8,25 @@ A plan-graph language for AI: **no statements, no `if`/`while`, no type-annotati
 
 ## Install
 
+One binary, no runtime dependencies for the core language (no SQLite/OpenSSL/Python needed):
+
 ```bash
-cargo install --path .          # installs `ail` into ~/.cargo/bin
-# or build locally:
-cargo build --release
+# from a checkout: installs target/release/ail (builds with cargo if needed)
+./install.sh --local
+
+# release install (needs a GitHub origin or AIL_RELEASE_BASE_URL; Linux/macOS)
+./install.sh --version 0.1.0
 ```
 
-No C compiler or `build.rs` is needed: the project has zero Cargo dependencies, no C sources, and every runtime component (including SQLite) is Rust. Only the Rust toolchain (and its standard platform linker) is required.
+`install.sh` defaults to `~/.local/bin/ail` (or `/usr/local/bin/ail` as root), downloads the release archive,
+verifies `SHA256SUMS`, installs atomically and checks `ail --version`; use `--prefix DIR` or
+`AIL_INSTALL_DIR` to change location, `--help` for all options. Windows uses the release `ail.exe` zip.
+
+Optional capabilities dynamically probe their external tools at runtime (only install them if you use them):
+ffmpeg/ffprobe (AAC/video), libwebp (WebP), libffi (FFI/native GUI), libX11 or libwayland-client (native GUI),
+Chrome/Edge (browser module). Build/test-from-source only needs the Rust toolchain (and its platform linker):
+`cargo install --path .` or `cargo build --release`; `ail build` native AOT also calls `rustc` (the produced binary
+does not need Rust). There are zero Cargo dependencies, no `build.rs` and no C sources in the project.
 
 ## Build & run
 
