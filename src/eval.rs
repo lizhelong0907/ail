@@ -4046,23 +4046,30 @@ fn parse_bool_expr(e: &Expr, params: &[String]) -> Option<BoolExpr> {
 
 #[inline(always)]
 fn eval_num_expr(prog: &NumExpr, vals: &[i128]) -> Option<i128> {
-    let mut st = [0i128; 16];
+    // Operand values stay within i64 (callers range-check state); i64 checked ops avoid the
+    // 128-bit arithmetic + post-op range checks on this hot interpreter path. Overflow/div-zero
+    // still returns None so the generic path replays the exact AIL semantics.
+    let mut st = std::mem::MaybeUninit::<[i64; 16]>::uninit();
     let mut sp: usize = 0;
     unsafe {
-        let base = st.as_mut_ptr();
+        let base = st.as_mut_ptr() as *mut i64;
         for op in prog {
             match *op {
                 FOp::Param(i) => {
                     if (i as usize) >= vals.len() { return None; }
-                    *base.add(sp) = *vals.get_unchecked(i as usize);
+                    let v = *vals.get_unchecked(i as usize);
+                    if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
+                    *base.add(sp) = v as i64;
                     sp += 1;
                 }
-                FOp::Const(c) => { *base.add(sp) = c; sp += 1; }
+                FOp::Const(c) => {
+                    if c < i64::MIN as i128 || c > i64::MAX as i128 { return None; }
+                    *base.add(sp) = c as i64;
+                    sp += 1;
+                }
                 FOp::Neg => {
                     let p = base.add(sp - 1);
-                    let v = (*p).checked_neg()?;
-                    if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
-                    *p = v;
+                    *p = (*p).checked_neg()?;
                 }
                 FOp::Not => {
                     let p = base.add(sp - 1);
@@ -4074,13 +4081,12 @@ fn eval_num_expr(prog: &NumExpr, vals: &[i128]) -> Option<i128> {
                     let a = *p;
                     sp -= 1;
                     let r = match *op {
-                        FOp::Add => a.checked_add(b),
-                        FOp::Sub => a.checked_sub(b),
-                        FOp::Mul => a.checked_mul(b),
-                        FOp::Rem => if b == 0 { None } else { a.checked_rem(b) },
+                        FOp::Add => a.checked_add(b)?,
+                        FOp::Sub => a.checked_sub(b)?,
+                        FOp::Mul => a.checked_mul(b)?,
+                        FOp::Rem => if b == 0 { return None } else if a == i64::MIN && b == -1 { 0 } else { a % b },
                         _ => unreachable!(),
-                    }?;
-                    if r < i64::MIN as i128 || r > i64::MAX as i128 { return None; }
+                    };
                     *p = r;
                 }
                 FOp::Eq | FOp::Ne | FOp::Lt | FOp::Le | FOp::Gt | FOp::Ge => {
@@ -4106,11 +4112,10 @@ fn eval_num_expr(prog: &NumExpr, vals: &[i128]) -> Option<i128> {
                 }
             }
         }
-        Some(*base)
+        Some(*base as i128)
     }
 }
 
-#[inline(always)]
 fn eval_bool_expr(prog: &BoolExpr, vals: &[i128]) -> Option<bool> {
     eval_num_expr(prog, vals).map(|v| v != 0)
 }
@@ -5207,27 +5212,31 @@ fn lf_invoke_call(name: &str, args: &[LfArg], vals: &[i128]) -> Option<()> {
 
 #[inline]
 fn lexec(ops: &[LOp], vals: &[i128], out: &mut [i128; 8]) -> Option<usize> {
-    let mut st = [0i128; 32];
+    // Hot path: the operand stack / scratch slots are only read after being written, so avoid
+    // zeroing 32 + 16 i128 slots on every condition/body evaluation (two lexec calls/iteration).
+    let mut st_mem = std::mem::MaybeUninit::<[i128; 32]>::uninit();
+    let st = st_mem.as_mut_ptr() as *mut i128;
+    let mut scr_mem = std::mem::MaybeUninit::<[i128; 16]>::uninit();
+    let scr = scr_mem.as_mut_ptr() as *mut i128;
     let mut sp: usize = 0;
-    let mut scr = [0i128; 16];
     let mut ip: usize = 0;
     while ip < ops.len() {
         match ops[ip] {
-            LOp::Const(x) => { if sp >= 32 { return None; } st[sp] = x; sp += 1; }
-            LOp::Val(i) => { if sp >= 32 { return None; } st[sp] = *vals.get(i as usize)?; sp += 1; }
-            LOp::Scr(i) => { if sp >= 32 { return None; } st[sp] = *scr.get(i as usize)?; sp += 1; }
-            LOp::PutScr(i) => { if sp == 0 { return None; } sp -= 1; *scr.get_mut(i as usize)? = st[sp]; }
+            LOp::Const(x) => { if sp >= 32 { return None; } unsafe { *st.add(sp) = x; } sp += 1; }
+            LOp::Val(i) => { if sp >= 32 { return None; } unsafe { *st.add(sp) = *vals.get(i as usize)?; } sp += 1; }
+            LOp::Scr(i) => { if sp >= 32 { return None; } let si = i as usize; if si >= 16 { return None; } unsafe { *st.add(sp) = *scr.add(si); } sp += 1; }
+            LOp::PutScr(i) => { if sp == 0 { return None; } sp -= 1; let si = i as usize; if si >= 16 { return None; } unsafe { *scr.add(si) = *st.add(sp); } }
             LOp::Neg => {
                 if sp == 0 { return None; }
-                let v = st[sp - 1].checked_neg()?;
+                let v = unsafe { (*st.add(sp - 1)).checked_neg()? };
                 if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
-                st[sp - 1] = v;
+                unsafe { *st.add(sp - 1) = v; }
             }
-            LOp::Not => { if sp == 0 { return None; } st[sp - 1] = if st[sp - 1] == 0 { 1 } else { 0 }; }
+            LOp::Not => { if sp == 0 { return None; } unsafe { let p = st.add(sp - 1); *p = if *p == 0 { 1 } else { 0 }; } }
             LOp::Add | LOp::Sub | LOp::Mul | LOp::Rem => {
                 if sp < 2 { return None; }
-                let b = st[sp - 1];
-                let a = st[sp - 2];
+                let b = unsafe { *st.add(sp - 1) };
+                let a = unsafe { *st.add(sp - 2) };
                 sp -= 1;
                 let r = match ops[ip] {
                     LOp::Add => a.checked_add(b),
@@ -5237,12 +5246,12 @@ fn lexec(ops: &[LOp], vals: &[i128], out: &mut [i128; 8]) -> Option<usize> {
                     _ => unreachable!(),
                 }?;
                 if r < i64::MIN as i128 || r > i64::MAX as i128 { return None; }
-                st[sp - 1] = r;
+                unsafe { *st.add(sp - 1) = r; }
             }
             LOp::Eq | LOp::Ne | LOp::Lt | LOp::Le | LOp::Gt | LOp::Ge => {
                 if sp < 2 { return None; }
-                let b = st[sp - 1];
-                let a = st[sp - 2];
+                let b = unsafe { *st.add(sp - 1) };
+                let a = unsafe { *st.add(sp - 2) };
                 sp -= 1;
                 let r = match ops[ip] {
                     LOp::Eq => a == b, LOp::Ne => a != b,
@@ -5250,24 +5259,24 @@ fn lexec(ops: &[LOp], vals: &[i128], out: &mut [i128; 8]) -> Option<usize> {
                     LOp::Gt => a > b, LOp::Ge => a >= b,
                     _ => unreachable!(),
                 };
-                st[sp - 1] = if r { 1 } else { 0 };
+                unsafe { *st.add(sp - 1) = if r { 1 } else { 0 }; }
             }
             LOp::And | LOp::Or => {
                 if sp < 2 { return None; }
-                let b = st[sp - 1];
-                let a = st[sp - 2];
+                let b = unsafe { *st.add(sp - 1) };
+                let a = unsafe { *st.add(sp - 2) };
                 sp -= 1;
                 let r = if matches!(ops[ip], LOp::And) { a != 0 && b != 0 } else { a != 0 || b != 0 };
-                st[sp - 1] = if r { 1 } else { 0 };
+                unsafe { *st.add(sp - 1) = if r { 1 } else { 0 }; }
             }
-            LOp::JmpZ(t) => { if sp == 0 { return None; } sp -= 1; if st[sp] == 0 { ip = t as usize; continue; } }
+            LOp::JmpZ(t) => { if sp == 0 { return None; } sp -= 1; if unsafe { *st.add(sp) } == 0 { ip = t as usize; continue; } }
             LOp::Jmp(t) => { ip = t as usize; continue; }
             LOp::Fail => return None,
         }
         ip += 1;
     }
     if sp > out.len() { return None; }
-    out[..sp].copy_from_slice(&st[..sp]);
+    for i in 0..sp { out[i] = unsafe { *st.add(i) }; }
     Some(sp)
 }
 
@@ -6226,18 +6235,19 @@ fn try_lw_fast_tight(args: &[Value]) -> Option<Value> {
         }
     }
     let mut tick: u32 = 0;
+    let mut next_mem = std::mem::MaybeUninit::<[i128; 12]>::uninit();
+    let next = next_mem.as_mut_ptr() as *mut i128;
     loop {
         tick = tick.wrapping_add(1);
         if (tick & 0xff) == 0 && crate::stdlib::task_cancelled() { return None; }
         let c = eval_num_expr(&cops, &i128vals[..nslots])?;
         if c == 0 { break; }
-        let mut next: [i128; 12] = [0; 12];
         for k in 0..nslots {
             let v = eval_num_expr(&bops[k], &i128vals[..nslots])?;
             if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
-            next[k] = v;
+            unsafe { *next.add(k) = v; }
         }
-        i128vals[..nslots].copy_from_slice(&next[..nslots]);
+        for k in 0..nslots { i128vals[k] = unsafe { *next.add(k) }; }
     }
     Some(match shape {
         TightState::Scalar => Value::Int(i128vals[0] as i64),

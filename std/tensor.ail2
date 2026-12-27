@@ -1,0 +1,570 @@
+# std/tensor.ail2 — CPU tensor graph, reverse-mode autograd, SGD/Adam and optional OpenCL probe.
+#
+# Tensor values are graph nodes:
+#   leaf: {kind: "leaf", name, shape: [dims], data: [flat numbers]}
+#   op:   {kind: "op", op, shape, data, a, b?, ...op-specific fields}
+# `tensor_backward(loss)` walks the graph and returns {loss, grads: {leaf_name: {shape, data}}}.
+#   use "std/tensor" as t
+#   t::tensor(shape, data), t::tensor_var(name, shape, data), t::tensor_const(shape, data)
+#   t::tensor_zeros(shape), tensor_ones(shape), tensor_full(shape, v), tensor_arange(n), tensor_rand(shape, seed)
+#   t::tensor_add(a, b), tensor_sub, tensor_mul, tensor_div, tensor_neg(a), tensor_scale(a, s)
+#   t::tensor_matmul(a, b), tensor_transpose(a), tensor_reshape(a, shape)
+#   t::tensor_relu(a), tensor_sigmoid(a), tensor_tanh(a), tensor_softmax(a), tensor_layernorm(a, eps?)
+#   t::tensor_sum(a), tensor_mean(a), tensor_mse(pred, target), tensor_cross_entropy(logits, labels)
+#   t::tensor_backward(loss) -> {loss, grads}
+#   t::tensor_sgd(params, grads, opts) -> new params map (opts {lr?: 0.1})
+#   t::tensor_adam_init(params) -> {t, m, v}
+#   t::tensor_adam_step(params, grads, state, opts) -> {params, state}
+#       opts {lr?: 0.001, beta1?: 0.9, beta2?: 0.999, eps?: 1e-08}
+#   t::tensor_opencl_probe() -> {available, backend, platforms, devices, reason}
+# Errors: fail(..., "ml") -> E_ML. CPU-only execution; OpenCL is probed/documented only (no device -> CPU fallback).
+
+_t_fail = msg => fail("tensor: " + msg, "ml")
+
+_t_is_num = v => (type(v) == "number")
+
+_t_shape = shape => (
+  let _ = when type(shape) != "list" or len(shape) == 0 { true => _t_fail("shape must be a non-empty list of positive ints"), false => nil } in
+  let _ = fold(shape, nil, fn(_, d) => (
+    let _ = when _t_is_num(d) == false or int(d) != d or d <= 0 { true => _t_fail("shape dimensions must be positive ints, got " + str(d)), false => nil } in
+    nil
+  )) in
+  map(shape, d => int(d))
+)
+
+_t_nums = xs => (
+  let _ = when type(xs) != "list" { true => _t_fail("tensor data must be a list of numbers"), false => nil } in
+  map(xs, x => when _t_is_num(x) { true => x, false => _t_fail("tensor data must be numbers, got " + type(x)) })
+)
+
+_t_prod = shape => fold(shape, 1, fn(a, d) => a * d)
+
+_t_flat = (shape, data) => (
+  let sh = _t_shape(shape) in
+  let d = _t_nums(data) in
+  let _ = when len(d) != _t_prod(sh) { true => _t_fail("data length " + str(len(d)) + " does not match shape " + str(sh) + " size " + str(_t_prod(sh))), false => nil } in
+  {shape: sh, data: d}
+)
+
+tensor_var = (name, shape, data) => (
+  let td = _t_flat(shape, data) in
+  {kind: "leaf", name: str(name), shape: td["shape"], data: td["data"]}
+)
+
+tensor_param = (name, shape, data) => tensor_var(name, shape, data)
+
+tensor = (shape, data) => (
+  let td = _t_flat(shape, data) in
+  {kind: "leaf", name: nil, shape: td["shape"], data: td["data"]}
+)
+
+tensor_const = (shape, data) => tensor(shape, data)
+
+tensor_zeros = shape => (
+  let sh = _t_shape(shape) in
+  tensor(sh, map(range(_t_prod(sh)), fn(_) => 0.0))
+)
+
+tensor_ones = shape => (
+  let sh = _t_shape(shape) in
+  tensor(sh, map(range(_t_prod(sh)), fn(_) => 1.0))
+)
+
+tensor_full = (shape, value) => (
+  let _ = when _t_is_num(value) == false { true => _t_fail("tensor_full value must be a number"), false => nil } in
+  let sh = _t_shape(shape) in
+  tensor(sh, map(range(_t_prod(sh)), fn(_) => value))
+)
+
+tensor_arange = n => (
+  let _ = when _t_is_num(n) == false or int(n) != n or n < 0 { true => _t_fail("tensor_arange expects a non-negative int"), false => nil } in
+  tensor([int(n)], map(range(int(n)), i => i))
+)
+
+_t_lcg = x => (x * 1103515245 + 12345) % 2147483648
+
+tensor_rand = (shape, seed) => (
+  let sh = _t_shape(shape) in
+  let n = _t_prod(sh) in
+  let out = vec_new() in
+  let _ = loop_while(int(seed) % 2147483648, fn(x) => vec_len(out) < n, fn(x) => (
+    let nx = _t_lcg(x) in
+    let _ = vec_push(out, nx / 1073741824.0 - 1.0) in
+    nx
+  )) in
+  tensor(sh, vec_to_list(out))
+)
+
+tensor_shape = t => t["shape"]
+tensor_data = t => t["data"]
+tensor_size = t => len(t["data"])
+tensor_rank = t => len(t["shape"])
+
+_t_same_shape = (a, b, who) => (
+  let _ = when a["shape"] != b["shape"] { true => _t_fail(who + ": shape mismatch " + str(a["shape"]) + " vs " + str(b["shape"])), false => nil } in
+  true
+)
+
+_t_bshape = (sa, sb) => when sa == sb {
+  true => sa,
+  false => when len(sa) == 2 and len(sb) == 1 and sa[1] == sb[0] {
+    true => sa,
+    false => when len(sa) == 1 and len(sb) == 2 and sb[1] == sa[0] {
+      true => sb,
+      false => when len(sa) == 1 and sa[0] == 1 { true => sb, false => when len(sb) == 1 and sb[0] == 1 { true => sa, false => _t_fail("broadcast shape mismatch " + str(sa) + " vs " + str(sb)) } }
+    }
+  }
+}
+
+_t_bdata = (target, self_shape, data) => when target == self_shape {
+  true => data,
+  false => when len(target) == 2 and len(self_shape) == 1 {
+    true => (
+      let m = target[0] in
+      let n = target[1] in
+      let c = self_shape[0] in
+      when c == n {
+        true => flat_map(range(m), fn(_) => data),
+        false => when c == 1 { true => flat_map(range(m * n), fn(_) => [data[0]]), false => _t_fail("broadcast data mismatch " + str(self_shape) + " -> " + str(target)) }
+      }
+    ),
+    false => when len(self_shape) == 1 and self_shape[0] == 1 {
+      true => map(range(_t_prod(target)), fn(_) => data[0]),
+      false => _t_fail("broadcast data mismatch " + str(self_shape) + " -> " + str(target))
+    }
+  }
+}
+
+_t_unbcast = (grad, target_shape) => (
+  let gs = grad["shape"] in
+  let gd = grad["data"] in
+  when gs == target_shape {
+    true => {shape: target_shape, data: gd},
+    false => when len(gs) == 2 and len(target_shape) == 1 and gs[1] == target_shape[0] {
+      true => (
+        let m = gs[0] in
+        let n = gs[1] in
+        {shape: target_shape, data: map(range(n), fn(j) => fold(range(m), 0.0, fn(acc, i) => acc + gd[i * n + j]))}
+      ),
+      false => when len(target_shape) == 1 and target_shape[0] == 1 {
+        true => {shape: target_shape, data: [fold(gd, 0.0, fn(a, x) => a + x)]},
+        false => _t_fail("cannot reduce gradient shape " + str(gs) + " to " + str(target_shape))
+      }
+    }
+  }
+)
+
+tensor_add = (a, b) => (
+  let sa = a["shape"] in
+  let sb = b["shape"] in
+  let sh = _t_bshape(sa, sb) in
+  let da = _t_bdata(sh, sa, a["data"]) in
+  let db = _t_bdata(sh, sb, b["data"]) in
+  {kind: "op", op: "add", shape: sh, data: map(range(len(da)), i => da[i] + db[i]), a: a, b: b}
+)
+
+tensor_sub = (a, b) => (
+  let sa = a["shape"] in
+  let sb = b["shape"] in
+  let sh = _t_bshape(sa, sb) in
+  let da = _t_bdata(sh, sa, a["data"]) in
+  let db = _t_bdata(sh, sb, b["data"]) in
+  {kind: "op", op: "sub", shape: sh, data: map(range(len(da)), i => da[i] - db[i]), a: a, b: b}
+)
+
+tensor_mul = (a, b) => (
+  let sa = a["shape"] in
+  let sb = b["shape"] in
+  let sh = _t_bshape(sa, sb) in
+  let da = _t_bdata(sh, sa, a["data"]) in
+  let db = _t_bdata(sh, sb, b["data"]) in
+  {kind: "op", op: "mul", shape: sh, data: map(range(len(da)), i => da[i] * db[i]), a: a, b: b}
+)
+
+tensor_div = (a, b) => (
+  let sa = a["shape"] in
+  let sb = b["shape"] in
+  let sh = _t_bshape(sa, sb) in
+  let da = _t_bdata(sh, sa, a["data"]) in
+  let db = _t_bdata(sh, sb, b["data"]) in
+  let _ = fold(db, nil, fn(_, x) => (let _ = when x == 0 { true => _t_fail("division by zero"), false => nil } in nil)) in
+  {kind: "op", op: "div", shape: sh, data: map(range(len(da)), i => da[i] / db[i]), a: a, b: b}
+)
+
+tensor_neg = a => {kind: "op", op: "neg", shape: a["shape"], data: map(a["data"], x => -x), a: a}
+
+tensor_scale = (a, factor) => (
+  let _ = when _t_is_num(factor) == false { true => _t_fail("tensor_scale factor must be a number"), false => nil } in
+  {kind: "op", op: "scale", shape: a["shape"], data: map(a["data"], x => x * factor), a: a, alpha: factor}
+)
+
+tensor_transpose = a => (
+  let sh = a["shape"] in
+  let _ = when len(sh) != 2 { true => _t_fail("tensor_transpose expects rank 2, got " + str(sh)), false => nil } in
+  let m = sh[0] in
+  let n = sh[1] in
+  let d = a["data"] in
+  {kind: "op", op: "transpose", shape: [n, m], data: map(range(n * m), fn(i) => (let j = floor(i / m) in let k = i % m in d[k * n + j])), a: a}
+)
+
+tensor_reshape = (a, shape) => (
+  let sh = _t_shape(shape) in
+  let _ = when _t_prod(sh) != len(a["data"]) { true => _t_fail("reshape size mismatch: " + str(a["shape"]) + " -> " + str(sh)), false => nil } in
+  {kind: "op", op: "reshape", shape: sh, data: a["data"], a: a}
+)
+
+_t_transpose_data = (shape, data) => (
+  let m = shape[0] in
+  let n = shape[1] in
+  map(range(n * m), fn(i) => (let j = floor(i / m) in let k = i % m in data[k * n + j]))
+)
+
+_t_matmul_data = (sa, da, sb, db) => (
+  let _ = when len(sa) != 2 or len(sb) != 2 or sa[1] != sb[0] { true => _t_fail("matmul shape mismatch " + str(sa) + " x " + str(sb)), false => nil } in
+  let m = sa[0] in
+  let k = sa[1] in
+  let n = sb[1] in
+  map(range(m * n), fn(idx) => (
+    let i = floor(idx / n) in
+    let j = idx % n in
+    fold(range(k), 0.0, fn(acc, p) => acc + da[i * k + p] * db[p * n + j])
+  ))
+)
+
+tensor_matmul = (a, b) => (
+  let sa = a["shape"] in
+  let sb = b["shape"] in
+  let _ = when len(sa) != 2 or len(sb) != 2 or sa[1] != sb[0] { true => _t_fail("matmul shape mismatch " + str(sa) + " x " + str(sb)), false => nil } in
+  let m = sa[0] in
+  let n = sb[1] in
+  {kind: "op", op: "matmul", shape: [m, n], data: _t_matmul_data(sa, a["data"], sb, b["data"]), a: a, b: b}
+)
+
+tensor_relu = a => {kind: "op", op: "relu", shape: a["shape"], data: map(a["data"], x => when x > 0 { true => x, _ => 0.0 }), a: a}
+tensor_sigmoid = a => {kind: "op", op: "sigmoid", shape: a["shape"], data: map(a["data"], x => when x >= 0 { true => 1.0 / (1.0 + exp(-x)), false => (let e = exp(x) in e / (1.0 + e)) }), a: a}
+tensor_tanh = a => {kind: "op", op: "tanh", shape: a["shape"], data: map(a["data"], x => (let e = exp(2 * x) in (e - 1) / (e + 1))), a: a}
+
+_t_sm_row = row => (
+  let mx = max(row) in
+  let es = map(row, x => exp(x - mx)) in
+  let s = fold(es, 0.0, fn(a, x) => a + x) in
+  map(es, x => x / s)
+)
+
+_t_softmax_data = (shape, data) => when len(shape) {
+  1 => _t_sm_row(data),
+  _ => (
+    let rows = shape[0] in
+    let cols = shape[1] in
+    flat_map(range(rows), fn(r) => _t_sm_row(map(range(cols), fn(j) => data[r * cols + j])))
+  )
+}
+
+tensor_softmax = a => (
+  let sh = a["shape"] in
+  let _ = when len(sh) == 0 or len(sh) > 2 { true => _t_fail("tensor_softmax expects rank 1 or 2, got " + str(sh)), false => nil } in
+  {kind: "op", op: "softmax", shape: sh, data: _t_softmax_data(sh, a["data"]), a: a}
+)
+
+_t_ln_row = (row, eps) => (
+  let n = len(row) in
+  let mean = fold(row, 0.0, fn(a, x) => a + x) / n in
+  let var = fold(row, 0.0, fn(a, x) => a + (x - mean) * (x - mean)) / n in
+  let inv = 1.0 / sqrt(var + eps) in
+  map(row, x => (x - mean) * inv)
+)
+
+tensor_layernorm = (a, eps) => (
+  let e = when eps == nil { true => 1e-5, false => eps } in
+  let _ = when _t_is_num(e) == false or e <= 0 { true => _t_fail("layernorm eps must be > 0"), false => nil } in
+  let sh = a["shape"] in
+  let _ = when len(sh) == 0 { true => _t_fail("layernorm needs a non-empty shape"), false => nil } in
+  let d = when len(sh) == 1 { true => _t_ln_row(a["data"], e), false => (let rows = sh[0] in let cols = sh[1] in flat_map(range(rows), fn(r) => _t_ln_row(map(range(cols), fn(j) => a["data"][r * cols + j]), e))) } in
+  {kind: "op", op: "layernorm", shape: sh, data: d, a: a, eps: e}
+)
+
+tensor_sum = a => {kind: "op", op: "sum", shape: [1], data: [fold(a["data"], 0.0, fn(acc, x) => acc + x)], a: a}
+tensor_mean = a => (let n = len(a["data"]) in {kind: "op", op: "mean", shape: [1], data: [fold(a["data"], 0.0, fn(acc, x) => acc + x) / n], a: a})
+
+tensor_mse = (pred, target) => (
+  let _ = _t_same_shape(pred, target, "mse") in
+  let n = len(pred["data"]) in
+  let s = fold(range(n), 0.0, fn(acc, i) => (let d = pred["data"][i] - target["data"][i] in acc + d * d)) in
+  {kind: "op", op: "mse", shape: [1], data: [s / n], a: pred, b: target}
+)
+
+tensor_cross_entropy = (logits, labels) => (
+  let sh = logits["shape"] in
+  let _ = when len(sh) != 2 { true => _t_fail("cross_entropy expects logits shape [batch, classes], got " + str(sh)), false => nil } in
+  let m = sh[0] in
+  let c = sh[1] in
+  let _ = when type(labels) != "list" or len(labels) != m { true => _t_fail("cross_entropy labels must be a list of length " + str(m)), false => nil } in
+  let _ = fold(labels, nil, fn(_, y) => (let _ = when _t_is_num(y) == false or int(y) != y or y < 0 or y >= c { true => _t_fail("cross_entropy label out of range: " + str(y)), false => nil } in nil)) in
+  let total = fold(range(m), 0.0, fn(acc, i) => (
+    let row = map(range(c), fn(j) => logits["data"][i * c + j]) in
+    let mx = max(row) in
+    let lse = mx + ln(fold(row, 0.0, fn(a, x) => a + exp(x - mx))) in
+    acc + (lse - logits["data"][i * c + int(labels[i])])
+  )) in
+  {kind: "op", op: "ce", shape: [1], data: [total / m], a: logits, labels: map(labels, y => int(y))}
+)
+
+# ---- reverse-mode autograd ----
+
+_t_gadd = (g1, g2) => (
+  let _ = _t_same_shape(g1, g2, "gradient add") in
+  {shape: g1["shape"], data: map(range(len(g1["data"])), i => g1["data"][i] + g2["data"][i])}
+)
+
+_t_gscale = (g, s) => {shape: g["shape"], data: map(g["data"], x => x * s)}
+_t_gneg = g => {shape: g["shape"], data: map(g["data"], x => -x)}
+_t_gmul = (g1, g2) => (let _ = _t_same_shape(g1, g2, "gradient mul") in {shape: g1["shape"], data: map(range(len(g1["data"])), i => g1["data"][i] * g2["data"][i])})
+
+_t_grelu = (grad, x) => {shape: grad["shape"], data: map(range(len(grad["data"])), i => when x[i] > 0 { true => grad["data"][i], _ => 0.0 })}
+_t_gsigmoid = (grad, y) => {shape: grad["shape"], data: map(range(len(grad["data"])), i => grad["data"][i] * y[i] * (1.0 - y[i]))}
+_t_gtanh = (grad, y) => {shape: grad["shape"], data: map(range(len(grad["data"])), i => grad["data"][i] * (1.0 - y[i] * y[i]))}
+
+_t_softmax_back_row = (grow, yrow) => (
+  let dot = fold(range(len(grow)), 0.0, fn(acc, j) => acc + grow[j] * yrow[j]) in
+  map(range(len(grow)), j => yrow[j] * (grow[j] - dot))
+)
+
+_t_softmax_back = (shape, y, grad) => when len(shape) {
+  1 => {shape: shape, data: _t_softmax_back_row(grad["data"], y)},
+  _ => (
+    let rows = shape[0] in
+    let cols = shape[1] in
+    {shape: shape, data: flat_map(range(rows), fn(r) => _t_softmax_back_row(map(range(cols), fn(j) => grad["data"][r * cols + j]), map(range(cols), fn(j) => y[r * cols + j])))}
+  )
+}
+
+_t_ln_back = (shape, x, grad, eps) => (
+  let back_row = (row, grow) => (
+    let n = len(row) in
+    let mean = fold(row, 0.0, fn(a, v) => a + v) / n in
+    let var = fold(row, 0.0, fn(a, v) => a + (v - mean) * (v - mean)) / n in
+    let inv = 1.0 / sqrt(var + eps) in
+    let xhat = map(row, v => (v - mean) * inv) in
+    let mdy = fold(grow, 0.0, fn(a, v) => a + v) / n in
+    let mdyx = fold(range(n), 0.0, fn(a, j) => a + grow[j] * xhat[j]) / n in
+    map(range(n), j => inv * (grow[j] - mdy - xhat[j] * mdyx))
+  ) in
+  when len(shape) == 1 {
+    true => {shape: shape, data: back_row(x, grad["data"])},
+    false => (
+      let rows = shape[0] in
+      let cols = shape[1] in
+      {shape: shape, data: flat_map(range(rows), fn(r) => back_row(map(range(cols), fn(j) => x[r * cols + j]), map(range(cols), fn(j) => grad["data"][r * cols + j])))}
+    )
+  }
+)
+
+_t_back = (node, grad, acc) => (
+  let kind = get_or(node, "kind", "") in
+  when kind {
+    "leaf" => (
+      let nm = node["name"] in
+      when nm == nil {
+        true => acc,
+        false => put(acc, nm, when has(acc, nm) { true => _t_gadd(acc[nm], grad), false => grad })
+      }
+    ),
+    _ => (
+      let op = node["op"] in
+      when op {
+        "add" => (
+          let a1 = _t_back(node["a"], _t_unbcast(grad, node["a"]["shape"]), acc) in
+          _t_back(node["b"], _t_unbcast(grad, node["b"]["shape"]), a1)
+        ),
+        "sub" => (
+          let a1 = _t_back(node["a"], _t_unbcast(grad, node["a"]["shape"]), acc) in
+          _t_back(node["b"], _t_unbcast(_t_gneg(grad), node["b"]["shape"]), a1)
+        ),
+        "mul" => (
+          let sh = node["shape"] in
+          let da = _t_bdata(sh, node["a"]["shape"], node["a"]["data"]) in
+          let db = _t_bdata(sh, node["b"]["shape"], node["b"]["data"]) in
+          let ga = {shape: sh, data: map(range(len(da)), i => grad["data"][i] * db[i])} in
+          let gb = {shape: sh, data: map(range(len(da)), i => grad["data"][i] * da[i])} in
+          let a1 = _t_back(node["a"], _t_unbcast(ga, node["a"]["shape"]), acc) in
+          _t_back(node["b"], _t_unbcast(gb, node["b"]["shape"]), a1)
+        ),
+        "div" => (
+          let sh = node["shape"] in
+          let da = _t_bdata(sh, node["a"]["shape"], node["a"]["data"]) in
+          let db = _t_bdata(sh, node["b"]["shape"], node["b"]["data"]) in
+          let ga = {shape: sh, data: map(range(len(da)), i => grad["data"][i] / db[i])} in
+          let gb = {shape: sh, data: map(range(len(da)), i => -grad["data"][i] * da[i] / (db[i] * db[i]))} in
+          let a1 = _t_back(node["a"], _t_unbcast(ga, node["a"]["shape"]), acc) in
+          _t_back(node["b"], _t_unbcast(gb, node["b"]["shape"]), a1)
+        ),
+        "neg" => _t_back(node["a"], _t_gneg(grad), acc),
+        "scale" => _t_back(node["a"], _t_gscale(grad, node["alpha"]), acc),
+        "transpose" => _t_back(node["a"], {shape: node["a"]["shape"], data: _t_transpose_data(node["shape"], grad["data"])}, acc),
+        "reshape" => _t_back(node["a"], {shape: node["a"]["shape"], data: grad["data"]}, acc),
+        "matmul" => (
+          let a = node["a"] in
+          let b = node["b"] in
+          let sa = a["shape"] in
+          let sb = b["shape"] in
+          let n = sb[1] in
+          let k = sa[1] in
+          let bt = {shape: [n, k], data: _t_transpose_data(sb, b["data"])} in
+          let at = {shape: [k, sa[0]], data: _t_transpose_data(sa, a["data"])} in
+          let ga = {shape: sa, data: _t_matmul_data(node["shape"], grad["data"], bt["shape"], bt["data"])} in
+          let gb = {shape: sb, data: _t_matmul_data(at["shape"], at["data"], node["shape"], grad["data"])} in
+          let a1 = _t_back(a, ga, acc) in
+          _t_back(b, gb, a1)
+        ),
+        "relu" => _t_back(node["a"], _t_grelu(grad, node["a"]["data"]), acc),
+        "sigmoid" => _t_back(node["a"], _t_gsigmoid(grad, node["data"]), acc),
+        "tanh" => _t_back(node["a"], _t_gtanh(grad, node["data"]), acc),
+        "softmax" => _t_back(node["a"], _t_softmax_back(node["shape"], node["data"], grad), acc),
+        "layernorm" => _t_back(node["a"], _t_ln_back(node["shape"], node["a"]["data"], grad, node["eps"]), acc),
+        "sum" => (
+          let a = node["a"] in
+          let g = grad["data"][0] in
+          _t_back(a, {shape: a["shape"], data: map(range(len(a["data"])), fn(_) => g)}, acc)
+        ),
+        "mean" => (
+          let a = node["a"] in
+          let g = grad["data"][0] / len(a["data"]) in
+          _t_back(a, {shape: a["shape"], data: map(range(len(a["data"])), fn(_) => g)}, acc)
+        ),
+        "mse" => (
+          let a = node["a"] in
+          let b = node["b"] in
+          let n = len(a["data"]) in
+          let sc = 2.0 * grad["data"][0] / n in
+          let gd = map(range(n), i => (a["data"][i] - b["data"][i]) * sc) in
+          let a1 = _t_back(a, {shape: a["shape"], data: gd}, acc) in
+          _t_back(b, {shape: b["shape"], data: map(gd, x => -x)}, a1)
+        ),
+        "ce" => (
+          let a = node["a"] in
+          let sh = a["shape"] in
+          let m = sh[0] in
+          let c = sh[1] in
+          let labels = node["labels"] in
+          let gs = grad["data"][0] / m in
+          let gd = flat_map(range(m), fn(i) => (
+            let row = map(range(c), fn(j) => a["data"][i * c + j]) in
+            let y = _t_sm_row(row) in
+            map(range(c), fn(j) => (y[j] - when j == labels[i] { true => 1.0, _ => 0.0 }) * gs)
+          )) in
+          _t_back(a, {shape: sh, data: gd}, acc)
+        ),
+        _ => _t_fail("unknown op in backward: " + str(op))
+      }
+    )
+  }
+)
+
+tensor_backward = loss => (
+  let _ = when len(loss["data"]) != 1 { true => _t_fail("tensor_backward expects a scalar (1-element) loss, got shape " + str(loss["shape"])), false => nil } in
+  let seed = {shape: loss["shape"], data: [1.0]} in
+  let grads = _t_back(loss, seed, {}) in
+  {loss: loss["data"][0], grads: grads}
+)
+
+# ---- optimizers ----
+
+tensor_sgd = (params, grads, opts) => (
+  let lr = get_or(opts, "lr", 0.1) in
+  let _ = when _t_is_num(lr) == false or lr < 0 { true => _t_fail("sgd lr must be >= 0"), false => nil } in
+  fold(keys(params), {}, fn(acc, k) => (
+    let p = params[k] in
+    let g = get_or(grads, k, nil) in
+    let nd = when g == nil { true => p["data"], false => (let _ = _t_same_shape(p, g, "sgd " + k) in map(range(len(p["data"])), i => p["data"][i] - lr * g["data"][i])) } in
+    put(acc, k, tensor_var(k, p["shape"], nd))
+  ))
+)
+
+tensor_adam_init = params => (
+  let zs = k => _t_flat(params[k]["shape"], map(range(len(params[k]["data"])), fn(_) => 0.0)) in
+  {t: 0, m: fold(keys(params), {}, fn(a, k) => put(a, k, zs(k))), v: fold(keys(params), {}, fn(a, k) => put(a, k, zs(k)))}
+)
+
+tensor_adam_step = (params, grads, state, opts) => (
+  let lr = get_or(opts, "lr", 0.001) in
+  let b1 = get_or(opts, "beta1", 0.9) in
+  let b2 = get_or(opts, "beta2", 0.999) in
+  let eps = get_or(opts, "eps", 1e-8) in
+  let _ = when lr < 0 or b1 < 0 or b1 >= 1 or b2 < 0 or b2 >= 1 or eps <= 0 { true => _t_fail("adam requires lr>=0, 0<=beta1,beta2<1, eps>0"), false => nil } in
+  let t = state["t"] + 1 in
+  let bc1 = 1.0 - pow(b1, t) in
+  let bc2 = 1.0 - pow(b2, t) in
+  let newp = fold(keys(params), {}, fn(acc, k) => (
+    let p = params[k] in
+    let g = get_or(grads, k, nil) in
+    when g == nil {
+      true => put(acc, k, p),
+      false => (
+        let _ = _t_same_shape(p, g, "adam " + k) in
+        let m0 = get_or(state["m"], k, _t_flat(p["shape"], map(range(len(p["data"])), fn(_) => 0.0))) in
+        let v0 = get_or(state["v"], k, _t_flat(p["shape"], map(range(len(p["data"])), fn(_) => 0.0))) in
+        let m1 = map(range(len(p["data"])), i => b1 * m0["data"][i] + (1.0 - b1) * g["data"][i]) in
+        let v1 = map(range(len(p["data"])), i => b2 * v0["data"][i] + (1.0 - b2) * g["data"][i] * g["data"][i]) in
+        let p1 = map(range(len(p["data"])), i => p["data"][i] - lr * (m1[i] / bc1) / (sqrt(v1[i] / bc2) + eps)) in
+        put(acc, k, tensor_var(k, p["shape"], p1))
+      )
+    }
+  )) in
+  let nm = fold(keys(params), state["m"], fn(acc, k) => (
+    let p = params[k] in
+    let g = get_or(grads, k, nil) in
+    when g == nil { true => acc, false => (let m0 = get_or(state["m"], k, _t_flat(p["shape"], map(range(len(p["data"])), fn(_) => 0.0))) in put(acc, k, _t_flat(p["shape"], map(range(len(p["data"])), i => b1 * m0["data"][i] + (1.0 - b1) * g["data"][i])))) }
+  )) in
+  let nv = fold(keys(params), state["v"], fn(acc, k) => (
+    let p = params[k] in
+    let g = get_or(grads, k, nil) in
+    when g == nil { true => acc, false => (let v0 = get_or(state["v"], k, _t_flat(p["shape"], map(range(len(p["data"])), fn(_) => 0.0))) in put(acc, k, _t_flat(p["shape"], map(range(len(p["data"])), i => b2 * v0["data"][i] + (1.0 - b2) * g["data"][i] * g["data"][i])))) }
+  )) in
+  {params: newp, state: {t: t, m: nm, v: nv}}
+)
+
+# ---- optional OpenCL capability probe (no kernels; CPU remains authoritative) ----
+
+_t_ocl_lib = fn() => (
+  let names = ["libOpenCL.so.1", "libOpenCL.so", "/System/Library/Frameworks/OpenCL.framework/OpenCL", "OpenCL.dll"] in
+  let r = loop_while(0, fn(i) => i < len(names), fn(i) => (
+    let h = attempt(fn() => ffi_open(names[i]), fn(_) => nil) in
+    when h != nil { true => stop({handle: h}), false => i + 1 }
+  )) in
+  when type(r) == "map" and has(r, "handle") { true => r["handle"], false => nil }
+)
+
+tensor_opencl_probe = fn() => (
+  let h = _t_ocl_lib() in
+  when h == nil {
+    true => {available: false, backend: "cpu", platforms: 0, devices: 0, reason: "libOpenCL not found (CPU fallback)"},
+    false => (
+      let np_p = ffi_alloc(8) in
+      let _ = ffi_set(np_p, "int", 0) in
+      let rc = ffi_call(h, "clGetPlatformIDs", "int(uint, ptr, ptr)", [0, nil, np_p]) in
+      let np = ffi_get(np_p, "int") in
+      when rc != 0 or np <= 0 {
+        true => (let _ = ffi_free(np_p) in {available: false, backend: "cpu", platforms: 0, devices: 0, reason: "clGetPlatformIDs failed (rc=" + str(rc) + ", CPU fallback)"}),
+        false => (
+          let ids = ffi_alloc(np * 8) in
+          let rc2 = ffi_call(h, "clGetPlatformIDs", "int(uint, ptr, ptr)", [np, ids, nil]) in
+          let total = when rc2 != 0 { true => 0, false => fold(range(np), 0, fn(acc, i) => (
+            let pid = ffi_get(ids + i * 8, "ptr") in
+            let dn = ffi_alloc(8) in
+            let _ = ffi_set(dn, "int", 0) in
+            let rcd = ffi_call(h, "clGetDeviceIDs", "int(ptr, ulong, uint, ptr, ptr)", [pid, 4294967295, 0, nil, dn]) in
+            let nd = ffi_get(dn, "int") in
+            let _ = ffi_free(dn) in
+            when rcd == 0 and nd > 0 { true => acc + nd, false => acc }
+          )) } in
+          let _ = ffi_free(ids) in
+          let _ = ffi_free(np_p) in
+          when total > 0 {
+            true => {available: true, backend: "opencl", platforms: np, devices: total, reason: ""},
+            false => {available: false, backend: "cpu", platforms: np, devices: 0, reason: "OpenCL library present but no devices (CPU fallback)"}
+          }
+        )
+      }
+    )
+  }
+)

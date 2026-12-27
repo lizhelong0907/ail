@@ -308,3 +308,31 @@ and RFC vector); integration `poly1305_avx2_and_sha512_vectors_match_interp_and_
 Poly1305 tags for lengths 0..5000 and SHA-512 digests across the 111/112/127/128/239/240-byte
 padding boundaries in interpreter + AOT, with and without `AIL2_NO_CHACHA_AVX2=1`, plus a 70 KB
 AEAD roundtrip.
+
+## Interpreter register-loop optimization + tensor graph (Step 5)
+
+Reproduce: `python3 bench/loop_bench.py --bin target/release/ail2 --runs 7 --aot --json out.json`
+(each case is a fresh process; process-inclusive ms, median of 7 interp runs / 5 AOT runs on the same
+host; baseline is commit `90c5d67` built with the same toolchain).
+
+| loop workload | interp before (90c5d67) | interp after | AOT after |
+|---|---:|---:|---:|
+| scalar `loop_while(0, i => i < 1e6, i => i + 1)` | 3.34 ms | **3.31 ms** | 2.66 ms |
+| tuple state `[a, i]` 1e6 | 27.84 ms | **20.07 ms** (-28%) | 8.32 ms |
+| nested fixed-shape int `[[a,b],[c,d]]` 200k | 7.63 ms | **6.06 ms** (-21%) | 3.73 ms |
+| nested fixed-shape mixed float/int 200k | 9.47 ms | 9.38 ms | 1.18 ms |
+| `when` bind body 200k | 8.19 ms | **6.71 ms** (-18%) | 1.36 ms |
+| `when` bool literal body 200k | 7.53 ms | **6.75 ms** (-10%) | 1.37 ms |
+| `vec_push` half of tuple body 200k | 24.45 ms | **20.81 ms** (-15%) | 11.49 ms |
+
+Changes: operand stacks in the interpreter register program (`lexec`), numeric expression evaluator
+(`eval_num_expr`), and tight-loop next-state buffer use `MaybeUninit` write-before-read instead of
+zeroing 16/32 slots per condition/body call; `eval_num_expr` switched its checked arithmetic to i64
+(overflow, `% 0` and `i64::MIN % -1` still bail to the generic path with identical AIL semantics).
+Nested mixed AOT remains much faster (flattened typed native registers); interpreter int loops are now
+within ~1.4–2.4× of AOT on the tuple/nested-int workloads.
+
+Tensor graph (pure AIL, `std/tensor.ail2`): XOR MLP 2-4-2 (4 samples, 250 Adam steps, tanh + softmax CE)
+= **275.6 ms** interpreter / **57.7 ms** AOT (warm cached runtime build; identical loss 0.0001276);
+gradient checks vs finite differences max error ≤ 2e-8; OpenCL probe reports CPU fallback (no device).
+

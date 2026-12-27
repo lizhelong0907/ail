@@ -9019,6 +9019,97 @@ print("ext-ok", ok, open_ok)
 }
 
 #[test]
+fn tensor_graph_autograd_optimizers_and_opencl_probe_interp_and_aot() {
+    let dir = tmp_dir("tensor");
+    let src = r##"use "std/tensor" as t
+z = t::tensor_zeros([2, 2])
+o = t::tensor_ones([2])
+f = t::tensor_full([2], 3.5)
+ar = t::tensor_arange(4)
+rd = t::tensor_rand([2, 2], 7)
+ok_ctor = verify(z["data"] == [0.0, 0.0, 0.0, 0.0] and o["data"] == [1.0, 1.0] and f["data"] == [3.5, 3.5] and ar["data"] == [0, 1, 2, 3] and len(rd["data"]) == 4 and all(rd["data"], x => x >= -1.0 and x <= 1.0), "constructors")
+chk = (mk, shape, vals) => (
+  let bd = t::tensor_backward(mk(t::tensor_var("p", shape, vals))) in
+  let g = bd["grads"]["p"]["data"] in
+  let eps = 1e-5 in
+  let n = len(vals) in
+  let errs = map(range(n), fn(i) => (
+    let vp = map(range(n), fn(j) => when j == i { true => vals[j] + eps, false => vals[j] }) in
+    let vm = map(range(n), fn(j) => when j == i { true => vals[j] - eps, false => vals[j] }) in
+    let lp = t::tensor_backward(mk(t::tensor_var("p", shape, vp)))["loss"] in
+    let lm = t::tensor_backward(mk(t::tensor_var("p", shape, vm)))["loss"] in
+    abs(g[i] - (lp - lm) / (2 * eps))
+  )) in
+  fold(errs, 0.0, fn(a, e) => when e > a { true => e, false => a }) < 0.002
+)
+g1 = chk(p => t::tensor_sum(t::tensor_mul(t::tensor_tanh(t::tensor_add(p, t::tensor([2], [0.5, -1.0]))), t::tensor_div(t::tensor_softmax(p), t::tensor_sigmoid(p)))), [2, 2], [0.3, -0.4, 1.1, 0.7])
+g2 = chk(p => t::tensor_mean(t::tensor_matmul(t::tensor_transpose(p), t::tensor([3, 2], [0.2, -0.7, 1.0, 0.5, 0.3, -0.2]))), [3, 2], [0.5, -0.2, 0.1, 0.7, -0.6, 0.4])
+g3 = chk(p => t::tensor_sum(t::tensor_relu(t::tensor_layernorm(t::tensor_reshape(p, [3, 2]), 1e-5))), [6], [0.5, -0.2, 0.1, 0.7, -0.6, 0.4])
+g4 = chk(p => t::tensor_cross_entropy(t::tensor_matmul(p, t::tensor([2, 3], [0.2, -0.7, 1.0, 0.5, 0.3, -0.2])), [1, 0, 2]), [3, 2], [0.5, -0.2, 0.1, 0.7, -0.6, 0.4])
+g5 = chk(p => t::tensor_mse(t::tensor_sigmoid(t::tensor_add(p, t::tensor([2], [0.2, -0.4]))), t::tensor([2, 2], [1.0, 0.0, 0.0, 1.0])), [2, 2], [0.5, -0.2, 0.1, 0.7])
+ok_grad = verify(g1 and g2 and g3 and g4 and g5, "numeric gradients")
+sm = t::tensor_softmax(t::tensor([2, 2], [1.0, 2.0, 3.0, 4.0]))
+ok_sm = verify(abs(sm["data"][0] + sm["data"][1] - 1.0) < 1e-9 and abs(sm["data"][2] + sm["data"][3] - 1.0) < 1e-9 and sm["data"][1] > sm["data"][0] and sm["data"][3] > sm["data"][2], "softmax")
+lnn = t::tensor_layernorm(t::tensor([2, 2], [1.0, 3.0, 2.0, 6.0]), 1e-5)
+lnmean = fold(map(range(2), fn(r) => (lnn["data"][r * 2] + lnn["data"][r * 2 + 1]) / 2), 0.0, fn(a, x) => a + x)
+ok_ln = verify(abs(lnmean) < 1e-6 and abs(lnn["data"][0] + lnn["data"][1]) < 1e-6, "layernorm")
+
+x = t::tensor([4, 2], [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])
+y = [0, 1, 1, 0]
+init = {
+  w1: t::tensor_var("w1", [4, 2], [0.3, -0.2, -0.4, 0.5, 0.6, 0.1, -0.3, 0.2]),
+  b1: t::tensor_var("b1", [4], [0.1, -0.1, 0.05, 0.2]),
+  w2: t::tensor_var("w2", [2, 4], [0.2, -0.3, 0.4, -0.1, -0.2, 0.3, -0.4, 0.25]),
+  b2: t::tensor_var("b2", [2], [0.0, 0.0])
+}
+s0 = {i: 0, params: init, adam: t::tensor_adam_init(init), loss: 9.0}
+s1 = loop_while(s0, fn(s) => s["i"] < 250, fn(s) => (
+  let h = t::tensor_tanh(t::tensor_add(t::tensor_matmul(x, t::tensor_transpose(s["params"]["w1"])), s["params"]["b1"])) in
+  let logits = t::tensor_add(t::tensor_matmul(h, t::tensor_transpose(s["params"]["w2"])), s["params"]["b2"]) in
+  let loss = t::tensor_cross_entropy(logits, y) in
+  let bd = t::tensor_backward(loss) in
+  let st = t::tensor_adam_step(s["params"], bd["grads"], s["adam"], {lr: 0.08}) in
+  {i: s["i"] + 1, params: st["params"], adam: st["state"], loss: bd["loss"]}
+))
+pf = s1["params"]
+hf = t::tensor_tanh(t::tensor_add(t::tensor_matmul(x, t::tensor_transpose(pf["w1"])), pf["b1"]))
+lg = t::tensor_add(t::tensor_matmul(hf, t::tensor_transpose(pf["w2"])), pf["b2"])
+ld = lg["data"]
+ok_xor = verify(s1["loss"] < 0.002 and s1["adam"]["t"] == 250 and ld[0] > ld[1] and ld[3] > ld[2] and ld[5] > ld[4] and ld[6] > ld[7], "xor")
+lin_x = t::tensor([4, 1], [0.0, 1.0, 2.0, 3.0])
+lin_y = t::tensor([4, 1], [1.0, 3.0, 5.0, 7.0])
+lin0 = {w: t::tensor_var("w", [1, 1], [0.0]), b: t::tensor_var("b", [1], [0.0])}
+lin = loop_while({i: 0, p: lin0, loss: 0.0}, fn(s) => s["i"] < 200, fn(s) => (
+  let pred = t::tensor_add(t::tensor_matmul(lin_x, s["p"]["w"]), s["p"]["b"]) in
+  let loss = t::tensor_mse(pred, lin_y) in
+  let bd = t::tensor_backward(loss) in
+  {i: s["i"] + 1, p: t::tensor_sgd(s["p"], bd["grads"], {lr: 0.05}), loss: bd["loss"]}
+))
+ok_lin = verify(abs(lin["p"]["w"]["data"][0] - 2.0) < 0.01 and abs(lin["p"]["b"]["data"][0] - 1.0) < 0.01 and lin["loss"] < 0.001, "regression")
+ocl = t::tensor_opencl_probe()
+ok_ocl = verify(type(ocl) == "map" and has(ocl, "available") and has(ocl, "backend") and has(ocl, "reason") and ((ocl["available"] == true and ocl["backend"] == "opencl" and ocl["devices"] > 0) or (ocl["available"] == false and ocl["backend"] == "cpu" and ocl["reason"] != "")), "opencl probe")
+ok_err = verify(
+  attempt(fn() => t::tensor_add(t::tensor([2], [1, 2]), t::tensor([3], [1, 2, 3])), e => e["code"]) == "E_ML"
+  and attempt(fn() => t::tensor([2, 2], [1, 2]), e => e["code"]) == "E_ML"
+  and attempt(fn() => t::tensor_transpose(t::tensor([2], [1, 2])), e => e["code"]) == "E_ML"
+  and attempt(fn() => t::tensor_div(t::tensor([1], [2.0]), t::tensor([1], [0.0])), e => e["code"]) == "E_ML"
+  and attempt(fn() => t::tensor_cross_entropy(t::tensor([1, 2], [1.0, 2.0]), [5]), e => e["code"]) == "E_ML"
+  and attempt(fn() => t::tensor_layernorm(t::tensor([1], [1.0]), 0.0), e => e["code"]) == "E_ML",
+  "error paths")
+print("tensor-ok", ok_ctor and ok_grad and ok_sm and ok_ln and ok_xor and ok_lin and ok_ocl and ok_err)
+"##;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "tensor interp failed: {ierr}");
+    assert!(iout.contains("tensor-oktrue"), "tensor stdout: {iout} {ierr}");
+    let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
+    assert_eq!(bc, 0, "tensor AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "tensor AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "tensor interp/AOT mismatch");
+}
+
+#[test]
 fn large_parallel_plan_codegen_split_matches_interp() {
     let dir = tmp_dir("largesplit");
     let mut src = String::from("seed = 3\n");

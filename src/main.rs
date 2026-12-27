@@ -121,6 +121,7 @@ const STD_IMAGE: &str = include_str!("../std/image.ail2");
 const STD_LINALG: &str = include_str!("../std/linalg.ail2");
 const STD_STATS: &str = include_str!("../std/stats.ail2");
 const STD_ML: &str = include_str!("../std/ml.ail2");
+const STD_TENSOR: &str = include_str!("../std/tensor.ail2");
 const STD_GUI: &str = include_str!("../std/gui.ail2");
 const STD_AUDIO: &str = include_str!("../std/audio.ail2");
 const STD_VIDEO: &str = include_str!("../std/video.ail2");
@@ -155,6 +156,7 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "linalg" => Some(STD_LINALG),
         "stats" => Some(STD_STATS),
         "ml" => Some(STD_ML),
+        "tensor" => Some(STD_TENSOR),
         "gui" => Some(STD_GUI),
         "audio" => Some(STD_AUDIO),
         "video" => Some(STD_VIDEO),

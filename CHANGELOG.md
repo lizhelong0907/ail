@@ -2,6 +2,30 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### ML tensor graph + interpreter register-loop performance
+- New `std/tensor.ail2` (embedded as `STD_TENSOR`, loaded with `use "std/tensor" as t`): pure-AIL CPU
+  tensor graph with `{kind, shape, data}` leaves/ops, elementwise add/sub/mul/div (last-dim and scalar
+  broadcasting), neg/scale, 2-D matmul/transpose/reshape, relu/sigmoid/tanh, row softmax, layernorm,
+  sum/mean/MSE/softmax-cross-entropy, reverse-mode `tensor_backward` with exact gradients for every op,
+  `tensor_sgd` and bias-corrected Adam (`tensor_adam_init`/`tensor_adam_step`), constructors
+  (`tensor`, `tensor_var`, `tensor_zeros/ones/full/arange/rand`) and `tensor_opencl_probe()` which
+  dlopens libOpenCL and queries `clGetPlatformIDs`/`clGetDeviceIDs`, returning
+  `{available, backend, platforms, devices, reason}` with CPU fallback (`E_ML` on invalid shapes/data).
+  XOR MLP trains to loss < 0.002 in 250 Adam steps; linear regression converges with SGD; all gradients
+  match finite differences (< 1e-8 max error). OpenCL kernels are intentionally not used (CPU path only;
+  local OpenCL has no devices/ICD, probe reports `available:false`, CPU fallback).
+- Interpreter register-loop tuning (`src/eval.rs`): `lexec`, `eval_num_expr` and the tight-loop state
+  update no longer zero 16/32/512-byte operand stacks each condition/body evaluation (MaybeUninit with
+  explicit write-before-read), and `eval_num_expr` now runs checked i64 arithmetic instead of i128 +
+  range checks (same overflow/`% 0`/`i64::MIN % -1` fallback semantics). Measured median 7 runs
+  (`bench/loop_bench.py --bin ... --runs 7`): tuple state 1e6 `27.84→20.07 ms` (-28%), nested int
+  200k `7.63→6.06 ms` (-21%), `when` bind body `8.19→6.71 ms` (-18%), `vec_push` 200k
+  `24.45→20.81 ms` (-15%), nested mixed/skeptical noise; AOT reference tuple 8.32 ms, nested int 3.73 ms.
+  Tensor XOR 250-step training 275.6 ms interp vs 57.7 ms AOT (identical loss).
+- Tests: new `tensor_graph_autograd_optimizers_and_opencl_probe_interp_and_aot` (interp+AOT parity,
+  numeric gradient checks, XOR/regression, optimizer state, OpenCL probe shape, E_ML error paths);
+  `bench/loop_bench.py` reproducible before/AOT comparison.
+
 ### GUI desktop: Wayland + Cocoa backends, client local state, expanded widgets
 - `std/gui.ail2` adds new widget constructors and rendering for `gui_select`, `gui_textarea`,
   `gui_radio`, `gui_tabs`, `gui_modal`, `gui_tooltip` across HTML, `gui_render_text`, accessibility tree
