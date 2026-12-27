@@ -422,6 +422,27 @@ Widgets: `gui_window`, `gui_vbox`, `gui_hbox`, `gui_panel`, `gui_label`, `gui_he
 `gui_serve(app, opts)` serves HTML/events; `gui_native_run(app, {backend?, timeout_ms?})` opens a native
 window (`win32`/`cocoa`/`wayland`/`x11`, auto-selected by OS/display; Cocoa requires macOS).
 
+### Recipe 8b — Dual-use app (human + AI)
+
+```ail
+use "std/app" as app
+spec = {name: "counter", version: "0.1.0", description: "demo", actions: [
+  {name: "add", description: "add one", inputSchema: {type: "object", properties: {n: {type: "number"}}, required: ["n"]}}
+]}
+dispatch = (action, payload) => when action {
+  "add" => payload["n"] + 1,
+  _ => fail("unknown action " + str(action), "args")
+}
+app::app_main(spec, dispatch)
+```
+
+`app --describe` prints the manifest; `app --json add '{"n":41}'` prints
+`{"ok":true,"result":42}`; `app --mcp` serves the same actions over stdio MCP.
+For GUI apps use `gui::gui_manifest(app)` and `gui::gui_serve` (`/manifest`,
+`/state.json`, `/event`); `gui::gui_native_run(app, {bridge_port: N})` opens
+the same bridge alongside a native window. Static `fn`-contract actions can be
+exported without writing `std/app`: `ail manifest file.ail` / `ail mcp file.ail`.
+
 ### Recipe 9 — Tensor graph autograd + SGD
 
 ```ail

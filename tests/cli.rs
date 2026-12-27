@@ -9770,3 +9770,282 @@ print("media-ok", aac_ok, probe_ok, enc_ok, audio_ok)
     assert_eq!(ao.status.code(), Some(0), "media AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "media interp/AOT mismatch");
 }
+
+// ── dual-use tooling: doc/manifest schemas, std/app, MCP, GUI bridge ────────
+
+fn new_http_req(port: u16, req: &str, retry: bool) -> String {
+    use std::io::{Read, Write};
+    for attempt in 0..120 {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(mut s) => {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                s.write_all(req.as_bytes()).unwrap();
+                let mut out = String::new();
+                let _ = s.read_to_string(&mut out);
+                return out;
+            }
+            Err(e) => {
+                if !retry || attempt == 119 { panic!("http connect {port}: {e}"); }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn subcommand_help_exits_zero_and_respects_option_values_and_double_dash() {
+    // Every subcommand reports its own usage and exits 0, without touching files/stdin/servers.
+    for cmd in ["run", "check", "build", "test", "fmt", "repl", "profile", "add", "service", "pack", "lsp", "doc", "manifest", "mcp", "errors"] {
+        let out = Command::new(bin()).args([cmd, "--help"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{cmd} --help code: {}", String::from_utf8_lossy(&out.stderr));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("usage: ail {cmd}")), "{cmd} --help stderr: {err}");
+    }
+    let h = Command::new(bin()).args(["manifest", "--help"]).output().unwrap();
+    assert_eq!(h.status.code(), Some(0));
+    let hs = String::from_utf8_lossy(&h.stderr);
+    assert!(hs.contains("usage: ail manifest") && !hs.contains("cannot read"), "manifest help: {hs}");
+    let d = Command::new(bin()).args(["doc", "missing.ail", "--json", "--help"]).output().unwrap();
+    assert_eq!(d.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&d.stderr).contains("usage: ail doc"));
+    // `-o --help` treats --help as the option value: manifest has no file -> exit 2 (not help).
+    let v = Command::new(bin()).args(["manifest", "-o", "--help"]).output().unwrap();
+    assert_eq!(v.status.code(), Some(2), "manifest -o --help stderr: {}", String::from_utf8_lossy(&v.stderr));
+    // Top-level --help prints the full table and exits 0.
+    let top = Command::new(bin()).arg("--help").output().unwrap();
+    assert_eq!(top.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&top.stderr).contains("usage: ail <command>"));
+    // After `--`, --help goes to the script untouched.
+    let dir = tmp_dir("help-passthrough");
+    let plan = write_plan(&dir, "ok = verify(args() == [\"--help\"], \"args\")\nprint(\"PASSTHROUGH\", ok)\n");
+    let run = Command::new(bin()).args(["run", plan.to_str().unwrap(), "--", "--help"]).output().unwrap();
+    assert_eq!(run.status.code(), Some(0), "run stderr: {}", String::from_utf8_lossy(&run.stderr));
+    assert!(String::from_utf8_lossy(&run.stdout).contains("PASSTHROUGHtrue"), "run stdout: {}", String::from_utf8_lossy(&run.stdout));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doc_json_manifest_contract_schemas_and_static_arity_hints() {
+    let dir = tmp_dir("docjson");
+    let plan = dir.join("actions.ail");
+    fs::write(&plan, r#"type Item = record{name: string, qty: number?}
+add: fn(Item, number) => record{ok: bool, total: number} = (it, n) => {ok: true, total: it["qty"] + n}
+echo: fn(record{msg: string}) => record{msg: string} = r => {msg: r["msg"]}
+ping: fn() => string = fn() => "pong"
+helper = x => x
+"#).unwrap();
+    let (code, out, err) = run(&["doc", plan.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "doc json stderr: {err}");
+    for needle in [
+        "\"format\":\"ail.doc.v1\"",
+        "\"actions\":[",
+        "\"inputSchema\":",
+        "\"outputSchema\":",
+        "\"$defs\":{\"Item\":",
+        "\"source\":",
+        "\"deps\":[]",
+        "\"action\":false",
+        "\"action\":true",
+    ] {
+        assert!(out.contains(needle), "doc --json missing {needle}: {out}");
+    }
+    let (code, mout, merr) = run(&["manifest", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "manifest stderr: {merr}");
+    assert!(mout.contains("\"format\":\"ail.manifest.v1\""), "manifest: {mout}");
+    assert!(mout.contains("\"x-ail-bind\":\"positional\""), "manifest positional: {mout}");
+    // single object-shaped parameter is flattened (MCP/tool-call friendly)
+    assert!(mout.contains("\"name\":\"echo\"") && mout.contains("\"x-ail-bind\":\"shape\""), "manifest shape: {mout}");
+    assert!(!mout.contains("\"name\":\"helper\""), "plain lambda must not become an action: {mout}");
+
+    // static arity: immediate lambda + let-bound lambda + gui_dispatch hint
+    let bad1 = dir.join("bad1.ail");
+    fs::write(&bad1, "x = ((a, b) => a + b)(1)\n").unwrap();
+    let (code, out, _) = run(&["check", bad1.to_str().unwrap()]);
+    assert_eq!(code, 15, "immediate lambda check: {out}");
+    assert!(out.contains("lambda expects 2 args, got 1") && out.contains("\"hint\":"), "immediate lambda: {out}");
+
+    let bad2 = dir.join("bad2.ail");
+    fs::write(&bad2, "y = (let f = (a, b) => a + b in f(1))\n").unwrap();
+    let (code, out, _) = run(&["check", bad2.to_str().unwrap()]);
+    assert_eq!(code, 15, "let lambda check: {out}");
+    assert!(out.contains("expects 2 args, got 1"), "let lambda: {out}");
+
+    let bad3 = dir.join("bad3.ail");
+    fs::write(&bad3, "use \"std/gui\" as gui\nv = st => []\nu = (st, e) => st\na = gui::gui_app(\"x\", {}, v, u)\nb = gui::gui_dispatch(a, \"inc\")\n").unwrap();
+    let (code, out, _) = run(&["check", bad3.to_str().unwrap()]);
+    assert_eq!(code, 15, "gui dispatch check: {out}");
+    assert!(out.contains("expects 3 args, got 2") && out.contains("gui_click"), "gui hint: {out}");
+}
+
+#[test]
+fn std_app_cli_dual_mode_and_aot() {
+    let dir = tmp_dir("stdapp");
+    let src = r#"use "std/app" as app
+spec = {name: "counter", version: "0.2.0", description: "demo", actions: [
+  {name: "add", description: "add one", inputSchema: {type: "object", properties: {n: {type: "number"}}, required: ["n"]}},
+  {name: "boom", description: "always fails"}
+]}
+dispatch = (action, payload) => when action {
+  "add" => payload["n"] + 1,
+  "boom" => fail("kaboom", "args"),
+  _ => fail("unknown action " + str(action), "args")
+}
+app::app_main(spec, dispatch)
+"#;
+    let plan = write_plan(&dir, src);
+    let p = plan.to_str().unwrap();
+    let (code, out, err) = run(&["run", p, "--", "--describe"]);
+    assert_eq!(code, 0, "describe stderr: {err}");
+    assert!(out.contains("\"format\":\"ail.manifest.v1\"") && out.contains("\"name\":\"counter\"") && out.contains("\"add\""), "describe: {out}");
+    let (code, out, err) = run(&["run", p, "--", "--json", "add", "{\"n\": 41}"]);
+    assert_eq!(code, 0, "json stderr: {err}");
+    assert_eq!(out.trim(), "{\"ok\":true,\"result\":42}", "json result: {out}");
+    let (code, out, _) = run(&["run", p, "--", "add", "{\"n\": 4}"]);
+    assert_eq!(code, 0);
+    assert_eq!(out.trim(), "5", "human result: {out}");
+    let (code, out, _) = run(&["run", p, "--", "--json", "boom", "{}"]);
+    assert_eq!(code, 13, "boom exit: {out}");
+    assert!(out.contains("\"ok\":false") && out.contains("\"error\"") && out.contains("E_ARGS"), "boom envelope: {out}");
+    let (code, out, _) = run(&["run", p, "--", "--json", "add", "{bad"]);
+    assert_eq!(code, 13, "bad payload exit: {out}");
+    assert!(out.contains("\"ok\":false") && out.contains("E_ARGS"), "bad payload envelope: {out}");
+
+    let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
+    assert_eq!(bc, 0, "std/app AOT build failed: {be}");
+    let d = Command::new(&aot_bin).arg("--describe").output().unwrap();
+    assert!(d.status.success() && String::from_utf8_lossy(&d.stdout).contains("\"name\":\"counter\""), "aot describe");
+    let j = Command::new(&aot_bin).args(["--json", "add", "{\"n\":41}"]).output().unwrap();
+    assert_eq!(j.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&j.stdout).trim(), "{\"ok\":true,\"result\":42}");
+    // AOT binary itself is a stdio MCP server via --mcp
+    use std::io::Write;
+    let mut mcp = Command::new(&aot_bin).arg("--mcp")
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        .spawn().unwrap();
+    {
+        let sin = mcp.stdin.as_mut().unwrap();
+        writeln!(sin, "{}", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#).unwrap();
+        writeln!(sin, "{}", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"n":41}}}"#).unwrap();
+    }
+    let mo = mcp.wait_with_output().unwrap();
+    assert!(mo.status.success(), "aot mcp stderr: {}", String::from_utf8_lossy(&mo.stderr));
+    let ms = String::from_utf8_lossy(&mo.stdout);
+    assert!(ms.contains("\"text\":\"42\"") && ms.contains("\"isError\":false"), "aot mcp stdout: {ms}");
+}
+
+#[test]
+fn mcp_stdio_server_lists_and_calls_actions() {
+    use std::io::Write;
+    let dir = tmp_dir("mcp");
+    let plan = write_plan(&dir, r#"add: fn(record{n: number}) => number = r => r["n"] + 1
+ping: fn() => string = fn() => "pong"
+boom: fn() => string = fn() => fail("bad", "user")
+hidden = x => x * 2
+"#);
+    let mut child = Command::new(bin())
+        .args(["mcp", plan.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#).unwrap();
+        writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
+        writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add","arguments":{"n":41}}}"#).unwrap();
+        writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ping","arguments":{}}}"#).unwrap();
+        writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"boom","arguments":{}}}"#).unwrap();
+        writeln!(stdin, "{}", r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "mcp stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 6, "expected 6 responses (notification silent): {stdout}");
+    assert!(lines[0].contains("\"protocolVersion\":\"2024-11-05\"") && lines[0].contains("\"tools\""), "init: {}", lines[0]);
+    assert!(lines[1].contains("\"add\"") && lines[1].contains("\"ping\"") && !lines[1].contains("hidden"), "tools/list: {}", lines[1]);
+    assert!(lines[2].contains("\"text\":\"42\"") && lines[2].contains("\"isError\":false"), "add call: {}", lines[2]);
+    assert!(lines[3].contains("\"text\":\"pong\"") && lines[3].contains("\"isError\":false"), "ping call: {}", lines[3]);
+    assert!(lines[4].contains("\"isError\":true") && lines[4].contains("E_USER"), "boom call: {}", lines[4]);
+    assert!(lines[5].contains("\"isError\":true") && lines[5].contains("unknown tool"), "unknown tool: {}", lines[5]);
+}
+
+#[test]
+fn gui_manifest_state_endpoints_and_native_bridge() {
+    let dir = tmp_dir("guibridge");
+    let headless = write_plan(&dir, r##"use "std/gui" as gui
+view = st => gui::gui_window("Counter", [gui::gui_label("N=" + str(st["n"]), {}), gui::gui_button("+", "inc", {}), gui::gui_select("mode", "a", ["a", "b"], "set_mode", {})], {})
+update = (st, ev) => when ev["action"] { "inc" => merge(st, {n: st["n"] + 1}), "set_mode" => merge(st, {mode: ev["payload"]}), _ => st }
+app = gui::gui_app("Counter", {n: 0, mode: "a"}, view, update)
+m = gui::gui_manifest(app)
+ok = verify(m["format"] == "ail.gui.manifest.v1" and len(m["actions"]) == 2 and m["stateSchema"]["properties"]["n"]["type"] == "number" and any(m["actions"], a => a["name"] == "set_mode" and a["payloadSchema"]["enum"] == ["a", "b"]), "manifest shape")
+print("MANIFEST", json(m))
+"##);
+    let (code, out, err) = run(&["run", headless.to_str().unwrap()]);
+    assert_eq!(code, 0, "gui manifest stderr: {err}");
+    assert!(out.contains("\"format\":\"ail.gui.manifest.v1\"") && out.contains("\"payloadSchema\"") && out.contains("\"stateSchema\""), "manifest: {out}");
+
+    // Server bridge: manifest + state.json + event dispatch + structured errors
+    let port = alloc_ports(1)[0];
+    let srv_src = r##"use "std/gui" as gui
+view = st => gui::gui_window("Counter", [gui::gui_label("N=" + str(st["n"]), {}), gui::gui_button("+", "inc", {})], {})
+update = (st, ev) => when ev["action"] { "inc" => merge(st, {n: st["n"] + 1}), "boom" => fail("kaboom", "user"), _ => st }
+app = gui::gui_app("Counter", {n: 0}, view, update)
+r = gui::gui_serve(app, {port: __PORT__, max_requests: 6, timeout_ms: 8000})
+print("SERVED", json(r))
+"##.replace("__PORT__", &port.to_string());
+    let srv = write_plan(&dir, &srv_src);
+    let child = Command::new(bin()).args(["run", srv.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let r1 = new_http_req(port, "GET /manifest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", true);
+    assert!(r1.contains("\"protocol\":\"ail.gui.bridge.v1\"") && r1.contains("\"inc\"") && r1.contains("\"state\":\"/state.json\""), "manifest resp: {r1}");
+    let r2 = new_http_req(port, "GET /state.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", false);
+    assert!(r2.contains("\"ok\":true") && r2.contains("\"state\":{\"n\":0}") && r2.contains("\"accessibility\""), "state resp: {r2}");
+    let body = "{\"action\":\"inc\",\"payload\":null}";
+    let req = format!("POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+    let r3 = new_http_req(port, &req, false);
+    assert!(r3.contains("\"ok\":true") && r3.contains("N=1"), "event resp: {r3}");
+    let r4 = new_http_req(port, "GET /state.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", false);
+    assert!(r4.contains("\"state\":{\"n\":1}"), "state after event: {r4}");
+    let b2 = "{\"action\":\"boom\",\"payload\":null}";
+    let req2 = format!("POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b2.len(), b2);
+    let r5 = new_http_req(port, &req2, false);
+    assert!(r5.contains("\"ok\":false") && r5.contains("\"code\":\"E_USER\"") && r5.contains("\"error\":\"kaboom\""), "boom resp: {r5}");
+    let b3 = "not-json";
+    let req3 = format!("POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b3.len(), b3);
+    let r6 = new_http_req(port, &req3, false);
+    assert!(r6.contains("\"ok\":false") && r6.contains("\"code\":"), "bad json resp: {r6}");
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "gui server failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"served\":6"), "served: {}", String::from_utf8_lossy(&out.stdout));
+
+    // Native window bridge under Xvfb (same state cell for window + HTTP)
+    let have = Command::new("sh").arg("-c").arg("command -v xvfb-run >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1").status().map(|s| s.success()).unwrap_or(false);
+    if have {
+        let nport = alloc_ports(1)[0];
+        let nout = dir.join("native_state.json");
+        let nsrc = r##"use "std/gui" as gui
+view = st => gui::gui_window("Bridge", [gui::gui_label("N=" + str(st["n"]), {}), gui::gui_button("+", "inc", {})], {})
+update = (st, ev) => when ev["action"] { "inc" => merge(st, {n: st["n"] + 1}), _ => st }
+app = gui::gui_app("Bridge", {n: 0}, view, update)
+final = gui::gui_native_run(app, {backend: "x11", timeout_ms: 2200, bridge_port: __PORT__})
+write_json("__OUT__", gui::gui_state(final))
+"##.replace("__PORT__", &nport.to_string()).replace("__OUT__", nout.to_str().unwrap());
+        let nplan = dir.join("native_bridge.ail");
+        fs::write(&nplan, nsrc).unwrap();
+        let mut child = Command::new("xvfb-run").arg("-a").arg(bin()).args(["run", nplan.to_str().unwrap()])
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let m = new_http_req(nport, "GET /manifest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", true);
+        assert!(m.contains("\"inc\""), "native manifest: {m}");
+        let body = "{\"action\":\"inc\",\"payload\":null}";
+        let req = format!("POST /event HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+        let ev = new_http_req(nport, &req, false);
+        assert!(ev.contains("\"ok\":true") && ev.contains("N=1"), "native event: {ev}");
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "native bridge failed: {}", String::from_utf8_lossy(&out.stderr));
+        let st = fs::read_to_string(&nout).unwrap();
+        assert!(st.contains("\"n\":1"), "native final state: {st}");
+    }
+}

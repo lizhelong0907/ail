@@ -235,7 +235,44 @@ Speaks LSP over stdin/stdout (Content-Length framing, no external crates):
 - `textDocument/documentSymbol`: top-level nodes of the current buffer (kind Function, contract as `detail`).
 - `shutdown` → `null`, `exit` → closes; unknown request methods return JSON-RPC `-32601`.
 
-## `ail doc <file.ail> [-o out.md]`
+## `ail doc <file.ail> [--json] [-o out.md]`
+
+- Default: Markdown reference (types, node contracts, deps, source snippets).
+- `--json`: machine reference (`format: "ail.doc.v1"`) with `types`, `nodes`
+  (contract, JSON Schema, deps, source, action flag), `actions` and `$defs`.
+  Contracts map to JSON Schema 2020-12: records/interfaces allow extra fields,
+  `T?`→`anyOf(T,null)`, unions→`anyOf`, bytes→base64 string, `fn`→`x-ail-*`
+  metadata. Action `inputSchema` flattens a single object parameter, otherwise
+  wraps positional arguments in an object keyed by lambda parameter names
+  (`x-ail-bind: "shape"|"positional"`).
+
+## `ail manifest <file.ail> [-o out.json]`
+
+Emits `format: "ail.manifest.v1"` with `{name, file, actions, $defs}`.
+Top-level nodes whose contract is `fn(...) => ...` become actions with
+`inputSchema`/`outputSchema`; plain lambdas are not exported. This is the
+static source of truth for CLI/MCP/tooling discovery.
+
+## `ail mcp <file.ail>` — stdio MCP server
+
+Reads newline-delimited JSON-RPC 2.0 (also accepts `Content-Length` framing)
+and exposes each local `fn`-contract node as an MCP tool:
+`initialize`, `ping`, `tools/list`, `tools/call`. Calls build a pruned plan
+(action + its dependency closure) and run it in-process, so unrelated nodes and
+their stdout side effects do not run; tool failures return
+`{content:[{type:"text",text:<error JSON>}], isError:true}`. For a compiled
+binary, use `std/app`'s `--mcp` mode.
+
+## `std/app` — dual-mode CLI convention
+
+`use "std/app" as app` + `app::app_main(spec, dispatch)`:
+`--describe` prints the manifest; `--json <action> [payload-json]` prints
+`{ok:true,result}` or `{ok:false,error}` (exit 10/15/13 by error class);
+`--mcp` serves the same actions over stdio MCP; `<action> [payload]` is the
+human mode; `--help` prints usage. `dispatch(action, payload)` is the single
+handler shared by all modes. See `docs/DUAL_USE.md`.
+
+## `ail doc <file.ail> [-o out.md]` (legacy heading, same command)
 
 Generates a markdown reference from a plan: imports, `## Types` (`type Name = ...`), then
 `## Nodes` with each node's contract, line, dependency list (referenced plan nodes, lambda/let-bound
@@ -266,6 +303,10 @@ contract_failures}]}` (`-n N` limits `top`, default 20). Lines with `"contract":
 
 
 ## Native GUI backends
+
+`gui_native_run(app, opts)` accepts `bridge_port` / `bridge: true` to start the
+HTTP bridge (`/manifest`, `/state.json`, `/event`) over the same state cell as
+the native window; Win32/X11/Wayland/Cocoa loops repaint on a revision change.
 
 x11 uses libX11 directly (Xvfb/xdotool tested). Windows uses user32/gdi32 on Windows and requires libffi-8.dll for FFI/callbacks (Git for Windows ships it; set AIL_LIBFFI if installed elsewhere; the loader also checks Program Files Git/MSYS2 paths). `gui_native_run(app, opts)` auto-selects Win32 on Windows and X11 elsewhere; opts `backend: "win32" | "x11"` overrides. Windows GUI test is in `tests/portable.rs` (Win32 message loop, real clicks, Esc close).
 

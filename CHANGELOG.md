@@ -2,6 +2,30 @@
 
 ## 0.1.0 — AIL prototype
 
+### Dual-use apps (human + AI)
+- Added `src/schema.rs` + `ail doc --json` (`ail.doc.v1`) and `ail manifest`
+  (`ail.manifest.v1`): contracts → JSON Schema 2020-12 subset, fn-contract
+  nodes as actions with `inputSchema`/`outputSchema`, type aliases `$defs`.
+- Added `ail mcp <file.ail>`: stdio MCP JSON-RPC 2.0 server (`initialize`,
+  `ping`, `tools/list`, `tools/call`) executing each action in a pruned
+  dependency-closure plan with structured `isError` results.
+- Added `std/app` (`app_main`, `app_manifest`, `app_describe`, `app_usage`,
+  `app_mcp_serve`): `--describe` / `--json` / `--mcp` + human mode from one
+  `spec`/`dispatch`; embedded in interp and AOT.
+- Extended `std/gui`: `gui_manifest(app)` (actions + payload schemas + inferred
+  state schema), `gui_serve` `GET /manifest` + `GET /state.json` (existing
+  `/`, `/state`, `/event` unchanged; event errors now include code/node/line/data),
+  shared-state app wrapper and `gui_native_run(app, {bridge_port: N})` bridge
+  across Win32/X11/Wayland/Cocoa backends with revision-based repaint.
+- Static checks: immediate lambda calls, let-bound lambda calls, interface-field
+  calls and `gui_dispatch` arity are caught by `ail check`; arity errors may
+  carry a structured `hint` field (JSON shape unchanged when absent).
+- Tests: `doc_json_manifest_contract_schemas_and_static_arity_hints`,
+  `std_app_cli_dual_mode_and_aot`, `mcp_stdio_server_lists_and_calls_actions`,
+  `gui_manifest_state_endpoints_and_native_bridge`; docs `docs/DUAL_USE.md`,
+  README/TOOLING/STDLIB/AI_PROMPT/AI_MANUAL updated.
+
+
 ### One-command installer script
 - Added root `install.sh` (Linux/macOS, POSIX sh): local checkout install (`--local [BINARY]`, builds with cargo if
   missing), source build (`--source`), and release download (default GitHub origin derived base or
@@ -98,7 +122,7 @@
   `ail.exe`, `libffi-8.dll`, `native_driver.ps1` and `accept.ps1` in `/mnt/d/test/wow`.
 - Final documentation/gap checklist closeout: corrected stale entries (TLS 1.0/1.1 already done,
   DataFrame/autodiff/stdlib done, error registry 70 codes, builtin count 358), recorded Step 6 status
-  and remaining external/deferred items in `/home/lizhe/ail-gap-checklist.md` and `ail-finish-plan.md`.
+  and remaining external/deferred items are summarized in `docs/ROADMAP.md`.
 
 ### ML tensor graph + interpreter register-loop performance
 - New `std/tensor.ail` (embedded as `STD_TENSOR`, loaded with `use "std/tensor" as t`): pure-AIL CPU

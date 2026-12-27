@@ -20,10 +20,13 @@
 #       is set without DISPLAY, X11 (libX11) otherwise; opts {backend?: "win32"|"wayland"|"x11"|"cocoa",
 #       title?, width?, height?, timeout_ms?}; dispatches clicks to matching widget actions, Esc or close
 #       terminates; returns the final app (state after events); E_GUI if backend/display unavailable.
+#     gui_manifest(app) -> self-describing JSON map: actions + payloadSchema + stateSchema
 #     gui_serve(app, opts) -> starts an HTTP server (default 127.0.0.1:8080):
-#         GET  /         full HTML app
-#         GET  /state    HTML fragment
-#         POST /event    JSON {action, payload} -> {ok, html} (or {ok:false, error})
+#         GET  /              full HTML app
+#         GET  /state         HTML fragment
+#         GET  /state.json    JSON {ok, title, state, accessibility}  (AI-readable snapshot)
+#         GET  /manifest      JSON {format, name, actions, stateSchema, endpoints} (self-describing)
+#         POST /event         JSON {action, payload} -> {ok, html} (or {ok:false, error, code, node, line})
 #       opts: {host?, port?, max_requests?, timeout_ms?} (forwarded to http_serve)
 #   `gui_serve` blocks until max_requests/timeout/cancel; launch it in `task(...)` or in its own plan.
 #   Errors: fail(..., "gui") -> E_GUI.
@@ -184,8 +187,27 @@ gui_app = (title, initial_state, view_fn, update_fn) => (
 )
 
 gui_state = app => (
-  when app { m: map => when has(m, "state") and has(m, "view") and has(m, "update") { true => m["state"], false => fail("gui_state: not a gui app (use gui_app)", "gui") }, _ => fail("gui_state: not a gui app (use gui_app)", "gui") }
+  when app {
+    m: map => when has(m, "_state_cell") {
+      true => when has(m, "view") and has(m, "update") { true => cell_get(m["_state_cell"]), false => fail("gui_state: not a gui app (use gui_app)", "gui") },
+      false => when has(m, "state") and has(m, "view") and has(m, "update") { true => m["state"], false => fail("gui_state: not a gui app (use gui_app)", "gui") }
+    },
+    _ => fail("gui_state: not a gui app (use gui_app)", "gui")
+  }
 )
+
+# Shared-state app wrapper used by native windows with an HTTP bridge: both the
+# native loop and the HTTP handler read/write `_state_cell`; `_rev_cell` lets
+# the native loop repaint when the other side changed state.
+_g_shared_app = (app, state_c, rev_c) => (
+  let _ = gui_state(app) in
+  merge(app, {_state_cell: state_c, _rev_cell: rev_c})
+)
+
+gui_rev = app => when app {
+  m: map => when has(m, "_rev_cell") { true => cell_get(m["_rev_cell"]), false => 0 },
+  _ => 0
+}
 
 gui_tree = app => (
   let st = gui_state(app) in
@@ -193,10 +215,17 @@ gui_tree = app => (
 )
 
 gui_dispatch = (app, action, payload) => (
-  let _ = gui_state(app) in
+  let cur = gui_state(app) in
   let ev = {action: action, payload: payload} in
-  let ns = app["update"](app["state"], ev) in
-  merge(app, {state: ns})
+  let ns = app["update"](cur, ev) in
+  when has(app, "_state_cell") {
+    true => (
+      let _ = cell_set(app["_state_cell"], ns) in
+      let _ = when has(app, "_rev_cell") { true => cell_update(app["_rev_cell"], n => n + 1), false => nil } in
+      app
+    ),
+    false => merge(app, {state: ns})
+  }
 )
 
 # Convenience 2-arg dispatcher for actions without a payload (AIL lambdas have fixed arity).
@@ -301,9 +330,82 @@ gui_accessibility = app => (
   vec_to_list(acc)
 )
 
+# ---- self-describing manifest (AI + human consumers) ----
+
+_g_schema = (v, depth) => when depth > 6 {
+  true => {},
+  false => when v {
+    n: number => {type: "number"},
+    s: string => {type: "string"},
+    b: bool => {type: "boolean"},
+    nil => {type: "null"},
+    xs: list => {type: "array", items: when len(xs) > 0 { true => _g_schema(xs[0], depth + 1), _ => {} }},
+    m: map => {type: "object", properties: fold(keys(m), {}, fn(acc, k) => put(acc, k, _g_schema(m[k], depth + 1))), required: keys(m), additionalProperties: true},
+    _ => {}
+  }
+}
+
+_g_action_schema = node => when node {
+  m: map => when get_or(m, "type", "") {
+    "button" => {name: str(get_or(m, "action", "")), role: "button", label: str(get_or(m, "label", "Button")), payloadSchema: {anyOf: [{type: "string"}, {type: "null"}]}},
+    "input" => {name: str(get_or(m, "action", "")), role: "textbox", label: str(get_or(m, "name", "")), payloadSchema: {type: "string"}},
+    "textarea" => {name: str(get_or(m, "action", "")), role: "textbox", label: str(get_or(m, "name", "")), payloadSchema: {type: "string"}},
+    "select" => {name: str(get_or(m, "action", "")), role: "combobox", label: str(get_or(m, "name", "")), payloadSchema: {type: "string", enum: map(get_or(m, "options", []), o => _g_option(o)[0])}},
+    "checkbox" => {name: str(get_or(m, "action", "")), role: "checkbox", label: str(get_or(m, "text", get_or(m, "name", ""))), payloadSchema: {type: "boolean"}},
+    "radio" => {name: str(get_or(m, "action", "")), role: "radio", label: str(get_or(m, "text", get_or(m, "value", ""))), payloadSchema: {type: "string"}},
+    "slider" => (
+      let base = {type: "number"} in
+      let with_min = when get_or(m, "min", nil) != nil { true => put(base, "minimum", get_or(m, "min", 0)), false => base } in
+      let with_max = when get_or(m, "max", nil) != nil { true => put(with_min, "maximum", get_or(m, "max", 100)), false => with_min } in
+      {name: str(get_or(m, "action", "")), role: "slider", label: str(get_or(m, "name", "")), payloadSchema: with_max}
+    ),
+    "tabs" => {name: str(get_or(m, "action", "")), role: "tablist", label: "tabs", payloadSchema: {type: "string", enum: map(get_or(m, "tabs", []), t => str(get_or(t, "id", "")))}},
+    "modal" => {name: str(get_or(m, "close_action", "")), role: "dialog-close", label: str(get_or(m, "title", "")), payloadSchema: {type: "null"}},
+    _ => nil
+  },
+  _ => nil
+}
+
+_g_collect_actions = (node, acc) => when node {
+  m: map => (
+    let rec = _g_action_schema(m) in
+    let _ = when rec != nil {
+      true => (let nm = rec["name"] in when nm != "" { true => when dict_has(acc, nm) { true => nil, false => dict_set(acc, nm, rec) }, false => nil }),
+      false => nil
+    } in
+    let ty = get_or(m, "type", "") in
+    let kids = when ty == "tabs" { true => flat_map(get_or(m, "tabs", []), t => get_or(t, "children", [])), false => get_or(m, "children", []) } in
+    let _ = fold(kids, nil, fn(_, c) => (let _ = _g_collect_actions(c, acc) in nil)) in
+    nil
+  ),
+  _ => nil
+}
+
+gui_manifest = app => (
+  let st = gui_state(app) in
+  let acc = dict_new() in
+  let _ = _g_collect_actions(gui_tree(app), acc) in
+  {
+    format: "ail.gui.manifest.v1",
+    name: str(get_or(app, "title", "AIL GUI")),
+    title: str(get_or(app, "title", "AIL GUI")),
+    actions: values(dict_to_map(acc)),
+    stateSchema: _g_schema(st, 0)
+  }
+)
+
+_g_state_json = app => {
+  ok: true,
+  title: str(get_or(app, "title", "AIL GUI")),
+  state: gui_state(app),
+  accessibility: gui_accessibility(app)
+}
+
 # ---- HTTP server ----
 
 _g_html_response = html => {status: 200, headers: {"Content-Type": "text/html; charset=utf-8"}, body: html}
+
+_g_json_response = obj => {status: 200, headers: {"Content-Type": "application/json; charset=utf-8"}, body: json(obj)}
 
 _g_event_response = (st, body) => attempt(
   fn() => (
@@ -313,20 +415,42 @@ _g_event_response = (st, body) => attempt(
     let updated = cell_update(st, old => gui_dispatch(old, action, payload)) in
     {status: 200, headers: {"Content-Type": "application/json"}, body: json({ok: true, html: gui_render(updated)})}
   ),
-  e => {status: 400, headers: {"Content-Type": "application/json"}, body: json({ok: false, error: e["msg"]})}
+  e => {status: 400, headers: {"Content-Type": "application/json"}, body: json({
+    ok: false,
+    error: e["msg"],
+    code: get_or(e, "code", "E_RUNTIME"),
+    node: get_or(e, "node", nil),
+    line: get_or(e, "line", nil),
+    data: get_or(e, "data", nil)
+  })}
+)
+
+_g_serve_cell = (st, opts) => (
+  let port = get_or(opts, "port", 8080) in
+  let handler = req => (
+    let path = str(get_or(req, "path", "/")) in
+    when path {
+      p if p == "/" => _g_html_response(gui_render_html(cell_get(st))),
+      p if p == "/state" => _g_html_response(gui_render(cell_get(st))),
+      p if p == "/state.json" or startswith(p, "/state.json?") => _g_json_response(_g_state_json(cell_get(st))),
+      p if p == "/manifest" or startswith(p, "/manifest?") => (
+        let m = merge(gui_manifest(cell_get(st)), {
+          protocol: "ail.gui.bridge.v1",
+          endpoints: {root: "/", stateHtml: "/state", state: "/state.json", manifest: "/manifest", event: "/event"},
+          event: {method: "POST", contentType: "application/json", request: "{action, payload}"}
+        }) in
+        _g_json_response(m)
+      ),
+      p if p == "/event" or startswith(p, "/event?") => _g_event_response(st, str(get_or(req, "body", "{}"))),
+      _ => {status: 404, headers: {"Content-Type": "text/plain"}, body: "not found"}
+    }
+  ) in
+  http_serve(port, handler, {host: get_or(opts, "host", "127.0.0.1"), max_requests: get_or(opts, "max_requests", 0), timeout_ms: get_or(opts, "timeout_ms", 30000)})
 )
 
 gui_serve = (app, opts) => (
   let _ = gui_state(app) in
-  let port = get_or(opts, "port", 8080) in
-  let st = cell(app) in
-  let handler = req => when get_or(req, "path", "/") {
-    path if path == "/" => _g_html_response(gui_render_html(cell_get(st))),
-    path if path == "/state" => _g_html_response(gui_render(cell_get(st))),
-    path if path == "/event" or startswith(path, "/event?") => _g_event_response(st, str(get_or(req, "body", "{}"))),
-    _ => {status: 404, headers: {"Content-Type": "text/plain"}, body: "not found"}
-  } in
-  http_serve(port, handler, {host: get_or(opts, "host", "127.0.0.1"), max_requests: get_or(opts, "max_requests", 0), timeout_ms: get_or(opts, "timeout_ms", 30000)})
+  _g_serve_cell(cell(app), opts)
 )
 
 # ---------------- Native X11 window backend (FFI to libX11) ----------------
@@ -564,35 +688,40 @@ _g_x11_run = (app, opts) => (
       let ev = ffi_alloc(256) in
       let r0 = _g_x11_draw(lib, d, win, gc, app, width, height) in
       let final = loop_while(
-        {app: app, rects: r0, running: true, start: now_ms(), clicks: 0},
+        {app: app, rects: r0, running: true, start: now_ms(), clicks: 0, rev: gui_rev(app)},
         fn(s) => s["running"] and now_ms() - s["start"] < timeout_ms,
         fn(s) => (
+          let rv = gui_rev(s["app"]) in
+          let s0 = when rv != s["rev"] {
+            true => (let r = _g_x11_draw(lib, d, win, gc, s["app"], width, height) in merge(s, {rects: r, rev: rv})),
+            false => s
+          } in
           let pend = ffi_call(lib, "XPending", "int(ptr)", [d]) in
           when pend > 0 {
             true => (
               let _ = ffi_call(lib, "XNextEvent", "int(ptr, ptr)", [d, ev]) in
               let typ = ffi_get(ev, "int") in
               when typ {
-                12 => (let r = _g_x11_draw(lib, d, win, gc, s["app"], width, height) in merge(s, {rects: r})),
-                17 => merge(s, {running: false}),
+                12 => (let r = _g_x11_draw(lib, d, win, gc, s0["app"], width, height) in merge(s0, {rects: r})),
+                17 => merge(s0, {running: false}),
                 4 => (
                   let px = ffi_get(ev + 64, "int") in
                   let py = ffi_get(ev + 68, "int") in
-                  let act = _g_x11_hit(s["rects"], px, py) in
+                  let act = _g_x11_hit(s0["rects"], px, py) in
                   when act == nil {
-                    true => s,
+                    true => s0,
                     false => (
-                      let app2 = gui_dispatch(s["app"], act, nil) in
+                      let app2 = gui_dispatch(s0["app"], act, nil) in
                       let r2 = _g_x11_draw(lib, d, win, gc, app2, width, height) in
-                      {app: app2, rects: r2, running: true, start: s["start"], clicks: s["clicks"] + 1}
+                      {app: app2, rects: r2, running: true, start: s0["start"], clicks: s0["clicks"] + 1, rev: gui_rev(app2)}
                     )
                   }
                 ),
-                2 => (let kc = ffi_get(ev + 84, "int") in when kc == 9 { true => merge(s, {running: false}), _ => s }),
-                _ => s
+                2 => (let kc = ffi_get(ev + 84, "int") in when kc == 9 { true => merge(s0, {running: false}), _ => s0 }),
+                _ => s0
               }
             ),
-            false => (let _ = sleep_ms(10) in s)
+            false => (let _ = sleep_ms(10) in s0)
           }
         )
       ) in
@@ -666,6 +795,7 @@ _g_cocoa_run = (app, opts) => (
   let rects_c = cell([]) in
   let running_c = cell(true) in
   let clicks_c = cell(0) in
+  let ui_rev_c = cell(gui_rev(app)) in
   let cbs = vec_new() in
   let new_cb = (sig, f) => (let cp = ffi_callback(sig, f) in (let _ = vec_push(cbs, cp) in cp)) in
 
@@ -700,6 +830,7 @@ _g_cocoa_run = (app, opts) => (
         let built2 = _g_x11_build(app2, width, height) in
         let _ = cell_set(rects_c, built2["rects"]) in
         let _ = cell_set(clicks_c, cell_get(clicks_c) + 1) in
+        let _ = cell_set(ui_rev_c, gui_rev(app2)) in
         _g_oc1i(objc2, self, _g_oc_sel(objc2, "setNeedsDisplay:"), 1)
       )
     } in
@@ -742,6 +873,17 @@ _g_cocoa_run = (app, opts) => (
     true,
     fn(_) => cell_get(running_c) and now_ms() - start < timeout_ms,
     fn(_) => (
+      let cur_app = cell_get(state_c) in
+      let rv = gui_rev(cur_app) in
+      let _ = when rv != cell_get(ui_rev_c) {
+        true => (
+          let b = _g_x11_build(cur_app, width, height) in
+          let _ = cell_set(rects_c, b["rects"]) in
+          let _ = cell_set(ui_rev_c, rv) in
+          _g_oc1i(objc, view, _g_oc_sel(objc, "setNeedsDisplay:"), 1)
+        ),
+        false => nil
+      } in
       let ev = ffi_call(objc, "objc_msgSend", "ptr(ptr, ptr, long, ptr, ptr, int)", [nsapp, sel_next, -1, distant, mode, 1]) in
       let _ = when ev != nil and ev != 0 {
         true => (let _ = _g_oc1p(objc, nsapp, sel_send, ev) in nil),
@@ -1050,7 +1192,7 @@ _g_wl_run = (app, opts) => (
                         [["ptr", nil], ["int", 0], ["int", width], ["int", height], ["int", stride], ["int", 0]]) in
                       let start = now_ms() in
                       let final = loop_while(
-                        {app: app, rects: [], acked: false, drawn: false, clicks: 0, start: start},
+                        {app: app, rects: [], acked: false, drawn: false, clicks: 0, start: start, rev: gui_rev(app)},
                         fn(s) => cell_get(running_c) and now_ms() - s["start"] < timeout_ms,
                         fn(s) => (
                           let ps = cell_get(serial_c) in
@@ -1061,9 +1203,20 @@ _g_wl_run = (app, opts) => (
                               let _ = _g_wl_marshal(lib, surface, 1, 0, 1, 0, [["ptr", buffer], ["int", 0], ["int", 0]]) in
                               let _ = _g_wl_marshal(lib, surface, 2, 0, 1, 0, [["int", 0], ["int", 0], ["int", width], ["int", height]]) in
                               let _ = _g_wl_marshal(lib, surface, 6, 0, 1, 0, []) in
-                              merge(s, {rects: r, acked: true, drawn: true})
+                              merge(s, {rects: r, acked: true, drawn: true, rev: gui_rev(s["app"])})
                             ),
                             false => s
+                          } in
+                          let rv = gui_rev(s1["app"]) in
+                          let s1 = when s1["acked"] and rv != s1["rev"] {
+                            true => (
+                              let r = _g_wl_render(pix, width, height, s1["app"], libc) in
+                              let _ = _g_wl_marshal(lib, surface, 1, 0, 1, 0, [["ptr", buffer], ["int", 0], ["int", 0]]) in
+                              let _ = _g_wl_marshal(lib, surface, 2, 0, 1, 0, [["int", 0], ["int", 0], ["int", width], ["int", height]]) in
+                              let _ = _g_wl_marshal(lib, surface, 6, 0, 1, 0, []) in
+                              merge(s1, {rects: r, rev: rv})
+                            ),
+                            false => s1
                           } in
                           let pending = vec_to_list(clicks) in
                           let _ = vec_clear(clicks) in
@@ -1077,7 +1230,7 @@ _g_wl_run = (app, opts) => (
                                 let _ = _g_wl_marshal(lib, surface, 1, 0, 1, 0, [["ptr", buffer], ["int", 0], ["int", 0]]) in
                                 let _ = _g_wl_marshal(lib, surface, 2, 0, 1, 0, [["int", 0], ["int", 0], ["int", width], ["int", height]]) in
                                 let _ = _g_wl_marshal(lib, surface, 6, 0, 1, 0, []) in
-                                merge(acc, {app: app2, rects: r2, clicks: acc["clicks"] + 1})
+                                merge(acc, {app: app2, rects: r2, clicks: acc["clicks"] + 1, rev: gui_rev(app2)})
                               )
                             }
                           )) in
@@ -1253,9 +1406,14 @@ _g_win32_run = (app, opts) => (
       let msgp = ffi_alloc(48) in
       let r0 = _g_win32_draw(user, gdi, win, app, width, height) in
       let final = loop_while(
-        {app: app, rects: r0, running: true, start: now_ms(), clicks: 0},
+        {app: app, rects: r0, running: true, start: now_ms(), clicks: 0, rev: gui_rev(app)},
         fn(s) => s["running"] and now_ms() - s["start"] < timeout_ms,
         fn(s) => (
+          let rv = gui_rev(s["app"]) in
+          let s0 = when rv != s["rev"] {
+            true => (let r = _g_win32_draw(user, gdi, win, s["app"], width, height) in merge(s, {rects: r, rev: rv})),
+            false => s
+          } in
           let _ = fold(range(32), nil, fn(_, _) => (
             let has = ffi_call(user, "PeekMessageA", "int(ptr, ptr, uint, uint, uint)", [msgp, 0, 0, 0, 1]) in
             when has != 0 {
@@ -1273,19 +1431,19 @@ _g_win32_run = (app, opts) => (
               let px = ffi_get(sp, "long") in
               let py = ffi_get(sp + 8, "long") in
               let _ = ffi_set(sp + 16, "long", 0) in
-              let act = _g_x11_hit(s["rects"], px, py) in
+              let act = _g_x11_hit(s0["rects"], px, py) in
               when act == nil {
-                true => s,
+                true => s0,
                 false => (
-                  let app2 = gui_dispatch(s["app"], act, nil) in
+                  let app2 = gui_dispatch(s0["app"], act, nil) in
                   let r2 = _g_win32_draw(user, gdi, win, app2, width, height) in
-                  {app: app2, rects: r2, running: true, start: s["start"], clicks: s["clicks"] + 1}
+                  {app: app2, rects: r2, running: true, start: s0["start"], clicks: s0["clicks"] + 1, rev: gui_rev(app2)}
                 )
               }
             ),
             false => when ev == 2 or ev == 3 {
-              true => merge(s, {running: false}),
-              false => (let _ = sleep_ms(10) in s)
+              true => merge(s0, {running: false}),
+              false => (let _ = sleep_ms(10) in s0)
             }
           }
         )
@@ -1299,7 +1457,7 @@ _g_win32_run = (app, opts) => (
   }
 )
 
-gui_native_run = (app, opts) => (
+_g_native_backend = (app, opts) => (
   let backend = get_or(opts, "backend", nil) in
   let want_win = backend == "win32" or (backend == nil and _g_win_available()) in
   let want_cocoa = backend == "cocoa" or (backend == nil and _g_cocoa_available()) in
@@ -1317,5 +1475,29 @@ gui_native_run = (app, opts) => (
         }
       }
     }
+  }
+)
+
+gui_native_run = (app, opts) => (
+  let bridge = get_or(opts, "bridge", nil) in
+  let bport_opt = get_or(opts, "bridge_port", get_or(opts, "port", nil)) in
+  when bridge == true or bridge == "http" or bport_opt != nil {
+    true => (
+      let state_c = cell(gui_state(app)) in
+      let rev_c = cell(0) in
+      let shared = _g_shared_app(app, state_c, rev_c) in
+      let app_c = cell(shared) in
+      let port = int(get_or(opts, "bridge_port", get_or(opts, "port", 8080))) in
+      let host = get_or(opts, "host", "127.0.0.1") in
+      let native_ms = int(get_or(opts, "timeout_ms", 3000)) in
+      let serve_ms = int(get_or(opts, "bridge_timeout_ms", native_ms + 5000)) in
+      let srv = task(fn() => _g_serve_cell(app_c, {port: port, host: host, max_requests: 0, timeout_ms: serve_ms})) in
+      let _ = sleep_ms(20) in
+      let final = _g_native_backend(shared, opts) in
+      let _ = attempt(fn() => cancel(srv), e => false) in
+      let _ = attempt(fn() => await(srv), e => nil) in
+      final
+    ),
+    false => _g_native_backend(app, opts)
   }
 )

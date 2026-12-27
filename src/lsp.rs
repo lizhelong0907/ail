@@ -2,11 +2,11 @@
 //! No external crates: framing, JSON parsing (shared value::parse_json) and static checking
 //! (parser + load_plan + eval::static_check) are reused from the compiler front-end.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::ast::{Expr, Plan, TypeExpr};
+use crate::ast::{Expr, Node, Plan, TypeExpr};
 use crate::eval::{builtin_arity, static_check, AilError, BUILTINS};
 use crate::value::{json_quote, parse_json, Value};
 
@@ -340,6 +340,40 @@ pub fn run_lsp() -> i32 {
     0
 }
 
+fn jmap(pairs: Vec<(&str, Value)>) -> Value {
+    let mut m: BTreeMap<String, Value> = BTreeMap::new();
+    for (k, v) in pairs { m.insert(k.to_string(), v); }
+    Value::map(m)
+}
+
+fn node_deps_and_source(plan: &Plan, src: &str, idx: usize, node: &Node) -> (Vec<String>, String) {
+    let lines: Vec<&str> = src.lines().collect();
+    let node_names: BTreeSet<String> = plan.nodes.iter().map(|n| n.name.clone()).collect();
+    let mut ids = Vec::new();
+    expr_idents(&node.expr, &mut ids);
+    let mut deps: Vec<String> = Vec::new();
+    for id in ids {
+        if node_names.contains(&id) && id != node.name && !deps.contains(&id) { deps.push(id); }
+    }
+    let start = node.line.saturating_sub(1);
+    let mut end = lines.len();
+    for other in plan.nodes.iter().skip(idx + 1) {
+        if other.line > node.line { end = end.min(other.line - 1); }
+    }
+    for t in &plan.types { if t.line > node.line { end = end.min(t.line - 1); } }
+    let end = end.min(lines.len());
+    let snippet = lines.get(start..end).unwrap_or(&[]).join("\n");
+    (deps, snippet.trim_end().to_string())
+}
+
+fn types_defs(plan: &Plan) -> BTreeMap<String, TypeExpr> {
+    plan.types.iter().map(|t| (t.name.clone(), t.ty.clone())).collect()
+}
+
+fn doc_actions_json(plan: &Plan, defs: &BTreeMap<String, TypeExpr>) -> Vec<Value> {
+    plan.nodes.iter().filter_map(|n| crate::schema::action_schema(n, defs)).collect()
+}
+
 // ---------------- `ail doc` — markdown reference from a plan ----------------
 
 fn expr_idents(e: &Expr, out: &mut Vec<String>) {
@@ -390,16 +424,18 @@ fn pattern_binds(p: &crate::ast::Pattern, out: &mut Vec<String>) {
 pub fn run_doc(args: &[String]) -> i32 {
     let mut file: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut json_mode = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--json" => json_mode = true,
             "-o" | "--output" => { i += 1; if i >= args.len() { eprintln!("ail doc: -o needs a path"); return 2; } out_path = Some(args[i].clone()); }
             a if !a.starts_with('-') => { if file.is_none() { file = Some(a.to_string()); } }
             other => { eprintln!("ail doc: unknown option {other}"); return 2; }
         }
         i += 1;
     }
-    let Some(file) = file else { eprintln!("usage: ail doc <file.ail> [-o out.md]"); return 2; };
+    let Some(file) = file else { eprintln!("usage: ail doc <file.ail> [--json] [-o out]"); return 2; };
     let src = match std::fs::read_to_string(&file) {
         Ok(s) => s,
         Err(e) => { eprintln!("ail doc: cannot read {file}: {e}"); return 1; }
@@ -408,6 +444,56 @@ pub fn run_doc(args: &[String]) -> i32 {
         Ok(p) => p,
         Err(msg) => { eprintln!("ail doc: {file}: {msg}"); return 1; }
     };
+    if json_mode {
+        let defs = types_defs(&plan);
+        let mut types_json = Vec::new();
+        for t in &plan.types {
+            types_json.push(jmap(vec![
+                ("name", Value::str(t.name.clone())),
+                ("line", Value::Int(t.line as i64)),
+                ("ail", Value::str(format!("type {} = {}", t.name, t.ty.show()))),
+                ("schema", crate::schema::json_schema(&t.ty, &defs)),
+            ]));
+        }
+        let mut nodes_json = Vec::new();
+        for (idx, n) in plan.nodes.iter().enumerate() {
+            let (deps, source) = node_deps_and_source(&plan, &src, idx, n);
+            let contract = match &n.contract { Some(c) => Value::str(c.show()), None => Value::Nil };
+            let contract_schema = match &n.contract {
+                Some(c) => crate::schema::json_schema(c, &defs),
+                None => Value::Nil,
+            };
+            let deps_val = Value::list(deps.iter().map(|d| Value::str(d.clone())).collect());
+            nodes_json.push(jmap(vec![
+                ("name", Value::str(n.name.clone())),
+                ("line", Value::Int(n.line as i64)),
+                ("contract", contract),
+                ("schema", contract_schema),
+                ("deps", deps_val),
+                ("source", Value::str(source)),
+                ("action", Value::Bool(matches!(n.contract, Some(TypeExpr::Fn(..))))),
+            ]));
+        }
+        let root = jmap(vec![
+            ("format", Value::str("ail.doc.v1")),
+            ("file", Value::str(file.clone())),
+            ("types", Value::list(types_json)),
+            ("nodes", Value::list(nodes_json)),
+            ("actions", Value::list(doc_actions_json(&plan, &defs))),
+            ("$defs", crate::schema::defs_schema(&plan)),
+        ]);
+        let text = match root.to_json() {
+            Ok(t) => t,
+            Err(e) => { eprintln!("ail doc: json encode failed: {e}"); return 1; }
+        };
+        return match out_path {
+            Some(p) => match std::fs::write(&p, &text) {
+                Ok(()) => { println!("wrote {p} ({} bytes)", text.len()); 0 }
+                Err(e) => { eprintln!("ail doc: cannot write {p}: {e}"); 1 }
+            },
+            None => { println!("{text}"); 0 }
+        };
+    }
     let lines: Vec<&str> = src.lines().collect();
     let node_names: BTreeSet<String> = plan.nodes.iter().map(|n| n.name.clone()).collect();
     let mut md = String::new();
@@ -441,15 +527,7 @@ pub fn run_doc(args: &[String]) -> i32 {
         }
         if deps.is_empty() { md.push_str("- deps: none\n"); }
         else { md.push_str(&format!("- deps: {}\n", deps.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", "))); }
-        // Source snippet: from this node's line to the line before the next node/type declaration.
-        let start = n.line.saturating_sub(1);
-        let mut end = lines.len();
-        for other in plan.nodes.iter().skip(idx + 1) {
-            if other.line > n.line { end = end.min(other.line - 1); }
-        }
-        for t in &plan.types { if t.line > n.line { end = end.min(t.line - 1); } }
-        let end = end.min(lines.len());
-        let snippet = lines.get(start..end).unwrap_or(&[]).join("\n");
+        let (_, snippet) = node_deps_and_source(&plan, &src, idx, n);
         if !snippet.trim().is_empty() {
             md.push_str(&format!("\n```ail\n{}\n```\n", snippet.trim_end()));
         }
@@ -463,4 +541,48 @@ pub fn run_doc(args: &[String]) -> i32 {
         None => print!("{md}"),
     }
     0
+}
+
+/// `ail manifest <file.ail> [-o out.json]` — machine-readable action manifest.
+pub fn run_manifest(args: &[String]) -> i32 {
+    let mut file: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => { i += 1; if i >= args.len() { eprintln!("ail manifest: -o needs a path"); return 2; } out_path = Some(args[i].clone()); }
+            a if !a.starts_with('-') => { if file.is_none() { file = Some(a.to_string()); } }
+            other => { eprintln!("ail manifest: unknown option {other}"); return 2; }
+        }
+        i += 1;
+    }
+    let Some(file) = file else { eprintln!("usage: ail manifest <file.ail> [-o out.json]"); return 2; };
+    let src = match std::fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) => { eprintln!("ail manifest: cannot read {file}: {e}"); return 1; }
+    };
+    let plan = match crate::parser::parse(&src) {
+        Ok(p) => p,
+        Err(msg) => { eprintln!("ail manifest: {file}: {msg}"); return 1; }
+    };
+    let defs = types_defs(&plan);
+    let stem = Path::new(&file).file_stem().and_then(|s| s.to_str()).unwrap_or("app").to_string();
+    let root = jmap(vec![
+        ("format", Value::str("ail.manifest.v1")),
+        ("name", Value::str(stem)),
+        ("file", Value::str(file.clone())),
+        ("actions", Value::list(doc_actions_json(&plan, &defs))),
+        ("$defs", crate::schema::defs_schema(&plan)),
+    ]);
+    let text = match root.to_json() {
+        Ok(t) => t,
+        Err(e) => { eprintln!("ail manifest: json encode failed: {e}"); return 1; }
+    };
+    match out_path {
+        Some(p) => match std::fs::write(&p, &text) {
+            Ok(()) => { println!("wrote {p} ({} bytes)", text.len()); 0 }
+            Err(e) => { eprintln!("ail manifest: cannot write {p}: {e}"); 1 }
+        },
+        None => { println!("{text}"); 0 }
+    }
 }

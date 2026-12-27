@@ -8,7 +8,9 @@ mod eval;
 mod sandbox_os;
 mod lexer;
 mod lsp;
+mod mcp;
 mod parser;
+mod schema;
 mod stdlib;
 mod value;
 
@@ -22,26 +24,56 @@ use value::{parse_json, Value};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn usage() -> ! {
+const COMMAND_USAGE: &[(&str, &str)] = &[
+    ("run", "ail run <file.ail> [--holes holes.json] [--resolve-cmd CMD] [--sandbox POLICY] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]"),
+    ("check", "ail check <file.ail>"),
+    ("build", "ail build <file.ail> -o <out> [--holes holes.json] [--sandbox POLICY] [--opt-level 0..3|--fast] [--target TRIPLE] [--windows-subsystem|--gui] [--icon FILE.ico] [--emit-rs FILE]   (AOT: generate Rust and compile with rustc)"),
+    ("test", "ail test <file-or-dir>... [--sandbox POLICY]   run plans, print JSON summary"),
+    ("fmt", "ail fmt [--write|-w] [--check] <file.ail>"),
+    ("repl", "ail repl                             interactive/pipe expression + assignment REPL"),
+    ("profile", "ail profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL_TRACE"),
+    ("add", "ail add <alias> <file-or-dir|url|name[@version]> [--sha256 HEX] [--registry URL]"),
+    ("service", "ail service <plan.ail|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR] [--env K=V]... [--restart MODE] [--print] [--reload] [--now]\n                                        vendor a local/remote module under ./vendor and record in ail.json"),
+    ("pack", "ail pack [out.zip] [dir]             package ail.json + *.ail files as a zip (for a registry)"),
+    ("lsp", "ail lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)"),
+    ("doc", "ail doc <file.ail> [--json] [-o out] generate a reference (markdown, or JSON with schemas/actions)"),
+    ("manifest", "ail manifest <file.ail> [-o out.json] emit machine-readable action manifest (JSON Schema per fn contract)"),
+    ("mcp", "ail mcp <file.ail>                  run a stdio MCP (JSON-RPC 2.0) server exposing fn-contract nodes as tools"),
+    ("errors", "ail errors [--json] [CODE...]        print the error-code registry (code, exit code, category, summary)"),
+];
+
+fn print_usage() {
     eprintln!("usage: ail <command> [args]");
-    eprintln!("  ail run <file.ail> [--holes holes.json] [--resolve-cmd CMD] [--sandbox POLICY] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]");
-    eprintln!("  ail check <file.ail>");
-    eprintln!("  ail build <file.ail> -o <out> [--holes holes.json] [--sandbox POLICY] [--opt-level 0..3|--fast] [--target TRIPLE] [--windows-subsystem|--gui] [--icon FILE.ico] [--emit-rs FILE]   (AOT: generate Rust and compile with rustc)");
-    eprintln!("  ail test <file-or-dir>... [--sandbox POLICY]   run plans, print JSON summary");
-    eprintln!("  ail fmt [--write|-w] [--check] <file.ail>");
-    eprintln!("  ail repl                             interactive/pipe expression + assignment REPL");
-    eprintln!("  ail profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL_TRACE");
-    eprintln!("  ail add <alias> <file-or-dir|url|name[@version]> [--sha256 HEX] [--registry URL]");
-    eprintln!("  ail service <plan.ail|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR] [--env K=V]... [--restart MODE] [--print] [--reload] [--now]");
-    eprintln!("                                        vendor a local/remote module under ./vendor and record in ail.json");
-    eprintln!("  ail pack [out.zip] [dir]             package ail.json + *.ail files as a zip (for a registry)");
-    eprintln!("  ail lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)");
-    eprintln!("  ail doc <file.ail> [-o out.md]      generate a markdown reference (types, nodes, contracts, deps, source)");
-    eprintln!("  ail errors [--json] [CODE...]        print the error-code registry (code, exit code, category, summary)");
+    for (_, line) in COMMAND_USAGE {
+        eprintln!("  {line}");
+    }
     eprintln!("  sandbox POLICY: JSON inline (e.g. '{{\"read\":[\"/tmp/app\"],\"net\":[\"api.example.com:443\"]}}'), @file, file path, or `strict` (deny all); AIL_SANDBOX env is also honored");
     eprintln!("  ail --version");
+}
+
+fn usage() -> ! {
+    print_usage();
     exit(2);
 }
+
+/// True when `--help`/`-h` appears as a standalone option before `--`.
+/// Value-taking options are skipped so e.g. `-o --help` is not treated as help.
+fn subcommand_help_requested(args: &[String]) -> bool {
+    const VALUE_OPTS: &[&str] = &[
+        "-o", "--output", "--holes", "--resolve-cmd", "--sandbox", "--trace",
+        "-n", "--top", "--opt-level", "--target", "--icon", "--emit-rs",
+        "--sha256", "--registry", "--name", "--dir", "--workdir", "--env", "--restart",
+    ];
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" { break; }
+        if a == "--help" || a == "-h" { return true; }
+        if VALUE_OPTS.contains(&a) { i += 2; } else { i += 1; }
+    }
+    false
+}
+
 
 fn try_module_path(p: PathBuf) -> Option<PathBuf> {
     if p.is_file() { return Some(p); }
@@ -128,6 +160,7 @@ const STD_VIDEO: &str = include_str!("../std/video.ail");
 const STD_BROWSER: &str = include_str!("../std/browser.ail");
 const STD_DATAFRAME: &str = include_str!("../std/dataframe.ail");
 const STD_AUTODIFF: &str = include_str!("../std/autodiff.ail");
+const STD_APP: &str = include_str!("../std/app.ail");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -163,6 +196,7 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "browser" => Some(STD_BROWSER),
         "dataframe" => Some(STD_DATAFRAME),
         "autodiff" => Some(STD_AUTODIFF),
+        "app" => Some(STD_APP),
         _ => None,
     }
 }
@@ -232,7 +266,7 @@ fn rename_expr(e: &ast::Expr, map: &HashMap<String, String>, bound: &mut Vec<Str
     }
 }
 
-fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collections::HashSet<PathBuf>) -> Result<ast::Plan, AilError> {
+pub(crate) fn load_plan(path: &Path, stack: &mut Vec<PathBuf>, visited: &mut std::collections::HashSet<PathBuf>) -> Result<ast::Plan, AilError> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if stack.contains(&canon) {
         return Err(AilError::new("E_IMPORT", format!("use cycle at {}", path.display())));
@@ -452,6 +486,13 @@ fn fail(err: &AilError) -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { usage(); }
+    if args[1] == "--help" || args[1] == "-h" { print_usage(); exit(0); }
+    if subcommand_help_requested(&args) {
+        if let Some((_, line)) = COMMAND_USAGE.iter().find(|(c, _)| *c == args[1].as_str()) {
+            eprintln!("usage: {line}");
+            exit(0);
+        }
+    }
     match args[1].as_str() {
         "--version" | "-V" => { println!("ail {VERSION}"); exit(0); }
         "check" => {
@@ -472,6 +513,8 @@ fn main() {
         }
         "lsp" => { exit(lsp::run_lsp()); }
         "doc" => { exit(lsp::run_doc(&args[2..])); }
+        "manifest" => { exit(lsp::run_manifest(&args[2..])); }
+        "mcp" => { exit(mcp::run_mcp(&args[2..])); }
         "profile" => {
             if args.len() < 3 { usage(); }
             let path = args[2].clone();

@@ -17,11 +17,14 @@ pub struct AilError {
     pub stack: Vec<String>,
     /// Optional user-defined structured data (already JSON-serialized) from `fail`.
     pub data: Option<String>,
+    /// Optional repair hint appended to the JSON error (only when present, preserving
+    /// the legacy error JSON shape for all existing errors).
+    pub hint: Option<String>,
 }
 
 impl AilError {
     pub fn new(code: &'static str, msg: impl Into<String>) -> Self {
-        AilError { code, msg: msg.into(), node: None, line: None, deps: Vec::new(), stack: Vec::new(), data: None }
+        AilError { code, msg: msg.into(), node: None, line: None, deps: Vec::new(), stack: Vec::new(), data: None, hint: None }
     }
     pub fn push_frame(&mut self, frame: String) {
         if self.stack.len() < 64 { self.stack.push(frame); }
@@ -38,6 +41,10 @@ impl AilError {
         if self.deps.is_empty() { self.deps = deps; }
         self
     }
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        if self.hint.is_none() { self.hint = Some(hint.into()); }
+        self
+    }
     pub fn exit_code(&self) -> i32 {
         crate::errors::exit_code(self.code)
     }
@@ -50,7 +57,11 @@ impl AilError {
         let deps: Vec<String> = self.deps.iter().map(|d| json_quote(d)).collect();
         let stack: Vec<String> = self.stack.iter().map(|s| json_quote(s)).collect();
         let data = match &self.data { Some(d) => d.clone(), None => "null".into() };
-        format!("{{\"code\":{},\"node\":{},\"line\":{},\"deps\":[{}],\"msg\":{},\"stack\":[{}],\"data\":{}}}", json_quote(self.code), node, line, deps.join(","), json_quote(&self.msg), stack.join(","), data)
+        let hint_part = match &self.hint {
+            Some(h) => format!(",\"hint\":{}", json_quote(h)),
+            None => String::new(),
+        };
+        format!("{{\"code\":{},\"node\":{},\"line\":{},\"deps\":[{}],\"msg\":{},\"stack\":[{}],\"data\":{}{}}}", json_quote(self.code), node, line, deps.join(","), json_quote(&self.msg), stack.join(","), data, hint_part)
     }
 }
 
@@ -879,10 +890,19 @@ fn builtin_callback_hints(name: &str, args: &[Expr], contracts: &BTreeMap<String
     out
 }
 
+fn arity_hint(name: &str) -> &'static str {
+    if name == "gui_dispatch" || name.ends_with("::gui_dispatch") || name.ends_with("::gui_click") {
+        "gui_dispatch(app, action, payload) is fixed 3-arity in AIL; use gui_click(app, action) when there is no payload"
+    } else {
+        ""
+    }
+}
+
 fn check_lambda_with_hints(params: &[String], ptypes: &[Option<TypeExpr>], body: &Expr, hints: &[Option<TypeExpr>], node: &str, line: usize, fn_arity: &BTreeMap<String, (usize, Vec<Option<TypeExpr>>)>, contracts: &BTreeMap<String, Option<TypeExpr>>, bound: &mut Vec<String>, errors: &mut Vec<AilError>) {
     let mut b2 = bound.clone();
     b2.extend(params.iter().cloned());
     let mut lc = contracts.clone();
+    for p in params { lc.remove(p); }
     for (i, p) in params.iter().enumerate() {
         let t = ptypes.get(i).and_then(|x| x.clone()).or_else(|| hints.get(i).and_then(|x| x.clone()));
         if let Some(t) = t { lc.insert(p.clone(), Some(t)); }
@@ -894,10 +914,13 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
     match e {
         Expr::Call(callee, args) => {
             if let Expr::Ident(n) = &**callee {
-                if !fn_arity.contains_key(n) {
+                if !fn_arity.contains_key(n) || bound.iter().any(|b| b == n) {
                     if let Some(Some(TypeExpr::Fn(params, _))) = contracts.get(n) {
                         if args.len() != params.len() {
-                            errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to fn `{n}` expects {} args, got {}", params.len(), args.len())).with_node(node).with_line(line));
+                            let mut e = AilError::new("E_STATIC", format!("node `{node}`: call to fn `{n}` expects {} args, got {}", params.len(), args.len())).with_node(node).with_line(line);
+                            let h = arity_hint(n);
+                            if !h.is_empty() { e = e.with_hint(h); }
+                            errors.push(e);
                         } else {
                             for (i, pt) in params.iter().enumerate() {
                                 if let (Some(want), Some(got)) = (simple_kind(pt), args.get(i).and_then(|a| infer_kind(a, contracts))) {
@@ -912,7 +935,10 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
                 if !bound.iter().any(|b| b == n) {
                     if let Some((ar, ptys)) = fn_arity.get(n) {
                         if args.len() != *ar {
-                            errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to lambda `{n}` expects {ar} args, got {}", args.len())).with_node(node).with_line(line));
+                            let mut e = AilError::new("E_STATIC", format!("node `{node}`: call to lambda `{n}` expects {ar} args, got {}", args.len())).with_node(node).with_line(line);
+                            let h = arity_hint(n);
+                            if !h.is_empty() { e = e.with_hint(h); }
+                            errors.push(e);
                         }
                         for (i, pt) in ptys.iter().enumerate() {
                             if let (Some(t), Some(a)) = (pt, args.get(i)) {
@@ -957,7 +983,7 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
                 if let Expr::Str(field) = &**key {
                     if let Some(TypeExpr::Fn(params, _)) = infer_map_lookup_texpr(obj, key, contracts) {
                         if args.len() != params.len() {
-                            errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to `{field}` expects {} args, got {}", params.len(), args.len())).with_node(node).with_line(line));
+                            errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to `{field}` expects {} args, got {}", params.len(), args.len())).with_node(node).with_line(line).with_hint(format!("contract field `{field}` is fixed-arity fn({})", params.iter().map(|t| t.show()).collect::<Vec<_>>().join(", "))));
                         } else {
                             for (i, pt) in params.iter().enumerate() {
                                 if let (Some(want), Some(got)) = (simple_kind(pt), args.get(i).and_then(|a| infer_kind(a, contracts))) {
@@ -971,11 +997,15 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
                 }
             }
             if let Expr::Lambda { params, ptypes, .. } = &**callee {
-                for (i, pt) in ptypes.iter().enumerate() {
-                    if let (Some(t), Some(a), Some(p)) = (pt, args.get(i), params.get(i)) {
-                        if let (Some(want), Some(got)) = (simple_kind(t), infer_kind(a, contracts)) {
-                            if want != got {
-                                errors.push(AilError::new("E_STATIC", format!("node `{node}`: lambda parameter `{p}` expects {want}, got {got}")).with_node(node).with_line(line));
+                if args.len() != params.len() {
+                    errors.push(AilError::new("E_STATIC", format!("node `{node}`: lambda expects {} args, got {}", params.len(), args.len())).with_node(node).with_line(line).with_hint("lambdas in AIL have fixed arity; pass exactly the declared number of arguments"));
+                } else {
+                    for (i, pt) in ptypes.iter().enumerate() {
+                        if let (Some(t), Some(a), Some(p)) = (pt, args.get(i), params.get(i)) {
+                            if let (Some(want), Some(got)) = (simple_kind(t), infer_kind(a, contracts)) {
+                                if want != got {
+                                    errors.push(AilError::new("E_STATIC", format!("node `{node}`: lambda parameter `{p}` expects {want}, got {got}")).with_node(node).with_line(line));
+                                }
                             }
                         }
                     }
@@ -1014,8 +1044,10 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
         Expr::Lambda { params, ptypes, body } => {
             let mut b2 = bound.clone();
             b2.extend(params.iter().cloned());
-            // Annotated parameters become locally typed for body checks (e.g. `when x { ... }`).
+            // Annotated parameters become locally typed for body checks (e.g. `when x { ... }`);
+            // parameter names shadow any outer node/let contracts.
             let mut lc = contracts.clone();
+            for p in params { lc.remove(p); }
             for (i, p) in params.iter().enumerate() {
                 if let Some(Some(t)) = ptypes.get(i) { lc.insert(p.clone(), Some(t.clone())); }
             }
@@ -1025,7 +1057,15 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
             check_expr_static(v, node, line, fn_arity, contracts, bound, errors);
             let mut b2 = bound.clone();
             b2.push(n.clone());
-            check_expr_static(body, node, line, fn_arity, contracts, &mut b2, errors);
+            let mut sc = contracts.clone();
+            sc.remove(n);
+            if let Expr::Lambda { params, ptypes, .. } = &**v {
+                let pts: Vec<TypeExpr> = (0..params.len())
+                    .map(|i| ptypes.get(i).and_then(|x| x.clone()).unwrap_or(TypeExpr::Any))
+                    .collect();
+                sc.insert(n.clone(), Some(TypeExpr::Fn(pts, Box::new(TypeExpr::Any))));
+            }
+            check_expr_static(body, node, line, fn_arity, &sc, &mut b2, errors);
         }
         Expr::List(xs) => for x in xs { check_expr_static(x, node, line, fn_arity, contracts, bound, errors); },
         Expr::Map(ps) => for (_, v) in ps { check_expr_static(v, node, line, fn_arity, contracts, bound, errors); },

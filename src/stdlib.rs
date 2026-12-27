@@ -16308,12 +16308,20 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
     let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
         .map_err(|e| err("E_HTTP", format!("http_serve: bind {host}:{port}: {e}"), node))?;
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port as u16);
-    listener.set_nonblocking(max_requests > 0).map_err(|e| err("E_HTTP", format!("http_serve: set_nonblocking: {e}"), node))?;
+    // Always nonblocking: the accept loop must honor timeout_ms and cooperative task
+    // cancellation even when max_requests == 0 (e.g. GUI native-window bridges).
+    listener.set_nonblocking(true).map_err(|e| err("E_HTTP", format!("http_serve: set_nonblocking: {e}"), node))?;
     let counter = Arc::new(AtomicI64::new(0));
     let holes_shared = Arc::new(holes.clone());
     let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let started_at = std::time::Instant::now();
     loop {
         if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { break; }
+        if started_at.elapsed().as_millis() >= timeout_ms as u128 { break; }
+        if task_cancelled() {
+            for jh in handles { let _ = jh.join(); }
+            return Err(cancel_error(node));
+        }
         match listener.accept() {
             Ok((stream, _peer)) => {
                 if max_requests > 0 && counter.load(Ordering::SeqCst) >= max_requests { drop(stream); break; }
@@ -16334,7 +16342,7 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
