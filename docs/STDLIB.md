@@ -1071,3 +1071,17 @@ exit 10 on failure with the node/line; `validate(value, schema)` checks shapes;
 reuses the outer plan-node context), `data` is the
 JSON-decoded payload from `fail(msg, {code, data})` / third arg. `debug`/`log`
 inspect intermediate values without changing results. Run tests with `ail2 run tests.ail2 --trace trace.jsonl`.
+
+
+## Headless browser rendering / WebGL (`use "std/browser"`)
+
+`browser_path(opts?) -> string` locates an installed Chromium-based browser (Microsoft Edge / Google Chrome /
+Chromium on Windows, Linux, macOS; `opts.browser` or `AIL2_BROWSER` overrides).
+`browser_dom(html, opts?) -> {dom, text, title, result}` serves the page on a loopback port, injects a bridge
+script, drives headless Chromium/Edge (real DOM/CSS/JS execution), and returns the rendered DOM, visible text,
+document title and `window.__ail_result` (any JSON value set by page JS). `browser_screenshot(html, opts?) ->
+bytes` renders HTML/CSS/JS to a PNG via `--screenshot` (validated PNG signature; headless WebGL uses ANGLE
+SwiftShader flags automatically). `browser_webgl_info(opts?) -> {ok, version, vendor, renderer, pixel?}` opens a
+real WebGL context, clears `#0080ff`, reads a pixel via `gl.readPixels` and reports the result. Options:
+`{browser?, width?, height?, wait_ms?, virtual_time_ms?, dir?, port?}`. Errors: `fail(..., "browser") ->
+E_BROWSER`. Requires an installed browser; no bundled engine.

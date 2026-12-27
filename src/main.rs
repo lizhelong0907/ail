@@ -121,6 +121,7 @@ const STD_STATS: &str = include_str!("../std/stats.ail2");
 const STD_ML: &str = include_str!("../std/ml.ail2");
 const STD_GUI: &str = include_str!("../std/gui.ail2");
 const STD_AUDIO: &str = include_str!("../std/audio.ail2");
+const STD_BROWSER: &str = include_str!("../std/browser.ail2");
 const STD_DATAFRAME: &str = include_str!("../std/dataframe.ail2");
 const STD_AUTODIFF: &str = include_str!("../std/autodiff.ail2");
 
@@ -153,6 +154,7 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
         "ml" => Some(STD_ML),
         "gui" => Some(STD_GUI),
         "audio" => Some(STD_AUDIO),
+        "browser" => Some(STD_BROWSER),
         "dataframe" => Some(STD_DATAFRAME),
         "autodiff" => Some(STD_AUTODIFF),
         _ => None,

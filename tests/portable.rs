@@ -134,3 +134,40 @@ print("WIN32_GUI_OK", json(st))
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn portable_browser_html_and_webgl_work() {
+    let dir = tmp_dir("browser");
+    let src = r##"use "std/browser" as br
+use "std/image" as img
+html = "<!doctype html><html><head><title>Browser Test</title><style>#box{width:120px;height:60px;background:#ff0000}</style></head><body style='margin:0;background:#00ff00'><div id='box'></div><h1 id='t'>hi</h1><script>document.getElementById('t').textContent='JS ' + document.getElementById('box').clientWidth + 'x' + document.getElementById('box').clientHeight; window.__ail_result = {w: document.getElementById('box').clientWidth, h: document.getElementById('box').clientHeight};</script></body></html>"
+d = br::browser_dom(html, {width: 240, height: 160})
+shot = br::browser_screenshot(html, {width: 240, height: 160})
+im = img::png_decode(shot)
+pix = im["pix"]
+defb = im["w"]
+had = im["h"]
+red_i = (10 * defb + 10) * 4
+grn_i = (150 * defb + 200) * 4
+gl = br::browser_webgl_info({})
+bad = attempt(fn() => br::browser_path({browser: "Z:\\no_such_browser.exe"}), e => e["code"])
+ok = verify(
+  d["title"] == "Browser Test" and d["result"]["w"] == 120 and d["result"]["h"] == 60 and contains(d["text"], "JS 120x60")
+  and had == 160 and defb == 240
+  and [pix[red_i], pix[red_i + 1], pix[red_i + 2], pix[red_i + 3]] == [255, 0, 0, 255]
+  and [pix[grn_i], pix[grn_i + 1], pix[grn_i + 2], pix[grn_i + 3]] == [0, 255, 0, 255]
+  and gl["ok"] == true and gl["pixel"] == [0, 128, 255, 255] and contains(str(gl["version"]), "WebGL")
+  and bad == "E_BROWSER",
+  "browser html + screenshot + webgl"
+)
+print("BROWSER_OK", ok)
+"##;
+    let plan = dir.join("browser.ail2");
+    fs::write(&plan, src).unwrap();
+    let o = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    assert!(o.status.success(), "browser stderr: {}", String::from_utf8_lossy(&o.stderr));
+    let so = String::from_utf8_lossy(&o.stdout);
+    assert!(so.contains("BROWSER_OK") && so.contains("true"), "browser stdout: {so}");
+    let _ = fs::remove_dir_all(&dir);
+}

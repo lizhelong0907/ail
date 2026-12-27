@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Headless browser HTML rendering and WebGL (`std/browser.ail2`)
+- New std module `std/browser.ail2` (registered in `src/main.rs` + `E_BROWSER` category in `src/stdlib.rs`):
+  `browser_path(opts?)`, `browser_dom(html, opts?) -> {dom, text, title, result}` (loopback HTTP page +
+  injected bridge script, `window.__ail_result` capture, headless Edge/Chrome/Chromium),
+  `browser_screenshot(html, opts?) -> PNG bytes` (waits for detached launcher child output, validates PNG
+  signature) and `browser_webgl_info(opts?)` (real WebGL context, clear `#0080ff`, `gl.readPixels`).
+- Verified on the Windows host with Microsoft Edge: DOM title/result/visible text (`JS 120x60`), 240x160
+  screenshot decoded by `std/image` showing red CSS box on green background, WebGL 1.0
+  `{ok:true, pixel:[0,128,255,255], version:"WebGL 1.0 (OpenGL ES 2.0 Chromium)"}`; added Windows-only
+  `portable_browser_html_and_webgl_work` in `tests/portable.rs`.
+- Docs updated (`STDLIB.md`, `AI_PROMPT.md`, `TOOLING.md`); Wayland and Cocoa native window backends remain
+  unimplemented, but browser HTML rendering and WebGL are now implemented and tested.
+
 ### Windows libffi loading + Win32 native GUI backend (real Windows click test)
 - Windows FFI: `src/stdlib.rs` now loads `libffi-8.dll` on Windows (candidates from `AIL2_LIBFFI`,
   `ProgramFiles`/`ProgramFiles(x86)` Git paths, `C:\msys64\...`), resolves symbols via `GetProcAddress`, and
