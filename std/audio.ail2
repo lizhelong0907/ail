@@ -5,6 +5,8 @@
 #   au::wav_decode(bytes) -> audio             (PCM 8/16/24/32-bit and IEEE float32)
 #   au::wav_encode(audio, bits) -> bytes       (PCM 8/16/24/32-bit; bits in 8/16/24/32)
 #   au::wav_encode16(audio) -> bytes           (16-bit PCM convenience)
+#   au::mp3_encode(audio) -> bytes             (MP3 via system libmp3lame; mono/stereo, adaptive bitrate)
+#   au::mp3_decode(bytes) -> audio             (MP3 via system libmpg123; S16 native output)
 #   au::audio_from_samples(rate, channels, samples) -> audio
 #   au::audio_silence(rate, channels, seconds) -> audio
 #   au::audio_duration(a) -> seconds (float), audio_frames(a) -> frame count
@@ -917,6 +919,186 @@ flac_encode = audio => (
         )) in
         buf_to_bytes(out)
       )}
+    )}
+  )}
+)
+
+
+# ---------------- MP3 via libmp3lame / libmpg123 (FFI) ----------------
+
+_au_try_libs = names => fold(names, nil, fn(acc, n) => when acc != nil { true => acc, false => attempt(fn() => ffi_open(n), fn(_) => nil) })
+
+_au_lame_lib = fn() => (
+  let h = _au_try_libs(["libmp3lame.so.0", "libmp3lame.so", "libmp3lame.0.dylib", "libmp3lame.dylib", "mp3lame.dll"]) in
+  when h == nil { true => fail("mp3_encode: libmp3lame not found (install libmp3lame)", "audio"), false => h }
+)
+
+_au_mpg123_lib = fn() => (
+  let h = _au_try_libs(["libmpg123.so.0", "libmpg123.so", "libmpg123.0.dylib", "libmpg123.dylib", "libmpg123.dll"]) in
+  when h == nil { true => fail("mp3_decode: libmpg123 not found (install libmpg123)", "audio"), false => h }
+)
+
+mp3_encode = audio => (
+  let a = _audio_check(audio, "mp3_encode") in
+  let ch = a["channels"] in
+  when ch != 1 and ch != 2 { true => fail("mp3_encode: mono or stereo only", "audio"), false => (
+    let frames = floor(len(a["samples"]) / ch) in
+    when frames < 1 { true => fail("mp3_encode: no audio frames", "audio"), false => (
+      let rate = a["rate"] in
+      let h = _au_lame_lib() in
+      let gfp = ffi_call(h, "lame_init", "ptr()", []) in
+      when gfp == nil or gfp == 0 { true => fail("mp3_encode: lame_init failed", "audio"), false => (
+        let s1 = ffi_call(h, "lame_set_in_samplerate", "int(ptr, int)", [gfp, rate]) in
+        let s2 = ffi_call(h, "lame_set_num_channels", "int(ptr, int)", [gfp, ch]) in
+        let br = when rate < 16000 { true => 32, false => when rate < 32000 { true => 64, _ => 128 } } in
+        let s3 = ffi_call(h, "lame_set_brate", "int(ptr, int)", [gfp, br]) in
+        let s4 = ffi_call(h, "lame_set_quality", "int(ptr, int)", [gfp, 3]) in
+        let s5 = ffi_call(h, "lame_init_params", "int(ptr)", [gfp]) in
+        when s1 < 0 or s2 < 0 or s3 < 0 or s4 < 0 or s5 < 0 {
+          true => (let _ = ffi_call(h, "lame_close", "int(ptr)", [gfp]) in fail("mp3_encode: lame parameter setup failed", "audio")),
+          false => (
+            let lp = ffi_alloc(frames * 4) in
+            let rp = when ch == 2 { true => ffi_alloc(frames * 4), false => lp } in
+            let _ = fold(range(frames), nil, fn(_, i) => (
+              let _ = ffi_set(lp + i * 4, "float", a["samples"][i * ch]) in
+              let _ = when ch == 2 { true => ffi_set(rp + i * 4, "float", a["samples"][i * ch + 1]), false => nil } in
+              nil
+            )) in
+            let cap = frames * 4 + 16384 in
+            let ob = ffi_alloc(cap) in
+            let libc = ffi_open("") in
+            let total = loop_while({off: 0, out: 0, err: false}, fn(st) => st["off"] < frames and not st["err"], fn(st) => (
+              let off = st["off"] in
+              let n = when frames - off > 1152 { true => 1152, false => frames - off } in
+              let rc = ffi_call(h, "lame_encode_buffer_ieee_float", "int(ptr, ptr, ptr, int, ptr, int)", [gfp, lp + off * 4, rp + off * 4, n, ob + st["out"], cap - st["out"]]) in
+              when rc < 0 { true => {off: frames, out: st["out"], err: true}, false => {off: off + n, out: st["out"] + rc, err: false} }
+            )) in
+            when total["err"] {
+              true => (
+                let _ = ffi_free(lp) in
+                let _ = when ch == 2 { true => ffi_free(rp), false => nil } in
+                let _ = ffi_free(ob) in
+                let _ = ffi_call(h, "lame_close", "int(ptr)", [gfp]) in
+                fail("mp3_encode: lame_encode_buffer failed", "audio")
+              ),
+              false => (
+                let fl = ffi_call(h, "lame_encode_flush", "int(ptr, ptr, int)", [gfp, ob + total["out"], cap - total["out"]]) in
+                when fl < 0 {
+                  true => (
+                    let _ = ffi_free(lp) in
+                    let _ = when ch == 2 { true => ffi_free(rp), false => nil } in
+                    let _ = ffi_free(ob) in
+                    let _ = ffi_call(h, "lame_close", "int(ptr)", [gfp]) in
+                    fail("mp3_encode: lame_encode_flush failed", "audio")
+                  ),
+                  false => (
+                    let n = total["out"] + fl in
+                    let tagbuf = ffi_alloc(cap) in
+                    let tsz = ffi_call(h, "lame_get_lametag_frame", "ulong(ptr, ptr, ulong)", [gfp, tagbuf, cap]) in
+                    let dst = buf_new(n) in
+                    let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [dst, ob, n]) in
+                    let _ = when tsz > 0 and tsz <= n {
+                      true => (
+                        let tb = buf_new(tsz) in
+                        let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [tb, tagbuf, tsz]) in
+                        buf_copy(dst, 0, buf_to_bytes(tb), 0, tsz)
+                      ),
+                      false => nil
+                    } in
+                    let out = buf_to_bytes(dst) in
+                    let _ = ffi_free(lp) in
+                    let _ = when ch == 2 { true => ffi_free(rp), false => nil } in
+                    let _ = ffi_free(ob) in
+                    let _ = ffi_free(tagbuf) in
+                    let _ = ffi_call(h, "lame_close", "int(ptr)", [gfp]) in
+                    out
+                  )
+                }
+              )
+            }
+          )
+        }
+      )}
+    )}
+  )}
+)
+
+mp3_decode = bytes => (
+  when len(bytes) < 4 { true => fail("mp3_decode: empty or truncated MP3 data", "audio"), false => (
+    let h = _au_mpg123_lib() in
+    let libc = ffi_open("") in
+    let _ = ffi_call(h, "mpg123_init", "int()", []) in
+    let errp = ffi_alloc("int") in
+    let mh = ffi_call(h, "mpg123_new", "ptr(char*, ptr)", [nil, errp]) in
+    when mh == nil or mh == 0 { true => (let _ = ffi_free(errp) in fail("mp3_decode: mpg123_new failed", "audio")), false => (
+      let open_rc = ffi_call(h, "mpg123_open_feed", "int(ptr)", [mh]) in
+      let inb = buf_from_bytes(bytes) in
+      let feed_rc = ffi_call(h, "mpg123_feed", "int(ptr, buffer, ulong)", [mh, inb, len(bytes)]) in
+      let ratep = ffi_alloc("long") in
+      let chp = ffi_alloc("int") in
+      let encp = ffi_alloc("int") in
+      let gf = ffi_call(h, "mpg123_getformat", "int(ptr, ptr, ptr, ptr)", [mh, ratep, chp, encp]) in
+      when open_rc != 0 or feed_rc != 0 or gf != 0 {
+        true => (
+          let _ = ffi_call(h, "mpg123_delete", "void(ptr)", [mh]) in
+          let _ = ffi_call(h, "mpg123_exit", "void()", []) in
+          let _ = ffi_free(errp) in
+          let _ = ffi_free(ratep) in
+          let _ = ffi_free(chp) in
+          let _ = ffi_free(encp) in
+          fail("mp3_decode: libmpg123 could not parse MP3 stream", "audio")
+        ),
+        false => (
+          let rate = ffi_get(ratep, "long") in
+          let ch = ffi_get(chp, "int") in
+          let enc = ffi_get(encp, "int") in
+          let outptr = ffi_alloc(8192) in
+          let donep = ffi_alloc("ulong") in
+          let chunks = vec_new() in
+          let _ = loop_while({stop: false}, fn(st) => not st["stop"], fn(st) => (
+            let rc = ffi_call(h, "mpg123_read", "int(ptr, ptr, ulong, ptr)", [mh, outptr, 8192, donep]) in
+            let _ = when rc == -1 { true => fail("mp3_decode: libmpg123 decode error", "audio"), false => nil } in
+            let done = ffi_get(donep, "ulong") in
+            let _ = when done > 0 {
+              true => (
+                let cb = buf_new(done) in
+                let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [cb, outptr, done]) in
+                let _ = vec_push(chunks, buf_to_bytes(cb)) in
+                nil
+              ),
+              false => nil
+            } in
+            {stop: rc != 0}
+          )) in
+          let _ = ffi_call(h, "mpg123_delete", "void(ptr)", [mh]) in
+          let _ = ffi_call(h, "mpg123_exit", "void()", []) in
+          let _ = ffi_free(errp) in
+          let _ = ffi_free(ratep) in
+          let _ = ffi_free(chp) in
+          let _ = ffi_free(encp) in
+          let _ = ffi_free(outptr) in
+          let _ = ffi_free(donep) in
+          when ch < 1 or ch > 2 or (enc != 208 and enc != 192) {
+            true => fail("mp3_decode: unsupported mpg123 output encoding " + str(enc), "audio"),
+            false => (
+              let all = fold(vec_to_list(chunks), bytes_from_ints([]), fn(acc, c) => bytes_concat(acc, c)) in
+              let bs = bytes_to_ints(all) in
+              let nframes = floor(len(bs) / (2 * ch)) in
+              when nframes < 1 { true => fail("mp3_decode: no decoded audio", "audio"), false => (
+                let big = enc == 192 in
+                let samples = flat_map(range(nframes * ch), fn(i) => (
+                  let b0 = bs[i * 2] in
+                  let b1 = bs[i * 2 + 1] in
+                  let v = when big { true => b0 * 256 + b1, false => b0 + b1 * 256 } in
+                  let sv = when v >= 32768 { true => v - 65536, false => v } in
+                  sv / 32768.0
+                )) in
+                {rate: rate, channels: ch, samples: samples}
+              )}
+            )
+          }
+        )
+      }
     )}
   )}
 )

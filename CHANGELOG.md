@@ -2,6 +2,15 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Lossy audio: MP3 encode/decode (libmp3lame + libmpg123 FFI)
+- `std/audio.ail2`: `mp3_encode(audio) -> bytes` (mono/stereo, quality 3, adaptive 32/64/128 kbps by rate,
+  chunked 1152-frame encoding, LAME gapless info frame written at stream start so decoders trim delay/padding)
+  and `mp3_decode(bytes) -> audio` (libmpg123 feed/read loop, S16LE/BE detection, normalized float samples,
+  `E_AUDIO` on missing libs / invalid stream / unsupported encoding).
+- Verified with `ffprobe` (codec_name=mp3, sample rates/channels/gapless duration) and integrated into
+  `wav_audio_module_works_in_interp_and_aot` with mono 440 Hz and stereo tones, RMS/peak/rate/channel/length
+  assertions and E_AUDIO paths (interp + AOT parity).
+
 ### Map-state loop_while register fast paths (interp + AOT)
 - Fixed-shape scalar-int map `loop_while` states (`{i: 0, sum: 0}`) now compile once to i128 register
   programs in both the interpreter (`try_lw_fast_map`) and AOT inline loops (`__lwv0..` slots keyed by

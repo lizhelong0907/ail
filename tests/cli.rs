@@ -8502,7 +8502,24 @@ ops_ok = verify(
   and attempt(fn() => au::audio_trim(st16, 0.5, 0.6), e => e["code"]) == "E_AUDIO",
   "audio ops"
 )
-print("audio-ok", dec_ok, enc_ok, ops_ok)
+mp3_tone = au::audio_tone(8000, 440.0, 0.2, 0.5)
+mp3b = au::mp3_encode(mp3_tone)
+mp3d = au::mp3_decode(mp3b)
+st_in = au::audio_from_samples(16000, 2, flat_map(range(3200), fn(i) => when i % 2 { 0 => sin(i * 0.05) * 0.5, _ => cos(i * 0.03) * 0.4 }))
+stb = au::mp3_encode(st_in)
+std = au::mp3_decode(stb)
+mp3_ok = verify(
+  len(mp3b) > 500 and len(stb) > 500
+  and mp3d["rate"] == 8000 and mp3d["channels"] == 1 and len(mp3d["samples"]) == 1600
+  and abs(au::audio_rms(mp3d) - au::audio_rms(mp3_tone)) < 0.05
+  and au::audio_peak(mp3d) > 0.3
+  and std["rate"] == 16000 and std["channels"] == 2 and len(std["samples"]) == 3200
+  and abs(au::audio_rms(std) - 0.32) < 0.05
+  and attempt(fn() => au::mp3_encode(au::audio_from_samples(8000, 3, [0.0])), e => e["code"]) == "E_AUDIO"
+  and attempt(fn() => au::mp3_decode(bytes_from_ints([1, 2, 3])), e => e["code"]) == "E_AUDIO",
+  "mp3 codec"
+)
+print("audio-ok", dec_ok, enc_ok, ops_ok, mp3_ok)
 "##;
     let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let src = src
@@ -8514,7 +8531,7 @@ print("audio-ok", dec_ok, enc_ok, ops_ok)
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "audio interp failed: {ierr}");
-    assert!(iout.contains("audio-oktrue") && iout.matches("true").count() >= 3, "audio stdout: {iout}");
+    assert!(iout.contains("audio-oktrue") && iout.matches("true").count() >= 4, "audio stdout: {iout}");
     let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "audio AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();
