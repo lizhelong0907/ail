@@ -5955,6 +5955,150 @@ fn tight_compile_bool(e: &Expr, param: &str, shape: TightState, out: &mut Vec<FO
     }
 }
 
+fn map_slot_index(keys: &[String], k: &str) -> Option<u8> {
+    keys.iter().position(|x| x == k).map(|i| i as u8)
+}
+
+fn map_leaf(e: &Expr, param: &str, keys: &[String], locals: &[String]) -> Option<FOp> {
+    if let Expr::Ident(n) = e {
+        if let Some(pos) = locals.iter().position(|x| x == n) {
+            return Some(FOp::Param((keys.len() + pos) as u8));
+        }
+        return None;
+    }
+    if let Expr::Index(a, b) = e {
+        if matches!(&**a, Expr::Ident(p) if p == param) {
+            if let Expr::Str(k) = &**b {
+                if let Some(slot) = map_slot_index(keys, k) { return Some(FOp::Param(slot)); }
+            }
+        }
+    }
+    None
+}
+
+fn map_compile_num(e: &Expr, param: &str, keys: &[String], locals: &[String], out: &mut Vec<FOp>) -> Option<()> {
+    if let Some(op) = map_leaf(e, param, keys, locals) { out.push(op); return Some(()); }
+    match e {
+        Expr::Int(i) => { out.push(FOp::Const(*i as i128)); Some(()) }
+        Expr::Unary(op, x) if op == "-" => { map_compile_num(x, param, keys, locals, out)?; out.push(FOp::Neg); Some(()) }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*" | "%") => {
+            let inst = match op.as_str() { "+" => FOp::Add, "-" => FOp::Sub, "*" => FOp::Mul, _ => FOp::Rem };
+            map_compile_num(a, param, keys, locals, out)?;
+            map_compile_num(b, param, keys, locals, out)?;
+            out.push(inst);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn map_compile_bool(e: &Expr, param: &str, keys: &[String], locals: &[String], out: &mut Vec<FOp>) -> Option<()> {
+    match e {
+        Expr::Bool(b) => { out.push(FOp::Const(if *b { 1 } else { 0 })); Some(()) }
+        Expr::Unary(op, x) if op == "!" => { map_compile_bool(x, param, keys, locals, out)?; out.push(FOp::Not); Some(()) }
+        Expr::Binary(op, a, b) if op == "&&" || op == "||" => {
+            map_compile_bool(a, param, keys, locals, out)?;
+            map_compile_bool(b, param, keys, locals, out)?;
+            out.push(if op == "&&" { FOp::And } else { FOp::Or });
+            Some(())
+        }
+        Expr::Binary(op, a, b) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+            let inst = match op.as_str() {
+                "==" => FOp::Eq, "!=" => FOp::Ne, "<" => FOp::Lt, "<=" => FOp::Le, ">" => FOp::Gt, _ => FOp::Ge,
+            };
+            map_compile_num(a, param, keys, locals, out)?;
+            map_compile_num(b, param, keys, locals, out)?;
+            out.push(inst);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Register fast path for fixed-shape scalar-int map `loop_while` states, e.g.
+/// `loop_while({i: 0, sum: 0}, s => s["i"] < n, s => {i: s["i"] + 1, sum: s["sum"] + s["i"]})`.
+/// Top-level `let` chains in the body become extra per-iteration registers. The condition and
+/// body fields compile to `FOp` stacks over i128 registers; no map/value allocation per round.
+/// Pure, so any mismatch bails to the generic loop.
+fn try_lw_fast_map(args: &[Value]) -> Option<Value> {
+    let cl = args[1].as_lambda()?;
+    let bl = args[2].as_lambda()?;
+    if cl.params.len() != 1 || bl.params.len() != 1 { return None; }
+    let init_map = args[0].as_map_ref()?;
+    let mut let_forms: Vec<(String, &Expr)> = Vec::new();
+    let mut cur: &Expr = &bl.body;
+    while let Expr::Let(name, val, rest) = cur {
+        if let_forms.iter().any(|(x, _)| x == name) { return None; }
+        let_forms.push((name.clone(), &**val));
+        cur = &**rest;
+    }
+    let bentries = match cur { Expr::Map(fs) => fs, _ => return None };
+    let mut keys: Vec<String> = Vec::new();
+    for (k, _) in bentries { keys.push(k.to_string()); }
+    keys.sort();
+    keys.dedup();
+    if keys.len() != bentries.len() || keys.is_empty() || keys.len() > 12 || keys.len() + let_forms.len() > 24 { return None; }
+    let mut local_names: Vec<String> = Vec::new();
+    let mut local_bops: Vec<Vec<FOp>> = Vec::new();
+    for (name, val) in &let_forms {
+        let mut ops = Vec::new();
+        map_compile_num(val, &bl.params[0], &keys, &local_names, &mut ops)?;
+        if !valid_prog(&ops) { return None; }
+        local_names.push(name.clone());
+        local_bops.push(ops);
+    }
+    let mut init_vals: Vec<i64> = Vec::with_capacity(keys.len());
+    for k in &keys { init_vals.push(init_map.get(k)?.as_int()?); }
+    if init_map.len() != keys.len() { return None; }
+    let mut cops: Vec<FOp> = Vec::new();
+    map_compile_bool(&cl.body, &cl.params[0], &keys, &[], &mut cops)?;
+    if !valid_prog(&cops) { return None; }
+    let mut bexprs: Vec<Option<&Expr>> = vec![None; keys.len()];
+    for (k, v) in bentries {
+        let pos = keys.iter().position(|x| x == k.as_str())?;
+        if bexprs[pos].is_some() { return None; }
+        bexprs[pos] = Some(v);
+    }
+    let mut bops: Vec<Vec<FOp>> = Vec::with_capacity(keys.len());
+    for v in bexprs {
+        let e = v?;
+        let mut ops = Vec::new();
+        map_compile_num(e, &bl.params[0], &keys, &local_names, &mut ops)?;
+        if !valid_prog(&ops) { return None; }
+        bops.push(ops);
+    }
+    let nslots = keys.len();
+    let total = nslots + local_names.len();
+    let mut vals: Vec<i128> = init_vals.iter().map(|v| *v as i128).collect();
+    let mut work: Vec<i128> = Vec::with_capacity(total);
+    let mut next_state: Vec<i128> = vec![0; nslots];
+    let mut tick: u32 = 0;
+    loop {
+        tick = tick.wrapping_add(1);
+        if (tick & 0xff) == 0 && crate::stdlib::task_cancelled() { return None; }
+        let c = eval_num_expr(&cops, &vals)?;
+        if c == 0 { break; }
+        work.clear();
+        work.extend_from_slice(&vals);
+        for ops in &local_bops {
+            let v = eval_num_expr(ops, &work)?;
+            if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
+            work.push(v);
+        }
+        for k in 0..nslots {
+            let v = eval_num_expr(&bops[k], &work)?;
+            if v < i64::MIN as i128 || v > i64::MAX as i128 { return None; }
+            next_state[k] = v;
+        }
+        std::mem::swap(&mut vals, &mut next_state);
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in keys.iter().zip(vals.iter()) {
+        out.insert(k.clone(), Value::Int(*v as i64));
+    }
+    Some(Value::map(out))
+}
+
 /// Tight register loop for pure-int scalar, flat-int-list and fixed-shape nested-int-list
 /// `loop_while` states: expressions compile once to `FOp` stacks over i128 registers and the
 /// loop runs without per-iteration list/value allocations. Pure, so any bailout (overflow,
@@ -6104,6 +6248,7 @@ fn try_lw_fast_tight(args: &[Value]) -> Option<Value> {
 }
 
 fn try_lw_fast_inner(args: &[Value]) -> Option<LwOutcome> {
+    if let Some(v) = try_lw_fast_map(args) { return Some(LwOutcome::Done(v)); }
     if let Some(v) = try_lw_fast_tight(args) { return Some(LwOutcome::Done(v)); }
     if let Some(r) = try_lw_fast_string(args) { return Some(r); }
     if let Some(r) = try_lw_fast_float(args) { return Some(r); }

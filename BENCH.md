@@ -105,6 +105,18 @@ and index shapes the compiler cannot see statically fall back to the generic loo
 builtins (`vec_push`/`dict_set`) run through the VM in AOT (~90–200 ns/iter) but build containers in O(n)
 (see `vec_*`/`dict_*` handles in `docs/STDLIB.md`); scalar dataflow loops stay in registers.
 
+## Map-state loop_while register fast path
+
+Fixed-shape scalar-int map state `loop_while({i: 0, a: 1, b: 2}, ...)` is unboxed into i128 registers in
+both the interpreter (`try_lw_fast_map`) and AOT inline loop (map keys sorted into `__lwv0..`), with
+top-level `let` chains in the body compiled to extra per-iteration registers (`__lwlN`). Any non-int field,
+key mismatch, overflow or unsupported expression falls back to the generic loop, so semantics are identical.
+
+| loop | before (interp / AOT) | after (interp / AOT) |
+|---|---|---|
+| 2M iters, 5 map fields `{i,a,b,c,d}`, direct map literal | 1.05 s / 0.37 s | **0.10 s / 0.027 s** |
+| 2M iters, 3 map fields with two top-level `let`s | 1.05 s / 0.37 s | **0.074 s / 0.014 s** |
+
 ## Known limits
 
 - Integer overflow and non-exact division fall back to f64 silently (like JS number); exactness is guaranteed for i64-range integer arithmetic.

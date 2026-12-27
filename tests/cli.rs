@@ -3482,7 +3482,26 @@ gnf = loop_while([[0, true], [2.5, false]], fn(s) => (let q = s[0][0] < 10 in q)
 tr = loop_while(0, fn(i) => i && i < 2, fn(i) => i + 1)
 ov = loop_while([[1, 0]], fn(s) => s[0][1] < 4, fn(s) => [[s[0][0] * 2147483647, s[0][1] + 1]])
 ok = verify(s1 == g1 and n1 == gn1 and nf == gnf, "fast register loops match forced-generic loops")
-print(json([s1, s2, s3, t1, n1, n2, n3, f1, nf, tr, ov, ok]))
+m1 = loop_while({i: 0, a: 1, b: 2}, fn(s) => s["i"] < 50000, fn(s) => (
+  let i = s["i"] + 1 in
+  let x = s["a"] + s["b"] in
+  {i: i, a: x + 1, b: s["b"] + 2}
+))
+m2 = loop_while({i: 0, sum: 0}, fn(s) => s["i"] < 1000, fn(s) => (
+  let v = s["i"] in
+  {i: s["i"] + 1, sum: s["sum"] + when v % 2 == 0 { true => v, false => 0 }}
+))
+m3 = loop_while({i: 0, x: "a"}, fn(s) => s["i"] < 4, fn(s) => {i: s["i"] + 1, x: s["x"] + "b"})
+m4 = loop_while({i: 0, a: 1, b: 2}, fn(s) => s["i"] < 5000, fn(s) => {i: s["i"] + 1, a: s["a"] + s["b"], b: s["b"] + 1})
+m4g = loop_while({i: 0, a: 1, b: 2}, fn(s) => s["i"] < 5000, fn(s) => (let m = when true { true => {i: s["i"] + 1, a: s["a"] + s["b"], b: s["b"] + 1} } in m))
+mok = verify(
+  m1 == {i: 50000, a: 2500100001, b: 100002}
+  and m2 == {i: 1000, sum: 249500}
+  and m3 == {i: 4, x: "abbbb"}
+  and m4 == m4g,
+  "map state register fast path"
+)
+_ = seq([fn() => print(json([s1, s2, s3, t1, n1, n2, n3, f1, nf, tr, ov, ok])), fn() => print("map-ok", mok)])
 "#;
     let plan = write_plan(&dir, src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
@@ -3495,6 +3514,7 @@ print(json([s1, s2, s3, t1, n1, n2, n3, f1, nf, tr, ov, ok]))
     let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
     assert_eq!(iout.trim(), aout, "AOT nested/affine loop fast path must match interp");
     assert!(aout.starts_with("[1000000,21,0,[1,1000],[[500,4],[2,3]],[[300,601],[2,303]],[[1,40],[3,4]],[[5.5,1.5],[2.5,3.5]],[[10.5,false],[9,false]],2,[[21267647892944573000000000000000000000,4]],true]"), "unexpected output: {aout}");
+    assert!(aout.contains("map-oktrue"), "map loop fast path check failed: {aout}");
     // `% 0` inside a nested fast-path loop must fall back and raise the same E_TYPE error
     let bad = dir.join("nested_rem0.ail2");
     fs::write(&bad, "x = loop_while([[0, 0]], fn(s) => s[0][1] < 3, fn(s) => [[s[0][0] % s[0][1], s[0][1] + 1]])\nprint(x)\n").unwrap();

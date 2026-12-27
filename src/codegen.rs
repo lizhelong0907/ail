@@ -220,6 +220,8 @@ fn compile_bool2(e: &Expr, params: &[String], vars: &[&str]) -> Option<String> {
 struct StCtx<'a> {
     params: &'a [String],
     tuple_n: Option<usize>,
+    map_keys: Vec<String>,
+    mlocs: Vec<(String, String)>,
     scope: &'a HashMap<String, String>,
     ext: Vec<(String, String)>,
     /// `when` pattern bindings currently in scope: AIL name -> generated i128 / bool expression.
@@ -236,8 +238,9 @@ fn st_num(e: &Expr, cx: &mut StCtx) -> Option<String> {
     match e {
         Expr::Int(i) => Some(format!("({i}i128)")),
         Expr::Ident(n) => {
+            if let Some((_, e)) = cx.mlocs.iter().rev().find(|(k, _)| k == n) { return Some(format!("({e})")); }
             if let Some((_, e)) = cx.ilocs.iter().rev().find(|(k, _)| k == n) { return Some(format!("({e})")); }
-            if cx.tuple_n.is_none() && cx.params.len() == 1 && &cx.params[0] == n { return Some("(__lwv)".to_string()); }
+            if cx.map_keys.is_empty() && cx.tuple_n.is_none() && cx.params.len() == 1 && &cx.params[0] == n { return Some("(__lwv)".to_string()); }
             if cx.params.iter().any(|p| p == n) { return None; }
             if n.starts_with("__") { return None; }
             let src = cx.scope.get(n)?;
@@ -248,6 +251,16 @@ fn st_num(e: &Expr, cx: &mut StCtx) -> Option<String> {
             Some(format!("({reg})"))
         }
         Expr::Index(base, idx) => {
+            if !cx.map_keys.is_empty() {
+                if let (Expr::Ident(bn), Expr::Str(k)) = (&**base, &**idx) {
+                    if cx.params.len() == 1 && &cx.params[0] == bn {
+                        if let Some(pos) = cx.map_keys.iter().position(|x| x == k) {
+                            return Some(format!("(__lwv{pos} as i128)"));
+                        }
+                    }
+                }
+                return None;
+            }
             let n = cx.tuple_n?;
             if let (Expr::Ident(bn), Expr::Int(k)) = (&**base, &**idx) {
                 if cx.params.len() == 1 && &cx.params[0] == bn && *k >= 0 && (*k as usize) < n {
@@ -1088,7 +1101,7 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                     return Ok(code);
                                 }
                                 // Numeric fast path: pure-int cond/body lambdas run as an i128 register loop.
-                                let mut scx = StCtx { params: cparams, tuple_n: None, scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
+                                let mut scx = StCtx { params: cparams, tuple_n: None, map_keys: Vec::new(), mlocs: Vec::new(), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
                                 if let Some(cb) = st_bool(cbody, &mut scx) {
                                     scx.params = bparams;
                                     if let Some(nb) = st_num(bbody, &mut scx) {
@@ -1118,12 +1131,68 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                         }
                                     }
                                 }
+                                // Map fast path: fixed-shape scalar-int map state `{i: 0, acc: 0}` unboxed into
+                                // `__lwv0..` i128 registers; top-level `let` chains in the body become per-iteration
+                                // `__lwlN` registers (no per-iteration map/value allocation).
+                                {
+                                    let mut cur_body: &Expr = &**bbody;
+                                    let mut lets: Vec<(String, &Expr)> = Vec::new();
+                                    let mut shape_ok = true;
+                                    while let Expr::Let(name, val, rest) = cur_body {
+                                        if lets.len() >= 16 || lets.iter().any(|(n, _)| n == name) { shape_ok = false; break; }
+                                        lets.push((name.clone(), &**val));
+                                        cur_body = &**rest;
+                                    }
+                                    if shape_ok {
+                                        if let Expr::Map(bfields) = cur_body {
+                                            let mut keys: Vec<String> = bfields.iter().map(|(k, _)| k.to_string()).collect();
+                                            keys.sort();
+                                            keys.dedup();
+                                            let n = keys.len();
+                                            if n > 0 && n <= 12 && n == bfields.len() && n + lets.len() <= 24 {
+                                                let mut mcx = StCtx { params: cparams, tuple_n: None, map_keys: keys.clone(), mlocs: Vec::new(), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
+                                                if let Some(cb) = st_bool(cbody, &mut mcx) {
+                                                    mcx.params = bparams;
+                                                    let mut ok = true;
+                                                    let mut let_lines = String::new();
+                                                    for (i, (lname, lval)) in lets.iter().enumerate() {
+                                                        let Some(vc) = st_num(lval, &mut mcx) else { ok = false; break; };
+                                                        let reg = format!("__lwl{i}");
+                                                        let_lines.push_str(&format!("let {reg}: i128 = {vc}; "));
+                                                        mcx.mlocs.push((lname.clone(), reg));
+                                                    }
+                                                    let mut bexprs: Vec<Option<String>> = vec![None; n];
+                                                    if ok {
+                                                        for (k, v) in bfields {
+                                                            let Some(pos) = keys.iter().position(|x| x == k.as_str()) else { ok = false; break; };
+                                                            if bexprs[pos].is_some() { ok = false; break; }
+                                                            match st_num(v, &mut mcx) {
+                                                                Some(x) => bexprs[pos] = Some(x),
+                                                                None => { ok = false; break; }
+                                                            }
+                                                        }
+                                                    }
+                                                    if ok && bexprs.iter().all(|x| x.is_some()) {
+                                                        let arr = bexprs.into_iter().map(|x| x.unwrap()).collect::<Vec<_>>().join(", ");
+                                                        let decls: String = keys.iter().enumerate().map(|(k, key)| format!("let mut __lwv{k}: i128 = match __lw_m.get({}) {{ Some(__x) => match __x.as_int() {{ Some(__y) => __y as i128, None => return None }}, None => return None }};", rust_str(key))).collect();
+                                                        let ext_decls = st_ext_decls(&mcx.ext);
+                                                        let assign: String = (0..n).map(|k| format!("if __lw_arr[{k}] < i64::MIN as i128 || __lw_arr[{k}] > i64::MAX as i128 {{ return None; }} __lwv{k} = __lw_arr[{k}];")).collect();
+                                                        let inserts: String = keys.iter().enumerate().map(|(k, key)| format!("__lw_out.insert({}.to_string(), Value::Int(__lwv{k} as i64));", rust_str(key))).collect();
+                                                        return Ok(format!(
+                                                            "{{ let __lw_init = ({initc})?; let __lw_fast: Option<Value> = (|| -> Option<Value> {{ let __lw_m = __lw_init.as_map_ref()?; if __lw_m.len() != {n} {{ return None; }} {decls} {ext_decls} let mut __lw_t: u32 = 0; loop {{ __lw_t = __lw_t.wrapping_add(1); if (__lw_t & 0xff) == 0 && eval::rt::task_cancelled() {{ return None; }} let __lw_c = (|| -> Option<bool> {{ Some({cb}) }})(); match __lw_c {{ Some(true) => {{}}, Some(false) => break, None => return None }} {let_lines} let __lw_arr = (|| -> Option<[i128; {n}]> {{ Some([{arr}]) }})(); match __lw_arr {{ Some(__lw_arr) => {{ {assign} }}, None => return None }} }} let mut __lw_out: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new(); {inserts} Some(Value::map(__lw_out)) }})(); match __lw_fast {{ Some(__lw_fv) => Ok(__lw_fv), None => {generic} }} }}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 // Tuple fast path: fixed-length int list state `[a, b, ...]` unboxed into
                                 // `__lwv0..` i128 registers (no list allocation per iteration).
                                 if let Expr::List(items) = &**bbody {
                                     let n = items.len();
                                     if (1..=8).contains(&n) {
-                                        let mut tcx = StCtx { params: cparams, tuple_n: Some(n), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
+                                        let mut tcx = StCtx { params: cparams, tuple_n: Some(n), map_keys: Vec::new(), mlocs: Vec::new(), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
                                         if let Some(cb) = st_bool(cbody, &mut tcx) {
                                             tcx.params = bparams;
                                             let mut bexprs = Vec::new();
@@ -1146,7 +1215,7 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                         // in the loop body. Pure parts are evaluated before the call; on any bailout
                                         // the generic loop resumes from `__lw_next` (state at iteration start) so
                                         // completed iterations' side effects are never replayed.
-                                        let mut tcx = StCtx { params: cparams, tuple_n: Some(n), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
+                                        let mut tcx = StCtx { params: cparams, tuple_n: Some(n), map_keys: Vec::new(), mlocs: Vec::new(), scope, ext: Vec::new(), ilocs: Vec::new(), blocs: Vec::new(), tmp: 0 };
                                         if let Some(cb) = st_bool(cbody, &mut tcx) {
                                             tcx.params = bparams;
                                             let mut pre_exprs: Vec<String> = Vec::new();

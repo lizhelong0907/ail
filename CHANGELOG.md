@@ -2,6 +2,15 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Map-state loop_while register fast paths (interp + AOT)
+- Fixed-shape scalar-int map `loop_while` states (`{i: 0, sum: 0}`) now compile once to i128 register
+  programs in both the interpreter (`try_lw_fast_map`) and AOT inline loops (`__lwv0..` slots keyed by
+  map field; top-level `let` chains become `__lwlN` per-iteration registers). Pure fast path bails to the
+  generic loop on key/shape/type/overflow mismatch.
+- 2M-iteration 5-field map loop: interp 1.05 s → 0.10 s, AOT 0.37 s → 0.027 s; with two body `let`s:
+  0.074 s interp / 0.014 s AOT. `loop_while_nested_and_affine_register_fast_paths` extended with exact
+  map-state results, `when` fallback, non-int map fallback and interp/AOT parity.
+
 ### Optional OS-level sandbox isolation (Landlock + seccomp)
 - New policy key `os: true` (alias `os_isolation`): on Linux, `sandbox_install` additionally installs
   a Landlock filesystem ruleset derived from the read/write/exec allowlists (plus minimal loader/libc
