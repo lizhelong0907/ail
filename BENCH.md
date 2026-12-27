@@ -1,4 +1,29 @@
-# AIL-2 benchmark (WSL2 Linux, release build)
+
+## Large-plan AOT compile baseline (`bench/compile_bench.py`)
+
+Reproducible synthetic large plan (deterministic): `python3 bench/compile_bench.py --helpers 120 --width 12 --runs 3 --keep /tmp/bench_step1 --json /tmp/bench_step1/result.json`.
+Plan has 120 dependent helper lambdas in 12-wide layers plus one aggregate entry (128 lines / 29.7 KB AIL source);
+the generated Rust is **1,186,999 bytes / 823 lines / 242 `.spawn(` closures / only 2 `fn` names (`run`, `main`) /
+longest single line 23,581 chars** — everything is inlined into one giant `run()`.
+
+Baseline (2026-12-27, WSL2 Linux, native x86_64, release `ail2`, median of 3 runs; cold = fresh `AIL2_CACHE_DIR` incl. 28 MB runtime rlib):
+
+| metric | baseline |
+|---|---|
+| AOT build, cold cache | **81.49 s** |
+| AOT build, warm runtime rlib cache | **36.66 s** |
+| generated Rust | 1,186,999 B, 823 lines, 242 spawns, 2 fn, max line 23,581 |
+| AOT binary size | 12,240,248 B |
+| interpreter run | 17.1 ms |
+| AOT run | 4.9 ms |
+| Python equivalent run | 26.9 ms |
+| output cross-check | `725656` (interp == AOT == Python) |
+
+Real-project reference: the 3,000+-line Win32 GUI `auto.ail2` (1.25 MB generated Rust, 178 spawn closures) took
+**47–68 s** warm / **76+ s** cold cross-compiling to Windows via `rustc --target x86_64-pc-windows-gnu`.
+The gap vs the small-program numbers in the table above is dominated by the monolithic `run()` function:
+LLVM cannot split/codegen it in parallel. Step 2 of the improvement plan splits per-node functions and this
+section will be re-measured with the exact same command.
 
 All numbers: median of 5 runs unless noted; scripts in `bench/` and `experiment/`.
 
