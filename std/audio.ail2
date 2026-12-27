@@ -20,7 +20,7 @@
 #   au::audio_fade(a, fade_in_s, fade_out_s) -> audio
 #   au::audio_tone(rate, freq_hz, seconds, amp) -> mono audio
 #   au::flac_decode(bytes) -> audio             (fLaC; fixed/LPC/constant/verbatim subframes, Rice/Rice2, mid/side stereo, 8/12/16/20/24-bit)
-#   au::flac_encode(audio) -> bytes             (valid fLaC with STREAMINFO + 16-bit verbatim independent-channel frames, 4096-sample blocks)
+#   au::flac_encode(audio) -> bytes             (fLaC with STREAMINFO, 16-bit fixed-predictor 0-4 + Rice residual per channel, verbatim fallback, 4096-sample blocks)
 # Errors: fail(..., "audio") -> E_AUDIO; bad arguments -> E_ARGS/E_TYPE.
 
 _wav_rd_u16le = (bs, off) => bs[off] + bs[off + 1] * 256
@@ -709,7 +709,7 @@ flac_decode = bytes => (
     )
   }
 )
-# ---------------- FLAC encoder (16-bit verbatim frames, independent channels) ----------------
+# ---------------- FLAC encoder (16-bit fixed-predictor + Rice, fallback verbatim) ----------------
 _flac_put_u16be = (buf, n) => (let _ = buf_push(buf, floor(n / 256) % 256) in buf_push(buf, n % 256))
 _flac_put_u24be = (buf, n) => (let _ = buf_push(buf, floor(n / 65536) % 256) in let _ = buf_push(buf, floor(n / 256) % 256) in buf_push(buf, n % 256))
 
@@ -759,6 +759,63 @@ _fl_utf8 = n => (
     nil
   )) in
   vec_to_list(v)
+)
+
+_flac_wbit = (st, bit) => (
+  let cur = st["cur"] * 2 + bit in
+  let n = st["n"] + 1 in
+  when n == 8 {
+    true => (let _ = buf_push(st["b"], cur) in {b: st["b"], cur: 0, n: 0}),
+    false => {b: st["b"], cur: cur, n: n}
+  }
+)
+
+_flac_wbits = (st, val, n) => (
+  let s0 = st in
+  let s1 = fold(range(n), s0, fn(s, i) => _flac_wbit(s, floor(val / _fl_p2[n - 1 - i]) % 2)) in
+  s1
+)
+
+_flac_wuint = (st, val, n) => fold(range(n), st, fn(s, i) => _flac_wbit(s, floor(val / _fl_p2[n - 1 - i]) % 2))
+
+_flac_wzeros = (st, n) => fold(range(n), st, fn(s, _) => _flac_wbit(s, 0))
+
+_flac_zig = r => when r >= 0 { true => r * 2, false => -r * 2 - 1 }
+_flac_unzig = u => when u % 2 == 0 { true => floor(u / 2), false => -floor((u + 1) / 2) }
+
+_flac_fixed_res = (samples, order) => flat_map(range(len(samples) - order), fn(k) => (
+  let i = k + order in
+  let x = samples[i] in
+  let pred = when order {
+    0 => 0,
+    1 => samples[i - 1],
+    2 => 2 * samples[i - 1] - samples[i - 2],
+    3 => 3 * samples[i - 1] - 3 * samples[i - 2] + samples[i - 3],
+    _ => 4 * samples[i - 1] - 6 * samples[i - 2] + 4 * samples[i - 3] - samples[i - 4]
+  } in
+  [x - pred]
+))
+
+_flac_choose = samples => (
+  let n = len(samples) in
+  fold(range(5), {o: 0, res: [], bits: 1000000000000, k: 0}, fn(prev, o) => (
+    when o >= n { true => prev, false => (
+      let res = _flac_fixed_res(samples, o) in
+      let cnt = len(res) in
+      let su = sum(map(res, fn(r) => _flac_zig(r))) in
+      let mean = when cnt > 0 { true => floor(su / cnt), false => 0 } in
+      let k = when mean <= 0 { true => 0, false => (
+        let l = floor(log2(mean)) in
+        when l < 0 { true => 0, false => when l > 14 { true => 14, false => int(l) } }
+      )} in
+      let unary = when k <= 0 { true => su, false => floor(su / _fl_p2[k]) } in
+      let bits = 8 + o * 16 + 10 + cnt * (1 + k) + unary in
+      when bits < prev["bits"] {
+        true => {o: o, res: res, bits: bits, k: k},
+        false => prev
+      }
+    )}
+  ))
 )
 
 flac_encode = audio => (
@@ -812,18 +869,47 @@ flac_encode = audio => (
           let hlist = bytes_to_ints(buf_to_bytes(hb)) in
           let c8 = _fl_crc8(hlist, 0, len(hlist)) in
           let _ = buf_push(hb, c8) in
-          let _ = fold(range(ch), nil, fn(_, c) => (
-            let _ = buf_push(hb, 2) in
-            let _ = fold(range(n), nil, fn(_, i) => (
-              let v = vec_get(q, (base + i) * ch + c) in
-              let u = when v < 0 { true => v + 65536, false => v } in
-              let _ = buf_push(hb, floor(u / 256) % 256) in
-              let _ = buf_push(hb, u % 256) in
-              nil
-            )) in
-            nil
+          let st0 = {b: hb, cur: 0, n: 0} in
+          let st1 = fold(range(ch), st0, fn(st, c) => (
+            let sm = map(range(n), fn(i) => vec_get(q, (base + i) * ch + c)) in
+            let best = _flac_choose(sm) in
+            let use_pred = best["bits"] < 16 * n + 8 in
+            let order = when use_pred { true => best["o"], false => -1 } in
+            let st = when order >= 0 {
+              true => (
+                let s1 = _flac_wbits(st, (8 + order) * 2, 8) in
+                let s2 = fold(range(order), s1, fn(s, i) => (
+                  let v = sm[i] in
+                  let u = when v < 0 { true => v + 65536, false => v } in
+                  _flac_wbits(s, u, 16)
+                )) in
+                let k = best["k"] in
+                let s3 = _flac_wbits(s2, 0, 2) in
+                let s4 = _flac_wbits(s3, 0, 4) in
+                let s5 = _flac_wbits(s4, k, 4) in
+                let res = best["res"] in
+                fold(res, s5, fn(s, r) => (
+                  let u = _flac_zig(r) in
+                  let qv = floor(u / _fl_p2[k]) in
+                  let s6 = _flac_wzeros(s, qv) in
+                  let s7 = _flac_wbit(s6, 1) in
+                  _flac_wbits(s7, u % _fl_p2[k], k)
+                ))
+              ),
+              false => (
+                let s1 = _flac_wbits(st, 2, 8) in
+                fold(range(n), s1, fn(s, i) => (
+                  let v = sm[i] in
+                  let u = when v < 0 { true => v + 65536, false => v } in
+                  _flac_wbits(s, u, 16)
+                ))
+              )
+            } in
+            st
           )) in
-          let flist = bytes_to_ints(buf_to_bytes(hb)) in
+          let st2 = when st1["n"] > 0 { true => {b: st1["b"], cur: st1["cur"] * _fl_p2[8 - st1["n"]], n: 8}, false => st1 } in
+          let _ = when st2["n"] == 8 { true => buf_push(st2["b"], st2["cur"]), _ => nil } in
+          let flist = bytes_to_ints(buf_to_bytes(st2["b"])) in
           let c16 = _fl_crc16(flist, 0, len(flist)) in
           let _ = fold(flist, out, fn(b, x) => (let _ = buf_push(b, x) in b)) in
           let _ = _flac_put_u16be(out, c16) in

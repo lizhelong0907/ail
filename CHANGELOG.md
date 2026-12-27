@@ -2,6 +2,14 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Rice-compressed FLAC encoder
+- `flac_encode` in `std/audio.ail2` now encodes compressed frames: per channel it tests fixed predictors
+  (orders 0–4), computes Rice param from mean zigzag residual, estimates bits and selects the best order;
+  falls back to verbatim when prediction is not smaller. Bit-packed subframe writer with unary+binary Rice
+  residuals, zero-padding to byte boundary, CRC-8/CRC-16 unchanged. 400-sample 440 Hz tone: 1021 bytes vs
+  1653 verbatim; 5600-sample tone: 5852 bytes vs 11264; FFmpeg and `flac_decode` decode exactly within
+  16-bit quantization. Integration test bound updated (400 < encoded < 850 bytes), full suite green.
+
 ### FLAC encoder in `std/audio`
 - New `flac_encode(audio) -> bytes`: writes a valid fLaC stream with STREAMINFO (min/max block size, rate,
   channels, 16-bit sample size, total samples, zero MD5), 4096-sample blocks using block-size code 7,

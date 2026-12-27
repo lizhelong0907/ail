@@ -8512,7 +8512,7 @@ eb = au::flac_encode(tone)
 ed = au::flac_decode(eb)
 maxdiff = max(map(range(len(tone["samples"])), fn(i) => abs(tone["samples"][i] - ed["samples"][i])))
 ok2 = verify(
-  bytes_to_text(bytes_slice(eb, 0, 4)) == "fLaC" and len(eb) > 800 and len(eb) < 2000
+  bytes_to_text(bytes_slice(eb, 0, 4)) == "fLaC" and len(eb) > 400 and len(eb) < 850
   and ed["rate"] == 8000 and ed["channels"] == 1 and ed["bits_per_sample"] == 16 and len(ed["samples"]) == 400
   and maxdiff < 0.0001
   and attempt(fn() => au::flac_encode(au::audio_from_samples(8000, 1, [])), e => e["code"]) == "E_AUDIO",
