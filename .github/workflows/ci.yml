@@ -13,6 +13,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build (release)
         run: cargo build --release
+      - name: Install optional media libraries for tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libmp3lame0 libopus0 libvorbis0a libvorbisenc2 libwebp7
       - name: Check formatting of tests compile
         run: cargo test --release --no-run
       - name: Unit + integration tests
