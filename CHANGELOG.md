@@ -2,6 +2,36 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### GUI desktop: Wayland + Cocoa backends, client local state, expanded widgets
+- `std/gui.ail2` adds new widget constructors and rendering for `gui_select`, `gui_textarea`,
+  `gui_radio`, `gui_tabs`, `gui_modal`, `gui_tooltip` across HTML, `gui_render_text`, accessibility tree
+  and the shared native layout (`_g_x11_walk`, used by X11/Win32/Wayland): select options accept strings or
+  `{value,label}` maps, tabs render headers + active panel, modal has overlay/close action and closed
+  placeholder, a11y exposes combobox/textbox(multiline)/radio/tablist/dialog/tooltip roles.
+- HTML client local-state fidelity: inputs/selects/textareas/radios/sliders carry `data-gui-key`;
+  `guiSnap`/`guiRestore` capture focus, selection range, values/checked state and scroll positions before
+  `/event`, restore them after innerHTML replacement, post `local` in the event JSON and expose
+  `window.guiState`. JS binding supports `data-value` payloads (tabs), radios, select/textarea.
+- Wayland native backend (`gui_native_run` backend `"wayland"`): raw FFI to libwayland-client implementing
+  wl_registry/wl_compositor/wl_shm/wl_surface/wl_seat/wl_pointer/wl_keyboard plus constructed xdg-shell
+  v1 interface descriptors (xdg_wm_base/xdg_surface/xdg_toplevel), memfd SHM XRGB8888 software framebuffer
+  drawn from the shared rect/text layout, configure/ack/attach/damage/commit flow, pointer clicks mapped
+  to widget actions, Esc/toplevel close, 10ms poll event loop and full cleanup. Auto-selects Wayland when
+  `WAYLAND_DISPLAY` is set without `DISPLAY` (explicit `backend:"wayland"` always); requires
+  `libwayland-client.so.0`. Verified under `weston --backend=x11 --shell=kiosk` inside Xvfb with xdotool
+  real clicks: new `gui_wayland_native_window_handles_clicks_interp_and_aot` passes interp and AOT
+  (button count=1, checkbox flag=true, Esc closes).
+- macOS Cocoa backend (`backend:"cocoa"`/auto on macOS): pure Objective-C runtime FFI via libobjc +
+  AppKit (`objc_getClass`, `sel_registerName`, `objc_msgSend` per-signature, `objc_allocateClassPair`,
+  `class_addMethod` for `drawRect:`/`mouseDown:`/`keyDown:`, `NSRectFill`, manual
+  `nextEventMatchingMask:untilDate:inMode:dequeue:` pumping, Esc keyCode 53). Local Linux validation is
+  static (`ail2 check` + source wiring assertions + non-macOS clean E_GUI fallback); requires macOS/CI
+  runtime validation.
+- Tests: `gui_extended_widgets_local_state_and_cocoa_wiring` (interp+AOT parity, HTML/text/a11y/local
+  state/Cocoa wiring) and `gui_wayland_native_window_handles_clicks_interp_and_aot`; existing X11/Win32
+  tests remain green. Auto-select priority Win32 → Cocoa → Wayland(no DISPLAY) → X11 keeps X11 tests working
+  in environments with an ambient `WAYLAND_DISPLAY`.
+
 ### Platform portability: Windows signals/daemonize/poller, macOS raw sockets, portable watcher events
 - Windows signals: `SetConsoleCtrlHandler` maps `CTRL_C_EVENT`/`CTRL_BREAK_EVENT` to `SIGINT` (2) /
   `SIGBREAK` (21); `signal_subscribe` accepts `int`/`ctrl`/`break`/`ctrl_break` (other signals raise

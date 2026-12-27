@@ -4,8 +4,9 @@
 #     - `view_fn(state) -> node` renders the widget tree for the current state.
 #     - `update_fn(state, event) -> new_state` handles events: event = {action, payload}.
 #   Nodes are plain maps `{type, ..., style?}` built with the helpers below.
-#   Built-in widgets: window, vbox, hbox, panel, label, button, input, checkbox, slider,
-#   progress, image, canvas (inline SVG), table, list, spacer, divider, html.
+#   Built-in widgets: window, vbox, hbox, panel, label, heading, button, input, textarea,
+#   select, checkbox, radio, slider, tabs, modal, tooltip, progress, image, canvas (inline SVG),
+#   table, list, spacer, divider, html.
 #
 #   Headless/server API:
 #     gui_state(app) -> state
@@ -14,9 +15,11 @@
 #     gui_render_html(app) -> complete HTML document (CSS + JS event runtime)
 #     gui_render_text(app) -> plain-text snapshot (terminal/headless)
 #     gui_accessibility(app) -> flat list of {role, name, value?, action?, checked?, ...} accessibility nodes
-#     gui_native_run(app, opts) -> opens a native window: auto-selects Win32 (user32/gdi32) on Windows or X11 (libX11) elsewhere;
-#       dispatches ButtonPress clicks to matching widget actions, Esc or DestroyNotify closes; opts {title?, width?, height?, timeout_ms?};
-#       returns the final app (state after events); requires DISPLAY or Xvfb; E_GUI if libX11/display unavailable.
+#     gui_native_run(app, opts) -> opens a native window: auto-selects Win32 (user32/gdi32) on Windows,
+#       macOS Cocoa (Objective-C runtime), Wayland (libwayland-client + xdg-shell + SHM) when WAYLAND_DISPLAY
+#       is set without DISPLAY, X11 (libX11) otherwise; opts {backend?: "win32"|"wayland"|"x11"|"cocoa",
+#       title?, width?, height?, timeout_ms?}; dispatches clicks to matching widget actions, Esc or close
+#       terminates; returns the final app (state after events); E_GUI if backend/display unavailable.
 #     gui_serve(app, opts) -> starts an HTTP server (default 127.0.0.1:8080):
 #         GET  /         full HTML app
 #         GET  /state    HTML fragment
@@ -69,6 +72,12 @@ gui_list = (items, opts) => merge({type: "list", children: items}, opts)
 gui_spacer = opts => merge({type: "spacer"}, opts)
 gui_divider = opts => merge({type: "divider"}, opts)
 gui_html = (raw, opts) => merge({type: "html", html: raw}, opts)
+gui_select = (name, value, options, action, opts) => merge({type: "select", name: str(name), value: value, options: options, action: str(action)}, opts)
+gui_textarea = (name, value, action, opts) => merge({type: "textarea", name: str(name), value: str(value), action: str(action)}, opts)
+gui_radio = (name, value, checked, action, opts) => merge({type: "radio", name: str(name), value: value, checked: checked, action: str(action)}, opts)
+gui_tabs = (tabs, active, action, opts) => merge({type: "tabs", tabs: tabs, active: active, action: str(action)}, opts)
+gui_modal = (title, open, children, close_action, opts) => merge({type: "modal", title: str(title), open: open, children: children, close_action: str(close_action)}, opts)
+gui_tooltip = (text, opts) => merge({type: "tooltip", text: str(text)}, opts)
 
 # ---- HTML rendering ----
 
@@ -89,6 +98,12 @@ _g_cell = c => when c {
   _ => _g_esc(c)
 }
 
+_g_option = o => when o {
+  m: map => [str(get_or(m, "value", "")), str(get_or(m, "label", get_or(m, "value", "")))],
+  s: string => [s, s],
+  _ => [str(o), str(o)]
+}
+
 _g_render = node => when node {
   m: map => when get_or(m, "type", "") {
     "window" => "<div class=\"gui-window\"" + _g_common(m) + "><div class=\"gui-titlebar\">" + _g_esc(get_or(m, "title", "")) + "</div><div class=\"gui-body\">" + _g_children(m) + "</div></div>",
@@ -99,9 +114,36 @@ _g_render = node => when node {
     "label" => "<span class=\"gui-label\"" + _g_common(m) + ">" + _g_esc(get_or(m, "text", "")) + "</span>",
     "heading" => "<h3 class=\"gui-heading\"" + _g_common(m) + ">" + _g_esc(get_or(m, "text", "")) + "</h3>",
     "button" => "<button class=\"gui-button\"" + _g_common(m) + " data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + ">" + _g_esc(get_or(m, "label", "Button")) + "</button>",
-    "input" => "<input class=\"gui-input\"" + _g_common(m) + " type=\"" + _g_esc(get_or(m, "input_type", "text")) + "\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" value=\"" + _g_esc(get_or(m, "value", "")) + "\" placeholder=\"" + _g_esc(get_or(m, "placeholder", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + "/>",
-    "checkbox" => "<label class=\"gui-checkbox\"" + _g_common(m) + "><input type=\"checkbox\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + (when get_or(m, "checked", false) { true => " checked", _ => "" }) + _g_disabled(m) + "/> " + _g_esc(get_or(m, "text", get_or(m, "name", ""))) + "</label>",
-    "slider" => "<span class=\"gui-slider\"" + _g_common(m) + "><input type=\"range\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" min=\"" + _g_esc(get_or(m, "min", 0)) + "\" max=\"" + _g_esc(get_or(m, "max", 100)) + "\" step=\"" + _g_esc(get_or(m, "step", 1)) + "\" value=\"" + _g_esc(get_or(m, "value", 0)) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + "/> <span class=\"gui-slider-val\">" + _g_esc(get_or(m, "value", 0)) + "</span></span>",
+    "input" => "<input class=\"gui-input\"" + _g_common(m) + " type=\"" + _g_esc(get_or(m, "input_type", "text")) + "\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" value=\"" + _g_esc(get_or(m, "value", "")) + "\" placeholder=\"" + _g_esc(get_or(m, "placeholder", "")) + "\" data-gui-key=\"" + _g_esc(get_or(m, "name", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + "/>",
+    "textarea" => "<textarea class=\"gui-textarea\"" + _g_common(m) + " name=\"" + _g_esc(get_or(m, "name", "")) + "\" rows=\"" + _g_esc(get_or(m, "rows", 3)) + "\" placeholder=\"" + _g_esc(get_or(m, "placeholder", "")) + "\" data-gui-key=\"" + _g_esc(get_or(m, "name", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + ">" + _g_esc(get_or(m, "value", "")) + "</textarea>",
+    "select" => (
+      let opts = get_or(m, "options", []) in
+      let cur = str(get_or(m, "value", "")) in
+      let items = join("", map(opts, o => (let ov = _g_option(o) in "<option value=\"" + _g_esc(ov[0]) + "\"" + (when str(ov[0]) == cur { true => " selected", _ => "" }) + ">" + _g_esc(ov[1]) + "</option>"))) in
+      "<select class=\"gui-select\"" + _g_common(m) + " name=\"" + _g_esc(get_or(m, "name", "")) + "\" data-gui-key=\"" + _g_esc(get_or(m, "name", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + ">" + items + "</select>"
+    ),
+    "checkbox" => "<label class=\"gui-checkbox\"" + _g_common(m) + "><input type=\"checkbox\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" data-gui-key=\"" + _g_esc(get_or(m, "name", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + (when get_or(m, "checked", false) { true => " checked", _ => "" }) + _g_disabled(m) + "/> " + _g_esc(get_or(m, "text", get_or(m, "name", ""))) + "</label>",
+    "radio" => (
+      let rk = str(get_or(m, "name", "")) + ":" + str(get_or(m, "value", "")) in
+      "<label class=\"gui-radio\"" + _g_common(m) + "><input type=\"radio\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" value=\"" + _g_esc(get_or(m, "value", "")) + "\" data-gui-key=\"" + _g_esc(rk) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + (when get_or(m, "checked", false) { true => " checked", _ => "" }) + _g_disabled(m) + "/> " + _g_esc(get_or(m, "text", get_or(m, "value", ""))) + "</label>"
+    ),
+    "slider" => "<span class=\"gui-slider\"" + _g_common(m) + "><input type=\"range\" name=\"" + _g_esc(get_or(m, "name", "")) + "\" min=\"" + _g_esc(get_or(m, "min", 0)) + "\" max=\"" + _g_esc(get_or(m, "max", 100)) + "\" step=\"" + _g_esc(get_or(m, "step", 1)) + "\" value=\"" + _g_esc(get_or(m, "value", 0)) + "\" data-gui-key=\"" + _g_esc(get_or(m, "name", "")) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\"" + _g_disabled(m) + "/> <span class=\"gui-slider-val\">" + _g_esc(get_or(m, "value", 0)) + "</span></span>",
+    "tabs" => (
+      let tabs = get_or(m, "tabs", []) in
+      let active = str(get_or(m, "active", "")) in
+      let btns = join("", map(tabs, t => (let id = str(get_or(t, "id", "")) in let lab = str(get_or(t, "label", id)) in "<button class=\"gui-tab" + (when id == active { true => " active", _ => "" }) + "\" data-action=\"" + _g_esc(get_or(m, "action", "")) + "\" data-value=\"" + _g_esc(id) + "\">" + _g_esc(lab) + "</button>"))) in
+      let panels = join("", map(tabs, t => (let id = str(get_or(t, "id", "")) in "<div class=\"gui-tab-panel" + (when id == active { true => " active", _ => "" }) + "\" data-tab=\"" + _g_esc(id) + "\">" + join("", map(get_or(t, "children", []), _g_render)) + "</div>"))) in
+      "<div class=\"gui-tabs\"" + _g_common(m) + "><div class=\"gui-tabbar\">" + btns + "</div>" + panels + "</div>"
+    ),
+    "modal" => (
+      let open = get_or(m, "open", false) in
+      let body = join("", map(get_or(m, "children", []), _g_render)) in
+      when open {
+        true => "<div class=\"gui-modal-backdrop\"><div class=\"gui-modal\" role=\"dialog\" aria-modal=\"true\"" + _g_common(m) + "><div class=\"gui-modal-title\">" + _g_esc(get_or(m, "title", "")) + "<button class=\"gui-modal-close\" data-action=\"" + _g_esc(get_or(m, "close_action", "")) + "\">&#215;</button></div><div class=\"gui-modal-body\">" + body + "</div></div></div>",
+        _ => "<div class=\"gui-modal-closed\" data-state=\"closed\"></div>"
+      }
+    ),
+    "tooltip" => "<span class=\"gui-tooltip\"" + _g_common(m) + " role=\"tooltip\" title=\"" + _g_esc(get_or(m, "text", "")) + "\">" + _g_esc(get_or(m, "text", "")) + "</span>",
     "progress" => (
       let v = get_or(m, "value", 0) in
       let mx = get_or(m, "max", 100) in
@@ -177,7 +219,13 @@ _g_render_text = (node, depth) => when node {
     "heading" => _g_indent(depth) + "# " + str(get_or(m, "text", "")) + "\n",
     "button" => _g_indent(depth) + "[" + str(get_or(m, "label", "Button")) + "] -> " + str(get_or(m, "action", "")) + "\n",
     "input" => _g_indent(depth) + "input " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "value", "")) + "\n",
+    "textarea" => _g_indent(depth) + "textarea " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "value", "")) + "\n",
+    "select" => _g_indent(depth) + "select " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "value", "")) + " [" + join("|", map(get_or(m, "options", []), o => _g_option(o)[0])) + "]\n",
     "checkbox" => _g_indent(depth) + "check " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "checked", false)) + "\n",
+    "radio" => _g_indent(depth) + "radio " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "value", "")) + " (" + str(get_or(m, "checked", false)) + ")\n",
+    "tabs" => _g_indent(depth) + "tabs[" + str(get_or(m, "active", "")) + "]\n" + join("", map(get_or(m, "tabs", []), t => _g_indent(depth + 1) + "tab " + str(get_or(t, "label", get_or(t, "id", ""))) + "\n" + join("", map(get_or(t, "children", []), c => _g_render_text(c, depth + 2))))) ,
+    "modal" => (when get_or(m, "open", false) { true => _g_indent(depth) + "[modal] " + str(get_or(m, "title", "")) + "\n" + join("", map(get_or(m, "children", []), c => _g_render_text(c, depth + 1))), _ => "" }),
+    "tooltip" => _g_indent(depth) + "[tooltip] " + str(get_or(m, "text", "")) + "\n",
     "slider" => _g_indent(depth) + "slider " + str(get_or(m, "name", "")) + " = " + str(get_or(m, "value", 0)) + "\n",
     "progress" => _g_indent(depth) + "progress " + str(get_or(m, "value", 0)) + "/" + str(get_or(m, "max", 100)) + "\n",
     "image" => _g_indent(depth) + "image " + str(get_or(m, "src", "")) + "\n",
@@ -191,9 +239,9 @@ _g_render_text = (node, depth) => when node {
   _ => _g_indent(depth) + str(node) + "\n"
 }
 
-_g_css = "body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#1e1f26;color:#e6e8ef} #app{padding:18px;max-width:1100px;margin:0 auto} .gui-window{background:#282a36;border:1px solid #3b3e4f;border-radius:10px;overflow:hidden;box-shadow:0 12px 32px rgba(0,0,0,.35)} .gui-titlebar{padding:9px 14px;background:#343746;color:#fff;font-weight:600;border-bottom:1px solid #3b3e4f} .gui-body{padding:14px;display:flex;flex-direction:column;gap:10px} .gui-vbox{display:flex;flex-direction:column;gap:8px} .gui-hbox{display:flex;flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap} .gui-list{display:flex;flex-direction:column;gap:6px} .gui-panel{border:1px solid #3b3e4f;border-radius:8px;padding:10px;background:#252733} .gui-panel-title{font-weight:600;margin-bottom:8px;color:#9fb4ff} .gui-panel-body{display:flex;flex-direction:column;gap:8px} .gui-label{display:inline-block} .gui-heading{margin:0;font-size:17px} .gui-button{background:#4f8cff;color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font-weight:600} .gui-button:hover{background:#6b9dff} .gui-button:disabled{opacity:.5;cursor:default} .gui-input{background:#1b1c22;border:1px solid #454858;border-radius:6px;color:#e6e8ef;padding:7px 9px;min-width:180px} .gui-checkbox{display:inline-flex;align-items:center;gap:6px} .gui-slider{display:inline-flex;align-items:center;gap:8px} .gui-progress{height:14px;background:#1b1c22;border-radius:7px;overflow:hidden;border:1px solid #3b3e4f} .gui-progress-fill{height:100%;background:linear-gradient(90deg,#4f8cff,#7bd3ff)} .gui-image{max-width:100%;border-radius:6px} .gui-canvas{background:#17181e;border:1px solid #3b3e4f;border-radius:6px;display:block} .gui-table{border-collapse:collapse;width:100%} .gui-table th,.gui-table td{border:1px solid #3b3e4f;padding:6px 9px;text-align:left} .gui-table th{background:#343746} .gui-divider{border:0;border-top:1px solid #3b3e4f;margin:6px 0} .gui-spacer{flex:1} .gui-unknown{color:#ff8f8f}"
+_g_css = "body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#1e1f26;color:#e6e8ef} #app{padding:18px;max-width:1100px;margin:0 auto} .gui-window{background:#282a36;border:1px solid #3b3e4f;border-radius:10px;overflow:hidden;box-shadow:0 12px 32px rgba(0,0,0,.35)} .gui-titlebar{padding:9px 14px;background:#343746;color:#fff;font-weight:600;border-bottom:1px solid #3b3e4f} .gui-body{padding:14px;display:flex;flex-direction:column;gap:10px} .gui-vbox{display:flex;flex-direction:column;gap:8px} .gui-hbox{display:flex;flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap} .gui-list{display:flex;flex-direction:column;gap:6px} .gui-panel{border:1px solid #3b3e4f;border-radius:8px;padding:10px;background:#252733} .gui-panel-title{font-weight:600;margin-bottom:8px;color:#9fb4ff} .gui-panel-body{display:flex;flex-direction:column;gap:8px} .gui-label{display:inline-block} .gui-heading{margin:0;font-size:17px} .gui-button{background:#4f8cff;color:#fff;border:0;border-radius:6px;padding:7px 14px;cursor:pointer;font-weight:600} .gui-button:hover{background:#6b9dff} .gui-button:disabled{opacity:.5;cursor:default} .gui-input{background:#1b1c22;border:1px solid #454858;border-radius:6px;color:#e6e8ef;padding:7px 9px;min-width:180px} .gui-checkbox{display:inline-flex;align-items:center;gap:6px} .gui-slider{display:inline-flex;align-items:center;gap:8px} .gui-progress{height:14px;background:#1b1c22;border-radius:7px;overflow:hidden;border:1px solid #3b3e4f} .gui-progress-fill{height:100%;background:linear-gradient(90deg,#4f8cff,#7bd3ff)} .gui-image{max-width:100%;border-radius:6px} .gui-canvas{background:#17181e;border:1px solid #3b3e4f;border-radius:6px;display:block} .gui-table{border-collapse:collapse;width:100%} .gui-table th,.gui-table td{border:1px solid #3b3e4f;padding:6px 9px;text-align:left} .gui-table th{background:#343746} .gui-divider{border:0;border-top:1px solid #3b3e4f;margin:6px 0} .gui-spacer{flex:1} .gui-unknown{color:#ff8f8f} .gui-textarea{background:#1b1c22;border:1px solid #454858;border-radius:6px;color:#e6e8ef;padding:7px 9px;min-width:220px;min-height:64px;resize:vertical;font:inherit} .gui-select{background:#1b1c22;border:1px solid #454858;border-radius:6px;color:#e6e8ef;padding:7px 9px;min-width:140px} .gui-radio{display:inline-flex;align-items:center;gap:6px} .gui-tabs{border:1px solid #3b3e4f;border-radius:8px;overflow:hidden} .gui-tabbar{display:flex;gap:1px;background:#343746;padding:4px} .gui-tab{background:transparent;color:#cfd4e3;border:0;border-radius:5px;padding:6px 12px;cursor:pointer;font-weight:600} .gui-tab.active{background:#4f8cff;color:#fff} .gui-tab-panel{display:none;padding:10px;background:#252733} .gui-tab-panel.active{display:flex;flex-direction:column;gap:8px} .gui-modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:20} .gui-modal{background:#282a36;border:1px solid #3b3e4f;border-radius:10px;min-width:300px;max-width:90vw;box-shadow:0 18px 48px rgba(0,0,0,.5)} .gui-modal-title{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;font-weight:600;border-bottom:1px solid #3b3e4f} .gui-modal-close{background:transparent;border:0;color:#e6e8ef;font-size:18px;cursor:pointer} .gui-modal-body{padding:14px;display:flex;flex-direction:column;gap:8px} .gui-modal-closed{display:none} .gui-tooltip{position:relative;border-bottom:1px dotted #7f87a3;cursor:help}"
 
-_g_js = "async function guiSend(action,payload){try{const r=await fetch('/event',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:action,payload:payload})});const j=await r.json();const app=document.getElementById('app');if(j.ok){app.innerHTML=j.html;guiBind();}else{console.error('gui event error',j.error||j);}}catch(e){console.error('gui fetch failed',e);}} function guiBind(){document.querySelectorAll('[data-action]').forEach(el=>{const act=el.getAttribute('data-action');const tag=el.tagName.toLowerCase();if(tag==='button'){el.onclick=()=>guiSend(act,null);}else if(el.type==='checkbox'){el.onchange=()=>guiSend(act,el.checked);}else if(el.type==='range'||el.type==='number'){el.onchange=()=>guiSend(act,Number(el.value));}else{el.onchange=()=>guiSend(act,el.value);}});} guiBind();"
+_g_js = "function guiSnap(){const s={win:[window.scrollX,window.scrollY],app:[],fields:{},active:null,sel:null};const app=document.getElementById('app');if(app){s.app=[app.scrollTop,app.scrollLeft];}document.querySelectorAll('[data-gui-key]').forEach(el=>{const k=el.getAttribute('data-gui-key');const o={tag:el.tagName.toLowerCase(),value:el.value,checked:el.checked,st:el.scrollTop,sl:el.scrollLeft};try{o.ss=el.selectionStart;o.se=el.selectionEnd;}catch(e){}s.fields[k]=o;});const a=document.activeElement;if(a&&a!==document.body){s.active=a.getAttribute('data-gui-key')||a.id||null;try{s.sel=[a.selectionStart,a.selectionEnd];}catch(e){}}return s;} function guiRestore(s){if(!s)return;const app=document.getElementById('app');if(app&&s.app){app.scrollTop=s.app[0];app.scrollLeft=s.app[1];}if(s.win){window.scrollTo(s.win[0],s.win[1]);}const all=Array.from(document.querySelectorAll('[data-gui-key]'));Object.keys(s.fields||{}).forEach(k=>{const o=s.fields[k];all.forEach(el=>{if(el.getAttribute('data-gui-key')!==k)return;if(o.tag==='input'&&(el.type==='checkbox'||el.type==='radio')){el.checked=o.checked;}else{el.value=o.value;}try{if(o.ss!=null){el.selectionStart=o.ss;el.selectionEnd=o.se;}}catch(e){}el.scrollTop=o.st||0;el.scrollLeft=o.sl||0;});});if(s.active){const el=all.find(x=>x.getAttribute('data-gui-key')===s.active)||document.getElementById(s.active);if(el&&el.focus){el.focus();try{if(s.sel){el.selectionStart=s.sel[0];el.selectionEnd=s.sel[1];}}catch(e){}}}window.guiState=s;} async function guiSend(action,payload){const snap=guiSnap();try{const r=await fetch('/event',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:action,payload:payload,local:snap})});const j=await r.json();const app=document.getElementById('app');if(j.ok){app.innerHTML=j.html;guiBind();guiRestore(snap);}else{console.error('gui event error',j.error||j);}}catch(e){console.error('gui fetch failed',e);}} function guiBind(){document.querySelectorAll('[data-action]').forEach(el=>{const act=el.getAttribute('data-action');const tag=el.tagName.toLowerCase();if(tag==='button'){el.onclick=()=>guiSend(act,el.hasAttribute('data-value')?el.getAttribute('data-value'):null);}else if(el.type==='checkbox'){el.onchange=()=>guiSend(act,el.checked);}else if(el.type==='radio'){el.onchange=()=>{if(el.checked)guiSend(act,el.value);};}else if(el.type==='range'||el.type==='number'){el.onchange=()=>guiSend(act,Number(el.value));}else{el.onchange=()=>guiSend(act,el.value);}});} guiBind();"
 
 gui_render_html = app => (
   let title = get_or(app, "title", "AIL-2 GUI") in
@@ -214,7 +262,13 @@ _g_a11y_node = (node, acc) => when node {
       "label" => {role: "statictext", name: str(get_or(m, "text", ""))},
       "button" => {role: "button", name: str(get_or(m, "label", "Button")), action: str(get_or(m, "action", "")), disabled: get_or(m, "disabled", false)},
       "input" => {role: "textbox", name: str(get_or(m, "name", "")), value: str(get_or(m, "value", "")), action: str(get_or(m, "action", ""))},
+      "textarea" => {role: "textbox", name: str(get_or(m, "name", "")), value: str(get_or(m, "value", "")), multiline: true, action: str(get_or(m, "action", ""))},
+      "select" => {role: "combobox", name: str(get_or(m, "name", "")), value: str(get_or(m, "value", "")), options: len(get_or(m, "options", [])), action: str(get_or(m, "action", ""))},
       "checkbox" => {role: "checkbox", name: str(get_or(m, "text", get_or(m, "name", ""))), checked: get_or(m, "checked", false), action: str(get_or(m, "action", ""))},
+      "radio" => {role: "radio", name: str(get_or(m, "text", get_or(m, "value", ""))), value: str(get_or(m, "value", "")), checked: get_or(m, "checked", false), action: str(get_or(m, "action", ""))},
+      "tabs" => {role: "tablist", name: str(get_or(m, "active", "")), tabs: len(get_or(m, "tabs", []))},
+      "modal" => (when get_or(m, "open", false) { true => {role: "dialog", name: str(get_or(m, "title", ""))}, _ => {role: "presentation", name: "modal closed"} }),
+      "tooltip" => {role: "tooltip", name: str(get_or(m, "text", ""))},
       "slider" => {role: "slider", name: str(get_or(m, "name", "")), value: get_or(m, "value", 0), min: get_or(m, "min", 0), max: get_or(m, "max", 100), action: str(get_or(m, "action", ""))},
       "progress" => {role: "progressbar", name: "", value: get_or(m, "value", 0), max: get_or(m, "max", 100)},
       "image" => {role: "img", name: str(get_or(m, "alt", get_or(m, "src", ""))), src: str(get_or(m, "src", ""))},
@@ -226,7 +280,15 @@ _g_a11y_node = (node, acc) => when node {
       _ => {role: ty, name: ""}
     } in
     let _ = vec_push(acc, rec) in
-    let _ = fold(get_or(m, "children", []), nil, fn(_, c) => (let _ = _g_a11y_node(c, acc) in nil)) in
+    let kids = when ty == "tabs" {
+      true => (
+        let active = str(get_or(m, "active", "")) in
+        let at = fold(get_or(m, "tabs", []), nil, fn(a, t) => when a == nil { true => when str(get_or(t, "id", "")) == active { true => t, false => nil }, false => a }) in
+        when at == nil { true => [], false => get_or(at, "children", []) }
+      ),
+      false => when ty == "modal" and not get_or(m, "open", false) { true => [], _ => get_or(m, "children", []) }
+    } in
+    let _ = fold(kids, nil, fn(_, c) => (let _ = _g_a11y_node(c, acc) in nil)) in
     nil
   ),
   _ => nil
@@ -352,6 +414,57 @@ _g_x11_walk = (node, x, y, width, ops, rects) => when node {
       "slider" => (
         let _ = _g_x11_rect(ops, x, y + 4, 160, 8, 2763322) in
         let _ = _g_x11_text(ops, x + 170, y + 14, str(get_or(m, "value", 0)), 14737632) in
+        y + 24
+      ),
+      "textarea" => (
+        let _ = _g_x11_rect(ops, x, y, 220, 56, 1776674) in
+        let _ = _g_x11_text(ops, x + 6, y + 17, get_or(m, "value", ""), 14737632) in
+        let _ = vec_push(rects, {x: x, y: y, w: 220, h: 56, action: str(get_or(m, "action", ""))}) in
+        y + 64
+      ),
+      "select" => (
+        let _ = _g_x11_rect(ops, x, y, 200, 24, 1776674) in
+        let _ = _g_x11_text(ops, x + 6, y + 17, str(get_or(m, "value", "")), 14737632) in
+        let _ = vec_push(rects, {x: x, y: y, w: 200, h: 24, action: str(get_or(m, "action", ""))}) in
+        y + 32
+      ),
+      "radio" => (
+        let checked = get_or(m, "checked", false) in
+        let _ = _g_x11_rect(ops, x, y, 16, 16, when checked { true => 5213439, _ => 2763322 }) in
+        let _ = when checked { true => _g_x11_text(ops, x + 5, y + 13, "o", 16777215), _ => nil } in
+        let _ = _g_x11_text(ops, x + 24, y + 13, str(get_or(m, "text", get_or(m, "value", ""))), 14737632) in
+        let _ = vec_push(rects, {x: x, y: y, w: 160, h: 18, action: str(get_or(m, "action", ""))}) in
+        y + 24
+      ),
+      "tabs" => (
+        let tabs = get_or(m, "tabs", []) in
+        let active = str(get_or(m, "active", "")) in
+        let _ = fold(range(len(tabs)), x, fn(cx, i) => (
+          let t = tabs[i] in
+          let id = str(get_or(t, "id", "")) in
+          let _ = _g_x11_rect(ops, cx, y, 100, 24, when id == active { true => 5213439, _ => 2763322 }) in
+          let _ = _g_x11_text(ops, cx + 8, y + 17, str(get_or(t, "label", id)), 16777215) in
+          let _ = vec_push(rects, {x: cx, y: y, w: 100, h: 24, action: str(get_or(m, "action", ""))}) in
+          cx + 106
+        )) in
+        let at = fold(tabs, nil, fn(a, t) => when a == nil { true => when str(get_or(t, "id", "")) == active { true => t, false => nil }, false => a }) in
+        let kids = when at == nil { true => [], false => get_or(at, "children", []) } in
+        fold(kids, y + 32, fn(yy, c) => _g_x11_walk(c, x, yy, width, ops, rects))
+      ),
+      "modal" => when get_or(m, "open", false) {
+        true => (
+          let _ = _g_x11_rect(ops, x, y, width, 28, 2434867) in
+          let _ = _g_x11_text(ops, x + 8, y + 19, get_or(m, "title", ""), 16777215) in
+          let _ = _g_x11_rect(ops, x + width - 26, y + 5, 18, 18, 5213439) in
+          let _ = _g_x11_text(ops, x + width - 20, y + 18, "x", 16777215) in
+          let _ = vec_push(rects, {x: x + width - 26, y: y + 5, w: 18, h: 18, action: str(get_or(m, "close_action", ""))}) in
+          let kids = get_or(m, "children", []) in
+          fold(kids, y + 34, fn(yy, c) => _g_x11_walk(c, x + 10, yy, width - 20, ops, rects))
+        ),
+        _ => y
+      },
+      "tooltip" => (
+        let _ = _g_x11_text(ops, x, y + 14, "[?] " + str(get_or(m, "text", "")), 10066329) in
         y + 24
       ),
       "progress" => (
@@ -493,6 +606,525 @@ _g_x11_run = (app, opts) => (
 )
 
 
+
+# ---------------- macOS Cocoa native backend (Objective-C runtime FFI) ----------------
+# Pure FFI against libobjc + AppKit: NSApplication, NSWindow, a custom NSView subclass
+# (drawRect:/mouseDown:/keyDown: installed with class_addMethod), NSRectFill drawing and
+# manual NSEvent pumping. No macOS-only crates or headers are needed at build time.
+
+_g_oc_cls = (objc, name) => ffi_call(objc, "objc_getClass", "ptr(char*)", [name])
+
+_g_oc_sel = (objc, name) => ffi_call(objc, "sel_registerName", "ptr(char*)", [name])
+
+_g_oc0 = (objc, o, sel) => ffi_call(objc, "objc_msgSend", "ptr(ptr, ptr)", [o, sel])
+
+_g_oc1p = (objc, o, sel, a) => ffi_call(objc, "objc_msgSend", "ptr(ptr, ptr, ptr)", [o, sel, a])
+
+_g_oc1l = (objc, o, sel, a) => ffi_call(objc, "objc_msgSend", "long(ptr, ptr, long)", [o, sel, a])
+
+_g_oc1i = (objc, o, sel, a) => ffi_call(objc, "objc_msgSend", "long(ptr, ptr, int)", [o, sel, a])
+
+_g_oc2p = (objc, o, sel, a, b) => ffi_call(objc, "objc_msgSend", "ptr(ptr, ptr, ptr, ptr)", [o, sel, a, b])
+
+_g_oc_str = (objc, text) => _g_oc1p(objc, _g_oc_cls(objc, "NSString"), _g_oc_sel(objc, "stringWithUTF8String:"), text)
+
+_g_oc_color = (objc, appkit, color) => (
+  let c = floor(color) in
+  let r = floor(c / 65536) % 256 / 255 in
+  let g = floor(c / 256) % 256 / 255 in
+  let b = c % 256 / 255 in
+  ffi_call(objc, "objc_msgSend", "ptr(ptr, ptr, double, double, double, double)",
+    [_g_oc_cls(objc, "NSColor"), _g_oc_sel(objc, "colorWithRed:green:blue:alpha:"), r, g, b, 1.0])
+)
+
+_g_cocoa_available = fn() => attempt(fn() => ffi_open("libobjc.A.dylib"), fn(_) => nil) != nil
+
+_g_cocoa_run = (app, opts) => (
+  let _ = gui_state(app) in
+  let title = str(get_or(opts, "title", get_or(app, "title", "AIL-2 GUI"))) in
+  let width = int(get_or(opts, "width", 480)) in
+  let height = int(get_or(opts, "height", 360)) in
+  let timeout_ms = int(get_or(opts, "timeout_ms", 3000)) in
+  let objc = when attempt(fn() => ffi_open("libobjc.A.dylib"), fn(_) => nil) {
+    h => when h == nil { true => fail("gui_native_run: Cocoa backend requires macOS (libobjc.A.dylib)", "gui"), false => h }
+  } in
+  let appkit = when attempt(fn() => ffi_open("/System/Library/Frameworks/AppKit.framework/AppKit"), fn(_) => nil) {
+    h => when h == nil {
+      true => when attempt(fn() => ffi_open("AppKit"), fn(_) => nil) {
+        h2 => when h2 == nil { true => fail("gui_native_run: Cocoa backend requires AppKit", "gui"), false => h2 }
+      },
+      false => h
+    }
+  } in
+  let _ = ffi_struct("CGRect", "double x; double y; double width; double height") in
+  let _ = ffi_struct("CGPoint", "double x; double y") in
+  let nsapp_cls = _g_oc_cls(objc, "NSApplication") in
+  let nsapp = _g_oc0(objc, nsapp_cls, _g_oc_sel(objc, "sharedApplication")) in
+  let _ = _g_oc1l(objc, nsapp, _g_oc_sel(objc, "setActivationPolicy:"), 0) in
+  let _ = _g_oc0(objc, nsapp, _g_oc_sel(objc, "finishLaunching")) in
+  let state_c = cell(app) in
+  let rects_c = cell([]) in
+  let running_c = cell(true) in
+  let clicks_c = cell(0) in
+  let cbs = vec_new() in
+  let new_cb = (sig, f) => (let cp = ffi_callback(sig, f) in (let _ = vec_push(cbs, cp) in cp)) in
+
+  let imp_draw = new_cb("void(ptr, ptr, CGRect)", fn(self, cmd, rect) => (
+    let objc2 = ffi_open("libobjc.A.dylib") in
+    let appkit2 = ffi_open("/System/Library/Frameworks/AppKit.framework/AppKit") in
+    let built = _g_x11_build(cell_get(state_c), width, height) in
+    let sel_setfill = _g_oc_sel(objc2, "setFill") in
+    let _ = fold(built["ops"], nil, fn(_, op) => (
+      let col = _g_oc_color(objc2, appkit2, op["color"]) in
+      let _ = _g_oc0(objc2, col, sel_setfill) in
+      let r = when op["kind"] {
+        "rect" => {x: op["x"], y: height - op["y"] - op["h"], width: op["w"], height: op["h"]},
+        _ => (let tw = _g_max2(4, len(str(op["text"])) * 6) in {x: op["x"], y: height - op["y"] + 1, width: tw, height: 11})
+      } in
+      let _ = ffi_call(appkit2, "NSRectFill", "void(CGRect)", [r]) in
+      nil
+    )) in
+    nil
+  )) in
+  let imp_click = new_cb("void(ptr, ptr, ptr)", fn(self, cmd, ev) => (
+    let objc2 = ffi_open("libobjc.A.dylib") in
+    let pt = ffi_call(objc2, "objc_msgSend", "CGPoint(ptr, ptr)", [ev, _g_oc_sel(objc2, "locationInWindow")]) in
+    let px = floor(pt["x"]) in
+    let py = height - floor(pt["y"]) in
+    let act = _g_x11_hit(cell_get(rects_c), px, py) in
+    let _ = when act == nil {
+      true => nil,
+      false => (
+        let app2 = gui_dispatch(cell_get(state_c), act, nil) in
+        let _ = cell_set(state_c, app2) in
+        let built2 = _g_x11_build(app2, width, height) in
+        let _ = cell_set(rects_c, built2["rects"]) in
+        let _ = cell_set(clicks_c, cell_get(clicks_c) + 1) in
+        _g_oc1i(objc2, self, _g_oc_sel(objc2, "setNeedsDisplay:"), 1)
+      )
+    } in
+    nil
+  )) in
+  let imp_key = new_cb("void(ptr, ptr, ptr)", fn(self, cmd, ev) => (
+    let objc2 = ffi_open("libobjc.A.dylib") in
+    let code = _g_oc0(objc2, ev, _g_oc_sel(objc2, "keyCode")) in
+    let _ = when code == 53 { true => cell_set(running_c, false), false => nil } in
+    nil
+  )) in
+  let nsview_cls = _g_oc_cls(objc, "NSView") in
+  let view_cls = when attempt(fn() => ffi_call(objc, "objc_allocateClassPair", "ptr(ptr, char*, ulong)", [nsview_cls, "Ail2CocoaView", 0]), fn(_) => nil) {
+    c => when c == nil or c == 0 {
+      true => fail("gui_native_run: objc_allocateClassPair failed (Ail2CocoaView already registered?)", "gui"),
+      false => c
+    }
+  } in
+  let _ = ffi_call(objc, "class_addMethod", "char(ptr, ptr, ptr, char*)", [view_cls, _g_oc_sel(objc, "drawRect:"), imp_draw, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}"]) in
+  let _ = ffi_call(objc, "class_addMethod", "char(ptr, ptr, ptr, char*)", [view_cls, _g_oc_sel(objc, "mouseDown:"), imp_click, "v@:@"]) in
+  let _ = ffi_call(objc, "class_addMethod", "char(ptr, ptr, ptr, char*)", [view_cls, _g_oc_sel(objc, "keyDown:"), imp_key, "v@:@"]) in
+  let _ = ffi_call(objc, "objc_registerClassPair", "void(ptr)", [view_cls]) in
+  let rect = {x: 0, y: 0, width: width, height: height} in
+  let view = ffi_call(objc, "objc_msgSend", "ptr(ptr, ptr, CGRect)", [_g_oc0(objc, view_cls, _g_oc_sel(objc, "alloc")), _g_oc_sel(objc, "initWithFrame:"), rect]) in
+  let nswin_cls = _g_oc_cls(objc, "NSWindow") in
+  let window = ffi_call(objc, "objc_msgSend", "ptr(ptr, ptr, CGRect, ulong, ulong, int)",
+    [_g_oc0(objc, nswin_cls, _g_oc_sel(objc, "alloc")), _g_oc_sel(objc, "initWithContentRect:styleMask:backing:defer:"), rect, 7, 2, 0]) in
+  let _ = _g_oc1p(objc, window, _g_oc_sel(objc, "setTitle:"), _g_oc_str(objc, title)) in
+  let _ = _g_oc1p(objc, window, _g_oc_sel(objc, "setContentView:"), view) in
+  let _ = _g_oc1p(objc, window, _g_oc_sel(objc, "makeKeyAndOrderFront:"), 0) in
+  let _ = _g_oc1i(objc, nsapp, _g_oc_sel(objc, "activateIgnoringOtherApps:"), 1) in
+  let built0 = _g_x11_build(app, width, height) in
+  let _ = cell_set(rects_c, built0["rects"]) in
+  let start = now_ms() in
+  let sel_next = _g_oc_sel(objc, "nextEventMatchingMask:untilDate:inMode:dequeue:") in
+  let sel_send = _g_oc_sel(objc, "sendEvent:") in
+  let distant = _g_oc0(objc, _g_oc_cls(objc, "NSDate"), _g_oc_sel(objc, "distantPast")) in
+  let mode = _g_oc_str(objc, "kCFRunLoopDefaultMode") in
+  let _ = loop_while(
+    true,
+    fn(_) => cell_get(running_c) and now_ms() - start < timeout_ms,
+    fn(_) => (
+      let ev = ffi_call(objc, "objc_msgSend", "ptr(ptr, ptr, long, ptr, ptr, int)", [nsapp, sel_next, -1, distant, mode, 1]) in
+      let _ = when ev != nil and ev != 0 {
+        true => (let _ = _g_oc1p(objc, nsapp, sel_send, ev) in nil),
+        false => sleep_ms(10)
+      } in
+      nil
+    )
+  ) in
+  let _ = _g_oc0(objc, window, _g_oc_sel(objc, "close")) in
+  let _ = fold(vec_to_list(cbs), nil, fn(_, cp) => (let _ = ffi_callback_free(cp) in nil)) in
+  cell_get(state_c)
+)
+
+# ---------------- Wayland native window backend (libwayland-client + xdg-shell + SHM) ----------------
+# Minimal raw-FFI client: wl_compositor / wl_shm / xdg_wm_base / wl_seat on protocol version 1,
+# single-threaded event loop, software XRGB8888 SHM framebuffer drawn from the shared layout.
+# Requires WAYLAND_DISPLAY + XDG_RUNTIME_DIR and libwayland-client.so.0 (Linux/BSD).
+
+_g_max2 = (a, b) => when a > b { true => a, false => b }
+
+_g_wl_listener = cbs => (
+  let n = _g_max2(1, len(cbs)) in
+  let p = ffi_alloc(n * 8) in
+  let _ = fold(range(len(cbs)), nil, fn(_, i) => (
+    let _ = when cbs[i] != nil { true => ffi_set(p + i * 8, "ptr", cbs[i]), false => nil } in
+    nil
+  )) in
+  p
+)
+
+_g_wl_msg = (ptr, off, name, sig) => (
+  let _ = ffi_set(ptr + off, "string", name) in
+  let _ = ffi_set(ptr + off + 8, "string", sig) in
+  let _ = ffi_set(ptr + off + 16, "ptr", 0) in
+  nil
+)
+
+_g_wl_iface = (name, version, reqs, evs) => (
+  let ip = ffi_alloc(40) in
+  let _ = ffi_set(ip, "string", name) in
+  let _ = ffi_set(ip + 8, "int", version) in
+  let _ = ffi_set(ip + 12, "int", len(reqs)) in
+  let rp = ffi_alloc(_g_max2(1, len(reqs)) * 24) in
+  let _ = fold(range(len(reqs)), nil, fn(_, i) => _g_wl_msg(rp, i * 24, reqs[i][0], reqs[i][1])) in
+  let _ = ffi_set(ip + 16, "ptr", rp) in
+  let _ = ffi_set(ip + 24, "int", len(evs)) in
+  let ep = ffi_alloc(_g_max2(1, len(evs)) * 24) in
+  let _ = fold(range(len(evs)), nil, fn(_, i) => _g_wl_msg(ep, i * 24, evs[i][0], evs[i][1])) in
+  let _ = ffi_set(ip + 32, "ptr", ep) in
+  ip
+)
+
+_g_wl_sym = (libc, raw, name) => (
+  let p = ffi_call(libc, "dlsym", "ptr(ptr, char*)", [raw, name]) in
+  when p == nil or p == 0 {
+    true => fail("gui_native_run: libwayland-client missing symbol " + name, "gui"),
+    false => p
+  }
+)
+
+# marshal one Wayland request through wl_proxy_marshal_array_flags; args = [[kind, value], ...]
+# kind: "int" (u32/i32/fd), "ptr" (object/pointer/new_id placeholder), "str" (C string)
+_g_wl_marshal = (lib, proxy, opcode, iface, version, flags, args) => (
+  let ap = ffi_alloc(_g_max2(1, len(args)) * 8) in
+  let _ = fold(range(len(args)), nil, fn(_, i) => (
+    let a = args[i] in
+    let _ = when a[0] {
+      "str" => ffi_set(ap + i * 8, "string", a[1]),
+      "ptr" => ffi_set(ap + i * 8, "ptr", a[1]),
+      _ => ffi_set(ap + i * 8, "long", a[1])
+    } in
+    nil
+  )) in
+  let r = ffi_call(lib, "wl_proxy_marshal_array_flags", "ptr(ptr, uint, ptr, uint, uint, ptr)", [proxy, opcode, iface, version, flags, ap]) in
+  let _ = ffi_free(ap) in
+  r
+)
+
+_g_wl_fill = (pix, stride, x, y, w, ht, color, width, height, libc) => (
+  let x0 = when x < 0 { true => 0, false => x } in
+  let y0 = when y < 0 { true => 0, false => y } in
+  let x1 = when x + w > width { true => width, false => x + w } in
+  let y1 = when y + ht > height { true => height, false => y + ht } in
+  let ww = x1 - x0 in
+  let hh = y1 - y0 in
+  when ww <= 0 or hh <= 0 {
+    true => nil,
+    false => (
+      let c = floor(color) in
+      let b = c % 256 in
+      let g = floor(c / 256) % 256 in
+      let r = floor(c / 65536) % 256 in
+      let row = buf_from_bytes(bytes_from_ints(flat_map(range(ww), fn(_) => [b, g, r, 255]))) in
+      let n = ww * 4 in
+      let _ = fold(range(hh), nil, fn(_, j) => (
+        let dst = pix + (y0 + j) * stride + x0 * 4 in
+        let _ = ffi_call(libc, "memcpy", "ptr(ptr, buffer, ulong)", [dst, row, n]) in
+        nil
+      )) in
+      nil
+    )
+  }
+)
+
+_g_wl_render = (pix, width, height, app, libc) => (
+  let built = _g_x11_build(app, width, height) in
+  let stride = width * 4 in
+  let _ = _g_wl_fill(pix, stride, 0, 0, width, height, 1974054, width, height, libc) in
+  let _ = fold(built["ops"], nil, fn(_, op) => (
+    let _ = when op["kind"] {
+      "rect" => _g_wl_fill(pix, stride, op["x"], op["y"], op["w"], op["h"], op["color"], width, height, libc),
+      _ => (
+        let txt = str(op["text"]) in
+        let tw = _g_max2(4, len(txt) * 6) in
+        _g_wl_fill(pix, stride, op["x"], op["y"] - 12, tw, 11, op["color"], width, height, libc)
+      )
+    } in
+    nil
+  )) in
+  built["rects"]
+)
+
+_g_wl_global_find = (globals, want) => fold(globals, nil, fn(acc, row) => when acc == nil {
+  true => when row[1] == want {
+    true => row,
+    false => nil
+  },
+  false => acc
+})
+
+_g_wl_run = (app, opts) => (
+  let _ = gui_state(app) in
+  let title = str(get_or(opts, "title", get_or(app, "title", "AIL-2 GUI"))) in
+  let width = int(get_or(opts, "width", 480)) in
+  let height = int(get_or(opts, "height", 360)) in
+  let timeout_ms = int(get_or(opts, "timeout_ms", 3000)) in
+  let lib = when attempt(fn() => ffi_open("libwayland-client.so.0"), fn(_) => nil) {
+    h => when h == nil {
+      true => fail("gui_native_run: libwayland-client not found (Wayland backend requires libwayland-client)", "gui"),
+      false => h
+    }
+  } in
+  let libc = ffi_open("") in
+  let raw = ffi_call(libc, "dlopen", "ptr(char*, int)", ["libwayland-client.so.0", 258]) in
+  when raw == nil or raw == 0 {
+    true => fail("gui_native_run: cannot dlopen libwayland-client", "gui"),
+    false => (
+      let disp = ffi_call(lib, "wl_display_connect", "ptr(char*)", [nil]) in
+      when disp == nil or disp == 0 {
+        true => fail("gui_native_run: cannot connect to Wayland compositor (set WAYLAND_DISPLAY and XDG_RUNTIME_DIR)", "gui"),
+        false => (
+          let wl_compositor_if = _g_wl_sym(libc, raw, "wl_compositor_interface") in
+          let wl_shm_if = _g_wl_sym(libc, raw, "wl_shm_interface") in
+          let wl_surface_if = _g_wl_sym(libc, raw, "wl_surface_interface") in
+          let wl_shm_pool_if = _g_wl_sym(libc, raw, "wl_shm_pool_interface") in
+          let wl_buffer_if = _g_wl_sym(libc, raw, "wl_buffer_interface") in
+          let wl_registry_if = _g_wl_sym(libc, raw, "wl_registry_interface") in
+          let wl_seat_if = _g_wl_sym(libc, raw, "wl_seat_interface") in
+          let wl_pointer_if = _g_wl_sym(libc, raw, "wl_pointer_interface") in
+          let wl_keyboard_if = _g_wl_sym(libc, raw, "wl_keyboard_interface") in
+          let xdg_wm_base_if = _g_wl_iface("xdg_wm_base", 1,
+            [["destroy", ""], ["create_positioner", "n"], ["get_xdg_surface", "no"], ["pong", "u"]],
+            [["ping", "u"]]) in
+          let xdg_surface_if = _g_wl_iface("xdg_surface", 1,
+            [["destroy", ""], ["get_toplevel", "n"], ["get_popup", "n?oo"], ["set_window_geometry", "iiii"], ["ack_configure", "u"]],
+            [["configure", "u"]]) in
+          let xdg_toplevel_if = _g_wl_iface("xdg_toplevel", 1,
+            [["destroy", ""], ["set_parent", "?o"], ["set_title", "s"]],
+            [["configure", "iia"], ["close", ""]]) in
+          let globals_v = vec_new() in
+          let caps_c = cell(0) in
+          let px_c = cell(0) in
+          let py_c = cell(0) in
+          let clicks = vec_new() in
+          let serial_c = cell(-1) in
+          let pings = vec_new() in
+          let running_c = cell(true) in
+          let keep = vec_new() in
+          let cbs = vec_new() in
+          let new_cb = (sig, f) => (
+            let cp = ffi_callback(sig, f) in
+            let _ = vec_push(cbs, cp) in
+            cp
+          ) in
+          let keep_ptr = p => (let _ = vec_push(keep, p) in p) in
+
+          let cb_global = new_cb("void(ptr, ptr, uint, string, uint)", fn(data, reg, name, iface, ver) => (
+            let _ = vec_push(globals_v, [name, iface, ver]) in
+            nil
+          )) in
+          let cb_global_remove = new_cb("void(ptr, ptr, uint)", fn(data, reg, name) => nil) in
+          let reg_l = keep_ptr(_g_wl_listener([cb_global, cb_global_remove])) in
+          let registry = _g_wl_marshal(lib, disp, 1, wl_registry_if, 1, 0, [["ptr", nil]]) in
+          let _ = ffi_call(lib, "wl_proxy_add_listener", "int(ptr, ptr, ptr)", [registry, reg_l, 0]) in
+          let _ = ffi_call(lib, "wl_display_roundtrip", "int(ptr)", [disp]) in
+          let gs = vec_to_list(globals_v) in
+          let g_comp = _g_wl_global_find(gs, "wl_compositor") in
+          let g_shm = _g_wl_global_find(gs, "wl_shm") in
+          let g_wm = _g_wl_global_find(gs, "xdg_wm_base") in
+          let g_seat = _g_wl_global_find(gs, "wl_seat") in
+          when g_comp == nil or g_shm == nil or g_wm == nil {
+            true => (
+              let _ = ffi_call(lib, "wl_display_disconnect", "void(ptr)", [disp]) in
+              fail("gui_native_run: Wayland compositor is missing wl_compositor/wl_shm/xdg_wm_base", "gui")
+            ),
+            false => (
+              let compositor = _g_wl_marshal(lib, registry, 0, wl_compositor_if, 1, 0,
+                [["int", g_comp[0]], ["str", "wl_compositor"], ["int", 1], ["ptr", nil]]) in
+              let shm = _g_wl_marshal(lib, registry, 0, wl_shm_if, 1, 0,
+                [["int", g_shm[0]], ["str", "wl_shm"], ["int", 1], ["ptr", nil]]) in
+              let wm_base = _g_wl_marshal(lib, registry, 0, xdg_wm_base_if, 1, 0,
+                [["int", g_wm[0]], ["str", "xdg_wm_base"], ["int", 1], ["ptr", nil]]) in
+              let cb_ping = new_cb("void(ptr, ptr, uint)", fn(data, wm, serial) => (
+                let _ = vec_push(pings, serial) in
+                nil
+              )) in
+              let wm_l = keep_ptr(_g_wl_listener([cb_ping])) in
+              let _ = ffi_call(lib, "wl_proxy_add_listener", "int(ptr, ptr, ptr)", [wm_base, wm_l, 0]) in
+              let seat = when g_seat == nil {
+                true => 0,
+                false => (
+                  let s = _g_wl_marshal(lib, registry, 0, wl_seat_if, 1, 0,
+                    [["int", g_seat[0]], ["str", "wl_seat"], ["int", 1], ["ptr", nil]]) in
+                  let cb_caps = new_cb("void(ptr, ptr, uint)", fn(data, st, caps) => (let _ = cell_set(caps_c, caps) in nil)) in
+                  let cb_seat_name = new_cb("void(ptr, ptr, ptr)", fn(data, st, nm) => nil) in
+                  let seat_l = keep_ptr(_g_wl_listener([cb_caps, cb_seat_name])) in
+                  let _ = ffi_call(lib, "wl_proxy_add_listener", "int(ptr, ptr, ptr)", [s, seat_l, 0]) in
+                  s
+                )
+              } in
+              let _ = ffi_call(lib, "wl_display_roundtrip", "int(ptr)", [disp]) in
+              let caps = cell_get(caps_c) in
+              let _ = when caps % 2 == 1 and seat != 0 {
+                true => (
+                  let ptr_obj = _g_wl_marshal(lib, seat, 0, wl_pointer_if, 1, 0, [["ptr", nil]]) in
+                  let cb_enter = new_cb("void(ptr, ptr, uint, ptr, int, int)", fn(data, p, serial, surf, sx, sy) => (
+                    let _ = cell_set(px_c, floor(sx / 256)) in
+                    let _ = cell_set(py_c, floor(sy / 256)) in
+                    nil
+                  )) in
+                  let cb_leave = new_cb("void(ptr, ptr, uint, ptr)", fn(data, p, serial, surf) => nil) in
+                  let cb_motion = new_cb("void(ptr, ptr, uint, int, int)", fn(data, p, t, sx, sy) => (
+                    let _ = cell_set(px_c, floor(sx / 256)) in
+                    let _ = cell_set(py_c, floor(sy / 256)) in
+                    nil
+                  )) in
+                  let cb_button = new_cb("void(ptr, ptr, uint, uint, uint, uint)", fn(data, p, serial, t, button, state) => (
+                    let _ = when state == 1 and button == 272 {
+                      true => vec_push(clicks, [cell_get(px_c), cell_get(py_c)]),
+                      false => nil
+                    } in
+                    nil
+                  )) in
+                  let cb_axis = new_cb("void(ptr, ptr, uint, uint, int)", fn(data, p, t, axis, val) => nil) in
+                  let ptr_l = keep_ptr(_g_wl_listener([cb_enter, cb_leave, cb_motion, cb_button, cb_axis])) in
+                  let _ = ffi_call(lib, "wl_proxy_add_listener", "int(ptr, ptr, ptr)", [ptr_obj, ptr_l, 0]) in
+                  nil
+                ),
+                false => nil
+              } in
+              let _ = when caps % 4 >= 2 and seat != 0 {
+                true => (
+                  let kbd_obj = _g_wl_marshal(lib, seat, 1, wl_keyboard_if, 1, 0, [["ptr", nil]]) in
+                  let cb_keymap = new_cb("void(ptr, ptr, uint, int, uint)", fn(data, k, fmt, fd, size) => nil) in
+                  let cb_kenter = new_cb("void(ptr, ptr, uint, ptr, ptr)", fn(data, k, serial, surf, keys) => nil) in
+                  let cb_kleave = new_cb("void(ptr, ptr, uint, ptr)", fn(data, k, serial, surf) => nil) in
+                  let cb_key = new_cb("void(ptr, ptr, uint, uint, uint, uint)", fn(data, k, serial, t, key, state) => (
+                    let _ = when state == 1 and key == 1 { true => cell_set(running_c, false), false => nil } in
+                    nil
+                  )) in
+                  let cb_mods = new_cb("void(ptr, ptr, uint, uint, uint, uint, uint)", fn(data, k, serial, dep, lat, lock, grp) => nil) in
+                  let kbd_l = keep_ptr(_g_wl_listener([cb_keymap, cb_kenter, cb_kleave, cb_key, cb_mods])) in
+                  let _ = ffi_call(lib, "wl_proxy_add_listener", "int(ptr, ptr, ptr)", [kbd_obj, kbd_l, 0]) in
+                  nil
+                ),
+                false => nil
+              } in
+              let surface = _g_wl_marshal(lib, compositor, 0, wl_surface_if, 1, 0, [["ptr", nil]]) in
+              let xdg_surface = _g_wl_marshal(lib, wm_base, 2, xdg_surface_if, 1, 0, [["ptr", nil], ["ptr", surface]]) in
+              let toplevel = _g_wl_marshal(lib, xdg_surface, 1, xdg_toplevel_if, 1, 0, [["ptr", nil]]) in
+              let _ = _g_wl_marshal(lib, toplevel, 2, 0, 1, 0, [["str", title]]) in
+              let cb_surf_cfg = new_cb("void(ptr, ptr, uint)", fn(data, xs, serial) => (let _ = cell_set(serial_c, serial) in nil)) in
+              let surf_l = keep_ptr(_g_wl_listener([cb_surf_cfg])) in
+              let _ = ffi_call(lib, "wl_proxy_add_listener", "int(ptr, ptr, ptr)", [xdg_surface, surf_l, 0]) in
+              let cb_top_cfg = new_cb("void(ptr, ptr, int, int, ptr)", fn(data, tl, w, h, states) => nil) in
+              let cb_top_close = new_cb("void(ptr, ptr)", fn(data, tl) => (let _ = cell_set(running_c, false) in nil)) in
+              let top_l = keep_ptr(_g_wl_listener([cb_top_cfg, cb_top_close])) in
+              let _ = ffi_call(lib, "wl_proxy_add_listener", "int(ptr, ptr, ptr)", [toplevel, top_l, 0]) in
+              let _ = _g_wl_marshal(lib, surface, 6, 0, 1, 0, []) in
+              let _ = ffi_call(lib, "wl_display_flush", "int(ptr)", [disp]) in
+
+              let stride = width * 4 in
+              let nbytes = stride * height in
+              let fd = ffi_call(libc, "memfd_create", "int(char*, uint)", ["ail2-gui", 0]) in
+              when fd < 0 {
+                true => fail("gui_native_run: memfd_create failed for Wayland SHM buffer", "gui"),
+                false => (
+                  let _ = ffi_call(libc, "ftruncate", "int(int, long)", [fd, nbytes]) in
+                  let pix = ffi_call(libc, "mmap", "ptr(ptr, ulong, int, int, int, long)", [nil, nbytes, 3, 1, fd, 0]) in
+                  when pix == nil or pix == 0 or pix < 0 {
+                    true => fail("gui_native_run: mmap failed for Wayland SHM buffer", "gui"),
+                    false => (
+                      let pool = _g_wl_marshal(lib, shm, 0, wl_shm_pool_if, 1, 0,
+                        [["ptr", nil], ["int", fd], ["int", nbytes]]) in
+                      let buffer = _g_wl_marshal(lib, pool, 0, wl_buffer_if, 1, 0,
+                        [["ptr", nil], ["int", 0], ["int", width], ["int", height], ["int", stride], ["int", 0]]) in
+                      let start = now_ms() in
+                      let final = loop_while(
+                        {app: app, rects: [], acked: false, drawn: false, clicks: 0, start: start},
+                        fn(s) => cell_get(running_c) and now_ms() - s["start"] < timeout_ms,
+                        fn(s) => (
+                          let ps = cell_get(serial_c) in
+                          let s1 = when ps >= 0 and s["acked"] == false {
+                            true => (
+                              let _ = _g_wl_marshal(lib, xdg_surface, 4, 0, 1, 0, [["int", ps]]) in
+                              let r = _g_wl_render(pix, width, height, s["app"], libc) in
+                              let _ = _g_wl_marshal(lib, surface, 1, 0, 1, 0, [["ptr", buffer], ["int", 0], ["int", 0]]) in
+                              let _ = _g_wl_marshal(lib, surface, 2, 0, 1, 0, [["int", 0], ["int", 0], ["int", width], ["int", height]]) in
+                              let _ = _g_wl_marshal(lib, surface, 6, 0, 1, 0, []) in
+                              merge(s, {rects: r, acked: true, drawn: true})
+                            ),
+                            false => s
+                          } in
+                          let pending = vec_to_list(clicks) in
+                          let _ = vec_clear(clicks) in
+                          let s2 = fold(pending, s1, fn(acc, pt) => (
+                            let act = _g_x11_hit(acc["rects"], pt[0], pt[1]) in
+                            when act == nil {
+                              true => acc,
+                              false => (
+                                let app2 = gui_dispatch(acc["app"], act, nil) in
+                                let r2 = _g_wl_render(pix, width, height, app2, libc) in
+                                let _ = _g_wl_marshal(lib, surface, 1, 0, 1, 0, [["ptr", buffer], ["int", 0], ["int", 0]]) in
+                                let _ = _g_wl_marshal(lib, surface, 2, 0, 1, 0, [["int", 0], ["int", 0], ["int", width], ["int", height]]) in
+                                let _ = _g_wl_marshal(lib, surface, 6, 0, 1, 0, []) in
+                                merge(acc, {app: app2, rects: r2, clicks: acc["clicks"] + 1})
+                              )
+                            }
+                          )) in
+                          let ps2 = vec_to_list(pings) in
+                          let _ = vec_clear(pings) in
+                          let _ = fold(ps2, nil, fn(_, ser) => (let _ = _g_wl_marshal(lib, wm_base, 3, 0, 1, 0, [["int", ser]]) in nil)) in
+                          let _ = ffi_call(lib, "wl_display_flush", "int(ptr)", [disp]) in
+                          let pfd = ffi_alloc(8) in
+                          let _ = ffi_set(pfd, "int", ffi_call(lib, "wl_display_get_fd", "int(ptr)", [disp])) in
+                          let _ = ffi_set(pfd + 4, "short", 1) in
+                          let _ = ffi_set(pfd + 6, "short", 0) in
+                          let pr = ffi_call(libc, "poll", "int(ptr, ulong, int)", [pfd, 1, 10]) in
+                          let rev = ffi_get(pfd + 6, "short") in
+                          let _ = ffi_free(pfd) in
+                          let _ = when pr > 0 and rev % 2 == 1 {
+                            true => (
+                              let dr = ffi_call(lib, "wl_display_dispatch", "int(ptr)", [disp]) in
+                              when dr < 0 { true => cell_set(running_c, false), false => nil }
+                            ),
+                            false => nil
+                          } in
+                          s2
+                        )
+                      ) in
+                      let _ = _g_wl_marshal(lib, toplevel, 0, 0, 1, 0, []) in
+                      let _ = _g_wl_marshal(lib, xdg_surface, 0, 0, 1, 0, []) in
+                      let _ = _g_wl_marshal(lib, surface, 0, 0, 1, 0, []) in
+                      let _ = _g_wl_marshal(lib, buffer, 0, 0, 1, 0, []) in
+                      let _ = _g_wl_marshal(lib, pool, 1, 0, 1, 0, []) in
+                      let _ = ffi_call(lib, "wl_display_flush", "int(ptr)", [disp]) in
+                      let _ = ffi_call(libc, "munmap", "int(ptr, ulong)", [pix, nbytes]) in
+                      let _ = ffi_call(libc, "close", "int(int)", [fd]) in
+                      let _ = ffi_call(lib, "wl_display_disconnect", "void(ptr)", [disp]) in
+                      let _ = fold(vec_to_list(cbs), nil, fn(_, cp) => (let _ = ffi_callback_free(cp) in nil)) in
+                      let _ = fold(vec_to_list(keep), nil, fn(_, kp) => (let _ = ffi_free(kp) in nil)) in
+                      final["app"]
+                    )
+                  }
+                )
+              }
+            )
+          }
+        )
+      }
+    )
+  }
+)
 
 # ---------------- Win32 native window backend (user32/gdi32 FFI) ----------------
 
@@ -670,11 +1302,20 @@ _g_win32_run = (app, opts) => (
 gui_native_run = (app, opts) => (
   let backend = get_or(opts, "backend", nil) in
   let want_win = backend == "win32" or (backend == nil and _g_win_available()) in
+  let want_cocoa = backend == "cocoa" or (backend == nil and _g_cocoa_available()) in
+  let has_wayland = attempt(fn() => ffi_open("libwayland-client.so.0"), fn(_) => nil) != nil and env("WAYLAND_DISPLAY") != nil and env("WAYLAND_DISPLAY") != "" in
+  let has_x11 = env("DISPLAY") != nil and env("DISPLAY") != "" in
   when want_win {
     true => _g_win32_run(app, opts),
-    false => when backend == "x11" or backend == nil {
-      true => _g_x11_run(app, opts),
-      false => fail("gui_native_run: unknown backend " + str(backend), "gui")
+    false => when want_cocoa {
+      true => _g_cocoa_run(app, opts),
+      false => when backend == "wayland" or (backend == nil and has_wayland and has_x11 == false) {
+        true => _g_wl_run(app, opts),
+        false => when backend == "x11" or backend == nil {
+          true => _g_x11_run(app, opts),
+          false => fail("gui_native_run: unknown backend " + str(backend), "gui")
+        }
+      }
     }
   }
 )

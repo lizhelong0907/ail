@@ -8860,6 +8860,165 @@ wait $pid
 }
 
 #[test]
+fn gui_wayland_native_window_handles_clicks_interp_and_aot() {
+    let have = Command::new("sh").arg("-c").arg("command -v xvfb-run >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1 && command -v weston >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q libwayland-client").status().map(|s| s.success()).unwrap_or(false);
+    if !have { return; }
+    let dir = tmp_dir("guiwl");
+    let out = dir.join("state.json");
+    let marker = dir.join("ready.txt");
+    let src = r##"use "std/gui" as gui
+app = gui::gui_app("AIL Wayland Test", {count: 0, flag: false}, fn(s) => gui::gui_window("AIL Wayland Test", [
+  gui::gui_heading("Counter", {}),
+  gui::gui_label("count = " + str(s["count"]), {}),
+  gui::gui_button("Increment", "inc", {}),
+  gui::gui_checkbox("flag", s["flag"], "toggle", {})
+], {}), fn(s, e) => when e["action"] {
+  "inc" => put(s, "count", s["count"] + 1),
+  "toggle" => put(s, "flag", true),
+  _ => s
+})
+mk = write_file("__MARK__", "ready")
+final = gui::gui_native_run(app, {backend: "wayland", width: 480, height: 360, timeout_ms: 3500})
+st = gui::gui_state(final)
+wr = write_json("__OUT__", st)
+print("DONE", json(st))
+"##.replace("__OUT__", out.to_str().unwrap()).replace("__MARK__", marker.to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let script = r##"BIN="$1"; PLAN="$2"; OUT="$3"; MARK="$4"; RT="$5"
+mkdir -p "$RT" && chmod 700 "$RT"
+XDG_RUNTIME_DIR="$RT" weston --backend=x11 --shell=kiosk --socket=wayland-wl-test --width=480 --height=360 --renderer=pixman --no-config >/dev/null 2>&1 &
+wpid=$!
+i=0
+while [ $i -lt 120 ]; do
+  [ -S "$RT/wayland-wl-test" ] && break
+  sleep 0.05
+  i=$((i+1))
+done
+rm -f "$MARK" "$OUT"
+if [ -n "$PLAN" ]; then XDG_RUNTIME_DIR="$RT" WAYLAND_DISPLAY=wayland-wl-test timeout 10 "$BIN" run "$PLAN" 2>&1 & else XDG_RUNTIME_DIR="$RT" WAYLAND_DISPLAY=wayland-wl-test timeout 10 "$BIN" 2>&1 & fi
+pid=$!
+i=0
+while [ $i -lt 120 ]; do
+  [ -f "$MARK" ] && break
+  sleep 0.05
+  i=$((i+1))
+done
+sleep 0.5
+xdotool mousemove 60 112 click 1
+sleep 0.25
+xdotool mousemove 30 140 click 1
+sleep 0.25
+xdotool key Escape
+wait $pid
+rc=$?
+kill $wpid 2>/dev/null
+wait $wpid 2>/dev/null
+exit $rc
+"##;
+    let run_under_wl = |bin: &str, plan_arg: &str| -> (Option<i32>, String) {
+        let o = Command::new("xvfb-run").arg("-a").arg("-s").arg("-screen 0 480x360x24").arg("sh").arg("-c").arg(script).arg("sh")
+            .arg(bin).arg(plan_arg).arg(out.to_str().unwrap()).arg(marker.to_str().unwrap()).arg(dir.join("rt").to_str().unwrap()).output().unwrap();
+        (o.status.code(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    let (code, text) = run_under_wl(bin(), plan.to_str().unwrap());
+    assert_eq!(code, Some(0), "wayland interp failed: {text}");
+    let st = std::fs::read_to_string(&out).unwrap();
+    assert!(st.contains("\"count\":1") && st.contains("\"flag\":true"), "wayland interp state: {st} / {text}");
+    let _ = std::fs::remove_file(&out);
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "wayland AOT build failed: {be}");
+    let (code2, text2) = run_under_wl(aot_bin.to_str().unwrap(), "");
+    assert_eq!(code2, Some(0), "wayland AOT failed: {text2}");
+    let st2 = std::fs::read_to_string(&out).unwrap();
+    assert!(st2.contains("\"count\":1") && st2.contains("\"flag\":true"), "wayland AOT state: {st2} / {text2}");
+}
+
+#[test]
+fn gui_extended_widgets_local_state_and_cocoa_wiring() {
+    let dir = tmp_dir("gui_ext");
+    let src = r##"use "std/gui" as gui
+initial = {page: "home", note: "hi", color: "red", mode: "fast", tab: "a", modal: true}
+view = st => gui::gui_window("Ext", [
+  gui::gui_select("color", st["color"], ["red", {value: "blue", label: "Blue"}], "set_color", {}),
+  gui::gui_textarea("note", st["note"], "set_note", {rows: 4}),
+  gui::gui_radio("mode", "fast", st["mode"] == "fast", "set_mode", {text: "Fast mode"}),
+  gui::gui_tabs([
+    {id: "a", label: "A", children: [gui::gui_label("panel A", {})]},
+    {id: "b", label: "B", children: [gui::gui_label("panel B", {})]}
+  ], st["tab"], "set_tab", {}),
+  gui::gui_modal("Edit", st["modal"], [gui::gui_label("modal body", {})], "close_modal", {}),
+  gui::gui_tooltip("helpful text", {})
+], {})
+update = (st, ev) => when ev["action"] {
+  "set_color" => merge(st, {color: str(ev["payload"])}),
+  "set_note" => merge(st, {note: str(ev["payload"])}),
+  "set_mode" => merge(st, {mode: str(ev["payload"])}),
+  "set_tab" => merge(st, {tab: str(ev["payload"])}),
+  "close_modal" => merge(st, {modal: false}),
+  _ => st
+}
+app = gui::gui_app("Ext App", initial, view, update)
+a1 = gui::gui_click(app, "close_modal")
+a2 = gui::gui_dispatch(a1, "set_tab", "b")
+a3 = gui::gui_dispatch(a2, "set_color", "blue")
+html = gui::gui_render_html(a3)
+frag = gui::gui_render(a3)
+txt = gui::gui_render_text(a3)
+ax = gui::gui_accessibility(a3)
+ok = verify(
+  contains(frag, "gui-select") and contains(frag, "<option value=\"red\"") and contains(frag, "<option value=\"blue\" selected>Blue</option>")
+  and contains(frag, "gui-textarea") and contains(frag, "data-gui-key=\"note\"") and contains(frag, "rows=\"4\"")
+  and contains(frag, "type=\"radio\"") and contains(frag, "Fast mode") and contains(frag, "data-gui-key=\"mode:fast\"")
+  and contains(frag, "gui-tabbar") and contains(frag, "data-value=\"b\"") and contains(frag, "gui-tab-panel active\" data-tab=\"b\"")
+  and not contains(frag, "modal body") and not contains(frag, "gui-modal-backdrop")
+  and contains(frag, "role=\"tooltip\"") and contains(frag, "helpful text")
+  and contains(html, "guiSnap") and contains(html, "guiRestore") and contains(html, "local:snap") and contains(html, "window.guiState")
+  and contains(txt, "select color = blue [red|blue]") and contains(txt, "textarea note = hi") and contains(txt, "radio mode = fast (true)")
+  and contains(txt, "tabs[b]") and contains(txt, "tab B") and not contains(txt, "[modal]")
+  and contains(txt, "[tooltip] helpful text")
+  and any(ax, fn(n) => n["role"] == "combobox" and n["value"] == "blue" and n["options"] == 2)
+  and any(ax, fn(n) => n["role"] == "textbox" and n["name"] == "note" and n["multiline"] == true)
+  and any(ax, fn(n) => n["role"] == "radio" and n["name"] == "Fast mode" and n["value"] == "fast")
+  and any(ax, fn(n) => n["role"] == "tablist" and n["name"] == "b")
+  and any(ax, fn(n) => n["role"] == "tooltip" and n["name"] == "helpful text")
+  and any(ax, fn(n) => n["role"] == "presentation" and n["name"] == "modal closed"),
+  "extended widgets")
+open_html = gui::gui_render_html(app)
+open_ok = verify(contains(open_html, "gui-modal-backdrop") and contains(open_html, "modal body") and contains(open_html, "role=\"dialog\"") and contains(open_html, "data-action=\"close_modal\""), "modal open")
+print("ext-ok", ok, open_ok)
+"##;
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "gui extended interp failed: {ierr}");
+    assert!(iout.contains("ext-oktruetrue"), "gui extended stdout: {iout} {ierr}");
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "gui extended AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "gui extended AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "gui extended interp/AOT mismatch");
+
+    let gui_src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("std/gui.ail2")).unwrap();
+    for needle in [
+        "_g_cocoa_run", "objc_msgSend", "objc_allocateClassPair", "class_addMethod",
+        "NSApplication", "NSWindow", "NSView", "NSRectFill", "nextEventMatchingMask:untilDate:inMode:dequeue:",
+        "drawRect:", "mouseDown:", "keyDown:", "backend == \"cocoa\"",
+    ] {
+        assert!(gui_src.contains(needle), "Cocoa backend missing {needle}");
+    }
+    let (cc, cout, cerr) = run(&["check", Path::new(env!("CARGO_MANIFEST_DIR")).join("std/gui.ail2").to_str().unwrap()]);
+    assert_eq!(cc, 0, "std/gui check failed: {cerr}");
+    assert!(cout.contains("\"ok\":true"), "std/gui check output: {cout}");
+    if !cfg!(target_os = "macos") {
+        let probe = "use \"std/gui\" as gui\napp = gui::gui_app(\"x\", {}, fn(s) => gui::gui_window(\"x\", [], {}), fn(s, e) => s)\nprint(\"probe\")\n";
+        let pdir = tmp_dir("gui_cocoa_probe");
+        let p = write_plan(&pdir, probe);
+        let (pc, pout, perr) = run(&["run", p.to_str().unwrap()]);
+        assert_eq!(pc, 0, "probe failed: {perr}");
+        assert!(pout.contains("probe"));
+    }
+}
+
+#[test]
 fn large_parallel_plan_codegen_split_matches_interp() {
     let dir = tmp_dir("largesplit");
     let mut src = String::from("seed = 3\n");
