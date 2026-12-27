@@ -67,6 +67,14 @@ fn type_code(t: &TypeExpr) -> String {
             let items: Vec<String> = fs.iter().map(|(k, t)| format!("({}.into(), {})", rust_str(k), type_code(t))).collect();
             format!("ast::TypeExpr::Record(vec![{}])", items.join(", "))
         }
+        TypeExpr::Interface(fs) => {
+            let items: Vec<String> = fs.iter().map(|(k, t)| format!("({}.into(), {})", rust_str(k), type_code(t))).collect();
+            format!("ast::TypeExpr::Interface(vec![{}])", items.join(", "))
+        }
+        TypeExpr::Fn(args, ret) => {
+            let items: Vec<String> = args.iter().map(type_code).collect();
+            format!("ast::TypeExpr::Fn(vec![{}], Box::new({}))", items.join(", "), type_code(ret))
+        }
         TypeExpr::Union(ts) => {
             let items: Vec<String> = ts.iter().map(type_code).collect();
             format!("ast::TypeExpr::Union(vec![{}])", items.join(", "))
@@ -936,7 +944,7 @@ let mut free = BTreeSet::new();
             }
             let frame_name = self_name.unwrap_or("<lambda>");
             Ok(format!(
-                "{{ {} Ok(Value::native_named(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }}{checks} {} {body_code} }}, {fn_name})) }}",
+                "{{ {} Ok(Value::native_lambda(move |args: &[Value]| -> Result<Value, eval::AilError> {{ if args.len() != {n} {{ return Err(eval::AilError::new(\"E_ARITY\", format!(\"lambda expects {n} args, got {{}}\", args.len()))); }}{checks} {} {body_code} }}, {fn_name}, {n})) }}",
                 cap_lets.join(" "), bindings.join(" "), fn_name = rust_str(frame_name)
             ))
 }

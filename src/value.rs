@@ -58,10 +58,11 @@ pub struct Lambda {
 }
 
 #[derive(Clone)]
-pub struct NativeFn(pub Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>, pub Option<Arc<str>>);
+pub struct NativeFn(pub Arc<dyn Fn(&[Value]) -> Result<Value, AilError> + Send + Sync>, pub Option<Arc<str>>, pub Option<usize>);
 impl NativeFn {
     pub fn call(&self, args: &[Value]) -> Result<Value, AilError> { (self.0)(args) }
     pub fn frame_name(&self) -> Option<&str> { self.1.as_deref() }
+    pub fn arity(&self) -> Option<usize> { self.2 }
 }
 
 pub const SMALL_LIST_CAP: usize = 4;
@@ -419,10 +420,13 @@ impl Value {
     pub fn str(s: impl IntoAilStr) -> Value { Value::Str(Arc::new(s.into_ail_str())) }
     pub fn builtin(name: impl Into<String>) -> Value { Value::Builtin(Arc::new(name.into())) }
     pub fn native<F>(f: F) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
-        Value::Native(Arc::new(NativeFn(Arc::new(f), None)))
+        Value::Native(Arc::new(NativeFn(Arc::new(f), None, None)))
     }
     pub fn native_named<F>(f: F, name: &str) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
-        Value::Native(Arc::new(NativeFn(Arc::new(f), Some(Arc::from(name)))))
+        Value::Native(Arc::new(NativeFn(Arc::new(f), Some(Arc::from(name)), None)))
+    }
+    pub fn native_lambda<F>(f: F, name: &str, arity: usize) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
+        Value::Native(Arc::new(NativeFn(Arc::new(f), Some(Arc::from(name)), Some(arity))))
     }
     pub fn list(xs: Vec<Value>) -> Value { Value::List(Arc::new(ListData::from_vec(xs))) }
     pub fn small_list(len: usize, items: [Value; SMALL_LIST_CAP]) -> Value {
@@ -1005,8 +1009,22 @@ impl TypeExpr {
             TypeExpr::Map(Some((kt, vt))) => {
                 if let Some(m) = v.as_map_ref() { m.iter().all(|(k, val)| kt.matches(&Value::str(k.clone())) && vt.matches(val)) } else { false }
             }
-            TypeExpr::Record(fields) => {
+            TypeExpr::Record(fields) | TypeExpr::Interface(fields) => {
                 if let Some(m) = v.as_map_ref() { fields.iter().all(|(f, t)| m.get(f).map(|x| t.matches(x)).unwrap_or(false)) } else { false }
+            }
+            TypeExpr::Fn(params, _) => {
+                if let Some(l) = v.as_lambda_ref() {
+                    l.params.len() == params.len()
+                } else if let Some(name) = v.as_builtin_ref() {
+                    match crate::eval::builtin_arity(name) {
+                        Some((lo, hi)) => params.len() >= lo && (hi == usize::MAX || params.len() <= hi),
+                        None => false,
+                    }
+                } else if let Some(nf) = v.as_native_ref() {
+                    nf.arity().map(|a| a == params.len()).unwrap_or(true)
+                } else {
+                    false
+                }
             }
             TypeExpr::Union(parts) => parts.iter().any(|p| p.matches(v)),
             TypeExpr::Optional(t) => v.is_nil() || t.matches(v),

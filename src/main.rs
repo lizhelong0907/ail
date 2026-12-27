@@ -308,6 +308,21 @@ fn resolve_type_expr(ty: &ast::TypeExpr, defs: &std::collections::BTreeMap<Strin
             None => None,
         }),
         T::Record(fs) => T::Record(fs.iter().map(|(k, t)| Ok((k.clone(), resolve_type_expr(t, defs, active)?))).collect::<Result<Vec<_>, String>>()?),
+        T::Interface(fs) => {
+            let mut out = Vec::new();
+            for (k, t) in fs {
+                let rt = resolve_type_expr(t, defs, active)?;
+                if !matches!(rt, T::Fn(..)) {
+                    return Err(format!("interface field `{k}` must be a function type fn(...) => ..."));
+                }
+                out.push((k.clone(), rt));
+            }
+            T::Interface(out)
+        }
+        T::Fn(args, ret) => T::Fn(
+            args.iter().map(|a| resolve_type_expr(a, defs, active)).collect::<Result<Vec<_>, String>>()?,
+            Box::new(resolve_type_expr(ret, defs, active)?),
+        ),
         T::Union(ts) => T::Union(ts.iter().map(|t| resolve_type_expr(t, defs, active)).collect::<Result<Vec<_>, String>>()?),
         T::Optional(t) => T::Optional(Box::new(resolve_type_expr(t, defs, active)?)),
         other => other.clone(),
@@ -365,6 +380,11 @@ fn resolve_plan_types(plan: &mut ast::Plan) -> Result<(), AilError> {
             }
         } else {
             defs.insert(t.name.clone(), t.ty.clone());
+        }
+    }
+    for t in &plan.types {
+        if let Err(m) = resolve_type_expr(&t.ty, &defs, &mut Vec::new()) {
+            return Err(AilError::new("E_STATIC", format!("type {}: {m}", t.name)).with_line(t.line));
         }
     }
     for n in plan.nodes.iter_mut() {

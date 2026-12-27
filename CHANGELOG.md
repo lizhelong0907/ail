@@ -2,6 +2,22 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Function contracts and structural interfaces
+- New type syntax `fn(T1, T2) => R` and `interface{field: fn(...) => ...}` (Go-like structural contracts,
+  no classes/inheritance/generics/methods): `interface{...}` is equivalent to a `record{...}` whose
+  fields must resolve to function types (non-function field -> `E_STATIC`, including unused type aliases);
+  interface values are plain maps, extra fields allowed, called with `h["field"](args)`.
+- Parser/AST/alias resolution (`TypeExpr::Fn`, `TypeExpr::Interface`), runtime `matches` (lambda arity,
+  builtin arity, AOT/native lambda arity recorded on `NativeFn`), static compatibility/shape/call checks
+  (`contract_compat`, `contract_shape_check`, `infer_type_of` lambdas, call arity/arg-kind checks through
+  `f(...)`, `h["field"](...)`), AOT `type_code`+`Value::native_lambda` parity; `ail2 check` rejects wrong
+  lambda arity/param/return, missing/wrong interface fields, wrong call arity/argument kinds; runtime
+  mismatch -> `E_CONTRACT`, annotated lambda param mismatch -> `E_TYPE`.
+- New integration tests `function_contracts_and_structural_interfaces_work_in_interp_and_aot` and
+  `function_and_interface_contracts_static_and_runtime_errors` (12 static + 4 runtime error cases,
+  interp + AOT parity) → integration 160. Docs updated in `docs/BNF.md`, `docs/AI_MANUAL.md`,
+  `docs/AI_PROMPT.md`, `docs/AI_CORE.md`, `README.md`; builtin count unchanged (358).
+
 ### AI availability evaluation v7, internal crypto hardening and final closeout
 - New `experiment/eval_v7.py` (8 tasks: FFI, AAC/video media, system signals+watcher, extended GUI
   widgets/local state, tensor autograd fit, local HTTPS with `ca_file`, weighted-graph Dijkstra, 3-file

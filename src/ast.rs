@@ -51,6 +51,8 @@ pub enum TypeExpr {
     List(Option<Box<TypeExpr>>),
     Map(Option<(Box<TypeExpr>, Box<TypeExpr>)>),
     Record(Vec<(String, TypeExpr)>),
+    Interface(Vec<(String, TypeExpr)>),
+    Fn(Vec<TypeExpr>, Box<TypeExpr>),
     Union(Vec<TypeExpr>),
     Optional(Box<TypeExpr>),
     Named(String),
@@ -73,6 +75,14 @@ impl TypeExpr {
             TypeExpr::Record(fs) => {
                 let inner: Vec<String> = fs.iter().map(|(k, t)| format!("{}: {}", k, t.show())).collect();
                 format!("record{{{}}}", inner.join(", "))
+            }
+            TypeExpr::Interface(fs) => {
+                let inner: Vec<String> = fs.iter().map(|(k, t)| format!("{}: {}", k, t.show())).collect();
+                format!("interface{{{}}}", inner.join(", "))
+            }
+            TypeExpr::Fn(args, ret) => {
+                let args: Vec<String> = args.iter().map(|t| t.show()).collect();
+                format!("fn({}) => {}", args.join(", "), ret.show())
             }
             TypeExpr::Union(ts) => ts.iter().map(|t| t.show()).collect::<Vec<_>>().join(" | "),
             TypeExpr::Optional(t) => format!("{}?", t.show()),

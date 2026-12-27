@@ -199,6 +199,32 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 - v1 limits (deliberately not OOP): aliases only — no generic type parameters (`Pair<A, B>`), no nominal
   distinct types (an alias is structural: a bare `{x: 1, y: 2}` map matches `Point`), no methods.
 
+Function contracts and structural interfaces (Go-like, deliberately small):
+
+```
+type Request = record{path: string}
+type Handler = interface{handle: fn(Request) => string}
+h: Handler = {handle: fn(req: Request) => req["path"]}
+s = h["handle"]({path: "x"})
+double: fn(number) => number = fn(x) => x * 2
+```
+
+- `TypeExpr::Fn(Vec<TypeExpr>, Box<TypeExpr>)` and `TypeExpr::Interface(Vec<(String, TypeExpr)>)` in
+  the AST/parser (`fn(T1, ...) => R`, `interface{...}`); interface fields must resolve to `Fn` types, else
+  `E_STATIC` (checked for every type alias even if unused).
+- Structural only: an `interface{...}` value is any map containing fields matching those function
+  contracts; extra fields are allowed; there is no class/inheritance/method/generics support.
+- Static: `contract_compat` supports `Fn` (arity equal, contravariant parameter compatibility, covariant
+  return compatibility) and `Interface`↔`Record`/`Map` like records; `contract_shape_check` validates
+  literal lambdas against `Fn` (arity, annotated params, body kind vs return), literal maps against
+  interfaces (missing field / field contract), and function calls (`f(args)`, `h["field"](args)`,
+  `g["field"]` lookups) with known `Fn` contracts check arity and argument kinds.
+- Runtime: `TypeExpr::matches` checks lambdas by `params.len()`, builtins by `builtin_arity`, and
+  AOT/native lambdas by the arity metadata recorded on `NativeFn` (`native_lambda`; interpreter lambdas
+  use `Value::Lambda`). Node contracts raise `E_CONTRACT`; typed lambda params raise `E_TYPE`.
+- AOT codegen emits `TypeExpr::Fn`/`Interface` via `type_code` and `Value::native_lambda`, so
+  interp/AOT contract behavior is identical; new tests cover both.
+
 ## M3c: Static checks — what `ail2 check` catches before running
 
 `static_check` (eval.rs) now reports these as `E_STATIC` (exit 15) at check/run/build time:
@@ -219,6 +245,7 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 | contract vs builtin return kind | `x: number = upper("a")`, `y: string = len("a")` | `contract number wants number, expression is string` (`str/json/upper/...` → string, `len/sum/int/...` → number, `split/keys/map/...` → list, `put/merge` → map) |
 | contract vs literal list/map/record shape | `p: record{x: number, y: string} = {x: 1, y: 2}` | `contract record{x: number, y: string} at field `y`: contract string wants string, expression is number` (`missing field`, `at item 2`, `at key `b``, `map keys must be strings`, `matches none of the union alternatives`, recursive through aliases) |
 | contract vs node reference with a declared contract | `a: list<number> = [1]; b: list<string> = a`; `p: record{x: number} = {x: 1}; q: record{x: number, y: string} = p`; `m: map<string, number> = p` | `contract list<string> element: …` / `at field `x`: …` / `missing field `y`` / `at key `x`: …` — structural compatibility (list element, map key/value, record fields, optional, union: compatible when any alternative matches; optional/unknown stay conservative) |
+| function/interface contract mismatch | `f: fn(number) => string = fn(x) => x + 1`; `type H = interface{handle: fn(number) => number}; h: H = {handle: fn() => 1}`; `h["handle"](1, 2)` | `contract fn(number) => string return: …` / `interface field `handle` must be a function type fn(...) => ...` / `call to `handle` expects 1 args, got 2` (also missing field, parameter kind, and non-fn values; dynamic values fail at runtime with `E_CONTRACT`) |
 
 Lambda parameters may carry type annotations: `(x: number, y: string) => ...`, `x: number => ...` or
 `fn(x: number) => ...` (type expressions include records, lists, maps, unions). Annotations are checked at

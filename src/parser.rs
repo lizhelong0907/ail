@@ -173,10 +173,12 @@ impl Parser {
                     TypeExpr::Map(Some((Box::new(k), Box::new(v))))
                 } else { TypeExpr::Map(None) }
             }
-            "record" => {
+            "record" | "interface" => {
+                let is_iface = name == "interface";
                 self.expect(&Tok::LBrace)?;
                 let mut fields = Vec::new();
                 while !matches!(self.peek(), Tok::RBrace) {
+                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
                     let f = self.ident()?;
                     self.expect(&Tok::Colon)?;
                     let t = self.parse_type()?;
@@ -184,7 +186,20 @@ impl Parser {
                     if matches!(self.peek(), Tok::Comma) { self.pos += 1; }
                 }
                 self.expect(&Tok::RBrace)?;
-                TypeExpr::Record(fields)
+                if is_iface { TypeExpr::Interface(fields) } else { TypeExpr::Record(fields) }
+            }
+            "fn" => {
+                self.expect(&Tok::LParen)?;
+                let mut args = Vec::new();
+                while !matches!(self.peek(), Tok::RParen) {
+                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; continue; }
+                    args.push(self.parse_type()?);
+                    if matches!(self.peek(), Tok::Comma) { self.pos += 1; }
+                }
+                self.expect(&Tok::RParen)?;
+                self.expect(&Tok::Arrow)?;
+                let ret = self.parse_type()?;
+                TypeExpr::Fn(args, Box::new(ret))
             }
             other => TypeExpr::Named(other.to_string()),
         };

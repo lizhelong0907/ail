@@ -18,9 +18,14 @@ type_atom   = "any" | "number" | "string" | "bytes" | "buffer" | "bool" | "nil"
             | "list" [ "<" type ">" ]
             | "map"  [ "<" type "," type ">" ]
             | "record" "{" [ record_field { "," record_field } [ "," ] ] "}"
+            | "interface" "{" [ record_field { "," record_field } [ "," ] ] "}"
+            | "fn" "(" [ type { "," type } ] ")" "=>" type
             | ident                        (* named type alias *)
             | type_atom "?" ;              (* optional, may repeat *)
 record_field = ident ":" type ;
+(* interface fields must resolve to a fn(...) => ... type (E_STATIC otherwise).
+   Function contracts match callable values with the same fixed arity at runtime;
+   interface/record values are plain maps, extra fields are allowed. *)
 
 (* ---------- expressions (lowest to highest precedence) ---------- *)
 expr        = lambda | or ;

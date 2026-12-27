@@ -53,8 +53,9 @@ AIL-2 is a **plan-graph / dataflow language**, not Python/JS:
   parameter syntax and no partial application.
 - Contracts are optional runtime/static checks: `x: number = 1`, `type Point = record{x: number, y: number}`.
   Types include `any`, `number`, `string`, `bytes`, `buffer`, `bool`, `nil`, `list<T>`, `map<K,V>`,
-  `record{...}`, `T?`, unions `A | B`, and aliases. Holes `?{type, hint: "...", must: expr}` are
-  unresolved inputs.
+  `record{...}`, `interface{...}` (function-typed record fields), `fn(T1, ...) => R`, `T?`, unions
+  `A | B`, and aliases. Holes `?{type, hint: "...", must: expr}` are unresolved inputs. There are no
+  classes, inheritance, methods, generics, or traits: function contracts and interfaces are structural.
 - Errors are values in `attempt`: `attempt(fn() => expr, fn(e) => fallback)`. `e` is a map with
   `{code, msg, node, line, stack, data}` (see §4). `fail(msg, kind_or_{code,data}, data?)` raises.
 
@@ -103,6 +104,35 @@ print("DONE", json({sum: sum}))     # print concatenates args with NO spaces -> 
   `print("DONE", json(report))` and parse after the `DONE` prefix.
 - Output/serialization: `json(v)` compact JSON; `parse_json(s)`; `verify(cond, msg)`; `eprint(...)`;
   `fail(msg, kind|{code,data}, data?)`.
+
+### Function contracts and structural interfaces
+
+```ail2
+type Request = record{path: string}
+type Response = record{status: number, body: string}
+type Handler = interface{handle: fn(Request) => Response}
+
+make = (prefix) => {handle: fn(req: Request) => {status: 200, body: prefix + req["path"]}}
+app: Handler = make("/")
+resp = app["handle"]({path: "/x"})          # call fields with ["field"](args), not methods
+
+double: fn(number) => number = fn(x) => x * 2
+lenfn: fn(string) => number = len
+higher: fn(fn(number) => number) => number = fn(f) => f(10)
+```
+
+- `fn(T1, ..., Tn) => R` is a fixed-arity function contract. It matches lambdas and callable builtins
+  with that arity at runtime; literal lambdas/known call sites are also checked statically (arity,
+  parameter annotations contravariantly, return kind covariantly). `E_STATIC`/`E_TYPE`/`E_CONTRACT`
+  follow the same error model as other contracts. AOT lambdas keep their arity metadata, so interp and
+  AOT behave identically.
+- `interface{f1: fn(...) => ..., f2: ...}` is sugar for a `record{...}` whose fields are all function
+  types; a non-function field is rejected by `ail2 check` (`E_STATIC`). Values are ordinary maps, extra
+  fields are allowed, and `h["f"](x)` calls a field. Missing fields/wrong field function arity fail
+  statically when the literal/contract is known, otherwise at runtime with `E_CONTRACT`.
+- Annotate interface implementation parameters (e.g. `fn(req: Request) => ...`) when you want runtime
+  `E_TYPE` enforcement for arguments; runtime function-contract checks otherwise only compare arity.
+  Keep interfaces small and explicit; do not expect classes, `self`, inheritance, or generic parameters.
 
 ### `when`, `loop_while`, `fold_while`
 

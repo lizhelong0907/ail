@@ -894,6 +894,21 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
     match e {
         Expr::Call(callee, args) => {
             if let Expr::Ident(n) = &**callee {
+                if !fn_arity.contains_key(n) {
+                    if let Some(Some(TypeExpr::Fn(params, _))) = contracts.get(n) {
+                        if args.len() != params.len() {
+                            errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to fn `{n}` expects {} args, got {}", params.len(), args.len())).with_node(node).with_line(line));
+                        } else {
+                            for (i, pt) in params.iter().enumerate() {
+                                if let (Some(want), Some(got)) = (simple_kind(pt), args.get(i).and_then(|a| infer_kind(a, contracts))) {
+                                    if want != got {
+                                        errors.push(AilError::new("E_STATIC", format!("node `{node}`: fn `{n}` parameter {} expects {want}, got {got}", i + 1)).with_node(node).with_line(line));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if !bound.iter().any(|b| b == n) {
                     if let Some((ar, ptys)) = fn_arity.get(n) {
                         if args.len() != *ar {
@@ -931,6 +946,23 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
                                     if !allowed.contains(&k) {
                                         let want = if allowed.len() == 1 { allowed[0].to_string() } else { allowed.join(" or ") };
                                         errors.push(AilError::new("E_STATIC", format!("node `{node}`: builtin `{n}` argument {} expects {want}, got {k}", i + 1)).with_node(node).with_line(line));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Expr::Index(obj, key) = &**callee {
+                if let Expr::Str(field) = &**key {
+                    if let Some(TypeExpr::Fn(params, _)) = infer_map_lookup_texpr(obj, key, contracts) {
+                        if args.len() != params.len() {
+                            errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to `{field}` expects {} args, got {}", params.len(), args.len())).with_node(node).with_line(line));
+                        } else {
+                            for (i, pt) in params.iter().enumerate() {
+                                if let (Some(want), Some(got)) = (simple_kind(pt), args.get(i).and_then(|a| infer_kind(a, contracts))) {
+                                    if want != got {
+                                        errors.push(AilError::new("E_STATIC", format!("node `{node}`: call to `{field}` parameter {} expects {want}, got {got}", i + 1)).with_node(node).with_line(line));
                                     }
                                 }
                             }
@@ -1056,9 +1088,14 @@ pub fn static_check(plan: &Plan) -> Vec<AilError> {
         }
     }
     // Lambda-call arity and `when` exhaustiveness / no-match checks.
-    let fn_arity: BTreeMap<String, (usize, Vec<Option<TypeExpr>>)> = plan.nodes.iter().filter_map(|n| match &n.expr {
-        Expr::Lambda { params, ptypes, .. } => Some((n.name.clone(), (params.len(), ptypes.clone()))),
-        _ => None,
+    let fn_arity: BTreeMap<String, (usize, Vec<Option<TypeExpr>>)> = plan.nodes.iter().filter_map(|n| {
+        if let Some(TypeExpr::Fn(args, _)) = &n.contract {
+            return Some((n.name.clone(), (args.len(), args.iter().map(|t| Some(t.clone())).collect())));
+        }
+        match &n.expr {
+            Expr::Lambda { params, ptypes, .. } => Some((n.name.clone(), (params.len(), ptypes.clone()))),
+            _ => None,
+        }
     }).collect();
     for n in &plan.nodes {
         let mut bound_names: Vec<String> = Vec::new();
@@ -1219,7 +1256,29 @@ fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
                         }
                         (Some(_), None) => ShapeRes::Unknown,
                     },
-                    (TypeExpr::Record(fields), TypeExpr::Record(ofields)) => {
+                    (TypeExpr::Fn(want_args, want_ret), TypeExpr::Fn(got_args, got_ret)) => {
+                        if want_args.len() != got_args.len() {
+                            return ShapeRes::Bad(format!("contract {} wants {} parameter(s), expression fn has {}", ct.show(), want_args.len(), got_args.len()));
+                        }
+                        let mut unknown = false;
+                        for (i, (wa, ga)) in want_args.iter().zip(got_args.iter()).enumerate() {
+                            match contract_compat(ga, wa) {
+                                ShapeRes::Bad(m) => return ShapeRes::Bad(format!("contract {} at parameter {}: {m}", ct.show(), i + 1)),
+                                ShapeRes::Unknown => unknown = true,
+                                ShapeRes::Ok => {}
+                            }
+                        }
+                        match contract_compat(want_ret, got_ret) {
+                            ShapeRes::Bad(m) => return ShapeRes::Bad(format!("contract {} return: {m}", ct.show())),
+                            ShapeRes::Unknown => unknown = true,
+                            ShapeRes::Ok => {}
+                        }
+                        if unknown { ShapeRes::Unknown } else { ShapeRes::Ok }
+                    }
+                    (TypeExpr::Fn(..), _) => ShapeRes::Bad(format!("contract {} wants fn, expression is {}", ct.show(), other.show())),
+                    (TypeExpr::Record(_) | TypeExpr::Interface(_), TypeExpr::Record(_) | TypeExpr::Interface(_)) => {
+                        let fields = record_fields(ct).unwrap();
+                        let ofields = record_fields(other).unwrap();
                         for (f, fty) in fields {
                             match ofields.iter().find(|(k, _)| k == f) {
                                 None => return ShapeRes::Bad(format!("contract {}: value is missing field `{}`", ct.show(), f)),
@@ -1232,9 +1291,10 @@ fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
                         }
                         ShapeRes::Ok
                     }
-                    (TypeExpr::Record(fields), TypeExpr::Map(kv)) => match kv.as_ref() {
+                    (TypeExpr::Record(_) | TypeExpr::Interface(_), TypeExpr::Map(kv)) => match kv.as_ref() {
                         Some((kt, vt)) => {
                             if !kt_is_string(kt) { return ShapeRes::Bad(format!("contract {}: map keys must be strings", ct.show())); }
+                            let fields = record_fields(ct).unwrap();
                             for (f, fty) in fields {
                                 if let ShapeRes::Bad(m) = contract_compat(fty, vt) {
                                     return ShapeRes::Bad(format!("contract {} at field `{}`: {m}", ct.show(), f));
@@ -1244,9 +1304,10 @@ fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
                         }
                         None => ShapeRes::Unknown,
                     },
-                    (TypeExpr::Map(kv), TypeExpr::Record(ofields)) => match kv.as_ref() {
+                    (TypeExpr::Map(kv), TypeExpr::Record(_) | TypeExpr::Interface(_)) => match kv.as_ref() {
                         Some((kt, vt)) => {
                             if !kt_is_string(kt) { return ShapeRes::Bad(format!("contract {}: map keys must be strings", ct.show())); }
+                            let ofields = record_fields(other).unwrap();
                             for (f, ofty) in ofields {
                                 if let ShapeRes::Bad(m) = contract_compat(vt, ofty) {
                                     return ShapeRes::Bad(format!("contract {} at key `{}`: {m}", ct.show(), f));
@@ -1264,6 +1325,10 @@ fn contract_compat(ct: &TypeExpr, other: &TypeExpr) -> ShapeRes {
 }
 
 fn kt_is_string(t: &TypeExpr) -> bool { t.matches(&Value::str("k")) }
+
+fn record_fields(t: &TypeExpr) -> Option<&Vec<(String, TypeExpr)>> {
+    match t { TypeExpr::Record(f) | TypeExpr::Interface(f) => Some(f), _ => None }
+}
 
 enum ShapeRes { Ok, Unknown, Bad(String) }
 
@@ -1283,6 +1348,36 @@ fn contract_shape_check(ct: &TypeExpr, expr: &Expr, contracts: &BTreeMap<String,
     match ct {
         TypeExpr::Any => ShapeRes::Ok,
         TypeExpr::Named(_) => ShapeRes::Unknown,
+        TypeExpr::Fn(params, ret) => {
+            match expr {
+                Expr::Lambda { params: lp, ptypes, body } => {
+                    if lp.len() != params.len() {
+                        return ShapeRes::Bad(format!("contract {} expects {} parameter(s), lambda has {}", ct.show(), params.len(), lp.len()));
+                    }
+                    let mut lc = contracts.clone();
+                    for (i, p) in lp.iter().enumerate() {
+                        let want = &params[i];
+                        if let Some(Some(got)) = ptypes.get(i) {
+                            match contract_compat(got, want) {
+                                ShapeRes::Bad(m) => return ShapeRes::Bad(format!("contract {} at parameter `{}`: {m}", ct.show(), p)),
+                                _ => { lc.insert(p.clone(), Some(got.clone())); }
+                            }
+                        } else {
+                            lc.insert(p.clone(), Some(want.clone()));
+                        }
+                    }
+                    if let ShapeRes::Bad(m) = contract_shape_check(ret, body, &lc) {
+                        return ShapeRes::Bad(format!("contract {} return: {m}", ct.show()));
+                    }
+                    ShapeRes::Ok
+                }
+                _ => match infer_kind(expr, contracts) {
+                    Some("fn") => ShapeRes::Unknown,
+                    Some(got) => ShapeRes::Bad(format!("contract {} wants fn, expression is {got}", ct.show())),
+                    None => ShapeRes::Unknown,
+                },
+            }
+        }
         TypeExpr::Number | TypeExpr::String | TypeExpr::Bytes | TypeExpr::Buffer | TypeExpr::Bool | TypeExpr::Nil => {
             match (simple_kind(ct), infer_kind(expr, contracts)) {
                 (Some(want), Some(got)) if want == got => ShapeRes::Ok,
@@ -1362,7 +1457,7 @@ fn contract_shape_check(ct: &TypeExpr, expr: &Expr, contracts: &BTreeMap<String,
                 None => ShapeRes::Unknown,
             }
         }
-        TypeExpr::Record(fields) => {
+        TypeExpr::Record(fields) | TypeExpr::Interface(fields) => {
             if let Expr::Map(ps) = expr {
                 for (f, fty) in fields {
                     match ps.iter().find(|(k, _)| k.as_str() == f.as_str()) {
@@ -1399,7 +1494,8 @@ fn simple_kind(t: &TypeExpr) -> Option<&'static str> {
         TypeExpr::Bool => Some("bool"),
         TypeExpr::Nil => Some("nil"),
         TypeExpr::List(_) => Some("list"),
-        TypeExpr::Map(_) | TypeExpr::Record(_) => Some("map"),
+        TypeExpr::Map(_) | TypeExpr::Record(_) | TypeExpr::Interface(_) => Some("map"),
+        TypeExpr::Fn(..) => Some("fn"),
         _ => None,
     }
 }
@@ -1543,7 +1639,7 @@ fn infer_map_val_texpr(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr
         }
         Expr::Ident(n) => match contracts.get(n).and_then(|c| c.as_ref()) {
             Some(TypeExpr::Map(Some((_, vt)))) => Some((**vt).clone()),
-            Some(TypeExpr::Record(fields)) => {
+            Some(TypeExpr::Record(fields) | TypeExpr::Interface(fields)) => {
                 let mut first: Option<TypeExpr> = None;
                 for (_, t) in fields {
                     match &first {
@@ -1590,7 +1686,7 @@ fn infer_map_val_kind(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>
 /// and nested `get` are followed.
 fn infer_map_lookup_texpr(m: &Expr, k: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<TypeExpr> {
     if let (Expr::Ident(n), Expr::Str(key)) = (m, k) {
-        if let Some(TypeExpr::Record(fields)) = contracts.get(n).and_then(|c| c.as_ref()) {
+        if let Some(TypeExpr::Record(fields) | TypeExpr::Interface(fields)) = contracts.get(n).and_then(|c| c.as_ref()) {
             if let Some((_, ft)) = fields.iter().find(|(f, _)| f == key) { return Some(ft.clone()); }
             return None;
         }
@@ -1630,6 +1726,17 @@ fn kind_to_texpr(k: &str) -> Option<TypeExpr> {
 
 /// Sound type of an expression for static propagation to contract-less nodes.
 fn infer_type_of(expr: &Expr, contracts: &BTreeMap<String, Option<TypeExpr>>) -> Option<TypeExpr> {
+    if let Expr::Lambda { params, ptypes, body } = expr {
+        let mut lc = contracts.clone();
+        let mut args = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let t = ptypes.get(i).and_then(|x| x.clone());
+            if let Some(t) = &t { lc.insert(p.clone(), Some(t.clone())); }
+            args.push(t.unwrap_or(TypeExpr::Any));
+        }
+        let ret = infer_type_of(body, &lc).unwrap_or(TypeExpr::Any);
+        return Some(TypeExpr::Fn(args, Box::new(ret)));
+    }
     match infer_kind(expr, contracts)? {
         "list" => {
             let elem = infer_elem_kind(expr, contracts).and_then(kind_to_texpr).map(Box::new);

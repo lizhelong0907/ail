@@ -7397,6 +7397,102 @@ print("crypto-fuzz-ok", len(gcm) + len(cbc) + len(cc) + len(ccx) + len(poly) + l
 }
 
 #[test]
+fn function_contracts_and_structural_interfaces_work_in_interp_and_aot() {
+    let dir = tmp_dir("iface_fn");
+    let src = r#"type Request = record{path: string, n: number}
+type Response = record{status: number, body: string}
+type Handler = interface{handle: fn(Request) => Response}
+type MaybeHandler = Handler?
+
+handlers: list<Handler> = [
+  {handle: fn(req: Request) => {status: 200, body: "ok:" + req["path"]}},
+  {handle: fn(req: Request) => {status: 201, body: "created:" + str(req["n"])}, extra: true}
+]
+r1 = handlers[0]["handle"]({path: "/a", n: 1})
+r2 = handlers[1]["handle"]({path: "/b", n: 2})
+verify(r1["status"] == 200 and r1["body"] == "ok:/a" and r2["status"] == 201 and r2["body"] == "created:2", "interface list")
+
+pick = (flag) => when flag { true => {handle: fn(req: Request) => {status: 200, body: "dyn"}}, false => {handle: fn(req: Request) => {status: 201, body: "other"}} }
+dyn: Handler = pick(true)
+verify(dyn["handle"]({path: "/d", n: 3})["body"] == "dyn", "dynamic interface")
+
+maybe: MaybeHandler = nil
+verify(maybe == nil, "optional interface nil")
+
+double: fn(number) => number = fn(x) => x * 2
+verify(double(4) == 8, "fn node contract")
+lenfn: fn(string) => number = len
+verify(lenfn("abcd") == 4, "builtin fn contract")
+apply = (f: fn(number) => number, x: number) => f(x)
+verify(apply(fn(x) => x + 1, 2) == 3, "fn param contract")
+higher: fn(fn(number) => number) => number = fn(f) => f(10)
+verify(higher(fn(x) => x * 3) == 30, "nested fn contract")
+ops: record{twice: fn(number) => number} = {twice: fn(x) => x * 2}
+verify(ops["twice"](6) == 12, "record fn field")
+
+e1 = attempt(fn() => ((h: Handler) => h)({handle: fn() => {status: 200, body: "bad"}}), fn(e) => e["code"])
+e2 = attempt(fn() => ((f: fn(number) => number) => f)(fn(x, y) => x), fn(e) => e["code"])
+verify(e1 == "E_TYPE" and e2 == "E_TYPE", "runtime fn arity contract")
+print("DONE", json({ok: true, r1: r1, r2: r2, e1: e1, e2: e2}))
+"#;
+    let plan = write_plan(&dir, src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interface interp failed: out={iout} err={ierr}");
+    assert!(iout.contains("DONE") && iout.contains("\"ok\":true"), "interface stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+    assert_eq!(bcode, 0, "interface AOT build failed: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "interface AOT failed: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "interface interp/AOT parity");
+}
+
+#[test]
+fn function_and_interface_contracts_static_and_runtime_errors() {
+    let dir = tmp_dir("iface_err");
+    let bad_cases: &[(&str, &str)] = &[
+        ("f: fn(number) => number = fn(x, y) => x\n", "expects 1 parameter(s), lambda has 2"),
+        ("f: fn(number) => string = fn(x) => x + 1\n", "return: contract string wants string, expression is number"),
+        ("f: fn(number) => number = fn(x: string) => 1\n", "at parameter `x`"),
+        ("f: fn(number) => number = 5\n", "wants fn, expression is number"),
+        ("f: fn(number) => number = fn(x) => x\ny = f(\"s\")\n", "parameter 1 expects number, got string"),
+        ("g = (f: fn(number) => number) => f(\"s\")\n", "parameter 1 expects number, got string"),
+        ("type I = interface{x: number}\ny: I = {x: 1}\n", "interface field `x` must be a function type"),
+        ("type I = interface{x: number}\n", "interface field `x` must be a function type"),
+        ("type I = interface{f: fn(number) => number}\ny: I = {}\n", "missing field `f`"),
+        ("type I = interface{f: fn(number) => number}\ncall = (h: I) => h[\"f\"](1, 2)\n", "call to `f` expects 1 args, got 2"),
+        ("type I = interface{f: fn(number) => number}\ncall = (h: I) => h[\"f\"](\"x\")\n", "call to `f` parameter 1 expects number, got string"),
+        ("type I = interface{f: fn(number) => number}\ny: I = {f: fn() => 1}\n", "expects 1 parameter(s), lambda has 0"),
+    ];
+    for (i, (src, needle)) in bad_cases.iter().enumerate() {
+        let f = dir.join(format!("bad{i}.ail2"));
+        fs::write(&f, src).unwrap();
+        let (code, out, err) = run(&["check", f.to_str().unwrap()]);
+        assert_eq!(code, 15, "iface bad {i} should fail static check: out={out} err={err}");
+        let combined = format!("{out}{err}");
+        assert!(combined.contains("E_STATIC") && combined.contains(needle), "iface bad {i}: expected {needle:?} in {combined}");
+    }
+    let runtime_cases: &[(&str, &str)] = &[
+        ("type I = interface{f: fn(number) => number}\npick = (b) => when b { true => {f: 1}, false => {f: fn(x) => x} }\nx: I = pick(true)\n", "wrong field type"),
+        ("type I = interface{f: fn(number) => number}\npick = (b) => when b { true => {f: fn() => 1}, false => {f: fn(x) => x} }\nx: I = pick(true)\n", "wrong field arity"),
+        ("pick = (b) => when b { true => fn(x, y) => x, false => fn(x) => x }\nf: fn(number) => number = pick(true)\n", "wrong fn node arity"),
+        ("type I = interface{f: fn() => number}\npick = (b) => when b { true => {f: 5}, false => {f: fn() => 1} }\nx: I = pick(true)\n", "non-fn field"),
+    ];
+    for (i, (src, label)) in runtime_cases.iter().enumerate() {
+        let plan = write_plan(&dir, src);
+        let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+        assert_eq!(code, 10, "iface runtime {label} interp exit: out={out} err={err}");
+        let combined = format!("{out}{err}");
+        assert!(combined.contains("E_CONTRACT"), "iface runtime {label} missing E_CONTRACT: {combined}");
+        let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
+        assert_eq!(bcode, 0, "iface runtime {label} AOT build: {berr}");
+        let o = Command::new(&aot_bin).output().unwrap();
+        assert_eq!(o.status.code(), Some(10), "iface runtime {label} AOT exit: {}", String::from_utf8_lossy(&o.stderr));
+        let ae = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(ae.contains("E_CONTRACT"), "iface runtime {label} AOT missing E_CONTRACT: {ae}");
+    }
+}
+
+#[test]
 fn static_checks_catch_builtin_arity_errors() {
     let dir = tmp_dir("static_arity");
     let bad = [
