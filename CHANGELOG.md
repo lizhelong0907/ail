@@ -2,6 +2,23 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Release workflow and documentation closeout
+- Added `.github/workflows/release.yml`: pushing a `v*` tag builds release binaries on
+  ubuntu-latest / windows-latest / macos-latest, packages `ail2-<tag>-<platform>.tar.gz` (`.zip` on
+  Windows), uploads artifacts, computes `SHA256SUMS`, and creates a GitHub Release with `gh` (no signing
+  or notarization; only official actions + preinstalled `gh`).
+- README updated with release artifacts, all new `ail2 build` options (`--opt-level`/`--fast`,
+  `--target`, `--gui`/`--windows-subsystem`, `--icon`, `--emit-rs`), `ail2 errors`, large-plan compile
+  benchmark numbers (-61% warm), current test counts, and an accurate status section (package registry and
+  hole resolver are implemented; remaining gaps link to the gap checklist). TOOLING/BENCH verified against
+  the implemented flags and measurements; gap checklist updated with the codegen split, build packaging,
+  error registry, and release workflow.
+- Final verification: `cargo build --release` and `cargo test --release` (16 bin unit + 152 integration +
+  2 portable) green; the 2,794-line Win32 GUI `auto.ail2` cross-built in one step with the new CLI
+  (`--target x86_64-pc-windows-gnu --gui --icon auto.ico --opt-level 3`) in 48.5 s wall to a 16,690,117 B
+  PE with `Subsystem=2` and `.rsrc` 0x8580 (previous wrapper flow needed 76+ s cold); generated Rust has
+  213 `fn node_`/`fn layer_` definitions.
+
 ### Error-code registry (`src/errors.rs`, `ail2 errors`)
 - New `src/errors.rs` static registry `ErrorInfo { code, exit_code, category, summary }` covering all
   70 `E_*` codes emitted by `src/*.rs` and `std/*.ail2` (categories: core/io/toolchain/sandbox/ffi/net/

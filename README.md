@@ -28,7 +28,16 @@ cargo build --release --target x86_64-pc-windows-gnu   # -> target/x86_64-pc-win
 ./target/release/ail2 run plan.ail2 --trace trace.jsonl
 ./target/release/ail2 run plan.ail2 -- --port=8080 input.json   # script args
 ./target/release/ail2 run examples/windows_demo.ail2   # Windows build; sh() uses cmd /C
+./target/release/ail2 build examples/hole_plan.ail2 -o plan --emit-rs plan.rs   # AOT standalone binary
+./target/release/ail2 build app.ail2 -o app.exe --target x86_64-pc-windows-gnu --gui --icon app.ico
+./target/release/ail2 errors --json            # machine-readable E_* registry
 ```
+
+Release builds: pushing a `v*` tag runs `.github/workflows/release.yml` (Ubuntu / Windows / macOS
+release binary; archives `ail2-<tag>-<platform>.tar.gz` or `.zip` plus `SHA256SUMS`, attached to a GitHub
+Release). No signing/notarization is done. `ail2 build` is self-contained: `--opt-level 0..3`/`--fast`,
+`--target TRIPLE`, `--gui`/`--windows-subsystem`, `--icon FILE.ico`, and `--emit-rs FILE`; runtime rlibs are
+cached per target under `~/.cache/ail2` (override `AIL2_CACHE_DIR`).
 
 ## The language in one plan
 
@@ -88,6 +97,8 @@ Rust `x86_64-pc-windows-gnu` target, `x86_64-w64-mingw32-gcc` and `x86_64-w64-mi
 cross-compiles the runtime rlib (cached separately per target in `AIL2_CACHE_DIR`); if you use `AIL2_RUSTC`
 wrapper, it should not add `--target`/`-mwindows`/icon link args when you pass these options explicitly.
 
+`ail2 errors [--json] [CODE...]` prints the complete 70-code registry (`src/errors.rs`: code, exit code, category, summary; unknown filter is `E_ARGS`); interpreter and AOT binaries map every registered code to the same exit status (5/10/13/15).
+
 ## Asking a model to write AIL-2
 
 Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list).
@@ -113,8 +124,12 @@ Data-first callbacks: `map(xs, fn(x) => ...)`, `filter(xs, fn(x) => ...)`, `fold
 ## Tests
 
 ```bash
-cargo test --release   # 2 unit + 62 integration tests
+cargo test --release   # full suite: 16 bin unit + 152 integration + 2 portable tests
 ```
+
+Typical check/build loop: `ail2 check plan.ail2` (static diagnostics), `ail2 run plan.ail2` (interpreter),
+`ail2 build plan.ail2 -o app --fast` during iteration, then `ail2 build plan.ail2 -o app` (-C opt-level=3)
+for release; `ail2 errors CODE` explains any `E_*` error's exit class and category.
 
 ## Measured (see `BENCH.md`)
 
@@ -123,7 +138,10 @@ cargo test --release   # 2 unit + 62 integration tests
 - Pure compute: AIL-2 `sum(range(1e6))` 0.02 s (AOT fused: 0.9 ms), `fold` 0.07 s (AOT fused square-sum 0.7 ms), Python `sum` 0.009 s / loop 0.044 s, v0 2.51 s. Integers are exact i64.
 - Generic lambda sum of squares 1e6: AIL-2 bytecode VM 0.08 s, AOT fused 0.7 ms; Python generator 0.03 s.
 - Token count on 5 equivalent tasks (`experiment/RESULTS.md`): AIL-2 433 vs Python 567 (0.76×), v0 581 (1.02×).
+- Large-plan AOT compile (`BENCH.md`, 120 dependent helpers): warm runtime-rlib build **36.66 s → 14.31 s** (-61.0%)
+  and cold **81.49 s → 44.60 s** after splitting generated code into per-node/per-layer functions; AOT runtime
+  unchanged within noise (15-run median 5.13 → 4.97 ms), output `725656` identical.
 
 ## Status
 
-Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, and a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV/TOML/YAML/INI, pure-Rust SQLite, HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib, hashing, DOM/selectors, CLI/stdin/logging, local module search/dedup). Not done yet: package registry (intentionally: plans are single-file + local `use`), uncertainty values/LLM hole resolver. See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.
+Working prototype with AOT backend, compact NaN-boxed values, fused numeric paths, per-node/per-layer AOT codegen, a broad stdlib (`docs/STDLIB.md`: regex, dates, CSV/TOML/YAML/INI, pure-Rust SQLite, HTTP/1.1 + HTTP/2 client/server, TLS/mTLS, WebSocket, zlib, hashing, DOM/selectors, CLI/stdin/logging, local module search/dedup, vendored/remote packages via `ail2 add`/`ail2 pack`), native Windows packaging options (`--target`/`--gui`/`--icon`), hole resolvers (`--resolve-cmd`), the centralized `E_*` registry (`ail2 errors`), and a tag-driven release workflow (Linux/Windows/macOS). Remaining gaps are tracked in `/home/lizhe/ail2-gap-checklist.md` (e.g. mobile is out of scope; no full `cargo test` run on Windows/macOS yet). See `docs/DESIGN.md` and `../ailang/docs/AIL2.md`.
