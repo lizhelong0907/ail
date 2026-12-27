@@ -8865,3 +8865,103 @@ fn large_parallel_plan_codegen_split_matches_interp() {
     assert_eq!(o.status.code(), Some(0), "large AOT stderr: {}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "large interp/AOT parity");
 }
+
+#[test]
+fn aot_build_options_opt_level_emit_rs_and_windows_packaging() {
+    let dir = tmp_dir("aotopts");
+    let src = "a = 1 + 2\nb = fold([1, 2, 3], 0, fn(acc, x) => acc + x * a)\nverify(b == 18, \"opt\")\nprint(\"aotopt\", b)\n";
+    let plan = write_plan(&dir, src);
+    let (icode, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(icode, 0, "interp stderr: {ierr}");
+    for opt in ["0", "1", "3"] {
+        let out = dir.join(format!("bin_opt{opt}"));
+        let (code, err) = {
+            let (c, _, e) = build_aot_file(&dir, &plan, &out, &["--opt-level", opt]);
+            (c, e)
+        };
+        assert_eq!(code, 0, "--opt-level {opt} build failed: {err}");
+        let o = Command::new(&out).output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "opt {opt} stderr: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "opt {opt} output parity");
+    }
+    let out_fast = dir.join("bin_fast");
+    let (code, _, err) = build_aot_file(&dir, &plan, &out_fast, &["--fast"]);
+    assert_eq!(code, 0, "--fast build failed: {err}");
+    let o = Command::new(&out_fast).output().unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim());
+    // --emit-rs keeps the generated source and it contains the split functions.
+    let emit = dir.join("emitted.rs");
+    let out_emit = dir.join("bin_emit");
+    let (code, _, err) = build_aot_file(&dir, &plan, &out_emit, &["--opt-level", "0", "--emit-rs", emit.to_str().unwrap()]);
+    assert_eq!(code, 0, "--emit-rs build failed: {err}");
+    let rs = fs::read_to_string(&emit).unwrap();
+    assert!(rs.contains("fn node_") && rs.contains("fn layer_") && rs.contains("fn run()"), "emitted source missing split fns");
+    // invalid options are E_ARGS, not a rustc panic
+    for bad in [vec!["--opt-level", "4"], vec!["--opt-level", "x"]] {
+        let out = dir.join("bin_bad");
+        let (code, _, err) = build_aot_file(&dir, &plan, &out, &bad);
+        assert_ne!(code, 0, "bad option {bad:?} should fail");
+        assert!(err.contains("E_ARGS"), "bad option {bad:?} stderr: {err}");
+    }
+    // Windows-only packaging flags on a non-Windows target must be E_ARGS.
+    #[cfg(not(windows))]
+    {
+        let out = dir.join("bin_gui");
+        let (code, _, err) = build_aot_file(&dir, &plan, &out, &["--windows-subsystem"]);
+        assert_ne!(code, 0, "non-Windows --windows-subsystem should fail");
+        assert!(err.contains("E_ARGS"), "non-Windows gui stderr: {err}");
+    }
+    // Cross-target Windows GUI + icon build (skipped when target/toolchain is absent).
+    let have_cross = {
+        let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()));
+        let target_ok = sysroot.map(|s| s.join("lib/rustlib/x86_64-pc-windows-gnu").is_dir()).unwrap_or(false);
+        let linker_ok = Command::new("x86_64-w64-mingw32-gcc").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+        let windres_ok = Command::new("x86_64-w64-mingw32-windres").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+        target_ok && linker_ok && windres_ok
+    };
+    if have_cross {
+        // Minimal valid 1x1 32-bit .ico.
+        let ico = dir.join("tiny.ico");
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+        b.extend_from_slice(&[1, 1, 0, 0]);
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(&48u32.to_le_bytes());
+        b.extend_from_slice(&22u32.to_le_bytes());
+        b.extend_from_slice(&40u32.to_le_bytes());
+        b.extend_from_slice(&1i32.to_le_bytes());
+        b.extend_from_slice(&2i32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(&[0u8; 24]);
+        b.extend_from_slice(&[0, 0, 255, 0]);
+        b.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(b.len(), 70);
+        fs::write(&ico, &b).unwrap();
+        let out = dir.join("gui.exe");
+        let (code, _, err) = build_aot_file(&dir, &plan, &out,
+            &["--target", "x86_64-pc-windows-gnu", "--gui", "--icon", ico.to_str().unwrap(), "--opt-level", "0"]);
+        assert_eq!(code, 0, "windows cross build failed: {err}");
+        let pe = fs::read(&out).unwrap();
+        assert!(pe.len() > 0x40 && &pe[0..2] == b"MZ", "not a PE file");
+        let e_lfanew = u32::from_le_bytes([pe[0x3c], pe[0x3d], pe[0x3e], pe[0x3f]]) as usize;
+        assert_eq!(&pe[e_lfanew..e_lfanew + 4], b"PE\0\0");
+        let subsystem = u16::from_le_bytes([pe[e_lfanew + 24 + 68], pe[e_lfanew + 24 + 69]]);
+        assert_eq!(subsystem, 2, "PE subsystem should be Windows GUI (2)");
+        let nsec = u16::from_le_bytes([pe[e_lfanew + 6], pe[e_lfanew + 7]]) as usize;
+        let opt_size = u16::from_le_bytes([pe[e_lfanew + 20], pe[e_lfanew + 21]]) as usize;
+        let sec_off = e_lfanew + 24 + opt_size;
+        let mut has_rsrc = false;
+        for i in 0..nsec {
+            let name_off = sec_off + i * 40;
+            if name_off + 5 <= pe.len() && &pe[name_off..name_off + 5] == b".rsrc" { has_rsrc = true; }
+        }
+        assert!(has_rsrc, "Windows GUI exe should contain a .rsrc section");
+    } else {
+        eprintln!("skipping Windows cross-target packaging test: target/linker/windres unavailable");
+    }
+}

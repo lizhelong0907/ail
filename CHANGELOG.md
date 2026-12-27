@@ -2,6 +2,19 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AOT build packaging options (`--opt-level`, `--target`, `--gui`, `--icon`, `--emit-rs`)
+- `ail2 build` now accepts `--opt-level N` (0..3, default 3), `--fast` (=1), `--target TRIPLE`
+  (cross-compiles both runtime rlib and program; rlib cache keyed by target), `--windows-subsystem`/`--gui`
+  (`-mwindows` on GNU, `/SUBSYSTEM:WINDOWS` on MSVC), `--icon FILE.ico` (ICO header validation, temp .rc,
+  windres/llvm-rc probing via `AIL2_WINDRES`/`x86_64-w64-mingw32-windres`/`windres`, links the resource
+  object; clean `E_ARGS`/`E_AOT` errors for non-Windows targets, bad files, missing tools), and
+  `--emit-rs FILE` (keeps generated Rust). Runtime rlib remains `-O`.
+- `x86_64-pc-windows-gnu --gui --icon` produces a GUI-subsystem PE (`Subsystem=2`) with an embedded
+  `.rsrc` section without any external wrapper; documented in README/TOOLING.
+- New integration test `aot_build_options_opt_level_emit_rs_and_windows_packaging` covers opt-level
+  0/1/3 and `--fast` output parity, invalid values (E_ARGS), `--emit-rs` containing `fn node_`/`fn layer_`,
+  non-Windows `--gui` error, and (when target/linker/windres exist) the Windows PE subsystem + `.rsrc` check.
+
 ### AOT codegen split into per-node/per-layer functions (compile speed)
 - `src/codegen.rs::generate` now emits one top-level `fn node_<i>(holes: &Holes, deps...) -> Result<Value,
   AilError>` per plan node, one `fn layer_<i>(..., &mut __trace)` per topological layer (parallel layers

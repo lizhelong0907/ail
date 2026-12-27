@@ -32,6 +32,37 @@ Example:
 {"code":"E_VERIFY","node":"c","line":3,"deps":["a","b"],"msg":"verification failed: bad","stack":["inner @ c"],"data":null}
 ```
 
+## AOT build options (`ail2 build`)
+
+```
+ail2 build app.ail2 -o app [--holes holes.json] [--sandbox POLICY]
+                            [--opt-level 0..3 | --fast] [--target TRIPLE]
+                            [--windows-subsystem | --gui] [--icon app.ico]
+                            [--emit-rs generated.rs]
+```
+
+- `--opt-level N` (0..3, default 3) sets the program crate's rustc `-C opt-level=N`; the cached runtime
+  rlib is still compiled with `-O`. `--fast` is `--opt-level 1`. Invalid values are JSON `E_ARGS`.
+- `--target TRIPLE` passes `--target TRIPLE` to both the runtime-rlib and program rustc invocations; the
+  rlib cache file is keyed by target (`librt_<hash>_<triple>.rlib`). `AIL2_RUSTC` still overrides the
+  compiler, but when using explicit `--target`/`--gui`/`--icon`, the wrapper should not inject another
+  `--target`, `-mwindows`, or icon link argument.
+- `--windows-subsystem` / `--gui` links with `-mwindows` on Windows GNU targets (or
+  `/SUBSYSTEM:WINDOWS` on MSVC targets), producing a console-less GUI PE. Non-Windows targets fail with
+  `E_ARGS`.
+- `--icon FILE.ico` validates the ICO header, writes a temporary `.rc` (`1 ICON "..."`), compiles it with
+  `AIL2_WINDRES` if set, otherwise probes `x86_64-w64-mingw32-windres`, `windres`, `llvm-rc` (MSVC targets
+  also try `llvm-rc`, `rc.exe`, `rc`), and links the resource object with `-C link-arg=...`. Missing tools
+  are `E_AOT`, bad files/non-Windows targets are `E_ARGS`; temporary files are removed after the build.
+- `--emit-rs FILE` writes the generated Rust source to `FILE` before compiling (debugging and benchmark
+  statistics). Errors are JSON, exit code 13 (`E_ARGS`/`E_IO`/`E_AOT`).
+
+Windows one-step cross build (verified on WSL2; PE `Subsystem=2`, `.rsrc` present):
+
+```
+ail2 build app.ail2 -o app.exe --target x86_64-pc-windows-gnu --gui --icon app.ico
+```
+
 ## `ail2 add` and `ail2 pack` (local + remote packages)
 
 `ail2 add <alias> <source> [--sha256 HEX] [--registry URL]` vendors a module into

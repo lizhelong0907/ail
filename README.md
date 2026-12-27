@@ -60,7 +60,7 @@ ok = verify(total == 3, "expected 3 lines")
 | command | description |
 |---|---|
 | `ail2 check FILE` | parse + static check (duplicate/unbound names); JSON on stdout |
-| `ail2 build FILE -o OUT [--holes holes.json]` | AOT: compile the plan to a standalone native executable (needs `rustc` at build time; uses `AIL2_RUSTC` to override) |
+| `ail2 build FILE -o OUT [--holes holes.json] [--sandbox POLICY] [--opt-level 0..3\|--fast] [--target TRIPLE] [--windows-subsystem\|--gui] [--icon FILE.ico] [--emit-rs FILE]` | AOT: compile the plan to a standalone native executable (needs `rustc` at build time; uses `AIL2_RUSTC` to override). `--opt-level` defaults to 3 (`--fast` = 1); `--target` cross-compiles (runtime rlib cached per target); `--gui`/`--windows-subsystem` sets the Windows GUI subsystem; `--icon` embeds an `.ico` via windres/llvm-rc; `--emit-rs` saves generated Rust |
 | `ail2 run FILE [--holes F] [--resolve-cmd CMD] [--trace F] [--show] [-- script-args...]` | evaluate graph; `--show` prints final node values as JSON; arguments after `--` go to `args()`/`cli()` |
 | `ail2 --version` | version |
 
@@ -77,7 +77,16 @@ All errors are one JSON line on stderr: `{"code":"E_CONTRACT","node":"rows","lin
 
 ## AOT native binaries
 
-`ail2 build plan.ail2 -o mytool` generates Rust (plan nodes, lambdas, `when`, contracts and parallel layers compiled to native code, runtime embedded; literal `map`/`filter`/`fold`/`all`/`any`/`find`/`find_index`/`flat_map` callbacks inlined, `sum(range)`, `fold(range)` and `map/filter(range)` fused with checked overflow fallback) and compiles it with `rustc -O`. The result is a standalone executable: no `ail2`, no parser, no bytecode VM at runtime. `--holes holes.json` bakes resolved hole values in at build time. Exit codes and JSON errors are identical to `ail2 run`. Parallel layers stay parallel via scoped threads.
+`ail2 build plan.ail2 -o mytool` generates Rust (plan nodes, lambdas, `when`, contracts and parallel layers compiled to native code, runtime embedded; literal `map`/`filter`/`fold`/`all`/`any`/`find`/`find_index`/`flat_map` callbacks inlined, `sum(range)`, `fold(range)` and `map/filter(range)` fused with checked overflow fallback) and compiles it with `rustc -C opt-level=3` (override with `--opt-level 0..3` or `--fast` = opt-level 1). Generated output is split into per-node `fn node_<i>` and per-layer `fn layer_<i>` functions so large plans compile linearly (see `BENCH.md`). The result is a standalone executable: no `ail2`, no parser, no bytecode VM at runtime. `--holes holes.json` bakes resolved hole values in at build time. Exit codes and JSON errors are identical to `ail2 run`. Parallel layers stay parallel via scoped threads.
+
+Windows packaging: on a Linux host cross-compile with
+`ail2 build app.ail2 -o app.exe --target x86_64-pc-windows-gnu --gui --icon app.ico`
+(adds `-mwindows` and embeds the icon resource, producing a GUI-subsystem PE with a `.rsrc` section; needs the
+Rust `x86_64-pc-windows-gnu` target, `x86_64-w64-mingw32-gcc` and `x86_64-w64-mingw32-windres`/`windres`/
+`llvm-rc`, override the resource compiler with `AIL2_WINDRES`). On a non-Windows target `--gui`/`--icon` are
+`E_ARGS`. `--emit-rs FILE` keeps the generated Rust source for inspection/benchmarking. `--target TRIPLE` also
+cross-compiles the runtime rlib (cached separately per target in `AIL2_CACHE_DIR`); if you use `AIL2_RUSTC`
+wrapper, it should not add `--target`/`-mwindows`/icon link args when you pass these options explicitly.
 
 ## Asking a model to write AIL-2
 

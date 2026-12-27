@@ -25,7 +25,7 @@ fn usage() -> ! {
     eprintln!("usage: ail2 <command> [args]");
     eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--sandbox POLICY] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]");
     eprintln!("  ail2 check <file.ail2>");
-    eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json] [--sandbox POLICY]   (AOT: generate Rust and compile with rustc)");
+    eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json] [--sandbox POLICY] [--opt-level 0..3|--fast] [--target TRIPLE] [--windows-subsystem|--gui] [--icon FILE.ico] [--emit-rs FILE]   (AOT: generate Rust and compile with rustc)");
     eprintln!("  ail2 test <file-or-dir>... [--sandbox POLICY]   run plans, print JSON summary");
     eprintln!("  ail2 fmt [--write|-w] [--check] <file.ail2>");
     eprintln!("  ail2 repl                             interactive/pipe expression + assignment REPL");
@@ -491,17 +491,69 @@ fn main() {
             let mut out_path: Option<String> = None;
             let mut holes_path: Option<String> = None;
             let mut sandbox_spec: Option<String> = None;
+            let mut opt_level: u32 = 3;
+            let mut target: Option<String> = None;
+            let mut windows_subsystem = false;
+            let mut icon_path: Option<String> = None;
+            let mut emit_rs: Option<String> = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
                     "-o" => { i += 1; if i >= args.len() { usage(); } out_path = Some(args[i].clone()); }
                     "--holes" => { i += 1; if i >= args.len() { usage(); } holes_path = Some(args[i].clone()); }
                     "--sandbox" => { i += 1; if i >= args.len() { usage(); } sandbox_spec = Some(args[i].clone()); }
+                    "--opt-level" => {
+                        i += 1;
+                        if i >= args.len() { fail(&AilError::new("E_ARGS", "--opt-level requires a value 0..3")); }
+                        match args[i].parse::<u32>() {
+                            Ok(n) if n <= 3 => opt_level = n,
+                            _ => fail(&AilError::new("E_ARGS", format!("--opt-level must be 0, 1, 2 or 3 (got {:?})", args[i]))),
+                        }
+                    }
+                    "--fast" => { opt_level = 1; }
+                    "--target" => {
+                        i += 1;
+                        if i >= args.len() || args[i].starts_with('-') { fail(&AilError::new("E_ARGS", "--target requires a target triple")); }
+                        target = Some(args[i].clone());
+                    }
+                    "--windows-subsystem" | "--gui" => { windows_subsystem = true; }
+                    "--icon" => {
+                        i += 1;
+                        if i >= args.len() || args[i].starts_with('-') { fail(&AilError::new("E_ARGS", "--icon requires an .ico file path")); }
+                        icon_path = Some(args[i].clone());
+                    }
+                    "--emit-rs" => {
+                        i += 1;
+                        if i >= args.len() || args[i].starts_with('-') { fail(&AilError::new("E_ARGS", "--emit-rs requires an output file path")); }
+                        emit_rs = Some(args[i].clone());
+                    }
                     other => { eprintln!("unknown option: {other}"); usage(); }
                 }
                 i += 1;
             }
             let out_path = match out_path { Some(p) => p, None => usage() };
+            let target_is_windows = match target.as_deref() {
+                Some(t) => t.contains("windows"),
+                None => cfg!(windows),
+            };
+            if windows_subsystem && !target_is_windows {
+                fail(&AilError::new("E_ARGS", "--windows-subsystem/--gui requires a Windows target (pass --target x86_64-pc-windows-gnu on Linux)"));
+            }
+            if let Some(ic) = &icon_path {
+                if !target_is_windows {
+                    fail(&AilError::new("E_ARGS", "--icon requires a Windows target (pass --target x86_64-pc-windows-gnu on Linux)"));
+                }
+                let bytes = match std::fs::read(ic) {
+                    Ok(b) => b,
+                    Err(e) => fail(&AilError::new("E_ARGS", format!("cannot read --icon {ic}: {e}"))),
+                };
+                let ok_ico = bytes.len() >= 6 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && bytes[3] == 0
+                    && { let n = u16::from_le_bytes([bytes[4], bytes[5]]) as usize; n > 0 && bytes.len() >= 6 + 16 * n };
+                if !ok_ico {
+                    fail(&AilError::new("E_ARGS", format!("--icon {ic} is not a valid .ico file (bad header or truncated directory)")));
+                }
+            }
+            let target_arg = target.clone();
             let plan = match load_plan(Path::new(&file), &mut Vec::new(), &mut std::collections::HashSet::new()) {
                 Ok(p) => p,
                 Err(e) => fail(&e),
@@ -536,6 +588,11 @@ fn main() {
                 Ok(s) => s,
                 Err(e) => fail(&e),
             };
+            if let Some(ep) = &emit_rs {
+                if let Err(e) = std::fs::write(ep, &src) {
+                    fail(&AilError::new("E_IO", format!("cannot write --emit-rs {ep}: {e}")));
+                }
+            }
             let rustc = std::env::var("AIL2_RUSTC").unwrap_or_else(|_| "rustc".to_string());
             // Runtime rlib: compiled once per runtime hash into a cache dir, then linked.
             let cache_dir = std::env::var("AIL2_CACHE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
@@ -547,15 +604,22 @@ fn main() {
             let rt_src = codegen::runtime_source();
             let mut hash: u64 = 0xcbf29ce484222325;
             for b in rt_src.as_bytes() { hash ^= *b as u64; hash = hash.wrapping_mul(0x100000001b3); }
-            let rlib = cache_dir.join(format!("librt_{hash:016x}.rlib"));
+            let target_key = target_arg.as_deref().map(|t| t.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect::<String>());
+            let rlib = cache_dir.join(match &target_key {
+                Some(tk) => format!("librt_{hash:016x}_{tk}.rlib"),
+                None => format!("librt_{hash:016x}.rlib"),
+            });
             if !rlib.exists() {
                 let pid = std::process::id();
-                let rsrc = cache_dir.join(format!("rt_{hash:016x}_{pid}.rs"));
-                let rlib_tmp = cache_dir.join(format!("librt_{hash:016x}_{pid}.rlib.tmp"));
+                let key_suffix = target_key.as_deref().map(|t| format!("_{t}")).unwrap_or_default();
+                let rsrc = cache_dir.join(format!("rt_{hash:016x}{key_suffix}_{pid}.rs"));
+                let rlib_tmp = cache_dir.join(format!("librt_{hash:016x}{key_suffix}_{pid}.rlib.tmp"));
                 if let Err(e) = std::fs::write(&rsrc, &rt_src) { fail(&AilError::new("E_AOT", format!("cannot write runtime source: {e}"))); }
-                let ro = match Command::new(&rustc)
-                    .arg("-O").arg("--edition").arg("2021").arg("--crate-type").arg("rlib").arg("--crate-name").arg("ail2rt")
-                    .arg(&rsrc).arg("-o").arg(&rlib_tmp).output()
+                let mut rt_cmd = Command::new(&rustc);
+                rt_cmd.arg("-O").arg("--edition").arg("2021").arg("--crate-type").arg("rlib").arg("--crate-name").arg("ail2rt");
+                if let Some(t) = &target_arg { rt_cmd.arg("--target").arg(t); }
+                rt_cmd.arg(&rsrc).arg("-o").arg(&rlib_tmp);
+                let ro = match rt_cmd.output()
                 {
                     Ok(o) => o,
                     Err(e) => { let _ = std::fs::remove_file(&rsrc); fail(&AilError::new("E_AOT", format!("cannot run {rustc}: {e}"))); }
@@ -571,19 +635,77 @@ fn main() {
                 }
             }
             let mut tmp = std::env::temp_dir();
-            tmp.push(format!("ail2_aot_{}_{}.rs", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            tmp.push(format!("ail2_aot_{}_{}.rs", std::process::id(), nonce));
             if let Err(e) = std::fs::write(&tmp, &src) { fail(&AilError::new("E_AOT", format!("cannot write temp source: {e}"))); }
-            let output = match Command::new(&rustc)
-                .arg("-O").arg("--edition").arg("2021").arg(&tmp)
+            // Optional .ico -> .rc -> COFF resource object for Windows targets.
+            let mut res_files: Vec<PathBuf> = Vec::new();
+            let res_obj: Option<PathBuf> = if let Some(ic) = &icon_path {
+                let rc_path = std::env::temp_dir().join(format!("ail2_icon_{}_{}.rc", std::process::id(), nonce));
+                let obj_path = std::env::temp_dir().join(format!("ail2_icon_{}_{}.o", std::process::id(), nonce));
+                let ic_clean = ic.replace('\\', "/").replace('"', "");
+                let rc_src = format!("1 ICON \"{}\"\n", ic_clean);
+                if let Err(e) = std::fs::write(&rc_path, rc_src) {
+                    let _ = std::fs::remove_file(&tmp);
+                    fail(&AilError::new("E_AOT", format!("cannot write icon resource script: {e}")));
+                }
+                let target_str = target_arg.as_deref().unwrap_or("");
+                let is_msvc = target_str.contains("msvc");
+                let mut candidates: Vec<String> = Vec::new();
+                if let Ok(t) = std::env::var("AIL2_WINDRES") { if !t.is_empty() { candidates.push(t); } }
+                let defaults: &[&str] = if is_msvc { &["llvm-rc", "rc.exe", "rc", "x86_64-w64-mingw32-windres", "windres"] }
+                    else { &["x86_64-w64-mingw32-windres", "windres", "llvm-rc"] };
+                for c in defaults { if !candidates.iter().any(|x| x.eq_ignore_ascii_case(c)) { candidates.push((*c).to_string()); } }
+                let mut last_err: Option<String> = None;
+                let mut built = false;
+                for tool in &candidates {
+                    let low = tool.to_ascii_lowercase();
+                    let is_rc_tool = low.ends_with("llvm-rc") || low == "rc" || low.ends_with("rc.exe") || low.contains("llvm-rc");
+                    let out = if is_rc_tool {
+                        Command::new(tool).arg("/fo").arg(&obj_path).arg(&rc_path).output()
+                    } else {
+                        Command::new(tool).arg(&rc_path).arg("-O").arg("coff").arg("-o").arg(&obj_path).output()
+                    };
+                    match out {
+                        Ok(o) if o.status.success() && obj_path.is_file() => { built = true; break; }
+                        Ok(o) => { last_err = Some(format!("{tool}: {}", String::from_utf8_lossy(&o.stderr).chars().take(500).collect::<String>())); }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => { continue; }
+                        Err(e) => { last_err = Some(format!("{tool}: {e}")); }
+                    }
+                }
+                if !built {
+                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::remove_file(&rc_path);
+                    let _ = std::fs::remove_file(&obj_path);
+                    fail(&AilError::new("E_AOT", format!("cannot build icon resource (need windres/llvm-rc; set AIL2_WINDRES): {}", last_err.unwrap_or_else(|| "no resource compiler found".to_string()))));
+                }
+                res_files.push(rc_path);
+                res_files.push(obj_path.clone());
+                Some(obj_path)
+            } else { None };
+            let mut pcmd = Command::new(&rustc);
+            pcmd.arg("-C").arg(format!("opt-level={opt_level}")).arg("--edition").arg("2021");
+            if let Some(t) = &target_arg { pcmd.arg("--target").arg(t); }
+            if windows_subsystem {
+                let is_msvc = target_arg.as_deref().map(|t| t.contains("msvc")).unwrap_or(false);
+                let flag = if is_msvc { "/SUBSYSTEM:WINDOWS" } else { "-mwindows" };
+                pcmd.arg("-C").arg(format!("link-arg={flag}"));
+            }
+            if let Some(obj) = &res_obj { pcmd.arg("-C").arg(format!("link-arg={}", obj.display())); }
+            pcmd.arg(&tmp)
                 .arg("--extern").arg(format!("ail2rt={}", rlib.display()))
                 .arg("-L").arg(format!("dependency={}", cache_dir.display()))
-                .arg("-o").arg(&out_path)
-                .output()
-            {
+                .arg("-o").arg(&out_path);
+            let output = match pcmd.output() {
                 Ok(o) => o,
-                Err(e) => fail(&AilError::new("E_AOT", format!("cannot run {rustc}: {e}"))),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    for f in &res_files { let _ = std::fs::remove_file(f); }
+                    fail(&AilError::new("E_AOT", format!("cannot run {rustc}: {e}")));
+                }
             };
             let _ = std::fs::remove_file(&tmp);
+            for f in &res_files { let _ = std::fs::remove_file(f); }
             if !output.status.success() {
                 fail(&AilError::new("E_AOT", format!("rustc failed: {}", String::from_utf8_lossy(&output.stderr).chars().take(2000).collect::<String>())));
             }
