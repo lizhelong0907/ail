@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Windows libffi loading + Win32 native GUI backend (real Windows click test)
+- Windows FFI: `src/stdlib.rs` now loads `libffi-8.dll` on Windows (candidates from `AIL2_LIBFFI`,
+  `ProgramFiles`/`ProgramFiles(x86)` Git paths, `C:\msys64\...`), resolves symbols via `GetProcAddress`, and
+  probes the default Windows libffi ABI, enabling `ffi_call` (mixed/struct args), `ffi_struct` and
+  `ffi_callback` on Windows instead of returning unsupported.
+- `std/gui.ail2`: new Win32 backend (`_g_win32_run`, `_g_win32_draw`) using user32/gdi32 FFI:
+  `RegisterClassA`/`CreateWindowExA`, `PeekMessageA`/`TranslateMessageA`/`DispatchMessageA` loop,
+  `WNDPROC` callback for `WM_LBUTTONDOWN`/`WM_KEYDOWN` Esc/`WM_CLOSE`/`WM_PAINT`, GDI `FillRect`/`TextOutA`
+  drawing from the same layout ops as X11, hit-test dispatch to `gui_dispatch`; `gui_native_run` auto-selects
+  Win32 on Windows / X11 elsewhere (`backend` opt overrides).
+- Verified on the real Windows host via WSL interop: `ail2.exe run` opened an `Ail2Native` window, PowerShell
+  `FindWindowA` + `PostMessageA` clicked Increment/checkbox, final state `{count:1, flag:true}`; added
+  Windows-only `portable_gui_win32_native_window_handles_clicks` in `tests/portable.rs` using FindWindowA/
+  PostMessageA directly (clicks + Esc close).
+
 ### Lossy audio: Ogg Vorbis encode/decode (libsndfile virtual I/O FFI)
 - `std/audio.ail2`: `vorbis_encode(audio) -> bytes` and `vorbis_decode(bytes) -> audio` via libsndfile's
   `sf_open_virtual` with AIL FFI callbacks (get_filelen/seek/read/write/tell) and C-memory state; mono/stereo,

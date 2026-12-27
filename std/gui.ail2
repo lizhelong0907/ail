@@ -14,7 +14,7 @@
 #     gui_render_html(app) -> complete HTML document (CSS + JS event runtime)
 #     gui_render_text(app) -> plain-text snapshot (terminal/headless)
 #     gui_accessibility(app) -> flat list of {role, name, value?, action?, checked?, ...} accessibility nodes
-#     gui_native_run(app, opts) -> opens a native X11 window via libX11 FFI, draws widgets with XFillRectangle/XDrawString,
+#     gui_native_run(app, opts) -> opens a native window: auto-selects Win32 (user32/gdi32) on Windows or X11 (libX11) elsewhere;
 #       dispatches ButtonPress clicks to matching widget actions, Esc or DestroyNotify closes; opts {title?, width?, height?, timeout_ms?};
 #       returns the final app (state after events); requires DISPLAY or Xvfb; E_GUI if libX11/display unavailable.
 #     gui_serve(app, opts) -> starts an HTTP server (default 127.0.0.1:8080):
@@ -429,7 +429,7 @@ _g_x11_hit = (rects, px, py) => fold(rects, nil, fn(acc, r) => when acc == nil a
   _ => acc
 })
 
-gui_native_run = (app, opts) => (
+_g_x11_run = (app, opts) => (
   let _ = gui_state(app) in
   let title = str(get_or(opts, "title", get_or(app, "title", "AIL-2 GUI"))) in
   let width = int(get_or(opts, "width", 480)) in
@@ -492,3 +492,189 @@ gui_native_run = (app, opts) => (
   }
 )
 
+
+
+# ---------------- Win32 native window backend (user32/gdi32 FFI) ----------------
+
+_g_win_available = fn() => attempt(fn() => ffi_open("user32.dll"), fn(_) => nil) != nil
+
+_g_bgr = color => (
+  let c = floor(color) in
+  let r = floor(c / 65536) % 256 in
+  let g = floor(c / 256) % 256 in
+  let b = c % 256 in
+  r + g * 256 + b * 65536
+)
+
+_g_win32_draw = (user, gdi, hwnd, app, width, height) => (
+  let built = _g_x11_build(app, width, height) in
+  let hdc = ffi_call(user, "GetDC", "ptr(ptr)", [hwnd]) in
+  let rect = ffi_alloc(16) in
+  let _ = ffi_call(gdi, "SetBkMode", "int(ptr, int)", [hdc, 1]) in
+  let font = ffi_call(gdi, "GetStockObject", "ptr(int)", [17]) in
+  let _ = ffi_call(gdi, "SelectObject", "ptr(ptr, ptr)", [hdc, font]) in
+  let _ = fold(built["ops"], nil, fn(_, op) => (
+    let cr = _g_bgr(op["color"]) in
+    when op["kind"] {
+      "rect" => (
+        let br = ffi_call(gdi, "CreateSolidBrush", "ptr(uint)", [cr]) in
+        let _ = ffi_set(rect, "int", op["x"]) in
+        let _ = ffi_set(rect + 4, "int", op["y"]) in
+        let _ = ffi_set(rect + 8, "int", op["x"] + op["w"]) in
+        let _ = ffi_set(rect + 12, "int", op["y"] + op["h"]) in
+        let _ = ffi_call(user, "FillRect", "int(ptr, ptr, ptr)", [hdc, rect, br]) in
+        let _ = ffi_call(gdi, "DeleteObject", "int(ptr)", [br]) in
+        nil
+      ),
+      _ => (
+        let _ = ffi_call(gdi, "SetTextColor", "uint(ptr, uint)", [hdc, cr]) in
+        let _ = ffi_call(gdi, "TextOutA", "int(ptr, int, int, char*, int)", [hdc, op["x"], op["y"] - 13, op["text"], len(bytes_from_text(op["text"]))]) in
+        nil
+      )
+    }
+  )) in
+  let _ = ffi_call(user, "ReleaseDC", "int(ptr, ptr)", [hwnd, hdc]) in
+  let _ = ffi_free(rect) in
+  built["rects"]
+)
+
+_g_win32_run = (app, opts) => (
+  let _ = gui_state(app) in
+  let title = str(get_or(opts, "title", get_or(app, "title", "AIL-2 GUI"))) in
+  let width = int(get_or(opts, "width", 480)) in
+  let height = int(get_or(opts, "height", 360)) in
+  let timeout_ms = int(get_or(opts, "timeout_ms", 3000)) in
+  let user = when attempt(fn() => ffi_open("user32.dll"), fn(_) => nil) {
+    h => when h == nil { true => fail("gui_native_run: user32.dll unavailable", "gui"), false => h }
+  } in
+  let gdi = when attempt(fn() => ffi_open("gdi32.dll"), fn(_) => nil) {
+    h => when h == nil { true => fail("gui_native_run: gdi32.dll unavailable", "gui"), false => h }
+  } in
+  let kernel = when attempt(fn() => ffi_open("kernel32.dll"), fn(_) => nil) {
+    h => when h == nil { true => fail("gui_native_run: kernel32.dll unavailable", "gui"), false => h }
+  } in
+  let _ = ffi_struct("WNDCLASSA", "uint style; ptr lpfnWndProc; int cbClsExtra; int cbWndExtra; ptr hInstance; ptr hIcon; ptr hCursor; ptr hbrBackground; char* lpszMenuName; char* lpszClassName") in
+  let _ = ffi_struct("MSG", "ptr hwnd; uint message; ptr wParam; ptr lParam; uint time; int pt_x; int pt_y") in
+  let proc = ffi_callback("long(ptr, uint, long, long)", fn(hwnd, msg, wp, lp) => (
+    let u = ffi_open("user32.dll") in
+    let sp = ffi_call(u, "GetWindowLongPtrA", "long(ptr, int)", [hwnd, -21]) in
+    when msg {
+      513 => (
+        let x0 = lp % 65536 in
+        let x = when x0 >= 32768 { true => x0 - 65536, false => x0 } in
+        let y0 = floor(lp / 65536) % 65536 in
+        let y = when y0 >= 32768 { true => y0 - 65536, false => y0 } in
+        let _ = when sp != 0 and sp != nil {
+          true => (
+            let _ = ffi_set(sp, "long", x) in
+            let _ = ffi_set(sp + 8, "long", y) in
+            ffi_set(sp + 16, "long", 1)
+          ),
+          false => nil
+        } in
+        0
+      ),
+      256 => (
+        let vk = wp % 65536 in
+        when vk == 27 {
+          true => (
+            let _ = when sp != 0 and sp != nil { true => ffi_set(sp + 16, "long", 2), false => nil } in
+            0
+          ),
+          false => ffi_call(u, "DefWindowProcA", "long(ptr, uint, long, long)", [hwnd, msg, wp, lp])
+        }
+      ),
+      16 => (
+        let _ = when sp != 0 and sp != nil { true => ffi_set(sp + 16, "long", 3), false => nil } in
+        0
+      ),
+      2 => (
+        let _ = when sp != 0 and sp != nil { true => ffi_set(sp + 16, "long", 3), false => nil } in
+        0
+      ),
+      15 => (
+        let _ = ffi_call(u, "ValidateRect", "int(ptr, ptr)", [hwnd, 0]) in
+        0
+      ),
+      _ => ffi_call(u, "DefWindowProcA", "long(ptr, uint, long, long)", [hwnd, msg, wp, lp])
+    }
+  )) in
+  let hinst = ffi_call(kernel, "GetModuleHandleA", "ptr(char*)", [nil]) in
+  let wc = {
+    style: 0, lpfnWndProc: proc, cbClsExtra: 0, cbWndExtra: 0,
+    hInstance: hinst, hIcon: 0, hCursor: 0, hbrBackground: 0,
+    lpszMenuName: nil, lpszClassName: "Ail2Native"
+  } in
+  let _ = ffi_call(user, "RegisterClassA", "ushort(WNDCLASSA*)", [wc]) in
+  let style = 282001408 in
+  let win = ffi_call(user, "CreateWindowExA", "ptr(uint, char*, char*, uint, int, int, int, int, ptr, ptr, ptr, ptr)", [0, "Ail2Native", title, style, 50, 50, width + 16, height + 39, 0, 0, hinst, 0]) in
+  when win == 0 or win == nil {
+    true => (
+      let _ = ffi_callback_free(proc) in
+      fail("gui_native_run: CreateWindowExA failed", "gui")
+    ),
+    false => (
+      let sp = ffi_alloc(32) in
+      let _ = ffi_call(user, "SetWindowLongPtrA", "long(ptr, int, long)", [win, -21, sp]) in
+      let _ = ffi_call(user, "ShowWindow", "int(ptr, int)", [win, 5]) in
+      let _ = ffi_call(user, "UpdateWindow", "int(ptr)", [win]) in
+      let msgp = ffi_alloc(48) in
+      let r0 = _g_win32_draw(user, gdi, win, app, width, height) in
+      let final = loop_while(
+        {app: app, rects: r0, running: true, start: now_ms(), clicks: 0},
+        fn(s) => s["running"] and now_ms() - s["start"] < timeout_ms,
+        fn(s) => (
+          let _ = fold(range(32), nil, fn(_, _) => (
+            let has = ffi_call(user, "PeekMessageA", "int(ptr, ptr, uint, uint, uint)", [msgp, 0, 0, 0, 1]) in
+            when has != 0 {
+              true => (
+                let _ = ffi_call(user, "TranslateMessage", "int(ptr)", [msgp]) in
+                let _ = ffi_call(user, "DispatchMessageA", "long(ptr)", [msgp]) in
+                nil
+              ),
+              false => nil
+            }
+          )) in
+          let ev = ffi_get(sp + 16, "long") in
+          when ev == 1 {
+            true => (
+              let px = ffi_get(sp, "long") in
+              let py = ffi_get(sp + 8, "long") in
+              let _ = ffi_set(sp + 16, "long", 0) in
+              let act = _g_x11_hit(s["rects"], px, py) in
+              when act == nil {
+                true => s,
+                false => (
+                  let app2 = gui_dispatch(s["app"], act, nil) in
+                  let r2 = _g_win32_draw(user, gdi, win, app2, width, height) in
+                  {app: app2, rects: r2, running: true, start: s["start"], clicks: s["clicks"] + 1}
+                )
+              }
+            ),
+            false => when ev == 2 or ev == 3 {
+              true => merge(s, {running: false}),
+              false => (let _ = sleep_ms(10) in s)
+            }
+          }
+        )
+      ) in
+      let _ = ffi_call(user, "DestroyWindow", "int(ptr)", [win]) in
+      let _ = ffi_callback_free(proc) in
+      let _ = ffi_free(msgp) in
+      let _ = ffi_free(sp) in
+      final["app"]
+    )
+  }
+)
+
+gui_native_run = (app, opts) => (
+  let backend = get_or(opts, "backend", nil) in
+  let want_win = backend == "win32" or (backend == nil and _g_win_available()) in
+  when want_win {
+    true => _g_win32_run(app, opts),
+    false => when backend == "x11" or backend == nil {
+      true => _g_x11_run(app, opts),
+      false => fail("gui_native_run: unknown backend " + str(backend), "gui")
+    }
+  }
+)

@@ -62,3 +62,75 @@ print("WATCH_OK", json(ev), done, w)
     assert!(so.contains("WATCH_OK") && so.contains("watched.txt"), "watch stdout: {so}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[cfg(windows)]
+mod win32_gui_test {
+    use super::*;
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowA(class: *const i8, title: *const i8) -> *mut c_void;
+        fn PostMessageA(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    #[test]
+    fn portable_gui_win32_native_window_handles_clicks() {
+        let dir = tmp_dir("win32gui");
+        let out = dir.join("state.json");
+        let src = format!(r##"use "std/gui" as gui
+app = gui::gui_app("AIL Win32 Native Test", {{count: 0, flag: false}}, fn(s) => gui::gui_window("AIL Win32 Native Test", [
+  gui::gui_heading("Counter", {{}}),
+  gui::gui_label("count = " + str(s["count"]), {{}}),
+  gui::gui_button("Increment", "inc", {{}}),
+  gui::gui_checkbox("flag", s["flag"], "toggle", {{}})
+], {{}}), fn(s, e) => when e["action"] {{
+  "inc" => put(s, "count", s["count"] + 1),
+  "toggle" => put(s, "flag", true),
+  _ => s
+}})
+final = gui::gui_native_run(app, {{timeout_ms: 8000}})
+st = gui::gui_state(final)
+wr = write_json("{out}", st)
+print("WIN32_GUI_OK", json(st))
+"##, out = slash(&out));
+        let plan = dir.join("win32gui.ail2");
+        fs::write(&plan, &src).unwrap();
+        let mut child = Command::new(ail2()).args(["run", plan.to_str().unwrap()])
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let class = b"Ail2Native\0";
+        let title = b"AIL Win32 Native Test\0";
+        let t0 = Instant::now();
+        let mut hwnd: *mut c_void = std::ptr::null_mut();
+        while t0.elapsed() < Duration::from_secs(5) {
+            hwnd = unsafe { FindWindowA(class.as_ptr() as *const i8, title.as_ptr() as *const i8) };
+            if !hwnd.is_null() { break; }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(!hwnd.is_null(), "Win32 window not found");
+        std::thread::sleep(Duration::from_millis(200));
+        let lp1 = ((110isize) << 16) | 50isize;
+        unsafe {
+            PostMessageA(hwnd, 0x0201, 1, lp1);
+            PostMessageA(hwnd, 0x0202, 0, lp1);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let lp2 = ((140isize) << 16) | 30isize;
+        unsafe {
+            PostMessageA(hwnd, 0x0201, 1, lp2);
+            PostMessageA(hwnd, 0x0202, 0, lp2);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        unsafe { PostMessageA(hwnd, 0x0100, 0x1B, 0); }
+        let o = child.wait_with_output().unwrap();
+        assert!(o.status.success(), "win32 gui stderr: {}", String::from_utf8_lossy(&o.stderr));
+        let so = String::from_utf8_lossy(&o.stdout);
+        assert!(so.contains("WIN32_GUI_OK"), "win32 gui stdout: {so}");
+        let st = fs::read_to_string(&out).unwrap();
+        assert!(st.contains("\"count\":1") && st.contains("\"flag\":true"), "win32 gui state: {st}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

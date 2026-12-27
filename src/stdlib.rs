@@ -16675,8 +16675,16 @@ fn ffi_dlsym_opt(lib: usize, name: &str) -> Option<usize> {
             if p.is_null() { None } else { Some(p as usize) }
         }
     }
-    #[cfg(not(unix))]
-    { let _ = (lib, name); None }
+    #[cfg(windows)]
+    {
+        use std::ffi::CString;
+        use core::ffi::c_void;
+        unsafe {
+            let c = CString::new(name).ok()?;
+            let p = ffi_sys::GetProcAddress(lib as *mut c_void, c.as_ptr());
+            if p.is_null() { None } else { Some(p as usize) }
+        }
+    }
 }
 
 fn ffi_load_lib() -> Result<FfiLib, String> {
@@ -16721,7 +16729,65 @@ fn ffi_load_lib() -> Result<FfiLib, String> {
             t_f32: ty("ffi_type_float")?, t_f64: ty("ffi_type_double")?, t_ptr: ty("ffi_type_pointer")?,
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::ffi::CString;
+        let mut cands: Vec<String> = vec![
+            "libffi-8.dll".into(), "libffi-7.dll".into(), "libffi.dll".into(),
+            r"C:\Program Files\Git\mingw64\bin\libffi-8.dll".into(),
+            r"C:\Program Files\Git\mingw64\bin\libffi-7.dll".into(),
+            r"C:\Program Files\Git\usr\bin\libffi-8.dll".into(),
+            r"C:\Program Files (x86)\Git\mingw64\bin\libffi-8.dll".into(),
+            r"C:\msys64\mingw64\bin\libffi-8.dll".into(),
+            r"C:\msys64\usr\bin\libffi-8.dll".into(),
+            r"C:\msys2\mingw64\bin\libffi-8.dll".into(),
+        ];
+        if let Ok(p) = std::env::var("AIL2_LIBFFI") { cands.insert(0, p); }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            cands.push(format!(r"{pf}\Git\mingw64\bin\libffi-8.dll"));
+            cands.push(format!(r"{pf}\Git\usr\bin\libffi-8.dll"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles(x86)") {
+            cands.push(format!(r"{pf}\Git\mingw64\bin\libffi-8.dll"));
+        }
+        let mut handle = 0usize;
+        for name in &cands {
+            let Ok(c) = CString::new(name.as_str()) else { continue };
+            let h = unsafe { ffi_sys::LoadLibraryA(c.as_ptr()) };
+            if !h.is_null() { handle = h as usize; break; }
+        }
+        if handle == 0 {
+            return Err("ffi: libffi runtime DLL not found on Windows (set AIL2_LIBFFI or install Git for Windows / libffi-8.dll); needed for ffi_call structs/callbacks/mixed arguments".into());
+        }
+        let need = |n: &str| -> Result<usize, String> {
+            ffi_dlsym_opt(handle, n).ok_or_else(|| format!("ffi: libffi is missing symbol {n}"))
+        };
+        let prep_cif = unsafe { std::mem::transmute::<usize, PrepCifFn>(need("ffi_prep_cif")?) };
+        let prep_cif_var = unsafe { std::mem::transmute::<usize, PrepCifVarFn>(need("ffi_prep_cif_var")?) };
+        let call = unsafe { std::mem::transmute::<usize, FfiCallFn>(need("ffi_call")?) };
+        let ty = |n: &str| -> Result<*mut FfiType, String> { Ok(need(n)? as *mut FfiType) };
+        let mut abi = 0u32;
+        let mut found = false;
+        for cand in [2u32, 1, 8, 3, 0, 4, 7] {
+            let mut cif = FfiCif { abi: cand, nargs: 0, arg_types: std::ptr::null_mut(), rtype: std::ptr::null_mut(), bytes: 0, flags: 0, _pad: [0; 8] };
+            let rc = unsafe { prep_cif(&mut cif, cand, 0, ty("ffi_type_uint32")?, std::ptr::null_mut()) };
+            if rc == 0 { abi = cand; found = true; break; }
+        }
+        if !found { return Err("ffi: could not determine libffi default ABI on Windows".into()); }
+        Ok(FfiLib {
+            prep_cif, prep_cif_var, call,
+            closure_alloc: ffi_dlsym_opt(handle, "ffi_closure_alloc"),
+            prep_closure_loc: ffi_dlsym_opt(handle, "ffi_prep_closure_loc").map(|p| unsafe { std::mem::transmute::<usize, PrepClosureFn>(p) }),
+            closure_free: ffi_dlsym_opt(handle, "ffi_closure_free"),
+            abi,
+            t_void: ty("ffi_type_void")?, t_i8: ty("ffi_type_sint8")?, t_u8: ty("ffi_type_uint8")?,
+            t_i16: ty("ffi_type_sint16")?, t_u16: ty("ffi_type_uint16")?,
+            t_i32: ty("ffi_type_sint32")?, t_u32: ty("ffi_type_uint32")?,
+            t_i64: ty("ffi_type_sint64")?, t_u64: ty("ffi_type_uint64")?,
+            t_f32: ty("ffi_type_float")?, t_f64: ty("ffi_type_double")?, t_ptr: ty("ffi_type_pointer")?,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     { Err("ffi: struct/callback support is not available on this platform".into()) }
 }
 

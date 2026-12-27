@@ -201,3 +201,8 @@ contract_failures}]}` (`-n N` limits `top`, default 20). Lines with `"contract":
 ## Native OS CI
 
 `.github/workflows/ci.yml` has a `native-portable` matrix job on `windows-latest` and `macos-latest` that builds release and runs `cargo test --release --bin ail2` and `cargo test --release --test portable` (portable CLI core + polling watcher runtime tests on those OSes; cross-check job still runs compile-only checks for three targets).
+
+
+## Native GUI backends
+
+x11 uses libX11 directly (Xvfb/xdotool tested). Windows uses user32/gdi32 on Windows and requires libffi-8.dll for FFI/callbacks (Git for Windows ships it; set AIL2_LIBFFI if installed elsewhere; the loader also checks Program Files Git/MSYS2 paths). `gui_native_run(app, opts)` auto-selects Win32 on Windows and X11 elsewhere; opts `backend: "win32" | "x11"` overrides. Windows GUI test is in `tests/portable.rs` (Win32 message loop, real clicks, Esc close).

@@ -36,3 +36,5 @@ Return ONLY the complete program inside one fenced code block. No explanation.
 ```
 
 Sandbox: policy key `os: true` enables OS-level Linux Landlock+seccomp isolation (blocks FFI/syscall escapes; `sandbox_get()` reports `os`; cannot be disabled once active; non-Linux E_SANDBOX).
+
+GUI native windows: `gui_native_run` auto-selects Win32 on Windows (requires `libffi-8.dll`, e.g. Git for Windows; env `AIL2_LIBFFI`) or X11 elsewhere; opts `{backend: "win32"|"x11"}` overrides. Windows FFI (`ffi_call`/`ffi_struct`/`ffi_callback`) now loads libffi from Git/MSYS2 paths.
