@@ -19,10 +19,11 @@
 #   img::gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]  (composited animation frames)
 #   img::gif_encode(im) -> bytes                  (exact palette when <=256 colors, else 3-3-2 palette)
 #   img::jpeg_decode(bytes) -> image              (baseline + progressive 8-bit gray / YCbCr JPEG; Huffman + IDCT, 4:4:4/4:2:2/4:2:0, restart markers; progressive DC/AC first+refinement scans)
+#   img::webp_decode(bytes) -> image, webp_encode(im) -> bytes (libwebp via FFI; lossy+lossless decode, lossless RGBA encode)
 #   img::jpeg_encode(im) -> bytes                 (baseline 4:4:4 JPEG, standard Huffman tables, quant=1, quality ~lossless)
 #   img::jpeg_encode422(im) -> bytes              (baseline 4:2:2: Y 2x1, chroma 1x1, box-averaged chroma)
 #   img::jpeg_encode420(im) -> bytes              (baseline 4:2:0: Y 2x2, chroma 1x1, box-averaged chroma)
-#   img::image_encode(im, "png"|"bmp"|"ppm"|"gif"|"jpeg") -> bytes
+#   img::image_encode(im, "png"|"bmp"|"ppm"|"gif"|"jpeg"|"webp") -> bytes; webp_decode(bytes) / webp_encode(im) use system libwebp via FFI (lossless encode)
 #   img::image_decode(bytes) -> image             (auto-detects PNG/BMP/GIF/JPEG/PPM magic)
 # Errors: fail(..., "image") -> E_IMAGE; bad arguments -> E_ARGS/E_TYPE.
 
@@ -630,6 +631,77 @@ png_decode = data => (
   }
 )
 
+_img_webp_lib = fn() => (
+  let names = ["libwebp.so.7", "libwebp.so", "libwebp.7.dylib", "libwebp.dylib", "webp.dll"] in
+  let r = loop_while(0, fn(i) => i < len(names), fn(i) => (
+    let h = attempt(fn() => ffi_open(names[i]), e => nil) in
+    when h != nil { true => stop({handle: h}), false => i + 1 }
+  )) in
+  when type(r) == "map" and has(r, "handle") {
+    true => r["handle"],
+    false => fail("webp: libwebp shared library not found", "image")
+  }
+)
+
+webp_decode = data => (
+  let bs = bytes_to_ints(data) in
+  when len(bs) < 12 or bytes_to_text(bytes_slice(data, 0, 4)) != "RIFF" or bytes_to_text(bytes_slice(data, 8, 12)) != "WEBP" {
+    true => fail("webp_decode: not a RIFF/WEBP file", "image"),
+    false => (
+      let h = _img_webp_lib() in
+      let libc = ffi_open("") in
+      let rb = buf_from_bytes(data) in
+      let wp = ffi_alloc("int") in
+      let hp = ffi_alloc("int") in
+      let p = ffi_call(h, "WebPDecodeRGBA", "ptr(buffer, ulong, ptr, ptr)", [rb, len(data), wp, hp]) in
+      when p == 0 or p == nil {
+        true => fail("webp_decode: libwebp failed to decode WebP data", "image"),
+        false => (
+          let w = ffi_get(wp, "int") in
+          let ht = ffi_get(hp, "int") in
+          when w < 1 or ht < 1 or w > 100000 or ht > 100000 {
+            true => fail("webp_decode: invalid image dimensions", "image"),
+            false => (
+              let n = w * ht * 4 in
+              let dst = buf_new(n) in
+              let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [dst, p, n]) in
+              let rgba = buf_to_bytes(dst) in
+              let _ = ffi_call(h, "WebPFree", "void(ptr)", [p]) in
+              let _ = ffi_free(wp) in
+              let _ = ffi_free(hp) in
+              {w: w, h: ht, pix: bytes_to_ints(rgba)}
+            )
+          }
+        )
+      }
+    )
+  }
+)
+
+webp_encode = im => (
+  let img = _img_check(im, "webp_encode") in
+  let w = img["w"] in
+  let ht = img["h"] in
+  let pix = img["pix"] in
+  let h = _img_webp_lib() in
+  let libc = ffi_open("") in
+  let src = buf_from_bytes(bytes_from_ints(pix)) in
+  let outpp = ffi_alloc("ptr") in
+  let n = ffi_call(h, "WebPEncodeLosslessRGBA", "ulong(buffer, int, int, int, ptr)", [src, w, ht, w * 4, outpp]) in
+  when n == 0 {
+    true => fail("webp_encode: libwebp failed to encode WebP", "image"),
+    false => (
+      let outp = ffi_get(outpp, "ptr") in
+      let dst = buf_new(int(n)) in
+      let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [dst, outp, n]) in
+      let bytes = buf_to_bytes(dst) in
+      let _ = ffi_call(h, "WebPFree", "void(ptr)", [outp]) in
+      let _ = ffi_free(outpp) in
+      bytes
+    )
+  }
+)
+
 image_encode = (im, format) => when format {
   f if f == "png" or f == "PNG" => png_encode(im),
   f if f == "bmp" or f == "BMP" => bmp_encode(im),
@@ -638,7 +710,8 @@ image_encode = (im, format) => when format {
   f if f == "jpeg" or f == "JPEG" or f == "jpg" or f == "JPG" => jpeg_encode(im),
   f if f == "jpeg422" or f == "jpg422" => jpeg_encode422(im),
   f if f == "jpeg420" or f == "jpg420" => jpeg_encode420(im),
-  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/ppm/gif/jpeg/jpeg422/jpeg420)", "image")
+  f if f == "webp" or f == "WEBP" => webp_encode(im),
+  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/ppm/gif/jpeg/jpeg422/jpeg420/webp)", "image")
 }
 
 image_decode = data => (
@@ -653,7 +726,10 @@ image_decode = data => (
           true => jpeg_decode(data),
           false => when len(bs) >= 2 and bs[0] == 80 and bs[1] == 54 {
             true => ppm_decode(data),
-            false => fail("image_decode: unknown image format (PNG/BMP/GIF/JPEG/PPM)", "image")
+            false => when len(bs) >= 12 and bytes_to_text(bytes_slice(data, 0, 4)) == "RIFF" and bytes_to_text(bytes_slice(data, 8, 12)) == "WEBP" {
+              true => webp_decode(data),
+              false => fail("image_decode: unknown image format (PNG/BMP/GIF/JPEG/PPM/WebP)", "image")
+            }
           }
         }
       }

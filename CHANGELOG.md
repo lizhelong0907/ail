@@ -2,6 +2,15 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### WebP decode/encode via system libwebp FFI
+- `std/image.ail2`: `webp_decode(bytes)` (`WebPDecodeRGBA`; lossy and lossless WebP, RGBA output),
+  `webp_encode(im)` (`WebPEncodeLosslessRGBA`, lossless RGBA), library lookup across libwebp names with
+  clean `E_IMAGE` if unavailable; `image_encode(..., "webp")` and `image_decode` RIFF/WEBP auto-detect.
+  Uses existing AIL FFI builtins plus libc `memcpy`; FFI sandbox policy applies.
+- Fixtures `tests/fixtures/webp_lossless.webp`, `webp_lossy.webp` (PIL-generated); integration test asserts
+  WebP magic/roundtrip exactness and fixture decode; PIL interop verified (lossy decode identical to PIL).
+  No WebP animation API; no pure-AIL fallback.
+
 ### Progressive JPEG decoding
 - `std/image.ail2` now decodes progressive JPEG (SOF2): multi-scan marker loop, STREAMINFO-style frame/component
   grids, interleaved/non-interleaved MCU block placement, DC first/refinement scans, AC first scans (EOB runs,
