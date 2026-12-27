@@ -1,14 +1,14 @@
 # CLI tooling: test, fmt, repl, errors and traces
 
-## `ail2 test <file-or-dir>...`
+## `ail test <file-or-dir>...`
 
-Runs each plan (directories are searched recursively for `*.ail2`, sorted)
+Runs each plan (directories are searched recursively for `*.ail`, sorted)
 with empty holes, continues across failures, and prints one JSON summary line:
 
 ```json
 {"ok":false,"passed":1,"failed":1,"tests":[
-  {"file":"tests/fail.ail2","ok":false,"ms":0,"error":{"code":"E_VERIFY","node":"v","line":2,"deps":["a"],"msg":"verification failed: fail"}},
-  {"file":"tests/pass.ail2","ok":true,"nodes":2,"ms":0}
+  {"file":"tests/fail.ail","ok":false,"ms":0,"error":{"code":"E_VERIFY","node":"v","line":2,"deps":["a"],"msg":"verification failed: fail"}},
+  {"file":"tests/pass.ail","ok":true,"nodes":2,"ms":0}
 ]}
 ```
 
@@ -32,7 +32,7 @@ Example:
 {"code":"E_VERIFY","node":"c","line":3,"deps":["a","b"],"msg":"verification failed: bad","stack":["inner @ c"],"data":null}
 ```
 
-## Error-code registry (`ail2 errors`)
+## Error-code registry (`ail errors`)
 
 Every `E_*` code is registered once in `src/errors.rs` as
 `ErrorInfo { code, exit_code, category, summary }`. `AilError::exit_code()` looks the code up in that
@@ -40,9 +40,9 @@ table (unknown/custom `fail` codes fall back to 13); `codegen::runtime_source()`
 AOT runtime so interpreter and AOT binaries map error codes to exit statuses identically.
 
 ```
-ail2 errors                 # aligned table: CODE EXIT CATEGORY SUMMARY
-ail2 errors --json          # [{"code":"E_VERIFY","exit_code":10,"category":"core","summary":"..."},...]
-ail2 errors E_VERIFY E_IO   # filter exact codes (unknown code -> JSON E_ARGS, exit 13)
+ail errors                 # aligned table: CODE EXIT CATEGORY SUMMARY
+ail errors --json          # [{"code":"E_VERIFY","exit_code":10,"category":"core","summary":"..."},...]
+ail errors E_VERIFY E_IO   # filter exact codes (unknown code -> JSON E_ARGS, exit 13)
 ```
 
 Exit-code classes (preserved from the interpreter and now table-driven):
@@ -58,15 +58,15 @@ Exit-code classes (preserved from the interpreter and now table-driven):
 Categories are `core`, `io`, `toolchain`, `sandbox`, `ffi`, `net`, `crypto`, `data`, `protocol`,
 `math`, `media`, `ui`, and `system`. The integration test
 `error_code_registry_covers_sources_and_matches_exit_codes` scans every `E_[A-Z0-9_]*` literal in
-`src/*.rs` (excluding `errors.rs`) and `std/*.ail2`, requires it to be registered, and checks that
+`src/*.rs` (excluding `errors.rs`) and `std/*.ail`, requires it to be registered, and checks that
 `E_VERIFY` exits 10 in both interpreter and AOT with byte-identical JSON stderr,
 `E_STATIC` exits 15, parse errors exit 13, and unknown filters are `E_ARGS`. Human and JSON output are
-documented here; `docs/STDLIB.md` and `docs/AI_PROMPT.md` point to `ail2 errors` as the single source.
+documented here; `docs/STDLIB.md` and `docs/AI_PROMPT.md` point to `ail errors` as the single source.
 
-## AOT build options (`ail2 build`)
+## AOT build options (`ail build`)
 
 ```
-ail2 build app.ail2 -o app [--holes holes.json] [--sandbox POLICY]
+ail build app.ail -o app [--holes holes.json] [--sandbox POLICY]
                             [--opt-level 0..3 | --fast] [--target TRIPLE]
                             [--windows-subsystem | --gui] [--icon app.ico]
                             [--emit-rs generated.rs]
@@ -75,14 +75,14 @@ ail2 build app.ail2 -o app [--holes holes.json] [--sandbox POLICY]
 - `--opt-level N` (0..3, default 3) sets the program crate's rustc `-C opt-level=N`; the cached runtime
   rlib is still compiled with `-O`. `--fast` is `--opt-level 1`. Invalid values are JSON `E_ARGS`.
 - `--target TRIPLE` passes `--target TRIPLE` to both the runtime-rlib and program rustc invocations; the
-  rlib cache file is keyed by target (`librt_<hash>_<triple>.rlib`). `AIL2_RUSTC` still overrides the
+  rlib cache file is keyed by target (`librt_<hash>_<triple>.rlib`). `AIL_RUSTC` still overrides the
   compiler, but when using explicit `--target`/`--gui`/`--icon`, the wrapper should not inject another
   `--target`, `-mwindows`, or icon link argument.
 - `--windows-subsystem` / `--gui` links with `-mwindows` on Windows GNU targets (or
   `/SUBSYSTEM:WINDOWS` on MSVC targets), producing a console-less GUI PE. Non-Windows targets fail with
   `E_ARGS`.
 - `--icon FILE.ico` validates the ICO header, writes a temporary `.rc` (`1 ICON "..."`), compiles it with
-  `AIL2_WINDRES` if set, otherwise probes `x86_64-w64-mingw32-windres`, `windres`, `llvm-rc` (MSVC targets
+  `AIL_WINDRES` if set, otherwise probes `x86_64-w64-mingw32-windres`, `windres`, `llvm-rc` (MSVC targets
   also try `llvm-rc`, `rc.exe`, `rc`), and links the resource object with `-C link-arg=...`. Missing tools
   are `E_AOT`, bad files/non-Windows targets are `E_ARGS`; temporary files are removed after the build.
 - `--emit-rs FILE` writes the generated Rust source to `FILE` before compiling (debugging and benchmark
@@ -91,38 +91,38 @@ ail2 build app.ail2 -o app [--holes holes.json] [--sandbox POLICY]
 Windows one-step cross build (verified on WSL2; PE `Subsystem=2`, `.rsrc` present):
 
 ```
-ail2 build app.ail2 -o app.exe --target x86_64-pc-windows-gnu --gui --icon app.ico
+ail build app.ail -o app.exe --target x86_64-pc-windows-gnu --gui --icon app.ico
 ```
 
-## `ail2 add` and `ail2 pack` (local + remote packages)
+## `ail add` and `ail pack` (local + remote packages)
 
-`ail2 add <alias> <source> [--sha256 HEX] [--registry URL]` vendors a module into
-`./vendor/` and records it in `./ail2.json` `deps`. Source forms:
+`ail add <alias> <source> [--sha256 HEX] [--registry URL]` vendors a module into
+`./vendor/` and records it in `./ail.json` `deps`. Source forms:
 
 - local file or directory;
-- `http(s)://...` URL: archive (`.zip`, `.tar`, `.tar.gz`) or a single `.ail2`;
+- `http(s)://...` URL: archive (`.zip`, `.tar`, `.tar.gz`) or a single `.ail`;
   `--sha256` verifies the downloaded bytes;
 - registry name `pkg` / `pkg@1.0.0`: fetches `<registry>/<pkg>/<latest|version>.json`
   (`{"name", "version", "url", "sha256"?, "entry"?}`; relative `url` resolves
-  under `<registry>/<pkg>/`). Registry comes from `--registry`, `ail2.json`
-  `"registry"`, or `AIL2_REGISTRY`.
+  under `<registry>/<pkg>/`). Registry comes from `--registry`, `ail.json`
+  `"registry"`, or `AIL_REGISTRY`.
 
-`ail2 pack [out.zip] [dir]` builds the package archive (`ail2.json` + `*.ail2`,
+`ail pack [out.zip] [dir]` builds the package archive (`ail.json` + `*.ail`,
 skipping `vendor/`, `target/`, `.git/`, hidden dirs; default
 `<name>-<version>.zip`). Both print one JSON line (`{"alias","path","entry",
 "manifest"}` / `{"path","files"}`); failures are JSON errors (`E_IO`/`E_HTTP`,
 e.g. sha256 mismatch lists expected and actual hashes).
 
-## Sandbox / capabilities (`--sandbox`, `AIL2_SANDBOX`, `sandbox_set`)
+## Sandbox / capabilities (`--sandbox`, `AIL_SANDBOX`, `sandbox_set`)
 
 A plan can be run under an explicit capability policy that gates filesystem, network, process
 execution, environment reads and FFI:
 
 ```
-ail2 run app.ail2 --sandbox '{"read":["/srv/app","/etc/app.conf"],"write":["/srv/app/out"],"net":["api.example.com:443"],"exec":["git"],"env":["HOME"],"ffi":false}'
-ail2 build app.ail2 -o app --sandbox @policy.json   # baked into the AOT binary
-ail2 test tests/ --sandbox strict                   # deny every side effect
-AIL2_SANDBOX=@policy.json ./app                     # env policy for interp / AOT binaries
+ail run app.ail --sandbox '{"read":["/srv/app","/etc/app.conf"],"write":["/srv/app/out"],"net":["api.example.com:443"],"exec":["git"],"env":["HOME"],"ffi":false}'
+ail build app.ail -o app --sandbox @policy.json   # baked into the AOT binary
+ail test tests/ --sandbox strict                   # deny every side effect
+AIL_SANDBOX=@policy.json ./app                     # env policy for interp / AOT binaries
 ```
 
 `POLICY` is inline JSON, `@file`, a JSON file path, or `strict` (every category denied). Policy
@@ -151,24 +151,24 @@ active, or **tightens** an active one. Once active, a category can only be narro
 must be covered by an old one; `false`/`nil` denies the category); attempts to loosen fail with
 `E_SANDBOX ... cannot loosen`. Unknown keys are `E_ARGS`, wrong value types are `E_TYPE`. CLI/env
 policies are installed before the plan runs; an AOT binary baked with `--sandbox` also accepts
-`AIL2_SANDBOX` at runtime but the env policy can only tighten it.
+`AIL_SANDBOX` at runtime but the env policy can only tighten it.
 
 Not gated: reading the plan/import sources by the loader, process startup/stdout/stderr, `cwd()`,
 `args()`/`cli()`, math/crypto/encoding helpers, and `time`/`sleep`. The sandbox does not change OS
 uid/capabilities or seccomp — it is an in-process capability policy for AIL side effects.
 
-## `ail2 service` (systemd unit installation)
+## `ail service` (systemd unit installation)
 
-`ail2 service <plan.ail2|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR]
+`ail service <plan.ail|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR]
 [--env K=V]... [--restart MODE] [--print] [--reload] [--now]` generates a systemd `.service`
 unit with the builtin `systemd_unit` and writes `<dir>/<name>.service` (default
 `~/.config/systemd/user` / `/etc/systemd/system`). Plans become
-`ExecStart="<ail2 binary>" run "<abs plan>"` with `WorkingDirectory=` set to the plan directory.
+`ExecStart="<ail binary>" run "<abs plan>"` with `WorkingDirectory=` set to the plan directory.
 `--print` prints the unit instead of writing; `--reload` runs `systemctl daemon-reload` and
 `--now` also `enable --now`, reporting failures in JSON (`reloaded`, `reload_error`,
 `started`, `start_error`) without failing the command.
 
-## `ail2 fmt [--write|-w] [--check] <file.ail2>`
+## `ail fmt [--write|-w] [--check] <file.ail>`
 
 Canonical AST printer. Default prints canonical source to stdout; `-w` rewrites
 the file; `--check` exits 0 only if the file is already canonical (else 1 and an
@@ -176,7 +176,7 @@ the file; `--check` exits 0 only if the file is already canonical (else 1 and an
 quotes tricky map keys and strings, and drops comments (the AST does not keep
 them). The output parses and runs identically.
 
-## `ail2 repl`
+## `ail repl`
 
 REPL (works interactively or from piped stdin). Input:
 
@@ -187,7 +187,7 @@ REPL (works interactively or from piped stdin). Input:
   `:reset`, `:quit`.
 
 ```sh
-printf 'x = 1 + 2\nx * 3\n:quit\n' | ail2 repl
+printf 'x = 1 + 2\nx * 3\n:quit\n' | ail repl
 ```
 
 Input with unclosed `()`, `[]`, `{}` or strings continues on following lines
@@ -195,14 +195,14 @@ Input with unclosed `()`, `[]`, `{}` or strings continues on following lines
 
 Errors are printed as JSON error lines on stderr; the REPL continues.
 
-## AOT trace (`AIL2_TRACE`)
+## AOT trace (`AIL_TRACE`)
 
-Running an AOT binary with `AIL2_TRACE=/path/trace.jsonl` writes one JSON object
+Running an AOT binary with `AIL_TRACE=/path/trace.jsonl` writes one JSON object
 per executed node: `{"node":"a","deps":[],"ms":0}`. Interpreter tracing remains
-`ail2 run plan --trace trace.jsonl`. Generated AOT errors carry `deps` just like
+`ail run plan --trace trace.jsonl`. Generated AOT errors carry `deps` just like
 the interpreter.
 
-## `ail2 run <file> --debug [--step] [--break a,b] [--no-break-on-error]`
+## `ail run <file> --debug [--step] [--break a,b] [--no-break-on-error]`
 
 Interactive plan-graph debugger (interpreter only; user input from stdin, prompts/debug output on
 stderr so program stdout stays clean). The graph is executed layer by layer (layers are the maximal
@@ -220,7 +220,7 @@ the same layer are all available when it pauses.
   `[debug] unknown node ...` and stays at the prompt.
 - `E_DEBUG` exit code is 5.
 
-## `ail2 lsp` — Language Server (stdio JSON-RPC 2.0)
+## `ail lsp` — Language Server (stdio JSON-RPC 2.0)
 
 Speaks LSP over stdin/stdout (Content-Length framing, no external crates):
 
@@ -235,20 +235,20 @@ Speaks LSP over stdin/stdout (Content-Length framing, no external crates):
 - `textDocument/documentSymbol`: top-level nodes of the current buffer (kind Function, contract as `detail`).
 - `shutdown` → `null`, `exit` → closes; unknown request methods return JSON-RPC `-32601`.
 
-## `ail2 doc <file.ail2> [-o out.md]`
+## `ail doc <file.ail> [-o out.md]`
 
 Generates a markdown reference from a plan: imports, `## Types` (`type Name = ...`), then
 `## Nodes` with each node's contract, line, dependency list (referenced plan nodes, lambda/let-bound
 names excluded) and its source snippet (up to the next declaration).
 
-## `ail2 profile <trace.jsonl> [-n N] [--json]`
+## `ail profile <trace.jsonl> [-n N] [--json]`
 
-Summarizes a trace file written by `ail2 run --trace trace.jsonl` or an AOT binary with
-`AIL2_TRACE=trace.jsonl`. Rows are aggregated per node (node bodies can run once or many times when
+Summarizes a trace file written by `ail run --trace trace.jsonl` or an AOT binary with
+`AIL_TRACE=trace.jsonl`. Rows are aggregated per node (node bodies can run once or many times when
 inside lambdas/loops) and sorted by total inclusive `ms`:
 
 ```
-$ ail2 profile trace.jsonl
+$ ail profile trace.jsonl
 profile trace.jsonl: 3 entries, 3 nodes, 30 ms total node time
   total_ms    share    avg_ms    max_ms  calls  node
         30   100.0%      30.0        30      1  slow
@@ -262,19 +262,19 @@ contract_failures}]}` (`-n N` limits `top`, default 20). Lines with `"contract":
 
 ## Native OS CI
 
-`.github/workflows/ci.yml` has a `native-portable` matrix job on `windows-latest` and `macos-latest` that builds release and runs `cargo test --release --bin ail2` and `cargo test --release --test portable` (portable CLI core + polling watcher runtime tests on those OSes; cross-check job still runs compile-only checks for three targets).
+`.github/workflows/ci.yml` has a `native-portable` matrix job on `windows-latest` and `macos-latest` that builds release and runs `cargo test --release --bin ail` and `cargo test --release --test portable` (portable CLI core + polling watcher runtime tests on those OSes; cross-check job still runs compile-only checks for three targets).
 
 
 ## Native GUI backends
 
-x11 uses libX11 directly (Xvfb/xdotool tested). Windows uses user32/gdi32 on Windows and requires libffi-8.dll for FFI/callbacks (Git for Windows ships it; set AIL2_LIBFFI if installed elsewhere; the loader also checks Program Files Git/MSYS2 paths). `gui_native_run(app, opts)` auto-selects Win32 on Windows and X11 elsewhere; opts `backend: "win32" | "x11"` overrides. Windows GUI test is in `tests/portable.rs` (Win32 message loop, real clicks, Esc close).
+x11 uses libX11 directly (Xvfb/xdotool tested). Windows uses user32/gdi32 on Windows and requires libffi-8.dll for FFI/callbacks (Git for Windows ships it; set AIL_LIBFFI if installed elsewhere; the loader also checks Program Files Git/MSYS2 paths). `gui_native_run(app, opts)` auto-selects Win32 on Windows and X11 elsewhere; opts `backend: "win32" | "x11"` overrides. Windows GUI test is in `tests/portable.rs` (Win32 message loop, real clicks, Esc close).
 
-Headless browser rendering/WebGL: `std/browser.ail2` drives installed Edge/Chrome/Chromium via headless mode (DOM bridge + PNG screenshot + WebGL readPixels); tested on Windows with Edge (HTML layout screenshot pixel check and WebGL clear/readPixels), Windows-only test `portable_browser_html_and_webgl_work`.
+Headless browser rendering/WebGL: `std/browser.ail` drives installed Edge/Chrome/Chromium via headless mode (DOM bridge + PNG screenshot + WebGL readPixels); tested on Windows with Edge (HTML layout screenshot pixel check and WebGL clear/readPixels), Windows-only test `portable_browser_html_and_webgl_work`.
 
 
 ## AI availability evaluation harnesses
 
-`experiment/eval_v4.py` is the shared provider/model/key layer (`~/.config/ail2/keys.json`; keys are
+`experiment/eval_v4.py` is the shared provider/model/key layer (`~/.config/ail/keys.json`; keys are
 never printed) and the original single-file evaluation. Later harnesses reuse its `api_chat`:
 
 - `experiment/eval_v5_projects.py` — multi-file projects (`filename -> source` JSON replies).

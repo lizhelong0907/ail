@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run every Python and AIL-2 migration pair and compare their JSON outputs."""
+"""Run every Python and AIL migration pair and compare their JSON outputs."""
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-AIL2 = os.environ.get("AIL2") or str(ROOT.parent.parent / "target/release/ail2")
+AIL = os.environ.get("AIL") or str(ROOT.parent.parent / "target/release/ail")
 OUT = ROOT / "out"
 NAMES = ["01_csv_report", "02_log_analyzer", "03_html_table", "04_sqlite_import"]
 def run_all(suffix):
@@ -15,7 +15,7 @@ def run_all(suffix):
         if suffix == "python":
             cmd = [sys.executable, str(ROOT / "python" / f"{name}.py")]
         else:
-            cmd = [AIL2, "run", str(ROOT / "ail2" / f"{name}.ail2")]
+            cmd = [AIL, "run", str(ROOT / "ail" / f"{name}.ail")]
         p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if p.returncode != 0:
             raise SystemExit(f"{name} ({suffix}) failed ({p.returncode}): {p.stderr or p.stdout}")
@@ -23,13 +23,13 @@ def run_all(suffix):
     return results
 
 py = run_all("python")
-ail = run_all("ail2")
+ail = run_all("ail")
 ok = True
 for name in NAMES:
     same = py[name] == ail[name]
     print(f"{name}: {'MATCH' if same else 'DIFF'}")
     if not same:
         ok = False
-        print("  python:", py[name]); print("  ail2:  ", ail[name])
+        print("  python:", py[name]); print("  ail:  ", ail[name])
 shutil.rmtree(OUT, ignore_errors=True)
 raise SystemExit(0 if ok else 1)

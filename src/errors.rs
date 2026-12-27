@@ -1,7 +1,7 @@
 //! Error-code registry shared by the interpreter and the embedded AOT runtime.
 //!
 //! Single source of truth for every `E_*` code: exit status, category, and a short summary.
-//! `ail2 errors` prints this table (`--json` for machine-readable output).
+//! `ail errors` prints this table (`--json` for machine-readable output).
 
 #[derive(Clone, Copy, Debug)]
 pub struct ErrorInfo {

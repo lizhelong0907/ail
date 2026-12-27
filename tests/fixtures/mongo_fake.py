@@ -217,7 +217,7 @@ def handle_command(doc, conn):
                 "maxWriteBatchSize": 100000, "localTime": Date(int(time.time() * 1000)), "minWireVersion": 0,
                 "maxWireVersion": 17, "readOnly": False, "ok": 1, "helloOk": True, "connectionId": conn["id"]}
     if name == "ping": return {"ok": 1}
-    if name == "buildInfo": return {"version": "7.0.0-ail2-fake", "versionArray": [7, 0, 0, 0], "ok": 1}
+    if name == "buildInfo": return {"version": "7.0.0-ail-fake", "versionArray": [7, 0, 0, 0], "ok": 1}
     if name == "endSessions": return {"ok": 1}
     if name == "saslStart":
         payload = bytes(doc["payload"]) if isinstance(doc.get("payload"), (bytes, bytearray)) else b""

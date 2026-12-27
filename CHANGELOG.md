@@ -1,6 +1,20 @@
 # Changelog
 
-## 0.1.0 — AIL-2 prototype
+## 0.1.0 — AIL prototype
+
+### Renamed command and file extension to `ail` / `.ail`
+- Dropped the legacy "2" suffix across user-facing naming: Cargo package/binary is `ail` (`ail --version` prints
+  `ail 0.1.0`), default source extension is `.ail` (`main.ail`/`mod.ail`/`lib.ail` module lookup,
+  `with_extension("ail")`, `.ail` standard modules/examples/fixtures), package manifest is `ail.json`,
+  environment variables are `AIL_*` (`AIL_PATH`, `AIL_SANDBOX`, `AIL_TRACE`, `AIL_REGISTRY`, `AIL_CACHE_DIR`,
+  crypto/CPU toggles, etc.), AOT runtime crate is `ailrt`, cache/temp prefixes are `ail*`.
+- Renamed `std/*.ail2` → `std/*.ail`, `examples/**/*.ail2` → `.ail` (including `examples/migrations/ail/`),
+  updated all tests, docs, examples, bench/experiment scripts, GitHub workflows and installed command;
+  historical naming in changelog/docs/results was scrubbed as well. Fixed the only length-sensitive
+  occurrence after bulk replacement (tar ustar field must stay 4 bytes: `b"ail\0"`), adjusted a map-pattern
+  test literal to avoid regenerating the old string, and relaxed test certificate CN assertions to match
+  the existing fixture certificates (whose encoded CNs are still `ail2 ...` bytes). Full suite:
+  16 unit + 161 integration + 3 portable green.
 
 ### Interface embedding and composition
 - Go-style interface embedding: `interface{Reader, Writer}` / mixed `interface{ReadWriter, close: fn() => bool, read: fn() => string}`.
@@ -27,7 +41,7 @@
 - Parser/AST/alias resolution (`TypeExpr::Fn`, `TypeExpr::Interface`), runtime `matches` (lambda arity,
   builtin arity, AOT/native lambda arity recorded on `NativeFn`), static compatibility/shape/call checks
   (`contract_compat`, `contract_shape_check`, `infer_type_of` lambdas, call arity/arg-kind checks through
-  `f(...)`, `h["field"](...)`), AOT `type_code`+`Value::native_lambda` parity; `ail2 check` rejects wrong
+  `f(...)`, `h["field"](...)`), AOT `type_code`+`Value::native_lambda` parity; `ail check` rejects wrong
   lambda arity/param/return, missing/wrong interface fields, wrong call arity/argument kinds; runtime
   mismatch -> `E_CONTRACT`, annotated lambda param mismatch -> `E_TYPE`.
 - New integration tests `function_contracts_and_structural_interfaces_work_in_interp_and_aot` and
@@ -39,7 +53,7 @@
 - New `experiment/eval_v7.py` (8 tasks: FFI, AAC/video media, system signals+watcher, extended GUI
   widgets/local state, tensor autograd fit, local HTTPS with `ca_file`, weighted-graph Dijkstra, 3-file
   multi-file project) with deterministic local verifiers and `--selftest` reference solutions (8/8 pass).
-  Real run with `deepseek-flash` and `kimi-k2.7-code` (up to 3 repair attempts, real `ail2 run` feedback):
+  Real run with `deepseek-flash` and `kimi-k2.7-code` (up to 3 repair attempts, real `ail run` feedback):
   **12/16 passed** (first-attempt 6/16) — deepseek-flash 7/8, kimi-k2.7-code 5/8. Failures recorded
   honestly in `experiment/RESULTS_V7.md` / `experiment/eval_v7_results.json` (GUI fixed-arity
   `gui_dispatch` calls failed for both models; kimi also missed system/tensor programs). No keys printed.
@@ -54,20 +68,20 @@
   model, syntax/loop/arity/ordering rules, error/debug workflow, 10 verified complete recipes (JSON/file,
   HTTP server+retry, SQLite seq, multi-file modules, channel/task, FFI, WAV audio, GUI state/HTML/a11y,
   tensor autograd, local HTTPS), core builtin/module API index by task, and the common failure table from
-  eval v4–v7; all recipes checked with `ail2 check` + `ail2 run`. Linked from `AI_PROMPT.md`, `README.md`,
+  eval v4–v7; all recipes checked with `ail check` + `ail run`. Linked from `AI_PROMPT.md`, `README.md`,
   `STDLIB.md`, `AI_CORE.md`; fixed the stale token-count note in `AI_PROMPT.md`.
 - Repository/workspace cleanup (no functional change): extended `.gitignore` for `__pycache__/`, `*.pyc`
   and `bench/native/native_c`/`native_rust`; untracked the historical pyc, removed compiled benchmark
   binaries (sources kept) and unreferenced one-off experiment outputs (kept all scripts, RESULTS files and
   JSONs referenced by docs); removed ~100 GB of `/tmp` test/scratch directories, stopped orphaned fixture /
-  Xvfb / weston test processes, and removed the `C:\ail2win` scratch directory after preserving
-  `ail2.exe`, `libffi-8.dll`, `native_driver.ps1` and `accept.ps1` in `/mnt/d/test/wow`.
+  Xvfb / weston test processes, and removed the `C:\ailwin` scratch directory after preserving
+  `ail.exe`, `libffi-8.dll`, `native_driver.ps1` and `accept.ps1` in `/mnt/d/test/wow`.
 - Final documentation/gap checklist closeout: corrected stale entries (TLS 1.0/1.1 already done,
   DataFrame/autodiff/stdlib done, error registry 70 codes, builtin count 358), recorded Step 6 status
-  and remaining external/deferred items in `/home/lizhe/ail2-gap-checklist.md` and `ail2-finish-plan.md`.
+  and remaining external/deferred items in `/home/lizhe/ail-gap-checklist.md` and `ail-finish-plan.md`.
 
 ### ML tensor graph + interpreter register-loop performance
-- New `std/tensor.ail2` (embedded as `STD_TENSOR`, loaded with `use "std/tensor" as t`): pure-AIL CPU
+- New `std/tensor.ail` (embedded as `STD_TENSOR`, loaded with `use "std/tensor" as t`): pure-AIL CPU
   tensor graph with `{kind, shape, data}` leaves/ops, elementwise add/sub/mul/div (last-dim and scalar
   broadcasting), neg/scale, 2-D matmul/transpose/reshape, relu/sigmoid/tanh, row softmax, layernorm,
   sum/mean/MSE/softmax-cross-entropy, reverse-mode `tensor_backward` with exact gradients for every op,
@@ -91,7 +105,7 @@
   `bench/loop_bench.py` reproducible before/AOT comparison.
 
 ### GUI desktop: Wayland + Cocoa backends, client local state, expanded widgets
-- `std/gui.ail2` adds new widget constructors and rendering for `gui_select`, `gui_textarea`,
+- `std/gui.ail` adds new widget constructors and rendering for `gui_select`, `gui_textarea`,
   `gui_radio`, `gui_tabs`, `gui_modal`, `gui_tooltip` across HTML, `gui_render_text`, accessibility tree
   and the shared native layout (`_g_x11_walk`, used by X11/Win32/Wayland): select options accept strings or
   `{value,label}` maps, tabs render headers + active panel, modal has overlay/close action and closed
@@ -113,7 +127,7 @@
   AppKit (`objc_getClass`, `sel_registerName`, `objc_msgSend` per-signature, `objc_allocateClassPair`,
   `class_addMethod` for `drawRect:`/`mouseDown:`/`keyDown:`, `NSRectFill`, manual
   `nextEventMatchingMask:untilDate:inMode:dequeue:` pumping, Esc keyCode 53). Local Linux validation is
-  static (`ail2 check` + source wiring assertions + non-macOS clean E_GUI fallback); requires macOS/CI
+  static (`ail check` + source wiring assertions + non-macOS clean E_GUI fallback); requires macOS/CI
   runtime validation.
 - Tests: `gui_extended_widgets_local_state_and_cocoa_wiring` (interp+AOT parity, HTML/text/a11y/local
   state/Cocoa wiring) and `gui_wayland_native_window_handles_clicks_interp_and_aot`; existing X11/Win32
@@ -127,7 +141,7 @@
   directly or uses `GenerateConsoleCtrlEvent` for another process group. C compiled/ran real Windows tests
   via WSL interoperability.
 - Windows `daemonize`: default `fork:true` re-execs `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` with
-  stdin/stdout/stderr redirection (default `NUL`), `chdir`, pid_file and `AIL2_DAEMON_CHILD=1`; reports
+  stdin/stdout/stderr redirection (default `NUL`), `chdir`, pid_file and `AIL_DAEMON_CHILD=1`; reports
   `setsid:false`; `fork:false` applies chdir/pid_file without detaching and returns
   `forked:false, respawned:false, setsid:false`. Verified by `portable_windows_daemonize_respawn_and_fork_false`.
 - Windows poller: `WSAPoll` backend (POLLRDNORM/POLLWRNORM/POLLERR/POLLHUP/POLLNVAL mapped to the existing
@@ -143,15 +157,15 @@
 - Tests: `portable_polling_watch_fallback_works` extended (interp+AOT) to assert
   create/modify/close_write/attrib/delete/moved_from/moved_to; portable.rs adds watcher rename event
   and cross-platform poller tests; Windows portable suite (7 tests) passes three consecutive runs via
-  WSL interop with `AIL2_TEST_BIN=Z:/.../ail2.exe` (poller, signals, daemonize, watcher, CLI, Win32 GUI,
+  WSL interop with `AIL_TEST_BIN=Z:/.../ail.exe` (poller, signals, daemonize, watcher, CLI, Win32 GUI,
   browser). Remaining Windows/macOS full-suite validation is covered by CI cross-check / macOS runner.
 
-### Multimedia: AAC audio and video module (`std/video.ail2`)
+### Multimedia: AAC audio and video module (`std/video.ail`)
 - `std/audio`: added `aac_encode(audio, opts)` / `aac_decode(bytes)` via system `ffmpeg` (runtime-probed,
   no Cargo/build dependency): M4A (default, `movflags +faststart`) or ADTS (`mux:"adts"`), bitrate
   8000..512000 (default 128000), 16-bit PCM normalized decode; uuid temp files in `temp_dir()` always
   cleaned on success and error; missing ffmpeg or bad stream -> `E_AUDIO`.
-- New `std/video.ail2` embedded in `main.rs` (`STD_VIDEO`): `video_probe(bytes)` (ffprobe JSON ->
+- New `std/video.ail` embedded in `main.rs` (`STD_VIDEO`): `video_probe(bytes)` (ffprobe JSON ->
   `{format, duration_ms, streams: [{index, codec_type, codec, width, height, fps, sample_rate,
   channels, duration_ms}], width, height, fps, codec}`), `video_decode(bytes, opts)` (rawvideo RGBA ->
   `{width, height, fps, duration_ms, frames: [bytes]}`; `max_frames`), `video_encode({width,height,fps,
@@ -190,40 +204,40 @@
 
 ### Release workflow and documentation closeout
 - Added `.github/workflows/release.yml`: pushing a `v*` tag builds release binaries on
-  ubuntu-latest / windows-latest / macos-latest, packages `ail2-<tag>-<platform>.tar.gz` (`.zip` on
+  ubuntu-latest / windows-latest / macos-latest, packages `ail-<tag>-<platform>.tar.gz` (`.zip` on
   Windows), uploads artifacts, computes `SHA256SUMS`, and creates a GitHub Release with `gh` (no signing
   or notarization; only official actions + preinstalled `gh`).
-- README updated with release artifacts, all new `ail2 build` options (`--opt-level`/`--fast`,
-  `--target`, `--gui`/`--windows-subsystem`, `--icon`, `--emit-rs`), `ail2 errors`, large-plan compile
+- README updated with release artifacts, all new `ail build` options (`--opt-level`/`--fast`,
+  `--target`, `--gui`/`--windows-subsystem`, `--icon`, `--emit-rs`), `ail errors`, large-plan compile
   benchmark numbers (-61% warm), current test counts, and an accurate status section (package registry and
   hole resolver are implemented; remaining gaps link to the gap checklist). TOOLING/BENCH verified against
   the implemented flags and measurements; gap checklist updated with the codegen split, build packaging,
   error registry, and release workflow.
 - Final verification: `cargo build --release` and `cargo test --release` (16 bin unit + 152 integration +
-  2 portable) green; the 2,794-line Win32 GUI `auto.ail2` cross-built in one step with the new CLI
+  2 portable) green; the 2,794-line Win32 GUI `auto.ail` cross-built in one step with the new CLI
   (`--target x86_64-pc-windows-gnu --gui --icon auto.ico --opt-level 3`) in 48.5 s wall to a 16,690,117 B
   PE with `Subsystem=2` and `.rsrc` 0x8580 (previous wrapper flow needed 76+ s cold); generated Rust has
   213 `fn node_`/`fn layer_` definitions.
 
-### Error-code registry (`src/errors.rs`, `ail2 errors`)
+### Error-code registry (`src/errors.rs`, `ail errors`)
 - New `src/errors.rs` static registry `ErrorInfo { code, exit_code, category, summary }` covering all
-  70 `E_*` codes emitted by `src/*.rs` and `std/*.ail2` (categories: core/io/toolchain/sandbox/ffi/net/
+  70 `E_*` codes emitted by `src/*.rs` and `std/*.ail` (categories: core/io/toolchain/sandbox/ffi/net/
   crypto/data/protocol/math/media/ui/system). `AilError::exit_code()` now looks up this table (fallback
   13; E_VERIFY/E_CONTRACT=10, E_STATIC/E_EFFECT=15, E_DEBUG=5 preserved). `codegen::runtime_source()`
   embeds the module in the AOT runtime so interpreter and AOT exit codes match.
-- New CLI `ail2 errors [--json] [CODE...]`: aligned human table or JSON array of
+- New CLI `ail errors [--json] [CODE...]`: aligned human table or JSON array of
   `{code, exit_code, category, summary}`; exact-code filters, unknown filter is `E_ARGS`; exits 0.
 - New integration test `error_code_registry_covers_sources_and_matches_exit_codes` scans every
-  `E_*` literal in `src/*.rs` (except `errors.rs`) and `std/*.ail2`, asserts complete registration,
+  `E_*` literal in `src/*.rs` (except `errors.rs`) and `std/*.ail`, asserts complete registration,
   checks human/JSON output and unknown-filter E_ARGS, and verifies interp/AOT E_VERIFY exit 10 with
   identical error JSON, E_STATIC exit 15 and parse exit 13.
 - Docs updated (TOOLING.md error-code section, STDLIB.md, AI_PROMPT.md, gap checklist item 19).
 
 ### AOT build packaging options (`--opt-level`, `--target`, `--gui`, `--icon`, `--emit-rs`)
-- `ail2 build` now accepts `--opt-level N` (0..3, default 3), `--fast` (=1), `--target TRIPLE`
+- `ail build` now accepts `--opt-level N` (0..3, default 3), `--fast` (=1), `--target TRIPLE`
   (cross-compiles both runtime rlib and program; rlib cache keyed by target), `--windows-subsystem`/`--gui`
   (`-mwindows` on GNU, `/SUBSYSTEM:WINDOWS` on MSVC), `--icon FILE.ico` (ICO header validation, temp .rc,
-  windres/llvm-rc probing via `AIL2_WINDRES`/`x86_64-w64-mingw32-windres`/`windres`, links the resource
+  windres/llvm-rc probing via `AIL_WINDRES`/`x86_64-w64-mingw32-windres`/`windres`, links the resource
   object; clean `E_ARGS`/`E_AOT` errors for non-Windows targets, bad files, missing tools), and
   `--emit-rs FILE` (keeps generated Rust). Runtime rlib remains `-O`.
 - `x86_64-pc-windows-gnu --gui --icon` produces a GUI-subsystem PE (`Subsystem=2`) with an embedded
@@ -253,8 +267,8 @@
   `BENCH.md`; new integration test `large_parallel_plan_codegen_split_matches_interp` covers a 16-node
   parallel layer, >8-element list/map literals, and a mutually recursive lambda pair.
 
-### Headless browser HTML rendering and WebGL (`std/browser.ail2`)
-- New std module `std/browser.ail2` (registered in `src/main.rs` + `E_BROWSER` category in `src/stdlib.rs`):
+### Headless browser HTML rendering and WebGL (`std/browser.ail`)
+- New std module `std/browser.ail` (registered in `src/main.rs` + `E_BROWSER` category in `src/stdlib.rs`):
   `browser_path(opts?)`, `browser_dom(html, opts?) -> {dom, text, title, result}` (loopback HTTP page +
   injected bridge script, `window.__ail_result` capture, headless Edge/Chrome/Chromium),
   `browser_screenshot(html, opts?) -> PNG bytes` (waits for detached launcher child output, validates PNG
@@ -267,22 +281,22 @@
   unimplemented, but browser HTML rendering and WebGL are now implemented and tested.
 
 ### Windows libffi loading + Win32 native GUI backend (real Windows click test)
-- Windows FFI: `src/stdlib.rs` now loads `libffi-8.dll` on Windows (candidates from `AIL2_LIBFFI`,
+- Windows FFI: `src/stdlib.rs` now loads `libffi-8.dll` on Windows (candidates from `AIL_LIBFFI`,
   `ProgramFiles`/`ProgramFiles(x86)` Git paths, `C:\msys64\...`), resolves symbols via `GetProcAddress`, and
   probes the default Windows libffi ABI, enabling `ffi_call` (mixed/struct args), `ffi_struct` and
   `ffi_callback` on Windows instead of returning unsupported.
-- `std/gui.ail2`: new Win32 backend (`_g_win32_run`, `_g_win32_draw`) using user32/gdi32 FFI:
+- `std/gui.ail`: new Win32 backend (`_g_win32_run`, `_g_win32_draw`) using user32/gdi32 FFI:
   `RegisterClassA`/`CreateWindowExA`, `PeekMessageA`/`TranslateMessageA`/`DispatchMessageA` loop,
   `WNDPROC` callback for `WM_LBUTTONDOWN`/`WM_KEYDOWN` Esc/`WM_CLOSE`/`WM_PAINT`, GDI `FillRect`/`TextOutA`
   drawing from the same layout ops as X11, hit-test dispatch to `gui_dispatch`; `gui_native_run` auto-selects
   Win32 on Windows / X11 elsewhere (`backend` opt overrides).
-- Verified on the real Windows host via WSL interop: `ail2.exe run` opened an `Ail2Native` window, PowerShell
+- Verified on the real Windows host via WSL interop: `ail.exe run` opened an `Ail2Native` window, PowerShell
   `FindWindowA` + `PostMessageA` clicked Increment/checkbox, final state `{count:1, flag:true}`; added
   Windows-only `portable_gui_win32_native_window_handles_clicks` in `tests/portable.rs` using FindWindowA/
   PostMessageA directly (clicks + Esc close).
 
 ### Lossy audio: Ogg Vorbis encode/decode (libsndfile virtual I/O FFI)
-- `std/audio.ail2`: `vorbis_encode(audio) -> bytes` and `vorbis_decode(bytes) -> audio` via libsndfile's
+- `std/audio.ail`: `vorbis_encode(audio) -> bytes` and `vorbis_decode(bytes) -> audio` via libsndfile's
   `sf_open_virtual` with AIL FFI callbacks (get_filelen/seek/read/write/tell) and C-memory state; mono/stereo,
   in-memory encode/decode without temp files, `E_AUDIO` on missing library/invalid data.
 - Verified with `ffprobe` (codec_name=vorbis, 0.2 s exact duration for 48 kHz mono/stereo) and an ffmpeg-generated
@@ -290,7 +304,7 @@
   `wav_audio_module_works_in_interp_and_aot` (mono/stereo/external/E_AUDIO, interp + AOT parity).
 
 ### Lossy audio: Ogg Opus encode/decode (libopus FFI + pure-AIL Ogg)
-- `std/audio.ail2`: `opus_encode(audio) -> bytes` (resamples to 48 kHz, 20 ms 960-sample frames, mono/stereo,
+- `std/audio.ail`: `opus_encode(audio) -> bytes` (resamples to 48 kHz, 20 ms 960-sample frames, mono/stereo,
   libopus encoder, Ogg pages with CRC-32, OpusHead/OpusTags, per-page granule positions and end trimming) and
   `opus_decode(bytes) -> audio` (pure-AIL Ogg page/packet parser with lacing and continued packets, OpusHead
   pre-skip/original rate, libopus decoder, granule end trim, resample back to original rate).
@@ -299,7 +313,7 @@
   `wav_audio_module_works_in_interp_and_aot` (mono/stereo/external/E_AUDIO paths, interp + AOT parity).
 
 ### Lossy audio: MP3 encode/decode (libmp3lame + libmpg123 FFI)
-- `std/audio.ail2`: `mp3_encode(audio) -> bytes` (mono/stereo, quality 3, adaptive 32/64/128 kbps by rate,
+- `std/audio.ail`: `mp3_encode(audio) -> bytes` (mono/stereo, quality 3, adaptive 32/64/128 kbps by rate,
   chunked 1152-frame encoding, LAME gapless info frame written at stream start so decoders trim delay/padding)
   and `mp3_decode(bytes) -> audio` (libmpg123 feed/read loop, S16LE/BE detection, normalized float samples,
   `E_AUDIO` on missing libs / invalid stream / unsupported encoding).
@@ -341,7 +355,7 @@
   3 attempts). Recorded in `experiment/eval_v6_v4pro.json` / `.log` and `RESULTS_V6.md`.
 
 ### BMP palette/RLE8 and PNG RGB/gray/palette encoders
-- `std/image.ail2`: `bmp_encode8(im)` (8-bit palette BI_RGB with exact first-seen palette, DWORD row padding,
+- `std/image.ail`: `bmp_encode8(im)` (8-bit palette BI_RGB with exact first-seen palette, DWORD row padding,
   bottom-up) and `bmp_encode_rle8(im)` (RLE8 run packets + EOL/EOB); both PIL-readable and decoded exactly by
   `bmp_decode`; `image_encode` aliases `bmp8` / `bmp_rle8`.
 - PNG encoders: `png_encode_rgb(im)` (color type 2), `png_encode_gray(im)` (type 0 luminance),
@@ -351,14 +365,14 @@
   header checks, too-many-colors/invalid-bits `E_IMAGE` paths (interp + AOT); PIL interop verified.
 
 ### Portable runtime tests on Windows/macOS CI
-- Added `tests/portable.rs`: OS-agnostic CLI runtime tests (`ail2 check`/`ail2 run` with
-  read/write_file, parse_json, upper/trim, sha256, b64_encode, sqlite_query; `AIL2_WATCH_POLL=1`
+- Added `tests/portable.rs`: OS-agnostic CLI runtime tests (`ail check`/`ail run` with
+  read/write_file, parse_json, upper/trim, sha256, b64_encode, sqlite_query; `AIL_WATCH_POLL=1`
   watcher create/modify event and `watch_close`). Added CI `native-portable` matrix job on
   `windows-latest` and `macos-latest` running `cargo test --release --lib --test portable`
   (real runtime execution on those OS runners, complementing the cross-check compile job).
 
 ### GUI accessibility tree
-- New `gui_accessibility(app)` in `std/gui.ail2`: flat pre-order list of accessibility nodes
+- New `gui_accessibility(app)` in `std/gui.ail`: flat pre-order list of accessibility nodes
   `{role, name, ...}` for window/group/list/heading/statictext/button/textbox/checkbox/slider/
   progressbar/img/table/separator/presentation/document, including action, checked, value/min/max,
   disabled, image alt/src, canvas dimensions/shape count, table headers/rows. Existing GUI test extended
@@ -377,7 +391,7 @@
   Wayland/Win32/Cocoa native backends remain future work.
 
 ### WebP decode/encode via system libwebp FFI
-- `std/image.ail2`: `webp_decode(bytes)` (`WebPDecodeRGBA`; lossy and lossless WebP, RGBA output),
+- `std/image.ail`: `webp_decode(bytes)` (`WebPDecodeRGBA`; lossy and lossless WebP, RGBA output),
   `webp_encode(im)` (`WebPEncodeLosslessRGBA`, lossless RGBA), library lookup across libwebp names with
   clean `E_IMAGE` if unavailable; `image_encode(..., "webp")` and `image_decode` RIFF/WEBP auto-detect.
   Uses existing AIL FFI builtins plus libc `memcpy`; FFI sandbox policy applies.
@@ -386,7 +400,7 @@
   No WebP animation API; no pure-AIL fallback.
 
 ### Progressive JPEG decoding
-- `std/image.ail2` now decodes progressive JPEG (SOF2): multi-scan marker loop, STREAMINFO-style frame/component
+- `std/image.ail` now decodes progressive JPEG (SOF2): multi-scan marker loop, STREAMINFO-style frame/component
   grids, interleaved/non-interleaved MCU block placement, DC first/refinement scans, AC first scans (EOB runs,
   ZRL, spectral selection) and AC refinement scans (old/new coefficient correction bits, EOB run refinement),
   restart interval handling, coefficient accumulation and final quantized IDCT assembly.
@@ -397,7 +411,7 @@
   interp+AOT parity, full suite green.
 
 ### JPEG 4:2:2 and 4:2:0 baseline encoding
-- `std/image.ail2` JPEG encoder refactored into `_jpeg_encode_mode(im, hs, vs)`; `jpeg_encode` stays 4:4:4,
+- `std/image.ail` JPEG encoder refactored into `_jpeg_encode_mode(im, hs, vs)`; `jpeg_encode` stays 4:4:4,
   new `jpeg_encode422(im)` (Y 2x1, chroma 1x1) and `jpeg_encode420(im)` (Y 2x2, chroma 1x1) write correct
   SOF0 sampling factors and MCU block order with box-averaged RGB→Cb/Cr chroma; `image_encode` accepts
   `jpeg422`/`jpg422`/`jpeg420`/`jpg420`.
@@ -405,7 +419,7 @@
   existing image integration test extended with 4:2:2/4:2:0 roundtrip/dimension/size/aliases (interp + AOT).
 
 ### Rice-compressed FLAC encoder
-- `flac_encode` in `std/audio.ail2` now encodes compressed frames: per channel it tests fixed predictors
+- `flac_encode` in `std/audio.ail` now encodes compressed frames: per channel it tests fixed predictors
   (orders 0–4), computes Rice param from mean zigzag residual, estimates bits and selects the best order;
   falls back to verbatim when prediction is not smaller. Bit-packed subframe writer with unary+binary Rice
   residuals, zero-padding to byte boundary, CRC-8/CRC-16 unchanged. 400-sample 440 Hz tone: 1021 bytes vs
@@ -422,7 +436,7 @@
   400-frame/16-bit metadata checks, max-diff bound and empty-audio `E_AUDIO` path (interp + AOT parity).
 
 ### FLAC decoding in `std/audio`
-- New `flac_decode(bytes)` in `std/audio.ail2`: fLaC metadata/STREAMINFO parser (sample rate, channels,
+- New `flac_decode(bytes)` in `std/audio.ail`: fLaC metadata/STREAMINFO parser (sample rate, channels,
   bits per sample, total samples), frame header sync/block-size/sample-rate/channel-assignment/sample-size,
   UTF-8 frame/sample number, CRC-8 and footer consumption; subframes constant, verbatim, fixed predictor
   orders 0–4, LPC (precision, quantization shift, signed coefficients), wasted-bits unary; residual coding
@@ -436,7 +450,7 @@
 ### AI eval v6 — domain modules dataset
 - Added `experiment/eval_v6_modules.py` (single-file AIL-only tasks using `std/dataframe`, `std/autodiff`,
   `std/audio`, `std/image` JPEG/GIF; validator checks report.json, WAV header and PIL-readable output;
-  up to 3 repair attempts with real `ail2 run` feedback). Results in `experiment/eval_v6_results.json`,
+  up to 3 repair attempts with real `ail run` feedback). Results in `experiment/eval_v6_results.json`,
   summary `experiment/RESULTS_V6.md`: 8/8 passed across `deepseek-flash` and `kimi-k2.7-code`;
   first-attempt 5/8. Reference solutions pass the same validator.
 
@@ -453,7 +467,7 @@
   quadratic minimization to (3, -1), `E_AUTODIFF` paths, interp + AOT parity) → integration 146.
 
 ### BMP palette, 16-bit and RLE decoding
-- Extended `bmp_decode` in `std/image.ail2`: 1/4/8-bit palette BI_RGB (BITMAPINFOHEADER `clr_used` palette
+- Extended `bmp_decode` in `std/image.ail`: 1/4/8-bit palette BI_RGB (BITMAPINFOHEADER `clr_used` palette
   extraction, DWORD-aligned rows, MSB-first 1-bit and nibble 4-bit unpacking), 16-bit 5-5-5 BI_RGB, existing
   24/32-bit, and RLE8/RLE4 streams (run packets, absolute runs with odd-byte padding, delta/EOL/EOB escapes,
   bottom-up/top-down row placement). BMP encoder remains 24-bit BI_RGB.
@@ -503,7 +517,7 @@
   round-trip max diff ≤3, decoder consistency interp + AOT.
 
 ### PNG palette / low-bit / 16-bit / Adam7 interlaced decoding
-- Extended `png_decode` in `std/image.ail2`: color types 0 gray (bit depth 1/2/4/8/16, bit unpacking and
+- Extended `png_decode` in `std/image.ail`: color types 0 gray (bit depth 1/2/4/8/16, bit unpacking and
   0..255 scaling for <8-bit, 16-bit high-byte downconversion, `tRNS` transparent gray), 2 RGB (8/16),
   3 palette (1/2/4/8-bit palette indices + `PLTE` + per-entry `tRNS` alpha), 4 gray+alpha (8/16),
   6 RGBA (8/16); `PLTE`/`tRNS` chunk parsing; Adam7 interlace with 7 passes, per-pass row lengths/filter
@@ -566,14 +580,14 @@
 
 ### AI availability evaluation v5 (multi-file projects) + retry-helper fix
 - Added `experiment/eval_v5_projects.py`: model returns a JSON object mapping relative filenames
-  to AIL-2 source; validator writes all files and runs `ail2 run main.ail2` (up to 3 attempts).
+  to AIL source; validator writes all files and runs `ail run main.ail` (up to 3 attempts).
   Tasks: `p1_project_stats` (mathutil + stats + main modules, read numbers.txt, exact report.json)
   and `p2_project_http` (handlers module imported `as h`, `h::route(req)`, task + http_serve,
   client retry loop, JSON endpoints).
 - Results (`experiment/eval_v5_results.json`, `experiment/RESULTS_V5.md`): 4/6 passed.
   deepseek-flash 2/2 (p1 attempt 3, p2 attempt 1), kimi-k2.7-code 2/2 (p1 attempt 3, p2 attempt 1),
   MiniMax-M3.1-Flash 0/2 (never produced parseable filename→source JSON). Local module imports
-  (`use "x.ail2"` / `as h`, `h::route`) work in multi-file projects; p1 failures were ordinary
+  (`use "x.ail"` / `as h`, `h::route`) work in multi-file projects; p1 failures were ordinary
   code repairs with clear runtime errors.
 - Fixed the HTTP retry helper in `eval_v4.py`/`eval_v5_projects.py`: `loop_while` body returning
   `nil` stops the loop (returns current state), so retries now use a `0` sentinel and
@@ -612,7 +626,7 @@
 
 ### AI availability evaluation v4 (new capabilities) + `gui_click` alias
 - New evaluation harness `experiment/eval_v4.py` (AIL-only, up to 3 repair attempts with real
-  `ail2 run` feedback; validator checks stdout/files/SQLite DB with Python sqlite3) covering 5 new
+  `ail run` feedback; validator checks stdout/files/SQLite DB with Python sqlite3) covering 5 new
   capability tasks: `t8_http` (http_serve task + http_get retry loop), `t9_sqlite`
   (sqlite_batch + sqlite_query in seq), `t10_image` (std/image PNG round trip), `t11_gui`
   (std/gui state + dispatch + render), `t12_regex_csv` (re_find_all + csv_write); updated compact
@@ -625,7 +639,7 @@
 - GUI failure root cause: all models called `gui_dispatch(app, action)` with 2 args; AIL lambdas
   have fixed arity (`E_ARITY: lambda expects 3 args, got 2`), and a retry with an explicit prompt
   note + 2-arg alias still failed on deepseek-flash. Added `gui_click(app, action)` convenience
-  alias in `std/gui.ail2` and clarified `gui_dispatch` docs/AI_PROMPT. SQLite write/read ordering
+  alias in `std/gui.ail` and clarified `gui_dispatch` docs/AI_PROMPT. SQLite write/read ordering
   (`seq`) remains a friction point.
 - Residual: sample still small/single-program; no real multi-file project eval; model API failures
   (Kimi HTTP 400 on empty assistant retry, deepseek-v4-pro timeouts) limit coverage.
@@ -635,7 +649,7 @@
   `aarch64-apple-darwin` (previously Windows failed with 19 errors: Linux-only inotify watcher
   helpers/consts were not cfg-gated and leaked into non-Linux builds).
 - Portable polling file watcher (`PollWatchEntry`, `POLL_WATCH_TABLE`): used on non-Linux
-  platforms (and forced on Linux by `AIL2_WATCH_POLL=1` for tests); snapshots the directory tree
+  platforms (and forced on Linux by `AIL_WATCH_POLL=1` for tests); snapshots the directory tree
   every 40 ms and emits `create`/`modify`/`delete` (plus recursively scanned descendants) with
   handle IDs offset by `POLL_WATCH_BASE`; Linux still uses inotify by default (mask event names,
   recursive dynamic watches unchanged). `watch_dir`/`watch_next`/`watch_close` now share one
@@ -647,7 +661,7 @@
 - Remaining non-Linux gaps: signals, `daemonize`, raw sockets, poller (epoll/poll), raw Unix
   sockets and watch_dir inotify event granularity stay Linux/Unix-only (clear E_NOTIMPL/E_NET/E_IO
   errors); Windows/macOS binaries are compile-verified, not runtime-tested here.
-- Test `portable_polling_watch_fallback_works` (AIL2_WATCH_POLL=1, create/modify/delete, interp +
+- Test `portable_polling_watch_fallback_works` (AIL_WATCH_POLL=1, create/modify/delete, interp +
   AOT parity) → integration 141.
 
 ### ECDSA P-521 (secp521r1): certificates, TLS 1.2/1.3 signing/verification, ECDHE, `ecdsa_p521_verify`
@@ -679,7 +693,7 @@
   (`_mm256_mul_epu32` on 4×u64 lanes), precomputed powers r^1..r^8, two 4-lane groups per
   128-byte iteration with `h` folded into lane 0 of the first group, one horizontal sum + carry
   reduction per 128 bytes, a 4-block group for the remaining 64..127 bytes, and the existing
-  44-bit donna64 scalar path for the <64-byte tail + finalization. `AIL2_NO_CHACHA_AVX2=1` forces
+  44-bit donna64 scalar path for the <64-byte tail + finalization. `AIL_NO_CHACHA_AVX2=1` forces
   scalar; outputs identical. 64 × 1 MiB: Poly1305 29–31 ms → 17–20 ms (~3.6 GB/s, ~1.6×);
   AEAD encrypt/decrypt 153–159 ms → 50–54 ms (~3× vs scalar). Unit test
   `chacha::tests::poly1305_avx2_matches_scalar` (lengths 0..8999 incl. 16/64/128 boundaries and
@@ -693,11 +707,11 @@
 - Integration test `poly1305_avx2_and_sha512_vectors_match_interp_and_aot`: external expected
   Poly1305 tags for lengths 0,16,63,64,65,127,128,129,255,256,1000,5000 and SHA-512 digests for
   padding-boundary lengths 111..5000, 70 KB AEAD roundtrip, interpreter + AOT parity with and
-  without `AIL2_NO_CHACHA_AVX2=1` → integration 139.
+  without `AIL_NO_CHACHA_AVX2=1` → integration 139.
 - Docs: `BENCH.md` (Poly1305/SHA-512 sections + numbers), `docs/STDLIB.md` crypto notes.
 
 ### GUI/desktop: `std/gui` declarative widget + event runtime (`gui_app`, `gui_serve`)
-- New pure-AIL module `std/gui.ail2`: app = `gui_app(title, initial_state, view_fn, update_fn)`
+- New pure-AIL module `std/gui.ail`: app = `gui_app(title, initial_state, view_fn, update_fn)`
   where `view_fn(state) -> node` renders a widget tree and `update_fn(state, {action, payload}) ->
   new_state` handles events; `gui_dispatch`, `gui_state`, `gui_tree`.
 - Widget helpers: `gui_window`, `gui_vbox`, `gui_hbox`, `gui_panel`, `gui_label`, `gui_heading`,
@@ -719,18 +733,18 @@
   JSON, GET `/state`, `served: 4` shutdown) → integration 138.
 
 ### Multimedia + data-science/ML: `std/image`, `std/linalg`, `std/stats`, `std/ml` (pure AIL)
-- `std/image.ail2`: 8-bit RGBA image toolkit (`{w, h, pix}`), pixel get/set/fill/crop/flip/rotate90/
+- `std/image.ail`: 8-bit RGBA image toolkit (`{w, h, pix}`), pixel get/set/fill/crop/flip/rotate90/
   resize_nearest/grayscale/blend/diff; PNG encode/decode (non-interlaced 8-bit gray/RGB/RGBA, row
   filters 0–4 incl. Paeth, CRC32 check, zlib via builtins; validated against externally generated
   filtered PNGs), BMP 24/32-bit BI_RGB (top-down/bottom-up), PPM P6 binary; `image_encode/decode`
   with format/magic detection; `E_IMAGE` errors.
-- `std/linalg.ail2`: dense matrices/vectors — zeros/full/identity/diag/transpose/add/sub/scale/
+- `std/linalg.ail`: dense matrices/vectors — zeros/full/identity/diag/transpose/add/sub/scale/
   hadamard/matmul/matvec/vecmat/dot/outer/norm/distance/normalize/trace/det/solve/inverse/pow
   (Gaussian elimination with partial pivoting; singular/wrong dims → `E_LINALG`).
-- `std/stats.ail2`: sum/mean/median/mode/quantile/percentile/variance/stddev/covariance/
+- `std/stats.ail`: sum/mean/median/mode/quantile/percentile/variance/stddev/covariance/
   correlation/linreg/histogram/zscore/moving_average/erf/normal_pdf/normal_cdf
   (`E_STATS` on empty/constant data).
-- `std/ml.ail2`: sigmoid/relu/tanh/softmax, layer_forward/mlp_forward (linear/relu/sigmoid/tanh/
+- `std/ml.ail`: sigmoid/relu/tanh/softmax, layer_forward/mlp_forward (linear/relu/sigmoid/tanh/
   softmax), knn majority vote, logistic_fit (full-batch GD with l2), kmeans (deterministic init,
   inertia/labels), confusion_matrix; `E_ML` errors.
 - Registered as embedded modules in `src/main.rs` (`STD_IMAGE`/`STD_LINALG`/`STD_STATS`/`STD_ML`),
@@ -740,7 +754,7 @@
   filtered PNG fixtures, image ops, matrix solve/det/inverse/pow, stats/linreg/histogram/distributions,
   knn/logistic_fit/kmeans/confusion_matrix, error paths) → integration 137.
 
-### Sandbox / capability policy (`sandbox_set`, `sandbox_get`, `--sandbox`, `AIL2_SANDBOX`)
+### Sandbox / capability policy (`sandbox_set`, `sandbox_get`, `--sandbox`, `AIL_SANDBOX`)
 - New builtins `sandbox_set(policy) -> status` and `sandbox_get() -> status` (count 355 → 357):
   gates filesystem read/write paths (`read`/`write`, absolute + `~` normalization, existing-ancestor
   canonicalization so `..`/symlinks cannot escape, `*`/`?` patterns), `exec` (program names/paths;
@@ -758,13 +772,13 @@
   TLS key/cert/CA reads, `http_request`/`http_get`/`http_post`/`http_download` per redirect hop +
   proxy host and URL net checks, `http_serve`/`ws_serve` bind + TLS file reads. Denials raise
   `E_SANDBOX` with the action/target; `fail("...", "sandbox")` maps to `E_SANDBOX`.
-- CLI: `ail2 run|build|test ... --sandbox POLICY` (inline JSON, `@file`, file path, or `strict`);
-  `AIL2_SANDBOX` honored by interpreter and AOT binaries; `ail2 build --sandbox` embeds the policy in
+- CLI: `ail run|build|test ... --sandbox POLICY` (inline JSON, `@file`, file path, or `strict`);
+  `AIL_SANDBOX` honored by interpreter and AOT binaries; `ail build --sandbox` embeds the policy in
   the generated main and env policies can only tighten it. `POLICY` parser accepts
   `read`/`fs_read`, `write`/`fs_write`, `net`/`net_hosts`, `net_ports`, `exec`, `env`, `ffi`.
 - Test `sandbox_policy_enforces_fs_net_exec_env_ffi_and_cli` (interp + AOT parity, allow/deny matrix,
   `..` traversal, tightening, loosen rejection, `E_ARGS`/`E_TYPE`, CLI inline/`strict`/`@file`/path,
-  env, baked AOT policy + env tightening, `ail2 test --sandbox`) → integration 136.
+  env, baked AOT policy + env tightening, `ail test --sandbox`) → integration 136.
 
 ### loop_while register fast paths: scalar affine + fixed-shape nested int lists
 - Interpreter `try_lw_fast_tight` (eval.rs): scalar affine int loops (`i < B`, `i ± K`, `% m`) run as a
@@ -793,13 +807,13 @@
   x25519 500 calls 138.5 s → 18.5 s (7.5×, 37 ms/call); ed25519_verify 100 calls 105.1 s → 18.1 s
   (5.8×, 181 ms/call).
 
-### systemd unit generation (`systemd_unit` builtin, `ail2 service` CLI)
+### systemd unit generation (`systemd_unit` builtin, `ail service` CLI)
 - New builtin `systemd_unit(opts) -> string` (count 354 → 355): builds a `.service` unit from
-  `plan` (`ExecStart="<ail2>" run "<plan>"`), `binary`, or raw `command`; supports `args`
+  `plan` (`ExecStart="<ail>" run "<plan>"`), `binary`, or raw `command`; supports `args`
   (quoted/escaped: whitespace -> double quotes, `%` -> `%%`, `$` -> `$$`), `name`, `description`,
   `after`, `wanted_by`, `workdir`, `user`, `group`, `env` (sorted `Environment="K=V"`),
   `env_file`, `type`, `restart`, `restart_sec`.
-- New CLI `ail2 service <plan.ail2|binary> [--name N] [--user|--system] [--dir DIR]
+- New CLI `ail service <plan.ail|binary> [--name N] [--user|--system] [--dir DIR]
   [--workdir DIR] [--env K=V]... [--restart MODE] [--print] [--reload] [--now]` writes the unit to
   `~/.config/systemd/user` / `/etc/systemd/system` (or `--dir`), `--print` prints without writing,
   `--reload`/`--now` invoke `systemctl` and report `reloaded`/`reload_error`/`started`/`start_error`
@@ -871,32 +885,32 @@
   interpreter run and the AOT-built binary must produce identical stdout and exit 0.
 - Integration count 127 → 128.
 
-### Remote package registry support (`ail2 add` URL / registry), `ail2 pack`
-- `ail2 add <alias> <source> [--sha256 HEX] [--registry URL]` now accepts:
+### Remote package registry support (`ail add` URL / registry), `ail pack`
+- `ail add <alias> <source> [--sha256 HEX] [--registry URL]` now accepts:
   local file/dir (unchanged), `http(s)://` URL to a `.zip` / `.tar` / `.tar.gz`
-  archive or single `.ail2`, and registry names `pkg` / `pkg@version` resolved
+  archive or single `.ail`, and registry names `pkg` / `pkg@version` resolved
   through `<registry>/<pkg>/<latest|version>.json`
   (`{name, version, url, sha256?, entry?}`, relative `url` under
-  `<registry>/<pkg>/`). Registry base from `--registry`, `ail2.json` `"registry"`,
-  or `AIL2_REGISTRY`. SHA-256 verified (flag/registry must agree), archives
+  `<registry>/<pkg>/`). Registry base from `--registry`, `ail.json` `"registry"`,
+  or `AIL_REGISTRY`. SHA-256 verified (flag/registry must agree), archives
   extracted with the builtin `zip_extract`/`tar_extract` via `stdlib::dispatch`,
-  entry auto-detected (shallowest `main.ail2`/`lib.ail2` or single `.ail2`).
-- New `ail2 pack [out.zip] [dir]` builds a package archive (`ail2.json` + `*.ail2`,
+  entry auto-detected (shallowest `main.ail`/`lib.ail` or single `.ail`).
+- New `ail pack [out.zip] [dir]` builds a package archive (`ail.json` + `*.ail`,
   skipping `vendor/`, `target/`, `.git/`, hidden dirs; default
   `<name>-<version>.zip`) using the builtin `zip_create`.
 - Test: `package_registry_pack_and_remote_add_work` (pack → sha256 → fake
   HTTP registry via `python3 -m http.server` → add by URL + by registry
-  `@version` / latest / manifest registry / `AIL2_REGISTRY` → `use` in a consumer
+  `@version` / latest / manifest registry / `AIL_REGISTRY` → `use` in a consumer
   plan; sha256 mismatch, missing registry and 404 failures) → integration 127.
 
 ### AMQP 0-9-1 and Kafka client modules, `crc32` builtin
-- **New module `std/amqp.ail2`** (AIL-written AMQP 0-9-1 / RabbitMQ wire protocol over `net_*` + TLS):
+- **New module `std/amqp.ail`** (AIL-written AMQP 0-9-1 / RabbitMQ wire protocol over `net_*` + TLS):
   handshake (PLAIN auth, Tune, Open, channel 1), field tables (nil/bool/int/double/string/bytes/list/map),
   content properties, `amqp_queue_declare/bind`, `amqp_exchange_declare` (direct/fanout/topic),
   `amqp_basic_publish` (4096-byte body chunking), `amqp_basic_get`, `amqp_basic_consume` +
   `amqp_read_delivery`, `amqp_basic_ack`/`nack`, `amqp_basic_qos`, `amqp_queue_purge/delete`, `amqp_close`.
   Broker Close frames acknowledged and raised as `E_AMQP`. Fixture: `tests/fixtures/amqp_fake.py`.
-- **New module `std/kafka.ail2`** (Kafka classic protocol v0 over `net_*` + TLS): Metadata, Produce
+- **New module `std/kafka.ail`** (Kafka classic protocol v0 over `net_*` + TLS): Metadata, Produce
   (legacy MessageSet magic 0, key/value, acks 0/1/-1), Fetch, ListOffsets (+ earliest/latest helpers),
   CreateTopics, `kafka_error_name`; CRC-32 IEEE validated per message; errors `E_KAFKA`.
   Fixture: `tests/fixtures/kafka_fake.py`.
@@ -905,7 +919,7 @@
   (interp + AOT parity, dedicated fixture process per run) → integration tests 126.
 
 ### SSH-2 + SFTP v3 module (`std/ssh`), public-key builtins, `flat_map` typed-list fix
-- **New module `std/ssh.ail2`** (AIL-written, over `net_*` + builtin crypto; embedded via `include_str!`):
+- **New module `std/ssh.ail`** (AIL-written, over `net_*` + builtin crypto; embedded via `include_str!`):
   - SSH-2 transport: ident exchange, `curve25519-sha256` / `-@libssh.org` KEX, `ssh-ed25519` host key
     (client also verifies `rsa-sha2-256` / `ecdsa-sha2-nistp256` + `known_hosts`/pin), ciphers
     `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`
@@ -953,7 +967,7 @@
   remote/client_ip); rejections are HTTP 429/401/custom JSON before the 101 upgrade.
 - **New builtins (count 323 → 327)**:
   - `daemonize(opts?) -> {pid, forked, respawned, setsid, stdout, stderr, pid_file}` — Unix detach;
-    default `fork: true` re-execs the plan detached with `AIL2_DAEMON_CHILD=1` (parent exits 0),
+    default `fork: true` re-execs the plan detached with `AIL_DAEMON_CHILD=1` (parent exits 0),
     `fork: false` does setsid/chdir/dup2/pid_file in-process.
   - `ffi_parse_header(src)` / `ffi_load_header(path) -> {structs, typedefs, enums, constants, functions, warnings}` —
     dependency-free C header parser (comments, preprocessor `#define` constant expressions, enums, typedefs,
@@ -987,7 +1001,7 @@
 ### ChaCha20 + Poly1305 (RFC 8439) with AVX2 ChaCha20; new builtins `chacha20_xor`, `chacha20_poly1305_encrypt`, `chacha20_poly1305_decrypt`
 - New module `src/chacha.rs` (AOT-embedded via `codegen::runtime_source()` as `pub mod chacha`):
   scalar ChaCha20 block/XOR, AVX2 8-block-parallel XOR (`is_x86_feature_detected!("avx2")`,
-  `AIL2_NO_CHACHA_AVX2=1` forces scalar; skips the batch near `u32::MAX` counter wrap), and
+  `AIL_NO_CHACHA_AVX2=1` forces scalar; skips the batch near `u32::MAX` counter wrap), and
   Poly1305 (donna64, 44-bit limbs, u128 products; pads a short final block with the `0x01` byte
   and adds the second half of the one-time key as the final 128-bit pad).
 - New builtins (count 320 → 323): `chacha20_xor(key, nonce, data, counter?)`, 
@@ -1003,11 +1017,11 @@
   `chacha20_avx2_matches_scalar` (18 lengths, counter wrap), and integration
   `chacha20_poly1305_builtins_and_avx2_match_software` (expected hex/tag/AEAD values, roundtrips,
   tamper/wrong-aad → `E_CRYPTO`, bad counter → `E_ARGS`, 64 KiB XOR roundtrip; interp and AOT with
-  `AIL2_NO_CHACHA_AVX2=1` parity).
+  `AIL_NO_CHACHA_AVX2=1` parity).
 
 ### SHA-256 SHA-NI acceleration (`src/sha256ni.rs`)
 - x86_64 runtime-detected SHA-NI path (`is_x86_feature_detected!("sha"/"ssse3"/"sse4.1")`,
-  `AIL2_NO_SHANI=1` forces software; stubs on other architectures). State is held in the SHA-NI
+  `AIL_NO_SHANI=1` forces software; stubs on other architectures). State is held in the SHA-NI
   reversed-lane layout X=[F,E,B,A] / Y=[H,G,D,C] (derived and verified empirically against manual
   rounds): `rnds2(y, x, wk)` returns the next X and the next Y is the previous X; message schedule
   uses `sha256msg1(a, prev)` + `sha256msg2(next, cur)` with raw (K-free) schedule registers and
@@ -1020,7 +1034,7 @@
   ~1.8 GB/s), AOT 5.98 s → 0.61 s (9.8×).
 - Unit test `sha256ni_matches_software_sha256` (33 lengths up to 200 000 bytes + NIST CAVS
   vectors); integration test `sha256_ni_hardware_path_matches_software_vectors` (builtin + HMAC +
-  `sha512` in interpreter and AOT, with and without `AIL2_NO_SHANI=1`, parity checked).
+  `sha512` in interpreter and AOT, with and without `AIL_NO_SHANI=1`, parity checked).
 
 ### Typed `loop_while` state slots (int/float/bool) + truthiness fix
 - The float fast path now compiles **typed per-slot registers**: scalar floats, all-float lists,
@@ -1081,14 +1095,14 @@
   (number/string/bool/literal list/map) is `E_STATIC` (`when arm N can never match: subject is
   string, pattern is incompatible`), even when a `_ =>` catch-all is present. Typed binds
   (`n: number =>`) are runtime type tests with fallthrough semantics and stay allowed. Found and fixed
-  a real dead arm in `std/regex.ail2` (`rx_p_group` had `0 => fail(...)` inside a `when <bool>`; the
+  a real dead arm in `std/regex.ail` (`rx_p_group` had `0 => fail(...)` inside a `when <bool>`; the
   NUL-byte check moved into the `when bs[i+2]` dispatch).
 - `builtin_arg_accepts` extended: `len` (string/list/map/bytes), `startswith`/`endswith`
   (string, string), `zip` (list, list), `flat_map`/`uniq`/`rev`/`sort_by`/`count` (list), `slice`
   (list|string, number, number), math functions (`ln log2 log10 exp sin cos tan asin acos atan
   is_nan is_inf` number; `pow log_base atan2 hypot` number, number).
 - Test `static_checks_v5_elem_kinds_map_values_and_dead_when_arms`: 10 bad plans (element/value
-  kind mismatches, dead when arms, builtin arg kinds) must fail `ail2 check` with exit 15 and the
+  kind mismatches, dead when arms, builtin arg kinds) must fail `ail check` with exit 15 and the
   expected diagnostic text; a good plan exercising typed-bind fallthrough and inferred containers
   must pass.
 
@@ -1100,12 +1114,12 @@
   `trailers` parameter, body frames drop END_STREAM when trailers follow, empty-body responses skip
   the DATA phase). The HTTP/2 client merges trailing HEADERS (no `:status`) into `resp_headers`
   instead of failing with "missing :status" (both HEADERS and CONTINUATION paths).
-- `std/protobuf.ail2`: pure AIL wire codec — varint encode/decode (incl. 10-byte two's-complement
+- `std/protobuf.ail`: pure AIL wire codec — varint encode/decode (incl. 10-byte two's-complement
   varints and `i64::MIN`), zigzag, `pb_encode([{f, t, v}])` (varint/int32/int64/uint32/uint64/enum,
   sint*, bool, string/bytes/msg, double/float, fixed32/sfixed32/fixed64/sfixed64; nil skipped),
   `pb_fields(bs) -> [{f, w, v?, raw}]` (wire 0/1/2/5), `pb_decode(bs, spec)` with names/repeated,
   `pb_get`/`pb_all`; little-endian signed decoding exact for 8-byte values without f64 round trips.
-- `std/grpc.ail2`: unary gRPC client (`grpc_call` raising `E_GRPC` on non-zero status,
+- `std/grpc.ail`: unary gRPC client (`grpc_call` raising `E_GRPC` on non-zero status,
   `grpc_call_raw` returning the status map), 5-byte length-prefixed framing (`grpc_frame` /
   `grpc_unframe`), gRPC percent-encoding for `grpc-message`, status-name table, HTTP-status→grpc
   status inference, and server helpers `grpc_reply(msg)` / `grpc_error(code, msg)` using trailers.
@@ -1124,7 +1138,7 @@
     `Retry-After: ceil((1 - tokens)/rate)`; stale buckets pruned when the map exceeds 100k entries.
   - `bearer_token: "secret"`: requires `Authorization: Bearer <token>` (scheme case-insensitive,
     token compared with the constant-time `ct_equal_raw`); failure -> `401` +
-    `WWW-Authenticate: Bearer realm="ail2"`.
+    `WWW-Authenticate: Bearer realm="ail"`.
   - `auth: fn(req) => bool | map`: `true` allows; `false`/`nil` -> 401 JSON; `{allow: false,
     status?, body?, headers?}` gives a custom denial response (default JSON body
     `{"error":"forbidden"}`); an error inside the callback -> 500 with its error JSON. Callable
@@ -1140,16 +1154,16 @@
   two requests through then 429 with `Retry-After: 1`.
 
 ### Protocol modules: `std/pop3`, `std/ftp`, `std/imap` (self-hosted, plain + TLS)
-- `std/pop3.ail2`: POP3 client — `pop3_connect` (plain / `STLS` starttls / implicit TLS;
+- `std/pop3.ail`: POP3 client — `pop3_connect` (plain / `STLS` starttls / implicit TLS;
   USER+PASS; greeting stored), `pop3_stat`, `pop3_list`, `pop3_uidl`, `pop3_retr`, `pop3_top`,
   `pop3_dele`, `pop3_rset`, `pop3_noop`, `pop3_quit`; multi-line responses read until `.` with
   dot-unstuffing; errors `fail(..., "pop3")` → `E_POP3`.
-- `std/ftp.ail2`: passive-mode FTP client — `ftp_connect` (USER/PASS, implicit TLS option),
+- `std/ftp.ail`: passive-mode FTP client — `ftp_connect` (USER/PASS, implicit TLS option),
   `ftp_pwd`/`ftp_cwd`/`ftp_cdup`/`ftp_mkd`/`ftp_rmd`/`ftp_dele`/`ftp_rename`/`ftp_size`,
   `ftp_list`/`ftp_nlst` (PASV data connection + Unix `ls -l` parser → `{name, size, dir, raw}`),
   `ftp_retr` (bytes), `ftp_stor` (TYPE I + bytes/string, returns `{ok, size}`), `ftp_quit`;
   multi-line replies (`250-...` / `250 ...`), `E_FTP`.
-- `std/imap.ail2`: IMAP4rev1 client — `imap_connect` (plain / STARTTLS / implicit TLS, auto tags
+- `std/imap.ail`: IMAP4rev1 client — `imap_connect` (plain / STARTTLS / implicit TLS, auto tags
   `A<n>` in a cell), `imap_cmd`, `imap_select` (`{exists, uidnext, uidvalidity}` from untagged
   `n EXISTS` + `[UIDNEXT n]`/`[UIDVALIDITY n]`), `imap_list`, `imap_search`, `imap_fetch`
   (RFC 2060 `{N}` literals read via `net_read_exact` and inlined into `raw`), `imap_store`,
@@ -1188,7 +1202,7 @@
 
 ### Performance: AES-NI + PCLMULQDQ for AES-GCM / AES-CBC (TLS record layer + builtins)
 - New `src/aesni.rs` (x86_64 only, runtime detected via `is_x86_feature_detected!`, cached in a
-  `OnceLock`; `AIL2_NO_AESNI=1` forces the software fallback; other targets compile to stubs).
+  `OnceLock`; `AIL_NO_AESNI=1` forces the software fallback; other targets compile to stubs).
 - AES-CTR: round keys built from the existing `aes_key_expand` schedule, 4-way interleaved
   `_mm_aesenc_si128` blocks (full AES-NI throughput), partial block left to scalar XOR.
 - GHASH: carry-less multiply (`pclmulqdq`) in the phi/bit-reversed domain (`bitrev128` is the
@@ -1205,11 +1219,11 @@
   `aes_gcm_encrypt_raw/decrypt_raw`, plus bit-exact CTR/GHASH/CBC comparison against the software
   reference for key sizes 16/24/32 and lengths 0,1,15,16,17,63,64,65,100,1000.
 
-### Plan-graph debugger: `ail2 run <file> --debug [--step] [--break a,b] [--no-break-on-error]`
+### Plan-graph debugger: `ail run <file> --debug [--step] [--break a,b] [--no-break-on-error]`
 - `DebugOpts { breaks, step, break_on_error }` added to `RunOptions`; `run_plan` stops **after each
   layer** (the parallel batch of independent units) so every node of the layer is available. Stops on:
   breakpoint hit, step mode (`--debug`/`--step`), or runtime error (`break_on_error`, default on).
-- Prompt `(ail2) ` on stderr, commands: enter/c continue (clears step, keeps breaks), s/step/n next
+- Prompt `(ail) ` on stderr, commands: enter/c continue (clears step, keeps breaks), s/step/n next
   layer, p <node> (prints `name = value` to stdout), w current layer, v all values, b/d/`b` empty =
   list breaks, q quit → `E_DEBUG` (new exit code 5), h help. Closed stdin (`< /dev/null`)
   auto-continues so non-interactive runs never hang.
@@ -1220,22 +1234,22 @@
   breakpoint marker, break-only mode, `--step` with closed stdin, break-on-error inspection (exit 13),
   `q` → exit 5. Interpreter-only; AOT binaries are for production and are not debuggable.
 
-### Tooling: `ail2 lsp` language server and `ail2 doc` markdown generator
+### Tooling: `ail lsp` language server and `ail doc` markdown generator
 - `src/lsp.rs` (new module, zero dependencies): Content-Length JSON-RPC framing over stdio,
   `initialize` capabilities (full text sync, completion with `:` trigger char, hover, documentSymbol).
 - Diagnostics run the real front end: lexer/parser errors (`E_PARSE`, line/col parsed from the
   message) plus a full resolve of imports/aliases/type aliases (writes the buffer to a hidden sibling
   temp file so relative and `std/` `use` paths resolve, runs `load_plan` + `eval::static_check`, then
-  removes it) so `E_STATIC` diagnostics match `ail2 check` for unsaved buffers.
+  removes it) so `E_STATIC` diagnostics match `ail check` for unsaved buffers.
 - Completion is context-aware: inside `alias::` it parses the embedded `std/<module>` source and
   offers its exported node names (deduped, internal `__` names skipped); otherwise builtins from
   `BUILTINS` with arity from `builtin_arity` plus language keywords.
 - Hover: builtin arity or plan-node contract/line; documentSymbol: buffer-local nodes with contracts.
-- `ail2 doc <file.ail2> [-o out.md]`: markdown with imports, types, per-node contract/line/deps
+- `ail doc <file.ail> [-o out.md]`: markdown with imports, types, per-node contract/line/deps
   (lambda and `let` bindings excluded from deps) and source snippet; `-o` writes the file.
 - Test `lsp_server_and_doc_generation_work`: real JSON-RPC session (initialize → didOpen clean →
   didChange E_STATIC → E_PARSE → `json::json_d` completion finds `json_decode` → builtin completion
-  `len` → builtin/node hover → documentSymbol → shutdown/exit 0) plus `ail2 doc` stdout and `-o`.
+  `len` → builtin/node hover → documentSymbol → shutdown/exit 0) plus `ail doc` stdout and `-o`.
 
 ### System integration: signals, inotify file watching, pid helpers
 - `pid()`, `pid_alive(pid)` (`kill(pid, 0)`, EPERM = alive).
@@ -1336,7 +1350,7 @@
   OpenSSL servers (TLS 1.3 + 1.2) and AIL TLS servers signing with Ed25519/P-384 private keys driven by
   Python/OpenSSL clients on both protocol versions.
 
-### MongoDB client (`std/mongo.ail2`) + BSON float builtins
+### MongoDB client (`std/mongo.ail`) + BSON float builtins
 - Self-hosted MongoDB driver in AIL over `net_*` + `net_tls_connect`: OP_MSG (2013) framing, full BSON
   encode/decode (double, string, doc, array, binary, ObjectId, bool, UTC datetime, null, regex,
   int32, timestamp, int64, decimal128), `hello`/`isMaster` handshake with `maxWireVersion >= 6` check,
@@ -1360,7 +1374,7 @@
 - Server flight: ServerHello (empty session id, cipher suite, ALPN, EMS + renegotiation_info + ec_point_formats extensions), TLS 1.2 Certificate (`tls_build_cert_msg12`), ECDHE x25519 ServerKeyExchange signed with RSA-PSS or ECDSA P-256 (selected from the client's signature_algorithms), optional CertificateRequest (mTLS), ServerHelloDone.
 - Client flight: Certificate / ClientKeyExchange / CertificateVerify (digest-level verification via new `tls_verify_sig_digest`, Ed25519 over raw bytes via `tls_verify_cv12`, RSA verify refactored into `rsa_verify_pkcs1_digest` / `rsa_verify_pss_digest`), ChangeCipherSpec, encrypted Finished; master secret with EMS (RFC 7627) when offered, TLS 1.2 PRF key expansion, RFC 5288 AES-GCM records (`Tls12Traffic` read/write halves in `TlsConn`), server CCS + encrypted Finished. Supported suites: `ECDHE_RSA/ECDSA` with `AES_128_GCM_SHA256` / `AES_256_GCM_SHA384`.
 - Applies everywhere a TLS server is built (`net_tls_accept`, HTTPS/WSS servers).
-- Test `tls12_server_serves_openssl_clients`: Python/OpenSSL TLS 1.2 clients against AIL servers (RSA AES-128 + AES-256, ECDSA P-256 AES-128 + AES-256, mTLS with client certificate, missing client certificate rejected). Tests use a stdout readiness line (`wait_ready_line`) instead of a TCP probe so bounded accept loops are not disturbed, and `ChildGuard` cleans up server processes on panic; a `BUILD_SLOTS` semaphore in `run()` caps concurrent `ail2 build` rustc processes at 5 so the full suite stays under the 8G memory cap.
+- Test `tls12_server_serves_openssl_clients`: Python/OpenSSL TLS 1.2 clients against AIL servers (RSA AES-128 + AES-256, ECDSA P-256 AES-128 + AES-256, mTLS with client certificate, missing client certificate rejected). Tests use a stdout readiness line (`wait_ready_line`) instead of a TCP probe so bounded accept loops are not disturbed, and `ChildGuard` cleans up server processes on panic; a `BUILD_SLOTS` semaphore in `run()` caps concurrent `ail build` rustc processes at 5 so the full suite stays under the 8G memory cap.
 
 ### TLS: Ed25519 and ECDSA P-384 certificates (verification)
 - New pure-Rust `ed25519_verify` (extended twisted-Edwards point arithmetic on the existing curve25519
@@ -1381,7 +1395,7 @@
 - `contract_compat` in `src/eval.rs`: when a node contract is checked against an `Ident` whose node has
   its own declared contract, compare the shapes structurally (list element, map value with string-key
   check, record fields incl. missing-field, optional/union conservatively) instead of only primitive
-  kinds. Nested mismatches now fail `ail2 check` with the same "at field / at key / element" paths as
+  kinds. Nested mismatches now fail `ail check` with the same "at field / at key / element" paths as
   literals; compatible references (record → map<string, number>, union alternatives, optionals) still
   pass. Test `static_checks_contract_shape_through_node_references`.
 
@@ -1411,7 +1425,7 @@
   `pure_tls_peer.py` trailing `tls12` arg). Test `tls12_client_interoperates_with_legacy_servers`
   (RSA cert x25519 / P-256 / AES-256-GCM-SHA384, ECDSA P-256 cert, mTLS, untrusted cert → `E_TLS`).
 
-### MySQL / MariaDB client (`std/mysql.ail2`)
+### MySQL / MariaDB client (`std/mysql.ail`)
 - Wire protocol 4.1+ in AIL over `net_*`: handshake v10 parse, HandshakeResponse41, auth
   `mysql_native_password` (SHA-1 scramble), `caching_sha2_password` (SHA-256 scramble fast path;
   full auth over TLS via `tls: true`), `mysql_clear_password`, AuthSwitchRequest re-scrambling;
@@ -1459,8 +1473,8 @@
   `tests/fixtures/dns_fake.py` (UDP+TCP), test `dns_resolve_mx_srv_txt_records_and_tcp_fallback` with
   interp/AOT parity.
 
-### Tooling — `ail2 profile` + `docs/BNF.md`
-- `ail2 profile <trace.jsonl> [-n N] [--json]`: per-node aggregation of `--trace` / `AIL2_TRACE` JSONL
+### Tooling — `ail profile` + `docs/BNF.md`
+- `ail profile <trace.jsonl> [-n N] [--json]`: per-node aggregation of `--trace` / `AIL_TRACE` JSONL
   (total/max/avg ms, calls, contract failures), sorted by total time; JSON mode for tools. Test
   `profile_summarizes_trace_and_flags_bad_lines`.
 - `docs/BNF.md`: normative EBNF for the parser (plan items, types/contracts, full expression precedence,
@@ -1509,7 +1523,7 @@
   `contract ... matches none of the union alternatives (...)`.
 - Conservative: non-literal expressions and unknown kinds stay runtime `E_CONTRACT`; extra record fields are
   allowed (matches runtime `TypeExpr::matches`). Literal record mismatches that used to fail at runtime now
-  fail in `ail2 check` / before execution. Test `static_checks_contract_shapes`.
+  fail in `ail check` / before execution. Test `static_checks_contract_shapes`.
 
 ### Performance (v3) — `when` pattern fast paths (VM, interpreter, AOT register loop)
 - VM `Op::Pattern` and interpreter `Expr::When` skip `BTreeMap` allocation for wildcard / untyped bind /
@@ -1548,9 +1562,9 @@
 
 ### Performance (v2) — cached AOT runtime rlib + hot-builtin direct calls
 - AOT builds no longer recompile the ~24k-line embedded runtime every time: `codegen::runtime_source()` emits it as
-  crate `ail2rt`, compiled once per runtime hash into a cached rlib (`librt_<hash>.rlib` in `$XDG_CACHE_HOME/ail2`,
-  `~/.cache/ail2` or `AIL2_CACHE_DIR`; temp-file + atomic rename). Generated programs are ~50 lines referencing
-  `extern crate ail2rt`. `ail2 build`: **20.9 s cold → 0.67 s warm**; AOT runtime identical; full suite 350 s → 120 s.
+  crate `ailrt`, compiled once per runtime hash into a cached rlib (`librt_<hash>.rlib` in `$XDG_CACHE_HOME/ail`,
+  `~/.cache/ail` or `AIL_CACHE_DIR`; temp-file + atomic rename). Generated programs are ~50 lines referencing
+  `extern crate ailrt`. `ail build`: **20.9 s cold → 0.67 s warm**; AOT runtime identical; full suite 350 s → 120 s.
 - AOT codegen emits direct stack-slice calls (`eval::rt::hot1/2/3`) for fixed-arity hot stdlib builtins
   (`vec_*`, `dict_*`, `buf_*`, `net_read*`, `net_write`, `net_close`, `net_peer`, `net_local`), bypassing the
   generic `Vec<Value>` + `call_builtin` dispatch.
@@ -1568,10 +1582,10 @@
   `net_*` handle to pure-Rust TLS 1.3 in place (new `NetHandle::Tls` variant; read/write/read_exact/
   read_all/peer/local/close work unchanged on the handle).
 - New AIL-source std modules (embedded via `include_str!`, `use "std/x"`):
-  `std/redis.ail2` (RESP2 client: simple/error/int/bulk/array replies, binary-safe bulks, `redis_connect`/
-  `redis_connect_tls`/`redis_cmd`/`redis_close`), `std/smtp.ail2` (`smtp_send`: EHLO multiline, STARTTLS +
+  `std/redis.ail` (RESP2 client: simple/error/int/bulk/array replies, binary-safe bulks, `redis_connect`/
+  `redis_connect_tls`/`redis_cmd`/`redis_close`), `std/smtp.ail` (`smtp_send`: EHLO multiline, STARTTLS +
   implicit TLS, AUTH PLAIN with NUL bytes, MAIL/RCPT/DATA, CRLF normalization + dot-stuffing, QUIT),
-  `std/mqtt.ail2` (MQTT 3.1.1: CONNECT with optional user/pass, QoS0 PUBLISH with retain, SUBSCRIBE/
+  `std/mqtt.ail` (MQTT 3.1.1: CONNECT with optional user/pass, QoS0 PUBLISH with retain, SUBSCRIBE/
   SUBACK, PACKET read -> `{topic, payload}` or `nil` on timeout, PINGREQ, DISCONNECT). New fail kinds
   `E_SMTP`, `E_REDIS`, `E_MQTT`, `E_NET`.
 - Tests: `self_hosted_redis_smtp_mqtt_modules_interoperate` (fake python RESP/SMTP/MQTT servers, TLS paths
@@ -1653,7 +1667,7 @@
   inserts, all ops, error codes, `put` parity). Total **2 unit + 77 integration**.
 
 ### AI CORE M6 (v5) — self-hosted `std/regex`
-- New `std/regex.ail2` (~350 lines pure AIL): code-point matcher with byte offsets, recursive-descent
+- New `std/regex.ail` (~350 lines pure AIL): code-point matcher with byte offsets, recursive-descent
   pattern parser (mutually recursive lambda group), backtracking VM with explicit task/choice stacks and a
   2M-step budget → `E_REGEX`; `re_test` / `re_find` / `re_match` / `re_find_all` / `re_replace` / `re_split`
   with the builtin's arities (flat import shadows the builtins). Added `Some("regex") => "E_REGEX"` to
@@ -1668,7 +1682,7 @@
   Total **2 unit + 75 integration**.
 
 ### AI CORE M6 (v4) — self-hosted `std/date`
-- New `std/date.ail2` (pure AIL, ~180 lines): `date_parse` (ISO 8601 + RFC 2822), `date_parts(_tz)`,
+- New `std/date.ail` (pure AIL, ~180 lines): `date_parse` (ISO 8601 + RFC 2822), `date_parts(_tz)`,
   `date_from_parts` (tz_offset_min + UTC/Z/GMT/UTC±N tz strings), `date_format(_fmt/_tz)` (all specifiers),
   `date_add`, `date_diff`. Embedded (`use "std/date"` / `as d`), errors `fail(..., "date")` → `E_DATE`.
 - Known limit: IANA zone names stay in the builtin (no tzdata in AIL); fixed offsets fully covered.
@@ -1677,14 +1691,14 @@
   flat-import shadowing, interp + AOT). Total **2 unit + 74 integration**.
 
 ### AI CORE M6 (v3) — self-hosted `std/ini`
-- New `std/ini.ail2`: `ini_parse(text)` / `ini_write(map)` in pure AIL; embodied via `include_str!`,
+- New `std/ini.ail`: `ini_parse(text)` / `ini_write(map)` in pure AIL; embodied via `include_str!`,
   `use "std/ini"` (flat shadows builtins) or `use "std/ini" as i`. Errors `fail(..., "ini")` → `E_INI`
   (added to `b_fail` kinds).
 - Test: `self_hosted_std_ini_module_matches_builtins` (17-text parse corpus values + error codes equal to
   builtin, 6 writer shapes, flat import shadowing, interp + AOT). Total **2 unit + 73 integration**.
 
 ### AI CORE M6 (v2) — self-hosted `std/csv` + csv_write header:false fix
-- New `std/csv.ail2`: CSV reader/writer in pure AIL — `csv_parse(text)`, `csv_parse_opts(text, opts)`,
+- New `std/csv.ail`: CSV reader/writer in pure AIL — `csv_parse(text)`, `csv_parse_opts(text, opts)`,
   `csv_records(text)`, `csv_records_opts(text, opts)`, `csv_write(rows)`, `csv_write_opts(rows, opts)`
   (opts `{header, delimiter, types, trim}`). Byte state machine over `buffer`/`loop_while`: quoted fields,
   doubled quotes, embedded newlines, CRLF, UTF-8 BOM, blank-line skipping, typed cells, map/list writers.
@@ -1708,7 +1722,7 @@
   instead of a native stack overflow).
 - Test: `tail_calls_are_eliminated_in_interp_and_aot`. Total **2 unit + 76 integration**.
 
-### AI CORE M3c — thicker static checks (`ail2 check` / `E_STATIC`)
+### AI CORE M3c — thicker static checks (`ail check` / `E_STATIC`)
 - `static_check` now also reports: **lambda-call arity** (call to a lambda node with the wrong number of
   args; param/`let`/pattern shadowing respected), **`when` on a literal with no matching arm** (e.g.
   `when 7 { 0 => 1 }`), **non-exhaustive `when` over bool** (`when b { true => 1 }` missing `false`) and
@@ -1727,19 +1741,19 @@
   capture siblings through the call frame.
 - A cycle containing any non-lambda node is still `E_CYCLE` (exit 13), now with an explicit message.
   Interpreter scheduling moved from node units to unit scheduling (single node or group).
-- `std/json.ail2` decoder refactored from one big self-recursive `json_p` into a proper mutually recursive
+- `std/json.ail` decoder refactored from one big self-recursive `json_p` into a proper mutually recursive
   `json_value` / `json_arr` / `json_obj` group — corpus + error tests unchanged.
 - Test: `mutual_recursion_groups_work_in_interp_and_aot` (2-node, 3-way, nested-lambda capture, mixed
   self+mutual calls, group value used by other nodes, non-lambda cycle error). Total **2 unit + 70 integration**.
 
 ### AI CORE M6 (v1) — self-hosted stdlib: embedded `std/json` + exponent literals
-- New `std/json.ail2`: JSON encoder + decoder written purely in AIL (`json_encode`/`json_decode`,
+- New `std/json.ail`: JSON encoder + decoder written purely in AIL (`json_encode`/`json_decode`,
   recursive-descent over bytes, buffers, `loop_while`/`stop`; escapes, `\uXXXX` + surrogate pairs,
   clean catchable `fail(..., "json")` errors with offsets). Matches builtin `json(x)` / `parse_json(s)`
   on the test corpus.
 - Embedded std module loader: `use "std/json"` (or `as j` for `j::json_*`) resolves to `include_str!`
   content compiled into the binary — no files on disk, works in interp and AOT the same way. A local
-  `std/json.ail2` next to the plan still takes precedence; unknown `std/<name>` → `E_IMPORT`.
+  `std/json.ail` next to the plan still takes precedence; unknown `std/<name>` → `E_IMPORT`.
 - Lexer: numeric literals accept exponents (`1.5e3`, `2e-3`).
 - Test: `self_hosted_std_json_module_works_in_interp_and_aot` (encode == `json()`, round-trip, escapes +
   surrogate pairs, `E_USER` error paths, aliased namespace, exponent literals, `E_IMPORT` for unknown std).
@@ -1751,7 +1765,7 @@
   and hole contracts. `TypeExpr::Named` + `Plan.types`; aliases are expanded after `use` merging (a module's
   types reach its importers); unknown name / cyclic alias / conflicting duplicate is `E_STATIC` (exit 15),
   contract violations stay `E_CONTRACT` (exit 10). No generics, no nominal distinct types, no methods
-  (deliberately not OOP). `ail2 fmt` round-trips `type` lines.
+  (deliberately not OOP). `ail fmt` round-trips `type` lines.
 - Test: `named_types_work_in_contracts_patterns_imports_and_errors` (interp + AOT, imported alias, nested
   alias in patterns, union/optional, error paths). Total **2 unit + 68 integration**.
 
@@ -1837,18 +1851,18 @@
 - **ZIP64 + encrypted ZIP**: Zip64 EOCD locator/record and Zip64 extra fields on read; Zip64 EOCD/extra writing when >65535 entries or large offsets; traditional PKWARE ZipCrypto encryption (`zip_create` `{password}`; `zip_read`/`zip_extract` password opts, 12-byte header + CRC high-byte check) and WinZip AES-128/192/256 encryption (`encryption: "aes"` etc.; AE-2, PBKDF2-HMAC-SHA1 1000 iterations, AES-CTR little-endian counter, 10-byte HMAC-SHA1); wrong/missing password `E_ZIP`; `zip_list` reports `encryption`; Python `zipfile` validates ZipCrypto + 66000-entry Zip64 and pyzipper validates AES archives in both directions.
 - **YAML**: anchors/aliases (`&`/`*`) in block and flow collections, merge keys (`<<`), standard tags (`!!str/int/float/bool/null/binary`), multi-document streams (`yaml_parse_all`/`yaml_write_all`), cross-checked with PyYAML.
 - **WebSocket**: RFC 7692 `permessage-deflate` with `client_no_context_takeover`/`server_no_context_takeover` (stored-block stateless payloads; tolerant sync-flush inflate; fragmented compressed messages) and `Sec-WebSocket-Protocol` negotiation (`subprotocols`/`subprotocol`; result `protocol`/`permessage_deflate`; handler receives `protocol`); interop with Python `websockets` both directions; `ws_exchange`/`ws_serve` opts.
-- **Windows IANA time zones**: compressed ~499-zone TZif bundle embedded in the runtime as fallback when no system tzdata/TZDIR is present (works on Windows); `AIL2_TZ_BUILTIN=1` forces embedded data.
+- **Windows IANA time zones**: compressed ~499-zone TZif bundle embedded in the runtime as fallback when no system tzdata/TZDIR is present (works on Windows); `AIL_TZ_BUILTIN=1` forces embedded data.
 - **SQLite**: now superseded by the pure-Rust engine above (no `build.rs`, no C compiler, no vendored amalgamation; real SQLite 3 file format).
-- **Windows TLS self-contained**: OpenSSL 3 DLLs vendored under `vendor/windows/` (with license), embedded into the Windows `ail2.exe` and extracted to a temp dir at startup, and copied beside AOT outputs by `ail2 build`; loader searches bundled dir, `AIL2_DLL_DIR`, exe dir, PATH, Git for Windows/MSYS2/OpenSSL/Python dirs using `LoadLibraryExA(LOAD_WITH_ALTERED_SEARCH_PATH)` so dependent `libcrypto` loads. Windows HTTPS, WSS, HTTP/2 and mTLS work with no external OpenSSL install and no PATH setup.
+- **Windows TLS self-contained**: OpenSSL 3 DLLs vendored under `vendor/windows/` (with license), embedded into the Windows `ail.exe` and extracted to a temp dir at startup, and copied beside AOT outputs by `ail build`; loader searches bundled dir, `AIL_DLL_DIR`, exe dir, PATH, Git for Windows/MSYS2/OpenSSL/Python dirs using `LoadLibraryExA(LOAD_WITH_ALTERED_SEARCH_PATH)` so dependent `libcrypto` loads. Windows HTTPS, WSS, HTTP/2 and mTLS work with no external OpenSSL install and no PATH setup.
 - **Windows server fix**: accepted sockets in `http_serve_conn`/`ws_serve_conn` are forced back to blocking (Windows nonblocking listener inheritance) so TLS handshakes, h2c and WebSocket handshakes work.
 - Tests: 2 unit + 62 integration (YAML anchors/merge/tags/multi-doc, ZIP64 + encryption, WebSocket deflate/subprotocols, HTTP/2 h2c + TLS ALPN + curl interop + flow control); Windows smoke covers embedded tzdata, built-in SQLite, TLS ALPN HTTP/2, WSS deflate/subprotocol.
 
 ### Core language
 - Plan-graph execution: `name [: contract] = expr` nodes, dependency inference, parallel layers on OS threads, pure dataflow effect ordering.
-- Contracts: `number string bool nil list<T> map<K,V> record{...} T? T | U`, static primitive-kind checks at `ail2 check` time.
+- Contracts: `number string bool nil list<T> map<K,V> record{...} T? T | U`, static primitive-kind checks at `ail check` time.
 - Holes: `?{T}` resolved via `--holes` or `--resolve-cmd` (JSON `{value, confidence, source}` supported; provenance recorded in `--trace`).
 - Pattern dispatch `when` with guards, list/map destructuring, typed bindings, nested `when`; no `if`/`while`.
-- Lambdas `x => e`, `(a, b) => e`, `fn() => e`; anonymous sink nodes; `use "file.ail2"` imports.
+- Lambdas `x => e`, `(a, b) => e`, `fn() => e`; anonymous sink nodes; `use "file.ail"` imports.
 - Exact i64 integer arithmetic with checked overflow fallback to f64; JSON ints stay exact.
 - Direct recursion in lambda nodes (`fact = n => ... fact(n-1)`); `attempt(thunk, handler)` error recovery with `{code, msg, node}` maps.
 - `and/or/not` aliases; structured JSON errors with line/column and did-you-mean; `E_EFFECT` static checks for write/write, read/write and glob-directory conflicts.
@@ -1892,16 +1906,16 @@
   - Unit tests against Python zlib/gzip fixtures and Python zipfile validation; new interp+AOT integration test.
 - **HTTPS server + mutual TLS**: `http_serve` accepts `{tls_cert, tls_key, tls_client_ca}` (PEM) and serves HTTPS through a shared dynamic-OpenSSL `SSL_CTX` with `SSL_accept` per connection; mTLS requires client certs verified against `tls_client_ca`; request map includes `tls` bool and result includes `tls`; client options `cert_file`/`key_file` present client certificates for mTLS (curl fallback uses `--cert`/`--key`); TLS read errors map to `E_TLS`.
 - **Built-in TLS (`https://`)**: native HTTPS client via runtime-dynamic OpenSSL (`dlopen`/`LoadLibraryA`, zero Cargo deps): TLS handshake, SNI, system CA trust store (`SSL_CERT_FILE`/`SSL_CERT_DIR`), hostname + IP-SAN verification, `verify_tls` opt-out, `ca_file`/`ca_path`, `E_TLS` errors. Works for `http_request`/`http_get`/`http_post`/`http_download` and redirects in interpreter and AOT; falls back to curl only when OpenSSL is absent. Added fixture HTTPS server/cert and interp+AOT TLS integration test.
-- **Modules/packages + migration suite (roadmap step 8)**: `use "mod" as alias` namespaces (`alias::name`, qualified identifiers, internal reference rewriting, multiple aliases of one module); nearest-ancestor `ail2.json` manifest dependency resolution; `ail2 add <alias> <file-or-dir>` copies modules into `vendor/` and updates manifest; 4 Python↔AIL-2 migration pairs in `examples/migrations/` with `compare.py` (exact JSON parity) and `docs/MIGRATION.md` reporting LOC/token counts and gaps.
-- **Diagnostics/tooling (roadmap step 7)**: JSON errors include `"deps"` with transitive plan dependency names in interpreter and AOT; `ail2 test <file-or-dir>...` runs plans as a test suite and emits a JSON summary (recursive `*.ail2` discovery); `ail2 fmt [--write|-w] [--check] <file>` canonical AST printer (round-trips; drops comments); `ail2 repl` line REPL with assignments/typed assignments/expressions/`:env`/`:plan`/`:reset`/`:quit`; AOT binaries honor `AIL2_TRACE=path.jsonl` emitting per-node `{node, deps, ms}` lines. New `docs/TOOLING.md`.
+- **Modules/packages + migration suite (roadmap step 8)**: `use "mod" as alias` namespaces (`alias::name`, qualified identifiers, internal reference rewriting, multiple aliases of one module); nearest-ancestor `ail.json` manifest dependency resolution; `ail add <alias> <file-or-dir>` copies modules into `vendor/` and updates manifest; 4 Python↔AIL migration pairs in `examples/migrations/` with `compare.py` (exact JSON parity) and `docs/MIGRATION.md` reporting LOC/token counts and gaps.
+- **Diagnostics/tooling (roadmap step 7)**: JSON errors include `"deps"` with transitive plan dependency names in interpreter and AOT; `ail test <file-or-dir>...` runs plans as a test suite and emits a JSON summary (recursive `*.ail` discovery); `ail fmt [--write|-w] [--check] <file>` canonical AST printer (round-trips; drops comments); `ail repl` line REPL with assignments/typed assignments/expressions/`:env`/`:plan`/`:reset`/`:quit`; AOT binaries honor `AIL_TRACE=path.jsonl` emitting per-node `{node, deps, ms}` lines. New `docs/TOOLING.md`.
 - **Streaming/interactive I/O (roadmap step 6)**: random-access files (`file_stat`, `read_bytes_range`, `write_bytes_at`, `read_lines`, optional `read_stdin_bytes(max)`); process streaming `exec_stream`/`sh_stream` with piped stdin (`input` string/bytes), `env`, `cwd`, per-line `on_line` callbacks, concurrent stdout/stderr draining and binary outputs (`out_bytes`/`err_bytes`); `http_download` streams responses to disk (native plain HTTP, curl for https, redirects, 4 GiB cap); server responses accept `body_file` to stream a file with metadata `Content-Length`.
 - **Crypto/compression suite (roadmap step 5)**: `sha512`; `ct_equal`; `random_bytes` (OS CSPRNG); pure-Rust AES-128/192/256 with `aes_gcm_encrypt`/`aes_gcm_decrypt` (12-byte random nonce default, AAD, 16-byte tag, auth failure `E_CRYPTO`) and `aes_cbc_encrypt`/`aes_cbc_decrypt` (PKCS#7); gzip via dynamic zlib `gzopen/gzwrite/gzread/gzclose` (`gzip_compress`/`gzip_decompress`/`gzip_compress_bytes`/`gzip_decompress_bytes`).
 - **Regex/time depth (roadmap step 4)**: pure-Rust regex supports positive/negative lookahead and lookbehind (`(?=)`, `(?!)`, `(?<=)`, `(?<!)`), named groups (`(?P<name>...)`/`(?<name>...)`), named backrefs (`\k<name>`), `re_match(...).named` map, and `${name}` in `re_replace`. Dates accept fixed timezone offsets: `date_format(ms, fmt, tz_offset_min)` yields local fields and `%z`/`%:z`; `date_parts(ms, offset)` adds `tz_offset_min`; `date_from_parts` accepts `tz_offset_min`.
 - **Production HTTP (roadmap step 3)**: native std HTTP/1.1 client for plain `http://` (`http_request`/`http_get`/`http_post`; no curl/process; Content-Length + chunked responses, binary `body_bytes`, lowercased response `headers`, relative/dot-segment redirect resolution, `follow_redirects`/`max_redirects`, timeouts; `https://` still delegates to curl). `http_serve` rewritten as thread-per-connection concurrent server with HTTP/1.1 keep-alive, pipelined request buffering, chunked request bodies (extensions/trailers), idle timeout, 16 MB body cap, `Connection` handling, and request `version`; response build skips user Connection/Transfer-Encoding headers.
 - **HTML/XML DOM parsing (roadmap step 2)**: `html_parse` (lenient HTML with void tags, auto-close, comments, raw script/style, entity decoding, lowercased names) and `xml_parse` (strict `E_XML` errors, CDATA, duplicate-attribute checks) return `{tag, attrs, children}` trees; `html_select`/`xml_find` support comma alternatives and descendant compound selectors (`tag`, `*`, `#id`, `.class`, `[attr]`, `[attr=value]`); `node_text` and `node_attr` helpers.
 - **Binary data support (roadmap step 1)**: new `bytes` value/contract type sharing the `0xFFF0` tag via a `MatrixData.bytes` discriminator (no tag-space cost); `len/get/has/index/equality/validate/json(base64)/str/type/print` support. Builtins: `bytes_from_text`, `bytes_to_text`, `bytes_to_text_lossy`, `bytes_from_ints`, `bytes_to_ints`, `bytes_slice`, `bytes_concat`, `read_bytes`, `write_bytes`, `append_bytes`, `read_stdin_bytes`, `b64_decode_bytes`, `hex_decode_bytes`, `zlib_compress_bytes`, `zlib_decompress_bytes`; `b64_encode`/`hex_encode`/`sha256`/`hmac_sha256`/`zlib_compress` accept bytes or strings; SQLite binds/queries BLOB as bytes; HTTP req/resp carry raw `body_bytes` with binary response support. Roadmap table in `docs/ROADMAP.md`.
-- **Stdlib expansion (`src/stdlib.rs`, embedded in AOT, shared by interpreter and AOT)**: pure-Rust regex engine (`re_test/re_find/re_find_all/re_match/re_replace/re_split`, groups/backrefs/lazy quantifiers/2M-step budget); UTC dates (`date_parse/date_format/date_parts/date_from_parts/date_add/date_diff/now_ms`); CSV (`csv_parse/csv_records/csv_write`, quoted/multiline/typed fields); SQLite via runtime dynamic loading (`sqlite_query/sqlite_exec/sqlite_batch`, positional/named params, JSON binding, BLOB base64, transactions/rollback); HTTP server (`http_serve`, request maps, JSON responses, 404/500 handling, `max_requests`) and configurable client `http_request`; zlib compression via runtime dynamic loading; SHA-256/HMAC-SHA256/base64/hex; URL/query parsing; HTML text/escape/links helpers; CLI (`args/cli/arg`, `read_stdin/read_line`), structured `log/debug/fail/exit`, file utilities (`append_file/list_dir/remove_file/rename/copy_file/temp_dir/file_size`); explicit sequencing `seq([fn() => ...])`. `ail2 run` forwards script args after `--`; AOT binaries receive argv. `use` resolves relative + `AIL2_PATH` with `.ail2` auto-extension and diamond dedup; SQLite effects join `E_EFFECT` checks. 51 integration tests.
-- AI-proposed features: `verify_eq(actual, expected, opts?)` with expected/got JSON in errors; `validate(value, schema)` returning `{ok, errors}` with JSON-ish paths; parallel `gather([fn() => ...], {on_error: "fail"|"collect"})`; sequential `transaction([fn() => ...], {rollback: fn})`; hole annotations `?{T, hint: "...", must: expr}` (hint via `AIL2_HINT`, must checked at runtime/AOT/resolution).
+- **Stdlib expansion (`src/stdlib.rs`, embedded in AOT, shared by interpreter and AOT)**: pure-Rust regex engine (`re_test/re_find/re_find_all/re_match/re_replace/re_split`, groups/backrefs/lazy quantifiers/2M-step budget); UTC dates (`date_parse/date_format/date_parts/date_from_parts/date_add/date_diff/now_ms`); CSV (`csv_parse/csv_records/csv_write`, quoted/multiline/typed fields); SQLite via runtime dynamic loading (`sqlite_query/sqlite_exec/sqlite_batch`, positional/named params, JSON binding, BLOB base64, transactions/rollback); HTTP server (`http_serve`, request maps, JSON responses, 404/500 handling, `max_requests`) and configurable client `http_request`; zlib compression via runtime dynamic loading; SHA-256/HMAC-SHA256/base64/hex; URL/query parsing; HTML text/escape/links helpers; CLI (`args/cli/arg`, `read_stdin/read_line`), structured `log/debug/fail/exit`, file utilities (`append_file/list_dir/remove_file/rename/copy_file/temp_dir/file_size`); explicit sequencing `seq([fn() => ...])`. `ail run` forwards script args after `--`; AOT binaries receive argv. `use` resolves relative + `AIL_PATH` with `.ail` auto-extension and diamond dedup; SQLite effects join `E_EFFECT` checks. 51 integration tests.
+- AI-proposed features: `verify_eq(actual, expected, opts?)` with expected/got JSON in errors; `validate(value, schema)` returning `{ok, errors}` with JSON-ish paths; parallel `gather([fn() => ...], {on_error: "fail"|"collect"})`; sequential `transaction([fn() => ...], {rollback: fn})`; hole annotations `?{T, hint: "...", must: expr}` (hint via `AIL_HINT`, must checked at runtime/AOT/resolution).
 - Collection builtins: `put(m, k, v)`, `merge(m1, m2, ...)`, `entries(m)` (sorted `[k, v]` pairs), `values(m)` (values in key order, also accepts lists), `get_or(m, k, default)`, `update(m, k, default, fn)`, `stop(value)` / `continue(value)` markers for `fold_while` (bare `nil` still stops keeping previous acc), and 4-arg predicate form `fold_while(xs, init, pred, fn)`.
 - Local expression bindings: `let x = expr in body`.
 - Rust implementation, zero third-party deps, bytecode VM for lambdas/`when`/holes, persistent `fold` numeric specialization.
@@ -1909,7 +1923,7 @@
 - Cross-platform shell (cmd /C on Windows), Windows cross-build (`x86_64-pc-windows-gnu`), verified on Windows 11.
 
 ### AOT
-- `ail2 build plan.ail2 -o out [--holes h.json]` compiles plans to standalone native binaries via rustc backend with embedded runtime.
+- `ail build plan.ail -o out [--holes h.json]` compiles plans to standalone native binaries via rustc backend with embedded runtime.
 - Inline loops for literal callbacks (`map/filter/fold/all/any/find/find_index/flat_map`), integer fast paths, fused `sum(range)` / `fold(range)` / `map(range)` / `filter(range)` with checked overflow fallback, parallel layers via scoped threads.
 
 ### Verification

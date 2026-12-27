@@ -219,7 +219,7 @@ fn sb_net_allowed(pol: &SandboxPolicy, host: &str, port: u16) -> bool {
 }
 
 fn sb_deny(kind: &str, target: &str, node: &str) -> AilError {
-    err("E_SANDBOX", format!("sandbox denied {kind}: {target} (not covered by the active policy; grant it via --sandbox / AIL2_SANDBOX or sandbox_set before any side effect)"), node)
+    err("E_SANDBOX", format!("sandbox denied {kind}: {target} (not covered by the active policy; grant it via --sandbox / AIL_SANDBOX or sandbox_set before any side effect)"), node)
 }
 
 pub fn sandbox_check_read(path: &str, node: &str) -> Result<(), AilError> {
@@ -495,7 +495,7 @@ pub fn sandbox_install_json(raw: &str, node: &str) -> Result<Value, AilError> {
 }
 
 pub fn sandbox_init_env() -> Result<Option<Value>, AilError> {
-    match std::env::var("AIL2_SANDBOX") {
+    match std::env::var("AIL_SANDBOX") {
         Ok(raw) if !raw.trim().is_empty() => {
             let text = if let Some(path) = raw.trim().strip_prefix('@') {
                 std::fs::read_to_string(path).map_err(|e| err("E_SANDBOX", format!("cannot read sandbox policy file {path}: {e}"), "sandbox"))?
@@ -3625,7 +3625,7 @@ fn tar_build_header(name: &str, prefix: &str, size: usize, mtime: i64, typeflag:
     h[345..345 + pb.len().min(155)].copy_from_slice(&pb[..pb.len().min(155)]);
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
-    h[265..269].copy_from_slice(b"ail2");
+    h[265..269].copy_from_slice(b"ail\0");
     let mut sum: u64 = 0;
     for &b in h.iter() { sum += b as u64; }
     let ck = format!("{:06o}\0 ", sum);
@@ -3709,7 +3709,7 @@ fn b_tar_create(args: &[Value], node: &str) -> Result<Value, AilError> {
         };
         if need_pax {
             let rec = tar_pax_record("path", &name);
-            let pax_hdr = tar_build_header("PaxHeaders/ail2", "", rec.len(), mtime, b'x');
+            let pax_hdr = tar_build_header("PaxHeaders/ail", "", rec.len(), mtime, b'x');
             out.extend_from_slice(&pax_hdr);
             out.extend_from_slice(&rec);
             let pad = (512 - (rec.len() % 512)) % 512;
@@ -4409,7 +4409,7 @@ fn b_zlib_decompress(args: &[Value], node: &str) -> Result<Value, AilError> {
 
 fn gzip_temp_path() -> std::path::PathBuf {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    std::env::temp_dir().join(format!("ail2_gzip_{}_{}.gz", std::process::id(), stamp))
+    std::env::temp_dir().join(format!("ail_gzip_{}_{}.gz", std::process::id(), stamp))
 }
 
 fn gzip_compress_raw(data: &[u8], node: &str) -> Result<Vec<u8>, AilError> {
@@ -4810,7 +4810,7 @@ fn http_connect_tcp(host: &str, port: u16, timeout_s: i64) -> Result<std::net::T
 
 fn multipart_boundary() -> String {
     let b = random_bytes_raw(12).unwrap_or_else(|_| (0..12u8).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect());
-    let mut s = String::from("----ail2boundary");
+    let mut s = String::from("----ailboundary");
     for x in b { s.push_str(&format!("{x:02x}")); }
     s
 }
@@ -5309,7 +5309,7 @@ fn b_ws_exchange(args: &[Value], node: &str) -> Result<Value, AilError> {
     } else { HttpStream::Plain(tcp) };
     use std::io::Write;
     let key = ws_random_key().map_err(|e| ws_err_from(e, node))?;
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: ail2\r\n", http_host_header(&host, port, &scheme));
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: ail\r\n", http_host_header(&host, port, &scheme));
     for (k, v) in &headers {
         let lk = k.to_ascii_lowercase();
         if matches!(lk.as_str(), "host" | "upgrade" | "connection" | "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions" | "sec-websocket-protocol") { continue; }
@@ -5677,7 +5677,7 @@ fn b_ws_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Res
                 let ad = allow_deflate;
                 let aps = allowed_subprotocols.clone();
                 let pol = policy.clone();
-                match std::thread::Builder::new().name("ail2-ws".to_string()).spawn(move || {
+                match std::thread::Builder::new().name("ail-ws".to_string()).spawn(move || {
                     ws_serve_conn(stream, h, n, hs, timeout_ms, max_messages, mc, tc, ad, aps, pol);
                 }) {
                     Ok(jh) => handles.push(jh),
@@ -6247,7 +6247,7 @@ fn h2_request_headers(host: &str, port: u16, path: &str, scheme: &str, method: &
         if lk == "accept" { has_accept = true; }
         out.push((lk, v.clone()));
     }
-    if !has_ua { out.push(("user-agent".to_string(), "ail2".to_string())); }
+    if !has_ua { out.push(("user-agent".to_string(), "ail".to_string())); }
     if !has_accept { out.push(("accept".to_string(), "*/*".to_string())); }
     if let Some(n) = body_len { out.push(("content-length".to_string(), n.to_string())); }
     out
@@ -6816,7 +6816,7 @@ fn http_proxy_for(explicit_present: bool, explicit: Option<&Value>, scheme: &str
 fn http_proxy_connect_tunnel(mut tcp: std::net::TcpStream, px: &HttpProxy, host: &str, port: u16) -> Result<std::net::TcpStream, String> {
     use std::io::{Read, Write};
     let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-    let mut creq = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: ail2\r\n");
+    let mut creq = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: ail\r\n");
     if let Some(a) = &px.auth { creq.push_str(&format!("Proxy-Authorization: {a}\r\n")); }
     creq.push_str("\r\n");
     tcp.write_all(creq.as_bytes()).map_err(|e| format!("proxy CONNECT write: {e}"))?;
@@ -6880,7 +6880,7 @@ fn http_native_once(host: &str, port: u16, path: &str, scheme: &str, method: &st
         return http2_client_request(&mut stream, host, port, path, scheme, method, headers, body, timeout_s);
     }
     let req_target = http_request_target(path, scheme, host, port, proxy);
-    let mut req = format!("{method} {req_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail2\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
+    let mut req = format!("{method} {req_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
     if proxy.is_some() && !is_https {
         if let Some(a) = proxy.and_then(|p| p.auth.as_ref()) { req.push_str(&format!("Proxy-Authorization: {a}\r\n")); }
     }
@@ -7121,7 +7121,7 @@ fn sandbox_check_url_net(url: &str, node: &str) -> Result<(), AilError> {
 fn http_curl_request(url: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, decompress: bool, node: &str) -> Result<Value, AilError> {
     sandbox_check_url_net(url, node)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let base = std::env::temp_dir().join(format!("ail2_http_{}_{}", std::process::id(), stamp));
+    let base = std::env::temp_dir().join(format!("ail_http_{}_{}", std::process::id(), stamp));
     let hdr_path = base.with_extension("hdr");
     let body_path = base.with_extension("body");
     let in_path = base.with_extension("in");
@@ -7223,7 +7223,7 @@ fn http_connect_and_head(host: &str, port: u16, path: &str, scheme: &str, method
         HttpStream::Plain(tcp)
     };
     let req_target = http_request_target(path, scheme, host, port, proxy);
-    let mut req = format!("{method} {req_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail2\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
+    let mut req = format!("{method} {req_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ail\r\nAccept: */*\r\nConnection: close\r\n", http_host_header(host, port, scheme));
     if proxy.is_some() && !is_https {
         if let Some(a) = proxy.and_then(|p| p.auth.as_ref()) { req.push_str(&format!("Proxy-Authorization: {a}\r\n")); }
     }
@@ -7353,7 +7353,7 @@ fn http_native_download(url: &str, path: &str, method: &str, headers: &[(String,
 fn http_curl_download(url: &str, path: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout_s: i64, tls: &TlsOptions, node: &str) -> Result<Value, AilError> {
     sandbox_check_url_net(url, node)?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let base = std::env::temp_dir().join(format!("ail2_dl_{}_{}", std::process::id(), stamp));
+    let base = std::env::temp_dir().join(format!("ail_dl_{}_{}", std::process::id(), stamp));
     let hdr_path = base.with_extension("hdr");
     let in_path = base.with_extension("in");
     if let Some(parent) = std::path::Path::new(path).parent() {
@@ -8841,7 +8841,7 @@ fn tz_find_file(name: &str) -> Option<std::path::PathBuf> {
 }
 
 fn tz_load_zone(name: &str) -> Result<TzData, String> {
-    let force_builtin = std::env::var_os("AIL2_TZ_BUILTIN").is_some();
+    let force_builtin = std::env::var_os("AIL_TZ_BUILTIN").is_some();
     if !force_builtin {
         if let Some(p) = tz_find_file(name) {
             let bytes = std::fs::read(&p).map_err(|e| format!("cannot read time zone {name:?}: {e}"))?;
@@ -11288,7 +11288,7 @@ fn dyn_open_names(names: &[&[u8]]) -> Option<usize> {
             // OpenSSL / zlib DLLs are not part of Windows; look in common install
             // locations (Git for Windows, MSYS2, OpenSSL, Python, PATH, exe dir).
             let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-            for var in ["AIL2_DLL_DIR", "AIL2_BUNDLED_DLL_DIR"] {
+            for var in ["AIL_DLL_DIR", "AIL_BUNDLED_DLL_DIR"] {
                 if let Ok(v) = std::env::var(var) {
                     for part in v.split(';') { if !part.trim().is_empty() { dirs.push(std::path::PathBuf::from(part.trim())); } }
                 }
@@ -14824,7 +14824,7 @@ fn sd_env_quote(v: &str) -> String {
 fn b_systemd_unit(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("systemd_unit", args, 1, 1, node)?;
     let m = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "systemd_unit: opts must be a map", node))?;
-    let raw_name = m.get("name").and_then(|v| v.as_str_ref()).unwrap_or("ail2-app");
+    let raw_name = m.get("name").and_then(|v| v.as_str_ref()).unwrap_or("ail-app");
     let name = raw_name.strip_suffix(".service").unwrap_or(raw_name);
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
         return Err(err("E_TYPE", format!("systemd_unit: invalid unit name `{raw_name}` (letters, digits, -, _, . only)"), node));
@@ -14856,7 +14856,7 @@ fn b_systemd_unit(args: &[Value], node: &str) -> Result<Value, AilError> {
         exec_line = Some(cmd.to_string());
     }
     let exec_line = exec_line.ok_or_else(|| err("E_TYPE", "systemd_unit: opts requires one of plan, binary, command", node))?;
-    let desc = m.get("description").and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| format!("AIL-2 service {name}"));
+    let desc = m.get("description").and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| format!("AIL service {name}"));
     let after: Vec<String> = match m.get("after") {
         None => vec!["network.target".to_string()],
         Some(v) if v.is_nil() => vec!["network.target".to_string()],
@@ -14879,7 +14879,7 @@ fn b_systemd_unit(args: &[Value], node: &str) -> Result<Value, AilError> {
         }
     };
     let mut out = String::new();
-    out.push_str("# Generated by AIL-2 systemd_unit\n");
+    out.push_str("# Generated by AIL systemd_unit\n");
     out.push_str("[Unit]\n");
     out.push_str(&format!("Description={}\n", desc.replace('%', "%%")));
     if !after.is_empty() { out.push_str(&format!("After={}\n", after.join(" "))); }
@@ -16065,7 +16065,7 @@ impl HttpPolicy {
             } else { false };
             if !ok {
                 let mut hs = json_ct();
-                hs.push(("WWW-Authenticate".to_string(), "Bearer realm=\"ail2\"".to_string()));
+                hs.push(("WWW-Authenticate".to_string(), "Bearer realm=\"ail\"".to_string()));
                 return Some((401, hs, http_json_error("unauthorized")));
             }
         }
@@ -16323,7 +16323,7 @@ fn b_http_serve(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> R
                 let ct = counter.clone();
                 let tc = tls_ctx.clone();
                 let pol = policy.clone();
-                match std::thread::Builder::new().name("ail2-http".to_string()).spawn(move || {
+                match std::thread::Builder::new().name("ail-http".to_string()).spawn(move || {
                     http_serve_conn(stream, h, n, hs, timeout_ms, ct, max_requests, tc, pol);
                 }) {
                     Ok(jh) => handles.push(jh),
@@ -16763,7 +16763,7 @@ fn ffi_load_lib() -> Result<FfiLib, String> {
             r"C:\msys64\usr\bin\libffi-8.dll".into(),
             r"C:\msys2\mingw64\bin\libffi-8.dll".into(),
         ];
-        if let Ok(p) = std::env::var("AIL2_LIBFFI") { cands.insert(0, p); }
+        if let Ok(p) = std::env::var("AIL_LIBFFI") { cands.insert(0, p); }
         if let Ok(pf) = std::env::var("ProgramFiles") {
             cands.push(format!(r"{pf}\Git\mingw64\bin\libffi-8.dll"));
             cands.push(format!(r"{pf}\Git\usr\bin\libffi-8.dll"));
@@ -16778,7 +16778,7 @@ fn ffi_load_lib() -> Result<FfiLib, String> {
             if !h.is_null() { handle = h as usize; break; }
         }
         if handle == 0 {
-            return Err("ffi: libffi runtime DLL not found on Windows (set AIL2_LIBFFI or install Git for Windows / libffi-8.dll); needed for ffi_call structs/callbacks/mixed arguments".into());
+            return Err("ffi: libffi runtime DLL not found on Windows (set AIL_LIBFFI or install Git for Windows / libffi-8.dll); needed for ffi_call structs/callbacks/mixed arguments".into());
         }
         let need = |n: &str| -> Result<usize, String> {
             ffi_dlsym_opt(handle, n).ok_or_else(|| format!("ffi: libffi is missing symbol {n}"))
@@ -17515,12 +17515,12 @@ fn b_daemonize(args: &[Value], node: &str) -> Result<Value, AilError> {
             out_f.try_clone().map_err(|e| err("E_IO", format!("daemonize: {e}"), node))?
         } else { open_out(&stderr_path)? };
         let in_f = std::fs::File::open(&stdin_path).map_err(|e| err("E_IO", format!("daemonize: open {stdin_path}: {e}"), node))?;
-        let is_child = std::env::var("AIL2_DAEMON_CHILD").map(|v| v == "1").unwrap_or(false);
+        let is_child = std::env::var("AIL_DAEMON_CHILD").map(|v| v == "1").unwrap_or(false);
         if do_fork && !is_child {
             let exe = std::env::current_exe().map_err(|e| err("E_OS", format!("daemonize: current_exe: {e}"), node))?;
             let mut cmd = std::process::Command::new(exe);
             cmd.args(std::env::args_os().skip(1));
-            cmd.env("AIL2_DAEMON_CHILD", "1");
+            cmd.env("AIL_DAEMON_CHILD", "1");
             cmd.stdin(std::process::Stdio::from(in_f));
             cmd.stdout(std::process::Stdio::from(out_f));
             cmd.stderr(std::process::Stdio::from(err_f));
@@ -17603,15 +17603,15 @@ fn b_daemonize(args: &[Value], node: &str) -> Result<Value, AilError> {
             open_out(&stderr_path)?
         };
         let in_f = std::fs::File::open(&stdin_path).map_err(|e| err("E_IO", format!("daemonize: open {stdin_path}: {e}"), node))?;
-        let is_child = std::env::var("AIL2_DAEMON_CHILD").map(|v| v == "1").unwrap_or(false);
+        let is_child = std::env::var("AIL_DAEMON_CHILD").map(|v| v == "1").unwrap_or(false);
         if do_fork && !is_child {
             // Re-exec ourselves detached: forking a threaded runtime is unsafe, so spawn a fresh
-            // process running the same plan with AIL2_DAEMON_CHILD=1 (its `daemonize()` is a no-op).
+            // process running the same plan with AIL_DAEMON_CHILD=1 (its `daemonize()` is a no-op).
             // Call `daemonize()` first in the plan: earlier nodes run again in the daemon.
             let exe = std::env::current_exe().map_err(|e| err("E_OS", format!("daemonize: current_exe: {e}"), node))?;
             let mut cmd = std::process::Command::new(exe);
             cmd.args(std::env::args_os().skip(1));
-            cmd.env("AIL2_DAEMON_CHILD", "1");
+            cmd.env("AIL_DAEMON_CHILD", "1");
             cmd.stdin(std::process::Stdio::from(in_f));
             cmd.stdout(std::process::Stdio::from(out_f));
             cmd.stderr(std::process::Stdio::from(err_f));
@@ -19273,7 +19273,7 @@ fn b_task(args: &[Value], node: &str, holes: &HashMap<String, Value>) -> Result<
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (cancel_t, done_t) = (cancel.clone(), done.clone());
     let h = std::thread::Builder::new()
-        .name("ail2-task".into())
+        .name("ail-task".into())
         .stack_size(8 << 20)
         .spawn(move || -> TaskResult {
             let _scope = enter_cancel_scope(cancel_t);
@@ -21390,7 +21390,7 @@ fn watch_add_watch(fd: i32, path: &str, recursive: bool, wd_paths: &mut HashMap<
 }
 
 // Portable polling watcher: used when inotify is unavailable (non-Linux) or when
-// AIL2_WATCH_POLL=1 forces it (tests on Linux). Handles are offset by POLL_WATCH_BASE.
+// AIL_WATCH_POLL=1 forces it (tests on Linux). Handles are offset by POLL_WATCH_BASE.
 const POLL_WATCH_BASE: i64 = 1_000_000_000;
 
 #[derive(Clone)]
@@ -21607,7 +21607,7 @@ fn b_watch_dir(args: &[Value], node: &str) -> Result<Value, AilError> {
     let path = sarg("watch_dir", args, 0, node)?.to_string();
     sandbox_check_read(&path, node)?;
     let recursive = args.get(1).and_then(|v| v.as_map_ref()).and_then(|m| m.get("recursive")).map(|v| v.truthy()).unwrap_or(false);
-    let force_poll = std::env::var("AIL2_WATCH_POLL").map(|v| v == "1").unwrap_or(false);
+    let force_poll = std::env::var("AIL_WATCH_POLL").map(|v| v == "1").unwrap_or(false);
     if cfg!(not(target_os = "linux")) || force_poll {
         return poll_watch_new(&path, recursive, node);
     }
@@ -24169,7 +24169,7 @@ mod tls_crypto_tests {
         assert_eq!(sig.len(), n.len() * 4);
         let e = big_from_be(&[1, 0, 1]);
         rsa_verify_pss(&n, &e, TlsHash::Sha256, msg, &sig, 32).unwrap();
-        let dir = std::env::temp_dir().join(format!("ail2_rsapss_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ail_rsapss_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("msg"), msg).unwrap();
         std::fs::write(dir.join("sig"), &sig).unwrap();

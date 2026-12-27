@@ -1,6 +1,0 @@
-# Real task 2: fetch a URL, check the response, persist a small report.
-# (Needs curl; run only where network is available.)
-r = sh("curl -fsSL --max-time 10 https://example.com")
-ok_status = verify(r["code"] == 0, "curl failed: " + r["err"])
-has_html = verify(contains(r["out"], "<html"), "response is not HTML")
-report = write_file("/tmp/ail2-http-report.json", json({bytes: len(r["out"]), ok: r["code"] == 0}))

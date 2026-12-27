@@ -1,8 +1,8 @@
-# AI availability evaluation v4 — new capabilities (AIL-2 only)
+# AI availability evaluation v4 — new capabilities (AIL only)
 
 Date: 2026-12-27. Script: `experiment/eval_v4.py`; raw records: `experiment/eval_v4_all.json`.
 
-Prompt: updated compact AIL-2 cheat sheet (`SYSTEM` in `eval_v4.py`) covering plan-graph syntax, HTTP server/client + task/await retry, SQLite, std/image, std/gui, regex, CSV. Each case allows up to 3 attempts with real `ail2 run` feedback; validator runs the real release binary and inspects stdout / files / SQLite DB.
+Prompt: updated compact AIL cheat sheet (`SYSTEM` in `eval_v4.py`) covering plan-graph syntax, HTTP server/client + task/await retry, SQLite, std/image, std/gui, regex, CSV. Each case allows up to 3 attempts with real `ail run` feedback; validator runs the real release binary and inspects stdout / files / SQLite DB.
 
 | model | passed | completed tasks | first-attempt | completion tokens | notes |
 |---|---|---|---|---|---|
@@ -25,7 +25,7 @@ Total completed cases: 18, passed: 12 (67%).
 
 ## Findings
 
-- New-capability tasks are mostly solvable in AIL with a cheat sheet: HTTP server/client (`t8_http`) 2/3 completed models, SQLite (`t9_sqlite`) 3/3, PNG image (`t10_image`) 4/4, regex+CSV (`t12_regex_csv`) 3/3. The existing 7 basic tasks were 20/20 AIL across the same four models in `multi_model_final_ail2_v3.json`.
+- New-capability tasks are mostly solvable in AIL with a cheat sheet: HTTP server/client (`t8_http`) 2/3 completed models, SQLite (`t9_sqlite`) 3/3, PNG image (`t10_image`) 4/4, regex+CSV (`t12_regex_csv`) 3/3. The existing 7 basic tasks were 20/20 AIL across the same four models in `multi_model_final_ail_v3.json`.
 - `std/gui` (`t11_gui`) failed for all four models: the shared root cause is `gui_dispatch(app, action, payload)` requiring an explicit third `nil` argument — models naturally call it with 2 args (`E_ARITY: lambda expects 3 args, got 2`). Error messages are clear/self-repairable, but 3 attempts were not enough in this prompt setup. Candidate fixes: arity-tolerant `gui_dispatch` AIL wrapper (e.g., a builtin or a 2-arg alias `gui_dispatch1`/`gui_click`), or a one-line prompt example "(always pass nil payload)". AIL has no optional lambda parameters by design.
 - SQLite effect ordering is still a friction point: models must put write+read on the same path in one node via `seq([...])` or hit `E_EFFECT`; the static error text points to the fix, one deepseek-flash attempt recovered after retry (`t9_sqlite` passed on attempt 2).
 - Completion-token cost varies widely by model/provider on these multi-step API tasks (~2.6k/task deepseek-flash vs 10–16k/task for some models), and two providers returned API-level failures (Kimi HTTP 400 on an empty assistant retry message; deepseek-v4-pro very slow/no code block). This is provider behaviour, not AIL runtime failure.

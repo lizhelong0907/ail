@@ -1,0 +1,136 @@
+# std/stats.ail — descriptive statistics, distributions and linear regression (pure AIL).
+#   use "std/stats" as st
+#   st::mean(xs), st::median(xs), st::mode(xs), st::quantile(xs, p), st::percentile(xs, p)
+#   st::variance(xs, ddof), st::stddev(xs, ddof)      ddof = 0 (population) or 1 (sample)
+#   st::covariance(xs, ys, ddof), st::correlation(xs, ys)
+#   st::linreg(xs, ys) -> {slope, intercept, r2, n}
+#   st::histogram(xs, bins) -> {edges, counts}
+#   st::zscore(xs), st::moving_average(xs, window)
+#   st::normal_pdf(x, mu, sigma), st::normal_cdf(z), st::erf(x)
+# Errors: fail(..., "stats") -> E_STATS.
+
+_st_need = (ok, msg) => when ok { true => true, false => fail("stats: " + msg, "stats") }
+
+sum = xs => fold(xs, 0, fn(acc, x) => acc + x)
+
+mean = xs => (
+  let _ = _st_need(len(xs) > 0, "mean: empty list") in
+  fold(xs, 0, fn(acc, x) => acc + x) / len(xs)
+)
+
+median = xs => (
+  let n = len(xs) in
+  let _ = _st_need(n > 0, "median: empty list") in
+  let s = sort(xs) in
+  when n % 2 == 1 {
+    true => s[floor(n / 2)],
+    false => (s[n / 2 - 1] + s[n / 2]) / 2
+  }
+)
+
+mode = xs => (
+  let _ = _st_need(len(xs) > 0, "mode: empty list") in
+  let counts = fold(xs, {}, fn(m, x) => (let k = str(x) in put(m, k, get_or(m, k, 0) + 1))) in
+  let pairs = map(keys(counts), k => [int(k), counts[k]]) in
+  let best = fold(pairs, pairs[0], fn(acc, p) => when p[1] > acc[1] or (p[1] == acc[1] and p[0] < acc[0]) { true => p, _ => acc }) in
+  best[0]
+)
+
+quantile = (xs, p) => (
+  let n = len(xs) in
+  let _ = _st_need(n > 0 and p >= 0 and p <= 1, "quantile: need non-empty list and 0 <= p <= 1") in
+  let s = sort(xs) in
+  let pos = p * (n - 1) in
+  let lo = floor(pos) in
+  let hi = ceil(pos) in
+  let frac = pos - lo in
+  when lo == hi { true => s[lo], false => s[lo] + (s[hi] - s[lo]) * frac }
+)
+
+percentile = (xs, p) => quantile(xs, p / 100)
+
+variance = (xs, ddof) => (
+  let n = len(xs) in
+  let _ = _st_need(n - ddof > 0, "variance: need more observations than ddof") in
+  let m = mean(xs) in
+  fold(xs, 0, fn(acc, x) => acc + (x - m) * (x - m)) / (n - ddof)
+)
+
+stddev = (xs, ddof) => sqrt(variance(xs, ddof))
+
+covariance = (xs, ys, ddof) => (
+  let n = len(xs) in
+  let _ = _st_need(n == len(ys) and n - ddof > 0, "covariance: length mismatch or too few observations") in
+  let mx = mean(xs) in
+  let my = mean(ys) in
+  fold(range(n), 0, fn(acc, i) => acc + (xs[i] - mx) * (ys[i] - my)) / (n - ddof)
+)
+
+correlation = (xs, ys) => (
+  let _ = _st_need(len(xs) == len(ys) and len(xs) > 1, "correlation: need equal-length lists with >= 2 points") in
+  let sx = stddev(xs, 1) in
+  let sy = stddev(ys, 1) in
+  when sx == 0 or sy == 0 { true => fail("stats: correlation undefined for constant data", "stats"), _ => covariance(xs, ys, 1) / (sx * sy) }
+)
+
+linreg = (xs, ys) => (
+  let n = len(xs) in
+  let _ = _st_need(n == len(ys) and n >= 2, "linreg: need equal-length lists with >= 2 points") in
+  let sx = fold(xs, 0, fn(a, x) => a + x) in
+  let sy = fold(ys, 0, fn(a, y) => a + y) in
+  let sxx = fold(xs, 0, fn(a, x) => a + x * x) in
+  let syy = fold(ys, 0, fn(a, y) => a + y * y) in
+  let sxy = fold(range(n), 0, fn(a, i) => a + xs[i] * ys[i]) in
+  let den = n * sxx - sx * sx in
+  when den == 0 { true => fail("stats: linreg undefined (constant x)", "stats"), false => (
+    let slope = (n * sxy - sx * sy) / den in
+    let intercept = (sy - slope * sx) / n in
+    let rnum = n * sxy - sx * sy in
+    let rden = sqrt((n * sxx - sx * sx) * (n * syy - sy * sy)) in
+    let r = when rden == 0 { true => 0, false => rnum / rden } in
+    {slope: slope, intercept: intercept, r2: r * r, n: n}
+  )}
+)
+
+histogram = (xs, bins) => (
+  let n = len(xs) in
+  let _ = _st_need(n > 0 and bins > 0 and bins == floor(bins), "histogram: need non-empty list and positive integer bins") in
+  let lo = fold(xs, xs[0], fn(a, x) => when x < a { true => x, _ => a }) in
+  let hi = fold(xs, xs[0], fn(a, x) => when x > a { true => x, _ => a }) in
+  let width = when hi == lo { true => 1, false => (hi - lo) / bins } in
+  let counts = fold(xs, map(range(bins), fn(_) => 0), fn(cs, x) => (
+    let raw = floor((x - lo) / width) in
+    let idx = when raw >= bins { true => bins - 1, false => when raw < 0 { true => 0, _ => raw } } in
+    map(range(bins), fn(i) => cs[i] + when i == idx { true => 1, _ => 0 })
+  )) in
+  {edges: map(range(bins + 1), fn(i) => lo + i * width), counts: counts}
+)
+
+zscore = xs => (
+  let m = mean(xs) in
+  let s = stddev(xs, 0) in
+  when s == 0 { true => fail("stats: zscore undefined for constant data", "stats"), _ => map(xs, x => (x - m) / s) }
+)
+
+moving_average = (xs, window) => (
+  let n = len(xs) in
+  let _ = _st_need(window > 0 and window <= n, "moving_average: window must be 1..len(xs)") in
+  map(range(n - window + 1), fn(i) => mean(slice(xs, i, i + window)))
+)
+
+# Abramowitz & Stegun 7.1.26 approximation (|error| < 1.5e-7).
+erf = x => (
+  let sign = when x < 0 { true => -1, _ => 1 } in
+  let ax = abs(x) in
+  let t = 1 / (1 + 0.3275911 * ax) in
+  let y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-ax * ax) in
+  sign * y
+)
+
+normal_pdf = (x, mu, sigma) => (
+  let _ = _st_need(sigma > 0, "normal_pdf: sigma must be > 0") in
+  let z = (x - mu) / sigma in
+  exp(-0.5 * z * z) / (sigma * sqrt(2 * 3.141592653589793))
+)
+
+normal_cdf = z => 0.5 * (1 + erf(z / sqrt(2)))

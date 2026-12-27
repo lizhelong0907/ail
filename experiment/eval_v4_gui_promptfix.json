@@ -9,7 +9,7 @@
     "prompt_tokens": 4682,
     "failure": "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"app1\",\"line\":20,\"deps\":[\"app0\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"initial\",\"update_fn\",\"view_fn\"],\"msg\":\"lambda expects 3 args, got 2\"}",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 5 col 5: unexpected character: '.'\"}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail: line 5 col 5: unexpected character: '.'\"}",
       "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"view_fn\",\"line\":5,\"deps\":[],\"msg\":\"unbound name: gui_button\"}",
       "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"app1\",\"line\":20,\"deps\":[\"app0\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"initial\",\"update_fn\",\"view_fn\"],\"msg\":\"lambda expects 3 args, got 2\"}"
     ]

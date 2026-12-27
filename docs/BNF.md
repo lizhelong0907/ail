@@ -1,7 +1,7 @@
-# AIL-2 syntax — EBNF
+# AIL syntax — EBNF
 
 This is the normative grammar of the parser in `src/parser.rs` + `src/lexer.rs` (v0.1.0).
-AIL-2 has **no statement blocks**: every line of a plan is either a `use`, a `type`, a node
+AIL has **no statement blocks**: every line of a plan is either a `use`, a `type`, a node
 assignment (`name [: contract] = expr`) or a bare expression (an anonymous node).
 
 ```ebnf

@@ -20,7 +20,7 @@
     "prompt_tokens": 2633,
     "code": "db = \"/tmp/ail-eval4/eval.db\"\nres = seq([\n  fn() => mkdir(\"/tmp/ail-eval4\"),\n  fn() => sqlite_batch(db, [\n    \"DROP TABLE IF EXISTS items\",\n    \"CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)\",\n    {sql: \"INSERT INTO items(id, name, qty) VALUES (?, ?, ?)\", params: [1, \"apple\", 3]},\n    {sql: \"INSERT INTO items(id, name, qty) VALUES (?, ?, ?)\", params: [2, \"banana\", 2]},\n    {sql: \"INSERT INTO items(id, name, qty) VALUES (?, ?, ?)\", params: [3, \"cherry\", 5]}\n  ]),\n  fn() => sqlite_query(db, \"SELECT name, qty FROM items ORDER BY qty DESC LIMIT 2\"),\n  fn() => sqlite_query(db, \"SELECT SUM(qty) AS total FROM items\")\n])\nrows = res[2]\ntotal = res[3][0][\"total\"]\nverify(len(rows) == 2, \"expected 2 rows\")\nverify(rows[0][\"name\"] == \"cherry\", \"expected cherry first\")\nverify(rows[1][\"name\"] == \"apple\", \"expected apple second\")\nverify(total == 10, \"expected total quantity 10\")\nprint(json(total))\nprint(json(rows))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 2: expected `in` after let binding, got Newline\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail: line 2: expected `in` after let binding, got Newline\"}"
     ]
   },
   {
@@ -110,7 +110,7 @@
     "prompt_tokens": 2419,
     "failure": "api error: HTTP 400: {\"error\":{\"message\":\"Invalid request: the message at position 4 with role 'assistant' must not be empty\",\"type\":\"invalid_request_error\"}}",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 1 col 9: unexpected character: '.'\"}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail: line 1 col 9: unexpected character: '.'\"}",
       "no fenced code block"
     ]
   },
@@ -152,7 +152,7 @@
     "prompt_tokens": 4289,
     "failure": "exit code 10: {\"code\":\"E_VERIFY\",\"node\":\"_1\",\"line\":25,\"deps\":[\"after\",\"after1\",\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"state\",\"update_fn\",\"view_fn\"],\"msg\":\"verification failed: count should be 2\"}",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 29 col 1: unexpected character: '\\\\''\"}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail: line 29 col 1: unexpected character: '\\\\''\"}",
       "exit code 13: {\"code\":\"E_ARITY\",\"node\":\"after1\",\"line\":15,\"deps\":[\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"update_fn\",\"view_fn\"],\"msg\":\"lambda expects 3 args, got 2\"}",
       "exit code 10: {\"code\":\"E_VERIFY\",\"node\":\"_1\",\"line\":25,\"deps\":[\"after\",\"after1\",\"app\",\"gui::gui_app\",\"gui::gui_button\",\"gui::gui_dispatch\",\"gui::gui_label\",\"gui::gui_state\",\"gui::gui_window\",\"state\",\"update_fn\",\"view_fn\"],\"msg\":\"verification failed: count should be 2\"}"
     ]
@@ -167,7 +167,7 @@
     "prompt_tokens": 2309,
     "code": "use \"std/csv\" as csv\n\ntext = \"mail a@x.com, b@y.org, bad, c@z.net\"\npattern = \"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\\\.[a-zA-Z]{2,}\"\nemails = re_find_all(pattern, text)\nsorted_emails = sort(emails)\nverify(sorted_emails == [\"a@x.com\", \"b@y.org\", \"c@z.net\"], \"expected 3 sorted emails\")\n\nrows = [{email: \"a@x.com\", n: 1}, {email: \"b@y.org\", n: 2}, {email: \"c@z.net\", n: 3}]\ncsv_text = csv_write(rows)\nverify(contains(csv_text, \"a@x.com\"), \"csv missing a@x.com\")\nverify(contains(csv_text, \"3\"), \"csv missing 3\")\n\nout = json({emails: 3, has_csv: true})\nprint(out)",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 3 col 3: unexpected character: '\\\\''\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail: line 3 col 3: unexpected character: '\\\\''\"}"
     ]
   },
   {
@@ -180,7 +180,7 @@
     "prompt_tokens": 2886,
     "code": "srv = task(fn() => http_serve(18555, req => when req[\"path\"] {\n  \"/health\" => {\n    status: 200,\n    headers: {\"Content-Type\": \"application/json\"},\n    body: \"{\\\"ok\\\": true}\"\n  },\n  \"/sum\" => {\n    status: 200,\n    headers: {\"Content-Type\": \"application/json\"},\n    body: \"{\\\"sum\\\": 5050}\"\n  },\n  _ => {\n    status: 404,\n    headers: {\"Content-Type\": \"application/json\"},\n    body: \"{\\\"error\\\": \\\"not found\\\"}\"\n  }\n}, {host: \"127.0.0.1\", max_requests: 2}))\n\nhealth = loop_while(\n  nil,\n  fn(r) => r == nil,\n  fn(r) => when attempt(fn() => http_get(\"http://127.0.0.1:18555/health\"), e => nil) {\n    nil => when sleep_ms(50) { _ => nil },\n    v => stop(v)\n  }\n)\n\nsum_response = loop_while(\n  nil,\n  fn(r) => r == nil,\n  fn(r) => when attempt(fn() => http_get(\"http://127.0.0.1:18555/sum\"), e => nil) {\n    nil => when sleep_ms(50) { _ => nil },\n    v => stop(v)\n  }\n)\n\nhealth_json = parse_json(health[\"body\"])\nsum_json = parse_json(sum_response[\"body\"])\n\nverify(health[\"status\"] == 200, \"/health must return HTTP 200\")\nverify(sum_response[\"status\"] == 200, \"/sum must return HTTP 200\")\nverify(health_json[\"ok\"] == true, \"/health must return ok=true\")\nverify(sum_json[\"sum\"] == 5050, \"/sum must return sum=5050\")\n\nprint(\"OK\")\nprint(\"5050\")\n\nawait(srv)",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 37 col 3: unexpected character: '.'\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail: line 37 col 3: unexpected character: '.'\"}"
     ]
   },
   {
@@ -234,7 +234,7 @@
     "prompt_tokens": 2741,
     "code": "use \"std/csv\" as csv\n\ntext = \"mail a@x.com, b@y.org, bad, c@z.net\"\nemails = re_find_all(\"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}\", text)\n\nverify(len(emails) == 3, \"expected exactly 3 e-mail addresses\")\nverify(emails == sort(emails), \"e-mail addresses must be sorted\")\n\nrows = [\n  {email: \"a@x.com\", n: 1},\n  {email: \"b@y.org\", n: 2},\n  {email: \"c@z.net\", n: 3}\n]\ncsv_text = csv_write(rows)\n\nverify(contains(csv_text, \"a@x.com\"), \"CSV is missing a@x.com\")\nverify(contains(csv_text, \"3\"), \"CSV is missing 3\")\n\nhas_csv = contains(csv_text, \"a@x.com\") && contains(csv_text, \"3\")\nprint(json({emails: len(emails), has_csv: has_csv}))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail2: line 14 col 3: unexpected character: '.'\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval4/work/plan.ail: line 14 col 3: unexpected character: '.'\"}"
     ]
   }
 ]

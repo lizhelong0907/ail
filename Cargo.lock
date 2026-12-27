@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "ail2"
+name = "ail"
 version = "0.1.0"

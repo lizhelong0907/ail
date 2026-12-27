@@ -1,8 +1,8 @@
 # AI availability evaluation v7 — new capabilities (FFI, media, system, GUI, tensor, TLS, algorithm, multi-file)
 
-Date: 2026-12-27. Harness: `experiment/eval_v7.py` (real release `ail2 run`, local deterministic verifier,
+Date: 2026-12-27. Harness: `experiment/eval_v7.py` (real release `ail run`, local deterministic verifier,
 up to 3 repair attempts with real stdout/stderr feedback; 8 programs/files in a temp workspace).
-System prompt includes the new APIs; keys are read by `experiment/eval_v4.py` from `~/.config/ail2/keys.json` and never printed.
+System prompt includes the new APIs; keys are read by `experiment/eval_v4.py` from `~/.config/ail/keys.json` and never printed.
 Raw results: `experiment/eval_v7_results.json`; log: `experiment/eval_v7.log`.
 
 | task | capability | deepseek-flash | kimi-k2.7-code |
@@ -14,7 +14,7 @@ Raw results: `experiment/eval_v7_results.json`; log: `experiment/eval_v7.log`.
 | `t1_tensor` | Tensor: 200-step SGD linear fit y=2x+1 with tensor_backward/mse, OpenCL probe | pass (2 attempts) | fail (3 attempts) |
 | `n1_tls` | TLS: local HTTPS server start task + client ca_file verify/retry, JSON report | pass (2 attempts) | pass (3 attempts) |
 | `a1_algorithm` | Algorithm: Dijkstra distances from 0 on weighted graph with loop_while/fold | pass (2 attempts) | pass (3 attempts) |
-| `p1_multifile` | Multi-file project: mathutil.ail2 + stats.ail2 + main.ail2 reading numbers.txt | pass (1 attempt, first) | pass (1 attempt, first) |
+| `p1_multifile` | Multi-file project: mathutil.ail + stats.ail + main.ail reading numbers.txt | pass (1 attempt, first) | pass (1 attempt, first) |
 
 Totals: **12/16 passed** (75%); first-attempt success 6/16 (37.5%).
 - `deepseek-flash`: 7/8 passed, first-attempt 3/8, completion tokens 49233, prompt tokens 47154.

@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""AI availability evaluation v5: multi-file AIL-2 projects (model returns a JSON object
-mapping filename -> source, validator writes all files and runs `ail2 run main.ail2`).
+"""AI availability evaluation v5: multi-file AIL projects (model returns a JSON object
+mapping filename -> source, validator writes all files and runs `ail run main.ail`).
 Reuses provider/key handling from eval_v4.py."""
 import json, os, pathlib, re, shutil, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eval_v4 as v4
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-AIL2 = ROOT / "target" / "release" / "ail2"
+AIL = ROOT / "target" / "release" / "ail"
 OUT = ROOT / "experiment" / "eval_v5_results.json"
 LOG = ROOT / "experiment" / "eval_v5.log"
 BASE = pathlib.Path("/tmp/ail-eval5")
 
 SYSTEM = v4.SYSTEM + """
 
-Multi-file projects: the user asks for several files. Reply with ONE fenced ```json code block containing a JSON object mapping each relative filename to its complete AIL-2 source string, e.g. {"main.ail2": "use \\"util.ail2\\"\\n...", "util.ail2": "..."}. Do not use markdown fences inside the source strings. AIL local imports use `use "util.ail2"` (flat) or `use "util.ail2" as u` (namespace u::name). No other text outside the JSON block."""
+Multi-file projects: the user asks for several files. Reply with ONE fenced ```json code block containing a JSON object mapping each relative filename to its complete AIL source string, e.g. {"main.ail": "use \\"util.ail\\"\\n...", "util.ail": "..."}. Do not use markdown fences inside the source strings. AIL local imports use `use "util.ail"` (flat) or `use "util.ail" as u` (namespace u::name). No other text outside the JSON block."""
 
 TASKS = [
-    {"id": "p1_project_stats", "files": ["mathutil.ail2", "stats.ail2", "main.ail2"], "prompt": "Create a 3-file AIL-2 project (mathutil.ail2, stats.ail2, main.ail2) in the current directory. mathutil.ail2 must define is_prime(n) and sum_primes_below(limit) (sum of primes < limit). stats.ail2 must define mean(xs) and median(xs) (median of sorted numeric list; for even length average the two middle values). main.ail2 must import both modules (use \"mathutil.ail2\" and use \"stats.ail2\"), read the file numbers.txt (one integer per line, it will be present in the working directory), parse the ints, compute prime_sum = sum_primes_below(100), mean(nums), median(nums), count = len(nums), write report.json with exactly {prime_sum, mean, median, count}, and print \"DONE\" followed by the same JSON. numbers.txt will contain 1..10 (so expected prime_sum=1060, mean=5.5, median=5.5, count=10). Return the files as a JSON object mapping filename to source."},
-    {"id": "p2_project_http", "files": ["handlers.ail2", "main.ail2"], "prompt": "Create a 2-file AIL-2 project (handlers.ail2, main.ail2). handlers.ail2 must define route(req) that returns JSON responses for req[\"path\"] == \"/health\" -> {status: 200, headers: {\"Content-Type\": \"application/json\"}, body: json({ok: true})} and \"/calc\" -> {status: 200, headers: {\"Content-Type\": \"application/json\"}, body: json({result: 42})}, else 404. main.ail2 must import handlers with `use \"handlers.ail2\" as h`, start an HTTP server on 127.0.0.1 port 18556 with http_serve(18556, req => h::route(req), {host: \"127.0.0.1\", max_requests: 2, timeout_ms: 8000}) inside task(fn() => ...), request both endpoints with http_get (retry connect failures using loop_while(0, r => r == 0, r => when attempt(fn() => http_get(url), e => nil) { nil => when sleep_ms(50) { _ => 0 }, v => stop(v) }) — remember a loop_while body returning nil STOPS the loop), verify both HTTP 200 and response JSON values, await the server task, and print \"OK\" and 42. Return both files as a JSON object mapping filename to source."},
+    {"id": "p1_project_stats", "files": ["mathutil.ail", "stats.ail", "main.ail"], "prompt": "Create a 3-file AIL project (mathutil.ail, stats.ail, main.ail) in the current directory. mathutil.ail must define is_prime(n) and sum_primes_below(limit) (sum of primes < limit). stats.ail must define mean(xs) and median(xs) (median of sorted numeric list; for even length average the two middle values). main.ail must import both modules (use \"mathutil.ail\" and use \"stats.ail\"), read the file numbers.txt (one integer per line, it will be present in the working directory), parse the ints, compute prime_sum = sum_primes_below(100), mean(nums), median(nums), count = len(nums), write report.json with exactly {prime_sum, mean, median, count}, and print \"DONE\" followed by the same JSON. numbers.txt will contain 1..10 (so expected prime_sum=1060, mean=5.5, median=5.5, count=10). Return the files as a JSON object mapping filename to source."},
+    {"id": "p2_project_http", "files": ["handlers.ail", "main.ail"], "prompt": "Create a 2-file AIL project (handlers.ail, main.ail). handlers.ail must define route(req) that returns JSON responses for req[\"path\"] == \"/health\" -> {status: 200, headers: {\"Content-Type\": \"application/json\"}, body: json({ok: true})} and \"/calc\" -> {status: 200, headers: {\"Content-Type\": \"application/json\"}, body: json({result: 42})}, else 404. main.ail must import handlers with `use \"handlers.ail\" as h`, start an HTTP server on 127.0.0.1 port 18556 with http_serve(18556, req => h::route(req), {host: \"127.0.0.1\", max_requests: 2, timeout_ms: 8000}) inside task(fn() => ...), request both endpoints with http_get (retry connect failures using loop_while(0, r => r == 0, r => when attempt(fn() => http_get(url), e => nil) { nil => when sleep_ms(50) { _ => 0 }, v => stop(v) }) — remember a loop_while body returning nil STOPS the loop), verify both HTTP 200 and response JSON values, await the server task, and print \"OK\" and 42. Return both files as a JSON object mapping filename to source."},
 ]
 
 def setup_workspace():
@@ -45,7 +45,7 @@ def extract_files(text):
 def safe_write(obj, want_files):
     for k, v in obj.items():
         kp = pathlib.PurePosixPath(k)
-        if kp.is_absolute() or ".." in kp.parts or not k.endswith(".ail2"):
+        if kp.is_absolute() or ".." in kp.parts or not k.endswith(".ail"):
             continue
         p = BASE / k
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -84,12 +84,12 @@ def run_case(model, task, workdir):
             reason = f"missing/unparseable files JSON (need {task['files']}; got {list(files) if files else None})"
             errors.append(reason)
             messages.append({"role": "assistant", "content": content[:4000]})
-            messages.append({"role": "user", "content": f"Your reply failed: {reason}. Return ONLY the fenced ```json object mapping each required filename to its complete AIL-2 source."})
+            messages.append({"role": "user", "content": f"Your reply failed: {reason}. Return ONLY the fenced ```json object mapping each required filename to its complete AIL source."})
             continue
         setup_workspace()
         safe_write(files, task["files"])
         try:
-            r = subprocess.run([str(AIL2), "run", str(BASE / "main.ail2")], capture_output=True, text=True, cwd=str(BASE), timeout=60)
+            r = subprocess.run([str(AIL), "run", str(BASE / "main.ail")], capture_output=True, text=True, cwd=str(BASE), timeout=60)
             ec, out, err = r.returncode, r.stdout, r.stderr
         except subprocess.TimeoutExpired:
             ec, out, err = 124, "", "timeout"
@@ -101,7 +101,7 @@ def run_case(model, task, workdir):
         errors.append(reason)
         detail = (err.strip() or out.strip())[:700]
         messages.append({"role": "assistant", "content": content[:4000]})
-        messages.append({"role": "user", "content": f"Your project failed: {reason}\nOutput/error:\n{detail}\nReturn the corrected complete JSON mapping all files to full AIL-2 source."})
+        messages.append({"role": "user", "content": f"Your project failed: {reason}\nOutput/error:\n{detail}\nReturn the corrected complete JSON mapping all files to full AIL source."})
     return {"model": model["name"], "task": task["id"], "success": False, "attempts": attempts,
             "first_success": False, "completion_tokens": ctok, "prompt_tokens": ptok,
             "failure": errors[-1] if errors else "unknown", "errors": errors}

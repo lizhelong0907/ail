@@ -1,4 +1,4 @@
-# AIL-2 AI CORE — "AI can solve anything in AIL"
+# AIL AI CORE — "AI can solve anything in AIL"
 
 > Task-oriented AI usage guide with tested recipes: `docs/AI_MANUAL.md`.
 
@@ -8,7 +8,7 @@ can compose itself, not from a fixed builtin list.
 
 ## Bottom line: AI-native, never a traditional language
 
-AIL-2 is a new language built for AI authors, not a Python/C homage. It must become powerful enough
+AIL is a new language built for AI authors, not a Python/C homage. It must become powerful enough
 for any programming task **without** growing traditional-language anatomy:
 
 - **No statement syntax**: no `for`/`while`/`if` blocks, no braces/returns/breaks as statements, no
@@ -24,7 +24,7 @@ for any programming task **without** growing traditional-language anatomy:
   failures must be catchable (`attempt`) — never a process abort (stack overflow, segfault of our own
   making). A model should be able to read the error and fix its own plan.
 - **Machine-checkable from day one**: every feature ships with interp + AOT tests and a worked example;
-  `verify`/`verify_eq`/`ail2 test`/`--trace` are the AI's verification loop.
+  `verify`/`verify_eq`/`ail test`/`--trace` are the AI's verification loop.
 - **Discoverable**: the builtin list, signatures and cheat sheet are the spec; keep `docs/AI_PROMPT.md`
   short and complete so a model can write the language from it without guessing.
 - **Escapes are for capability, not for style**: FFI/buffer/loops exist so the AI never has to leave
@@ -53,7 +53,7 @@ Rule of thumb: if a builtin can be written in AIL on top of the kernel, it shoul
 | M2b | **Mutable containers** | O(n) incremental build of big lists/maps (`vec_*` / `dict_*` handles, like `cell`); immutable append/`put` cost O(n) per step | **Done (v1)** — interp + AOT, `put` is copy-on-write |
 | M3 | **Loops + recursion safety** | `loop_while` + `stop()`/`continue()`; depth guard turns stack overflow into `E_DEPTH`; tail calls reuse the frame | **Done (v1)** — self + mutual tail recursion, interp + AOT |
 | M3b | **Mutual recursion** | lambda nodes that reference each other form a group and are evaluated together | **Done (v1)** — interp + AOT |
-| M3c | **Thicker static checks** | lambda-call and builtin arity, builtin strict arg kinds, builtin return kind vs contract, `when` no-match / bool+nil exhaustiveness go into `ail2 check` (`E_STATIC`) | **Done (v7)** — typed lambda params `(x: number)`, inferred callback parameter types from call context, `get`/`get_or` value types through map/record contracts for any key, map literals, `put`/`merge` and nested `get`, `when` result kind joins, list/record/map shape compatibility; unknown sources stay runtime |
+| M3c | **Thicker static checks** | lambda-call and builtin arity, builtin strict arg kinds, builtin return kind vs contract, `when` no-match / bool+nil exhaustiveness go into `ail check` (`E_STATIC`) | **Done (v7)** — typed lambda params `(x: number)`, inferred callback parameter types from call context, `get`/`get_or` value types through map/record contracts for any key, map literals, `put`/`merge` and nested `get`, `when` result kind joins, list/record/map shape compatibility; unknown sources stay runtime |
 | M4 | **Concurrency primitives** | `task`/`await`/`cancel`/`cancelled`, `channel`/`send`/`recv`/`close`, `cell` shared state | **Done (v3)** — cooperative task cancellation: checkpoints in `loop_while`/`fold_while`/`fold`, `sleep_ms`, `recv`, blocking `send`, `await` (propagates to the awaited task), blocking socket ops (`net_accept`/`net_read*`/`net_write`, ~20 ms slices), `E_CANCELLED`; `std/async::timeout` now cancels on expiry |
 | M5 | **User-defined types** | declarative `type Name = <type>` aliases (records, unions, containers) resolved across imports | **Done (v1)** — generics/interfaces not yet |
 | M7 | **Raw sockets + DNS** | TCP/UDP/Unix/IPv6 handles, own DNS client (A/AAAA/CNAME, TCP fallback) | **Done (v1)** — `net_*` builtins, interp + AOT |
@@ -195,7 +195,7 @@ sq = map(ps, fn(q) => when q { q: Point => q["x"], _ => -1 })   # typed pattern 
 - Aliases resolve after all `use` imports are merged (a module's `type` is visible to importers); an
   unknown name or a cyclic alias (`type A = list<B>; type B = list<A>`) is `E_STATIC` (exit 15) with the
   offending node/line; conflicting duplicate declarations are `E_STATIC`.
-- A value that fails an aliased contract is still `E_CONTRACT` (exit 10). `ail2 fmt` round-trips type lines.
+- A value that fails an aliased contract is still `E_CONTRACT` (exit 10). `ail fmt` round-trips type lines.
 - v1 limits (deliberately not OOP): aliases only — no generic type parameters (`Pair<A, B>`), no nominal
   distinct types (an alias is structural: a bare `{x: 1, y: 2}` map matches `Point`), no methods.
 
@@ -236,7 +236,7 @@ double: fn(number) => number = fn(x) => x * 2
   `type_code` and `Value::native_lambda`, so interp/AOT contract behavior is identical; tests cover
   both, including embedded-interface flattening and conflict/cycle/runtime error paths.
 
-## M3c: Static checks — what `ail2 check` catches before running
+## M3c: Static checks — what `ail check` catches before running
 
 `static_check` (eval.rs) now reports these as `E_STATIC` (exit 15) at check/run/build time:
 
@@ -329,9 +329,9 @@ is_odd  = n => when n { 0 => false, _ => is_even(n - 1) }
 
 ## M6: Self-hosted stdlib — first module (`std/json`)
 
-`use "std/json"` (or `use "std/json" as j`) loads `std/json.ail2` — a JSON encoder/decoder written in
+`use "std/json"` (or `use "std/json" as j`) loads `std/json.ail` — a JSON encoder/decoder written in
 AIL only, embedded into the binary with `include_str!` so it needs no files on disk and works from any
-directory (a local `std/json.ail2` next to the plan still wins if present). Unknown `std/<name>` is
+directory (a local `std/json.ail` next to the plan still wins if present). Unknown `std/<name>` is
 `E_IMPORT`. AOT builds compile the module exactly like user code (no builtin fast path).
 
 - `json_encode(v)` — matches the builtin `json(x)` on the corpus (sorted map keys, `str(n)` numbers,
@@ -347,7 +347,7 @@ directory (a local `std/json.ail2` next to the plan still wins if present). Unkn
   non-recursive helpers `json_dstr`, `json_skip`, `json_num`, …) — exercising the mutual-recursion groups
   added in M3b.
 - Also fixed while porting: numeric literals now accept exponents (`1.5e3`, `2e-3`), lexer.rs.
-- `std/csv.ail2` (M6 v2): `csv_parse(text)` / `csv_parse_opts(text, opts)` / `csv_records(text)` /
+- `std/csv.ail` (M6 v2): `csv_parse(text)` / `csv_parse_opts(text, opts)` / `csv_records(text)` /
   `csv_records_opts` / `csv_write(rows)` / `csv_write_opts` — byte-level state machine over `buffer` +
   `loop_while` with quoted fields, doubled quotes, embedded newlines, CRLF, BOM, blank-line skipping,
   typed cells (`types: true`), trim, custom delimiter, header/no-header, maps/lists writer. Verified
@@ -356,13 +356,13 @@ directory (a local `std/json.ail2` next to the plan still wins if present). Unkn
   While porting, fixed a builtin bug: `csv_write(rows_of_maps, {header: false})` emitted an empty line
   instead of the keyed values (docs say header:false only *omits the header*).
   Note: AIL lambdas are fixed-arity, so optional arguments are exposed as `_opts` variants taking a map.
-- `std/ini.ail2` (M6 v3): `ini_parse(text)` / `ini_write(map)` — line-oriented parser over `lines()` +
+- `std/ini.ail` (M6 v3): `ini_parse(text)` / `ini_write(map)` — line-oriented parser over `lines()` +
   `loop_while` with sections as nested maps, top-level keys at root, `;`/`#` comments, indented
   continuation lines joined with `\n`, `=`/`:` separators, duplicate key/section/empty-name/malformed-line
   errors (`fail(..., "ini")` → `E_INI`); writer emits scalars first then `[section]` blocks separated by a
   blank line, string newlines re-indented by two spaces. Verified equal to the builtins over a 17-text
   parse corpus (values + error codes) and 6 writer shapes.
-- `std/date.ail2` (M6 v4): `date_parse` (ISO 8601 incl. fractions/offsets/space separator + RFC 2822 with
+- `std/date.ail` (M6 v4): `date_parse` (ISO 8601 incl. fractions/offsets/space separator + RFC 2822 with
   zones), `date_parts` / `date_parts_tz`, `date_from_parts` (incl. `tz` for `UTC`/`Z`/`GMT`/`UTC±N`),
   `date_format` / `date_format_fmt` / `date_format_tz` (all `%Y %y %C %m %d %e %H %I %M %S %.3f %p %a %A
   %b %B %F %T %R %s %j %u %w %z %:z %n %t %%`, unknown `%c` passes through), `date_add`, `date_diff`.
@@ -370,7 +370,7 @@ directory (a local `std/json.ail2` next to the plan still wins if present). Unkn
   with `floor`-based integer division for negative timestamps. Verified equal to the builtin `date_*`
   over 30 ISO/RFC strings, 8 timestamps × 4 offsets, 10 format strings, 9 `from_parts` maps, add/diff.
   Limit: **IANA zone names need the builtin** (tzdata lives in Rust); `tz_offset_min` covers fixed offsets.
-- `std/regex.ail2` (M6 v5): full regex engine in pure AIL (~350 lines): UTF-8 decoder to code points +
+- `std/regex.ail` (M6 v5): full regex engine in pure AIL (~350 lines): UTF-8 decoder to code points +
   byte offset table; recursive-descent parser for the pattern (mutually recursive group: `rx_p_alt` /
   `rx_p_seq` / `rx_p_atom` / `rx_p_group` / `rx_p_named` / `rx_p_class` / `rx_p_escape` / `rx_p_quant`);
   backtracking VM (`rx_step` / `rx_run`) with task stack + choice stack + 2M-step budget; public API

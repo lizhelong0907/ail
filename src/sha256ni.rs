@@ -1,5 +1,5 @@
 //! SHA-256 via x86 SHA-NI extensions (x86_64 only, runtime detected).
-//! `sha256` returns `None` when the CPU lacks SHA-NI or `AIL2_NO_SHANI=1` is set; callers fall
+//! `sha256` returns `None` when the CPU lacks SHA-NI or `AIL_NO_SHANI=1` is set; callers fall
 //! back to the portable implementation in stdlib.rs. Correctness is pinned against the software
 //! path by `sha256ni_matches_software_sha256` in stdlib.rs unit tests.
 
@@ -10,7 +10,7 @@ mod imp {
     pub fn available() -> bool {
         static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAIL.get_or_init(|| {
-            if std::env::var("AIL2_NO_SHANI").is_ok() { return false; }
+            if std::env::var("AIL_NO_SHANI").is_ok() { return false; }
             is_x86_feature_detected!("sha")
                 && is_x86_feature_detected!("sse2")
                 && is_x86_feature_detected!("ssse3")

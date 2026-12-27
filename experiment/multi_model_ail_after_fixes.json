@@ -1,0 +1,260 @@
+[
+  {
+    "model": "deepseek-flash",
+    "task": "t1_primes",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 605,
+    "prompt_tokens": 547,
+    "code": "is_prime = n => all(range(2, n), d => n % d != 0)\nprimes = filter(range(2, 31), is_prime)\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t2_file",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 176,
+    "prompt_tokens": 555,
+    "code": "dir = mkdir(\"/tmp/ail-exp\")\npath = join_path(dir, \"out.txt\")\nwrite_file(path, \"sum=15\")\nback = read_file(path)\nverify(back == \"sum=15\", \"expected content sum=15\")\nprint(\"written: \" + back)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t3_classify",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 285,
+    "prompt_tokens": 569,
+    "code": "classify = n => when n {\n  0 => \"zero\",\n  x if x < 0 => \"neg\",\n  x if x < 10 => \"small\",\n  _ => \"big\"\n}\n\nnums = [-5, 0, 3, 12]\nlabels = map(nums, classify)\n\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"expected labels [neg, zero, small, big]\")\n\nprint(json(labels))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t4_scan",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1181,
+    "prompt_tokens": 590,
+    "code": "data_dir = \"/tmp/ail-exp/data\"\nout_dir = mkdir(\"/tmp/ail-exp\")\nfiles = glob(\"*.txt\", {root: data_dir})\nrows = map(files, f => {\n  file: f,\n  lines: len(filter(lines(read_file(f)), l => len(trim(l)) > 0))\n})\nreport_path = write_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(files) == 2, \"expected 2 top-level .txt files\")\nverify(len(rows) == 2, \"expected 2 report rows\")\nverify(any(rows, r => contains(r[\"file\"], \"a.txt\") && r[\"lines\"] == 3), \"a.txt should have 3 non-empty lines\")\nverify(any(rows, r => contains(r[\"file\"], \"b.txt\") && r[\"lines\"] == 5), \"b.txt should have 5 non-empty lines\")\nprint(json(rows))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-flash",
+    "task": "t5_glob",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 104,
+    "prompt_tokens": 585,
+    "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {file: f, lines: count_lines(read_file(f))})\nout = write_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 txt files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row to have 5 lines\")\nprint(json(rows))",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t1_primes",
+    "lang": "ail",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 5878,
+    "prompt_tokens": 1216,
+    "code": "primes = filter(range(1, 31), n => n > 1 and all(range(2, n), d => n % d != 0))\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": [
+      "no fenced code block in response"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t2_file",
+    "lang": "ail",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 8428,
+    "prompt_tokens": 2182,
+    "code": "dir = mkdir(\"/tmp/ail-exp\")\npath = join_path(dir, \"out.txt\")\nwrite_file(path, \"sum=15\")\ncontent = read_file(path)\nverify(content == \"sum=15\", \"expected content sum=15\")\nprint(\"written: sum=15\")",
+    "failure": "no fenced code block in response",
+    "errors": [
+      "exit code 13: {\"code\":\"E_IO\",\"node\":\"content\",\"line\":4,\"msg\":\"read_file /tmp/ail-exp/out.txt: No such file or directory (os error 2)\"}",
+      "no fenced code block in response",
+      "no fenced code block in response"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t3_classify",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 605,
+    "prompt_tokens": 622,
+    "code": "classify = n => when n {\n  n if n < 0 => \"neg\",\n  0 => \"zero\",\n  n if n <= 9 => \"small\",\n  _ => \"big\"\n}\nlabels = map([-5, 0, 3, 12], classify)\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"expected labels\")\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t4_scan",
+    "lang": "ail",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 7556,
+    "prompt_tokens": 1302,
+    "code": "files = glob(\"*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), line => trim(line) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(files) == 2, \"expected 2 files\")\nverify(rows[0][\"lines\"] == 3, \"a.txt lines not 3\")\nverify(rows[1][\"lines\"] == 5, \"b.txt lines not 5\")\nprint(json(rows))",
+    "errors": [
+      "no fenced code block in response"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "t5_glob",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1264,
+    "prompt_tokens": 638,
+    "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), l => trim(l) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row 5 lines\")\nprint(json(rows))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t1_primes",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 937,
+    "prompt_tokens": 504,
+    "code": "is_prime = n => n > 1 and all(range(2, n), d => n % d != 0)\nprimes = filter(range(1, 31), is_prime)\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected sum 129\")\nprint(json(primes))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t2_file",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 477,
+    "prompt_tokens": 511,
+    "code": "dir = mkdir(\"/tmp/ail-exp\")\npath = join_path(dir, \"out.txt\")\nwrite_file(path, \"sum=15\")\ncontent = read_file(path)\nverify(content == \"sum=15\", \"file content did not match sum=15\")\nprint(join(\"\", [\"written: \", content]))",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t3_classify",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 265,
+    "prompt_tokens": 528,
+    "code": "classify = n => when n {\n  n if n < 0 => \"neg\",\n  0 => \"zero\",\n  n if n >= 1 and n <= 9 => \"small\",\n  _ => \"big\"\n}\n\ninputs = [-5, 0, 3, 12]\nlabels = map(inputs, classify)\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"unexpected labels\")\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t4_scan",
+    "lang": "ail",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 4706,
+    "prompt_tokens": 1358,
+    "code": "files = glob(\"*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {\n  file: f,\n  lines: len(filter(lines(read_file(f)), l => len(trim(l)) > 0))\n})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(len(filter(rows, r => contains(r.file, \"/a.txt\") && r.lines == 3)) == 1, \"a.txt should have 3 non-empty lines\")\nverify(len(filter(rows, r => contains(r.file, \"/b.txt\") && r.lines == 5)) == 1, \"b.txt should have 5 non-empty lines\")\nprint(json(rows))",
+    "failure": "api error: HTTP 400: {\"error\":{\"message\":\"Invalid request: the message at position 4 with role 'assistant' must not be empty\",\"type\":\"invalid_request_error\"}}",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 8: unexpected character: .\"}",
+      "no fenced code block in response"
+    ]
+  },
+  {
+    "model": "kimi-k2.7-code",
+    "task": "t5_glob",
+    "lang": "ail",
+    "success": true,
+    "attempts": 2,
+    "first_success": false,
+    "completion_tokens": 1146,
+    "prompt_tokens": 1292,
+    "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {\n  file: f,\n  lines: len(filter(lines(read_file(f)), line => trim(line) != \"\"))\n})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row to have 5 lines\")\nprint(json(rows))",
+    "errors": [
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 8: unexpected character: .\"}"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t1_primes",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 2402,
+    "prompt_tokens": 690,
+    "code": "is_prime = n => when n {\n    n if n < 2 => false,\n    _ => all(range(2, n), d => n % d != 0)\n}\n\nprimes = filter(range(1, 31), is_prime)\n\nverify(len(primes) == 10, \"expected 10 primes\")\nverify(sum(primes) == 129, \"expected prime sum 129\")\nprint(json(primes))",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t2_file",
+    "lang": "ail",
+    "success": true,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 3416,
+    "prompt_tokens": 2635,
+    "code": "result = sh(\"mkdir -p /tmp/ail-exp && printf '%s' 'sum=15' > /tmp/ail-exp/out.txt && cat /tmp/ail-exp/out.txt\")\nverify(result[\"code\"] == 0, \"failed to write and read out.txt\")\nverify(result[\"out\"] == \"sum=15\", \"expected sum=15\")\nprint(\"written: sum=15\")",
+    "errors": [
+      "exit code 13: {\"code\":\"E_IO\",\"node\":\"contents\",\"line\":4,\"msg\":\"read_file /tmp/ail-exp/out.txt: No such file or directory (os error 2)\"}",
+      "exit code 13: {\"code\":\"E_IO\",\"node\":\"contents\",\"line\":3,\"msg\":\"read_file /tmp/ail-exp/out.txt: No such file or directory (os error 2)\"}"
+    ]
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t3_classify",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 405,
+    "prompt_tokens": 714,
+    "code": "classify = n => when n {\n  n if n < 0 => \"neg\",\n  0 => \"zero\",\n  n if n < 10 => \"small\",\n  _ => \"big\"\n}\n\nlabels = map([-5, 0, 3, 12], classify)\n\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"unexpected labels\")\nprint(labels)",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t4_scan",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 1679,
+    "prompt_tokens": 733,
+    "code": "dir = \"/tmp/ail-exp/data\"\nfiles = glob(\"*.txt\", {root: dir})\nrows = map(files, file => {\n  file: file,\n  lines: len(filter(lines(read_file(file)), line => trim(line) != \"\"))\n})\nverify(len(rows) == 2, \"expected 2 top-level .txt files\")\nverify(any(rows, row => get(row, \"file\") == join_path(dir, \"a.txt\") && get(row, \"lines\") == 3), \"a.txt must have 3 non-empty lines\")\nverify(any(rows, row => get(row, \"file\") == join_path(dir, \"b.txt\") && get(row, \"lines\") == 5), \"b.txt must have 5 non-empty lines\")\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nprint(json(rows))",
+    "errors": []
+  },
+  {
+    "model": "MiniMax-M3.1-Flash",
+    "task": "t5_glob",
+    "lang": "ail",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 759,
+    "prompt_tokens": 727,
+    "code": "root = \"/tmp/ail-exp/data\"\nfiles = sort(glob(\"**/*.txt\", {root: root}))\n\nrows = map(files, file => {\n    file: file,\n    lines: len(filter(lines(read_file(file)), line => trim(line) != \"\"))\n})\n\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 .txt files\")\nverify(rows[1][\"lines\"] == 5, \"expected the second file to have 5 non-empty lines\")\nprint(json(rows))",
+    "errors": []
+  }
+]

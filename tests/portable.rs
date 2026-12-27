@@ -2,12 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-fn ail2() -> String {
-    std::env::var("AIL2_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ail2").to_string())
+fn ail() -> String {
+    std::env::var("AIL_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ail").to_string())
 }
 
 fn tmp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("ail2-portable-{}-{}", std::process::id(), tag));
+    let d = std::env::temp_dir().join(format!("ail-portable-{}-{}", std::process::id(), tag));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     d
@@ -30,11 +30,11 @@ tbl = sqlite_query("{db}", "SELECT 6 * 7 AS answer")
 print("PORTABLE_OK", res["sum"], tbl[0]["answer"], res["hash"] == "01e782826ae5182220bd6158f883d01ceb1bce659dc020e7c511f802a9aa7737", res["b64"])
 "##,
         in = slash(&inp), out = slash(&out), db = slash(&dir.join("p.db")));
-    let plan = dir.join("portable.ail2");
+    let plan = dir.join("portable.ail");
     fs::write(&plan, &src).unwrap();
-    let chk = Command::new(ail2()).args(["check", plan.to_str().unwrap()]).output().unwrap();
+    let chk = Command::new(ail()).args(["check", plan.to_str().unwrap()]).output().unwrap();
     assert!(chk.status.success(), "check stderr: {}", String::from_utf8_lossy(&chk.stderr));
-    let run = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let run = Command::new(ail()).args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert!(run.status.success(), "run stderr: {}", String::from_utf8_lossy(&run.stderr));
     let so = String::from_utf8_lossy(&run.stdout);
     assert!(so.contains("PORTABLE_OK") && so.contains("42") && so.contains("true"), "stdout: {so}");
@@ -71,9 +71,9 @@ ok = verify(
 )
 print("WATCH_OK", ok)
 "##, d = slash(&dir));
-    let plan = dir.join("watch.ail2");
+    let plan = dir.join("watch.ail");
     fs::write(&plan, &src).unwrap();
-    let out = Command::new(ail2()).env("AIL2_WATCH_POLL", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let out = Command::new(ail()).env("AIL_WATCH_POLL", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success(), "watch stderr: {}", String::from_utf8_lossy(&out.stderr));
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(so.contains("WATCH_OKtrue"), "watch stdout: {so}");
@@ -106,9 +106,9 @@ has_ev = (evs, h, name) => len(evs) == 1 and evs[0]["handle"] == h and any(evs[0
 ok = verify(empty == [] and has_ev(ev, l, "in") and has_ev(ev2, c, "in") and has_ev(ev3, c, "out") and bytes_to_text(rd) == "hi" and dl == p and cl and cl2 and cl3 and pc, "poller ready in/out")
 print("POLL_OK", ok)
 "##;
-    let plan = dir.join("poll.ail2");
+    let plan = dir.join("poll.ail");
     fs::write(&plan, &src).unwrap();
-    let out = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let out = Command::new(ail()).args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success(), "poll stderr: {}", String::from_utf8_lossy(&out.stderr));
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(so.contains("POLL_OKtrue"), "poll stdout: {so}");
@@ -133,9 +133,9 @@ r1 = attempt(fn() => raw_socket_open("icmp"), e => e["code"])
 ok = verify(s1 == true and n1 == "SIGINT" and s2 == true and n2 == "SIGBREAK" and bad == "E_NOTIMPL" and bad2 == "E_NOTIMPL" and u1 == "E_NOTIMPL" and u2 == "E_NOTIMPL" and r1 == "E_NOTIMPL", "windows signal + E_NOTIMPL paths")
 print("WINSIG_OK", ok)
 "##;
-    let plan = dir.join("winsig.ail2");
+    let plan = dir.join("winsig.ail");
     fs::write(&plan, &src).unwrap();
-    let out = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let out = Command::new(ail()).args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success(), "winsig stderr: {}", String::from_utf8_lossy(&out.stderr));
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(so.contains("WINSIG_OKtrue"), "winsig stdout: {so}");
@@ -155,9 +155,9 @@ fn portable_windows_daemonize_respawn_and_fork_false() {
 w = when d {{ _ => write_file("{marker}", json(d) + "|" + str(pid())) }}
 print("DAEMON_CHILD", json(d))
 "##, pidf = slash(&pidf), outp = slash(&outp), errp = slash(&errp), marker = slash(&marker));
-    let plan = dir.join("daemon.ail2");
+    let plan = dir.join("daemon.ail");
     fs::write(&plan, &src).unwrap();
-    let out = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let out = Command::new(ail()).args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success(), "daemonize parent stderr: {}", String::from_utf8_lossy(&out.stderr));
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(10) && !marker.exists() {
@@ -185,9 +185,9 @@ w = when d {{ _ => write_file("rel.txt", "ok") }}
 v = when w {{ _ => verify(d["forked"] == false and d["respawned"] == false and d["setsid"] == false and d["pid"] == pid(), "fork:false semantics") }}
 print("NOFORK", v)
 "##, sub = slash(&sub), pidf2 = slash(&pidf2));
-    let plan2 = dir.join("nofork.ail2");
+    let plan2 = dir.join("nofork.ail");
     fs::write(&plan2, &src2).unwrap();
-    let out2 = Command::new(ail2()).args(["run", plan2.to_str().unwrap()]).output().unwrap();
+    let out2 = Command::new(ail()).args(["run", plan2.to_str().unwrap()]).output().unwrap();
     assert!(out2.status.success(), "nofork stderr: {}", String::from_utf8_lossy(&out2.stderr));
     assert!(String::from_utf8_lossy(&out2.stdout).contains("NOFORKtrue"), "nofork stdout: {}", String::from_utf8_lossy(&out2.stdout));
     assert_eq!(fs::read_to_string(sub.join("rel.txt")).unwrap(), "ok");
@@ -227,9 +227,9 @@ st = gui::gui_state(final)
 wr = write_json("{out}", st)
 print("WIN32_GUI_OK", json(st))
 "##, out = slash(&out));
-        let plan = dir.join("win32gui.ail2");
+        let plan = dir.join("win32gui.ail");
         fs::write(&plan, &src).unwrap();
-        let mut child = Command::new(ail2()).args(["run", plan.to_str().unwrap()])
+        let mut child = Command::new(ail()).args(["run", plan.to_str().unwrap()])
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
             .spawn().unwrap();
         let class = b"Ail2Native\0";
@@ -294,9 +294,9 @@ ok = verify(
 )
 print("BROWSER_OK", ok)
 "##;
-    let plan = dir.join("browser.ail2");
+    let plan = dir.join("browser.ail");
     fs::write(&plan, src).unwrap();
-    let o = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let o = Command::new(ail()).args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert!(o.status.success(), "browser stderr: {}", String::from_utf8_lossy(&o.stderr));
     let so = String::from_utf8_lossy(&o.stdout);
     assert!(so.contains("BROWSER_OK") && so.contains("true"), "browser stdout: {so}");

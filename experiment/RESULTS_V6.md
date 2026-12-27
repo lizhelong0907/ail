@@ -1,7 +1,7 @@
 # AI availability evaluation v6 — domain modules (std/dataframe, std/autodiff, std/audio, std/image)
 
-Date: 2026-12-26. Harness: `experiment/eval_v6_modules.py` (real release `ail2 run`, up to 3 repair attempts with
-real stdout/stderr feedback, validator checks files/report.json/WAV/PIL-readable JPEG+GIF). Single-file AIL-2
+Date: 2026-12-26. Harness: `experiment/eval_v6_modules.py` (real release `ail run`, up to 3 repair attempts with
+real stdout/stderr feedback, validator checks files/report.json/WAV/PIL-readable JPEG+GIF). Single-file AIL
 programs only; no Python/shell escapes. Models: `deepseek-flash`, `kimi-k2.7-code`. Results raw:
 `experiment/eval_v6_results.json`, log `experiment/eval_v6.log`.
 

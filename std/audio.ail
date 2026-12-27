@@ -1,0 +1,1600 @@
+# std/audio.ail — PCM WAV codec + audio DSP toolkit (pure AIL).
+#
+# Audio value: {rate, channels, samples: [float, ...]} with interleaved samples normalized to [-1, 1].
+#   use "std/audio" as au
+#   au::wav_decode(bytes) -> audio             (PCM 8/16/24/32-bit and IEEE float32)
+#   au::wav_encode(audio, bits) -> bytes       (PCM 8/16/24/32-bit; bits in 8/16/24/32)
+#   au::wav_encode16(audio) -> bytes           (16-bit PCM convenience)
+#   au::mp3_encode(audio) -> bytes             (MP3 via system libmp3lame; mono/stereo, adaptive bitrate)
+#   au::mp3_decode(bytes) -> audio             (MP3 via system libmpg123; S16 native output)
+#   au::opus_encode(audio) -> bytes            (Ogg Opus via system libopus; mono/stereo, 20ms frames)
+#   au::opus_decode(bytes) -> audio            (Ogg Opus via system libopus; Ogg pages parsed in pure AIL)
+#   au::vorbis_encode(audio) -> bytes          (Ogg Vorbis via system libsndfile virtual I/O)
+#   au::vorbis_decode(bytes) -> audio          (Ogg Vorbis via system libsndfile virtual I/O)
+#   au::audio_from_samples(rate, channels, samples) -> audio
+#   au::audio_silence(rate, channels, seconds) -> audio
+#   au::audio_duration(a) -> seconds (float), audio_frames(a) -> frame count
+#   au::audio_channel(a, ch) -> audio          (mono audio for channel ch)
+#   au::audio_mix(a, b) -> audio               (same rate/channels; sums and clips; zero-pads shorter)
+#   au::audio_gain(a, factor) -> audio         (linear gain)
+#   au::audio_clamp(a) -> audio                (clamp samples to [-1, 1])
+#   au::audio_reverse(a) -> audio
+#   au::audio_trim(a, start_s, end_s) -> audio
+#   au::audio_concat([a, b, ...]) -> audio
+#   au::audio_resample(a, new_rate) -> audio   (linear interpolation)
+#   au::audio_rms(a) -> number, audio_peak(a) -> number
+#   au::audio_fade(a, fade_in_s, fade_out_s) -> audio
+#   au::audio_tone(rate, freq_hz, seconds, amp) -> mono audio
+#   au::flac_decode(bytes) -> audio             (fLaC; fixed/LPC/constant/verbatim subframes, Rice/Rice2, mid/side stereo, 8/12/16/20/24-bit)
+#   au::flac_encode(audio) -> bytes             (fLaC with STREAMINFO, 16-bit fixed-predictor 0-4 + Rice residual per channel, verbatim fallback, 4096-sample blocks)
+# Errors: fail(..., "audio") -> E_AUDIO; bad arguments -> E_ARGS/E_TYPE.
+
+_wav_rd_u16le = (bs, off) => bs[off] + bs[off + 1] * 256
+_wav_rd_u32le = (bs, off) => bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 + bs[off + 3] * 16777216
+_wav_rd_i16le = (bs, off) => (let v = bs[off] + bs[off + 1] * 256 in when v >= 32768 { true => v - 65536, false => v })
+_wav_rd_i24le = (bs, off) => (let v = bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 in when v >= 8388608 { true => v - 16777216, false => v })
+_wav_rd_i32le = (bs, off) => (
+  let v = bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 + bs[off + 3] * 16777216 in
+  when v >= 2147483648 { true => v - 4294967296, false => v }
+)
+
+_wav_put_str = (buf, s) => fold(bytes_to_ints(bytes_from_text(s)), buf, fn(bb, b) => (let _ = buf_push(bb, b) in bb))
+_wav_put_u16 = (buf, n) => (let _ = buf_push(buf, n % 256) in buf_push(buf, floor(n / 256) % 256))
+_wav_put_u32 = (buf, n) => (
+  let _ = buf_push(buf, n % 256) in
+  let _ = buf_push(buf, floor(n / 256) % 256) in
+  let _ = buf_push(buf, floor(n / 65536) % 256) in
+  buf_push(buf, floor(n / 16777216) % 256)
+)
+
+_audio_clip = v => when v < -1 { true => -1, false => when v > 1 { true => 1, _ => v } }
+
+_audio_check = (a, who) => when a {
+  m: map => when has(m, "rate") and has(m, "channels") and has(m, "samples") {
+    true => when m["rate"] <= 0 or m["channels"] < 1 {
+      true => fail(who + ": rate > 0 and channels >= 1 required", "audio"),
+      false => a
+    },
+    false => fail(who + ": not an audio map {rate, channels, samples}", "audio")
+  },
+  _ => fail(who + ": not an audio map {rate, channels, samples}", "audio")
+}
+
+_wav_samples = (data, fmt, bits, count) => (
+  let bps = floor(bits / 8) in
+  flat_map(range(count), fn(j) => (
+    let o = j * bps in
+    when fmt {
+      "f32" => bytes_to_f32(bytes_from_ints(slice(data, o, o + 4))),
+      _ => when bits {
+        8 => (data[o] - 128) / 128.0,
+        16 => _wav_rd_i16le(data, o) / 32768.0,
+        24 => _wav_rd_i24le(data, o) / 8388608.0,
+        32 => _wav_rd_i32le(data, o) / 2147483648.0,
+        _ => fail("wav_decode: unsupported bit depth " + str(bits), "audio")
+      }
+    }
+  ))
+)
+
+wav_decode = bytes => (
+  let bs = bytes_to_ints(bytes) in
+  when len(bs) < 12 or bytes_to_text(bytes_slice(bytes, 0, 4)) != "RIFF" or bytes_to_text(bytes_slice(bytes, 8, 12)) != "WAVE" {
+    true => fail("wav_decode: not a RIFF/WAVE file", "audio"),
+    false => (
+      let st = loop_while({off: 12, fmt: nil, data: nil}, fn(s) => s["off"] + 8 <= len(bs), fn(s) => (
+        let off = s["off"] in
+        let id = bytes_to_text(bytes_from_ints(slice(bs, off, off + 4))) in
+        let sz = _wav_rd_u32le(bs, off + 4) in
+        let p = off + 8 in
+        let avail = len(bs) - p in
+        let sz2 = when sz > avail { true => fail("wav_decode: truncated chunk " + id, "audio"), false => sz } in
+        let next = p + sz2 + (when sz2 % 2 == 1 { true => 1, false => 0 }) in
+        when id {
+          "fmt " => (
+            let af = _wav_rd_u16le(bs, p) in
+            let ch = _wav_rd_u16le(bs, p + 2) in
+            let rate = _wav_rd_u32le(bs, p + 4) in
+            let bits = _wav_rd_u16le(bs, p + 14) in
+            let fmt = when af { 1 => "pcm", 3 => "f32", _ => fail("wav_decode: unsupported format tag " + str(af), "audio") } in
+            let okb = when fmt == "f32" { true => bits == 32, false => bits == 8 or bits == 16 or bits == 24 or bits == 32 } in
+            when ch < 1 or rate < 1 or not okb {
+              true => fail("wav_decode: bad channels/rate/bit depth", "audio"),
+              false => {off: next, fmt: {ch: ch, rate: rate, bits: bits, format: fmt}, data: s["data"]}
+            }
+          ),
+          "data" => {off: next, fmt: s["fmt"], data: slice(bs, p, p + sz2)},
+          _ => {off: next, fmt: s["fmt"], data: s["data"]}
+        }
+      )) in
+      when st["fmt"] == nil or st["data"] == nil {
+        true => fail("wav_decode: missing fmt or data chunk", "audio"),
+        false => (
+          let f = st["fmt"] in
+          let ch = f["ch"] in
+          let bits = f["bits"] in
+          let frame_bytes = ch * floor(bits / 8) in
+          let frames = floor(len(st["data"]) / frame_bytes) in
+          when frames < 1 {
+            true => fail("wav_decode: no audio frames", "audio"),
+            false => {
+              rate: f["rate"], channels: ch, bits: bits, format: f["format"],
+              samples: _wav_samples(st["data"], f["format"], bits, frames * ch)
+            }
+          }
+        )
+      }
+    )
+  }
+)
+
+wav_encode = (audio, bits) => (
+  let a = _audio_check(audio, "wav_encode") in
+  let ch = a["channels"] in
+  let rate = a["rate"] in
+  let ss = a["samples"] in
+  when bits != 8 and bits != 16 and bits != 24 and bits != 32 {
+    true => fail("wav_encode: bits must be 8, 16, 24 or 32", "audio"),
+    false => (
+      let bps = floor(bits / 8) in
+      let count = floor(len(ss) / ch) * ch in
+      let data_len = count * bps in
+      let buf = buf_new(0) in
+      let _ = _wav_put_str(buf, "RIFF") in
+      let _ = _wav_put_u32(buf, 36 + data_len) in
+      let _ = _wav_put_str(buf, "WAVE") in
+      let _ = _wav_put_str(buf, "fmt ") in
+      let _ = _wav_put_u32(buf, 16) in
+      let _ = _wav_put_u16(buf, 1) in
+      let _ = _wav_put_u16(buf, ch) in
+      let _ = _wav_put_u32(buf, rate) in
+      let _ = _wav_put_u32(buf, rate * ch * bps) in
+      let _ = _wav_put_u16(buf, ch * bps) in
+      let _ = _wav_put_u16(buf, bits) in
+      let _ = _wav_put_str(buf, "data") in
+      let _ = _wav_put_u32(buf, data_len) in
+      let _ = fold(range(count), buf, fn(bb, i) => (
+        let v = _audio_clip(ss[i]) in
+        when bits {
+          8 => (
+            let q = int(floor(v * 127.0 + 128.5)) in
+            let q2 = when q < 0 { true => 0, false => when q > 255 { true => 255, _ => q } } in
+            let _ = buf_push(bb, q2) in
+            bb
+          ),
+          16 => (
+            let q = int(floor(v * 32767.0 + 0.5)) in
+            let q2 = when q < -32768 { true => -32768, false => when q > 32767 { true => 32767, _ => q } } in
+            let u = when q2 < 0 { true => q2 + 65536, false => q2 } in
+            let _ = buf_push(bb, u % 256) in
+            let _ = buf_push(bb, floor(u / 256) % 256) in
+            bb
+          ),
+          24 => (
+            let q = int(floor(v * 8388607.0 + 0.5)) in
+            let q2 = when q < -8388608 { true => -8388608, false => when q > 8388607 { true => 8388607, _ => q } } in
+            let u = when q2 < 0 { true => q2 + 16777216, false => q2 } in
+            let _ = buf_push(bb, u % 256) in
+            let _ = buf_push(bb, floor(u / 256) % 256) in
+            let _ = buf_push(bb, floor(u / 65536) % 256) in
+            bb
+          ),
+          _ => (
+            let q = int(floor(v * 2147483647.0 + 0.5)) in
+            let q2 = when q < -2147483648 { true => -2147483648, false => when q > 2147483647 { true => 2147483647, _ => q } } in
+            let u = when q2 < 0 { true => q2 + 4294967296, false => q2 } in
+            let _ = buf_push(bb, u % 256) in
+            let _ = buf_push(bb, floor(u / 256) % 256) in
+            let _ = buf_push(bb, floor(u / 65536) % 256) in
+            let _ = buf_push(bb, floor(u / 16777216) % 256) in
+            bb
+          )
+        }
+      )) in
+      buf_to_bytes(buf)
+    )
+  }
+)
+
+wav_encode16 = audio => wav_encode(audio, 16)
+
+audio_from_samples = (rate, channels, samples) => (
+  when rate <= 0 or channels < 1 {
+    true => fail("audio_from_samples: rate > 0 and channels >= 1 required", "audio"),
+    false => {rate: rate, channels: channels, samples: samples}
+  }
+)
+
+audio_silence = (rate, channels, seconds) => (
+  when rate <= 0 or channels < 1 or seconds < 0 {
+    true => fail("audio_silence: invalid rate/channels/seconds", "audio"),
+    false => (let n = int(floor(rate * seconds)) * channels in {rate: rate, channels: channels, samples: flat_map(range(n), fn(_) => 0.0)})
+  }
+)
+
+audio_frames = a => (let au = _audio_check(a, "audio_frames") in floor(len(au["samples"]) / au["channels"]))
+audio_duration = a => (let au = _audio_check(a, "audio_duration") in audio_frames(au) / au["rate"])
+
+audio_channel = (a, ch) => (
+  let au = _audio_check(a, "audio_channel") in
+  let nc = au["channels"] in
+  when ch < 0 or ch >= nc {
+    true => fail("audio_channel: channel out of range", "audio"),
+    false => (
+      let fr = audio_frames(au) in
+      {rate: au["rate"], channels: 1, samples: flat_map(range(fr), fn(i) => au["samples"][i * nc + ch])}
+    )
+  }
+)
+
+audio_mix = (a, b) => (
+  let aa = _audio_check(a, "audio_mix") in
+  let bb = _audio_check(b, "audio_mix") in
+  when aa["rate"] != bb["rate"] or aa["channels"] != bb["channels"] {
+    true => fail("audio_mix: rate/channels must match", "audio"),
+    false => (
+      let sa = aa["samples"] in
+      let sb = bb["samples"] in
+      let n = when len(sa) > len(sb) { true => len(sa), false => len(sb) } in
+      {rate: aa["rate"], channels: aa["channels"], samples: flat_map(range(n), fn(i) => (
+        let va = when i < len(sa) { true => sa[i], false => 0.0 } in
+        let vb = when i < len(sb) { true => sb[i], false => 0.0 } in
+        _audio_clip(va + vb)
+      ))}
+    )
+  }
+)
+
+audio_gain = (a, factor) => (
+  let au = _audio_check(a, "audio_gain") in
+  {rate: au["rate"], channels: au["channels"], samples: map(au["samples"], fn(x) => x * factor)}
+)
+
+audio_clamp = a => (
+  let au = _audio_check(a, "audio_clamp") in
+  {rate: au["rate"], channels: au["channels"], samples: map(au["samples"], fn(x) => _audio_clip(x))}
+)
+
+audio_reverse = a => (
+  let au = _audio_check(a, "audio_reverse") in
+  let nc = au["channels"] in
+  let fr = audio_frames(au) in
+  let ss = au["samples"] in
+  {rate: au["rate"], channels: nc, samples: flat_map(range(fr), fn(i) => slice(ss, (fr - 1 - i) * nc, (fr - i) * nc))}
+)
+
+audio_trim = (a, start_s, end_s) => (
+  let au = _audio_check(a, "audio_trim") in
+  let nc = au["channels"] in
+  let fr = audio_frames(au) in
+  let s0 = int(floor(start_s * au["rate"])) in
+  let s1 = int(floor(end_s * au["rate"])) in
+  let s0c = when s0 < 0 { true => 0, false => when s0 > fr { true => fr, _ => s0 } } in
+  let s1c = when s1 < 0 { true => 0, false => when s1 > fr { true => fr, _ => s1 } } in
+  when s1c <= s0c {
+    true => fail("audio_trim: empty or invalid range", "audio"),
+    false => {rate: au["rate"], channels: nc, samples: slice(au["samples"], s0c * nc, s1c * nc)}
+  }
+)
+
+audio_concat = audios => (
+  when len(audios) == 0 {
+    true => fail("audio_concat: empty list", "audio"),
+    false => (
+      let first = _audio_check(audios[0], "audio_concat") in
+      let ok = all(audios, fn(a) => a["rate"] == first["rate"] and a["channels"] == first["channels"]) in
+      when not ok {
+        true => fail("audio_concat: rate/channels must match", "audio"),
+        false => {
+          rate: first["rate"], channels: first["channels"],
+          samples: flat_map(audios, fn(a) => a["samples"])
+        }
+      }
+    )
+  }
+)
+
+audio_resample = (a, new_rate) => (
+  let au = _audio_check(a, "audio_resample") in
+  when new_rate <= 0 { true => fail("audio_resample: new_rate must be > 0", "audio"), false => (
+    let nc = au["channels"] in
+    let fr = audio_frames(au) in
+    let rate = au["rate"] in
+    when fr < 1 { true => fail("audio_resample: no frames", "audio"), false => (
+      let nf = int(floor(fr * new_rate / rate + 0.5)) in
+      let nf2 = when nf < 1 { true => 1, false => nf } in
+      let ss = au["samples"] in
+      {rate: new_rate, channels: nc, samples: flat_map(range(nf2), fn(i) => (
+        let src = i * rate / new_rate in
+        let i0 = floor(src) in
+        let i1 = when i0 + 1 < fr { true => i0 + 1, false => i0 } in
+        let x0 = when i0 < fr { true => i0, false => fr - 1 } in
+        let frac = src - x0 in
+        flat_map(range(nc), fn(c) => (
+          let v0 = ss[x0 * nc + c] in
+          let v1 = ss[i1 * nc + c] in
+          v0 + (v1 - v0) * frac
+        ))
+      ))}
+    ) }
+  ) }
+)
+
+audio_rms = a => (
+  let au = _audio_check(a, "audio_rms") in
+  let ss = au["samples"] in
+  when len(ss) == 0 { true => fail("audio_rms: empty audio", "audio"), false => sqrt(fold(ss, 0.0, fn(acc, x) => acc + x * x) / len(ss)) }
+)
+
+audio_peak = a => (
+  let au = _audio_check(a, "audio_peak") in
+  when len(au["samples"]) == 0 { true => fail("audio_peak: empty audio", "audio"), false => fold(au["samples"], 0.0, fn(m, x) => (let a2 = abs(x) in when a2 > m { true => a2, false => m })) }
+)
+
+audio_fade = (a, fade_in_s, fade_out_s) => (
+  let au = _audio_check(a, "audio_fade") in
+  let nc = au["channels"] in
+  let fr = audio_frames(au) in
+  let rate = au["rate"] in
+  let fin = int(floor(fade_in_s * rate)) in
+  let fout = int(floor(fade_out_s * rate)) in
+  let ss = au["samples"] in
+  {rate: rate, channels: nc, samples: flat_map(range(fr * nc), fn(idx) => (
+    let f = floor(idx / nc) in
+    let gin = when fin > 0 and f < fin { true => (f + 1) / fin, false => 1.0 } in
+    let gout = when fout > 0 and f >= fr - fout { true => (fr - f) / fout, false => 1.0 } in
+    ss[idx] * gin * gout
+  ))}
+)
+
+audio_tone = (rate, freq, seconds, amp) => (
+  when rate <= 0 or seconds <= 0 {
+    true => fail("audio_tone: rate/seconds must be > 0", "audio"),
+    false => (
+      let frames = int(floor(rate * seconds)) in
+      {rate: rate, channels: 1, samples: flat_map(range(frames), fn(i) => amp * sin(2 * pi() * freq * i / rate))}
+    )
+  }
+)
+# ---------------- FLAC decoder (subset: fixed/LPC/constant/verbatim subframes, rice/rice2, mid/side) ----------------
+_fl_p2 = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296, 8589934592, 17179869184, 34359738368, 68719476736, 137438953472, 274877906944, 549755813888, 1099511627776]
+
+_fl_getbits = (bs, bp, n) => (
+  let st = loop_while([0, bp, 0], fn(s) => s[2] < n, fn(s) => (
+    let idx = floor(s[1] / 8) in
+    when idx >= len(bs) { true => fail("flac_decode: truncated bitstream", "audio"), false => (
+      let bit = floor(bs[idx] / _fl_p2[7 - (s[1] % 8)]) % 2 in
+      [s[0] * 2 + bit, s[1] + 1, s[2] + 1]
+    ) }
+  )) in
+  [st[0], st[1]]
+)
+
+_fl_signed = (v, n) => when n < 1 { true => 0, false => (
+  let half = _fl_p2[n - 1] in
+  when v >= half { true => v - _fl_p2[n], false => v }
+) }
+
+_fl_rbits_s = (bs, bp, n) => (
+  let r = _fl_getbits(bs, bp, n) in
+  [_fl_signed(r[0], n), r[1]]
+)
+
+_fl_unary = (bs, bp) => (
+  let st = loop_while({bp: bp, q: 0, done: false}, fn(s) => not s["done"] and s["bp"] < len(bs) * 8, fn(s) => (
+    let r = _fl_getbits(bs, s["bp"], 1) in
+    when r[0] == 1 {
+      true => {bp: r[1], q: s["q"], done: true},
+      false => {bp: r[1], q: s["q"] + 1, done: false}
+    }
+  )) in
+  when st["done"] { true => st, false => fail("flac_decode: truncated unary code", "audio") }
+)
+
+_fl_skip_utf8 = (bs, bp) => (
+  let r = _fl_getbits(bs, bp, 8) in
+  let b = r[0] in
+  let extra = when b < 128 { true => 0, false => when b < 192 { true => fail("flac_decode: invalid UTF-8 frame number", "audio"), false => when b < 224 { true => 1, false => when b < 240 { true => 2, false => when b < 248 { true => 3, false => when b < 252 { true => 4, false => when b < 254 { true => 5, false => when b == 254 { true => 6, false => fail("flac_decode: invalid UTF-8 frame number", "audio") } } } } } } } } in
+  fold(range(extra), r[1], fn(p, _) => (_fl_getbits(bs, p, 8))[1])
+)
+
+_fl_rice_block = (bs, bp, count, kbits) => (
+  let esc = _fl_p2[kbits] - 1 in
+  let par = _fl_getbits(bs, bp, kbits) in
+  let param = par[0] in
+  let bp1 = par[1] in
+  let out = vec_new() in
+  when param == esc {
+    true => (
+      let r5 = _fl_getbits(bs, bp1, 5) in
+      let nb = r5[0] in
+      let bp2 = r5[1] in
+      when nb == 0 {
+        true => (let _ = fold(range(count), nil, fn(_, _) => (let _ = vec_push(out, 0) in nil)) in {bp: bp2, vals: vec_to_list(out)}),
+        false => (
+          let st = loop_while([bp2, 0], fn(s) => s[1] < count, fn(s) => (
+            let r = _fl_rbits_s(bs, s[0], nb) in
+            let _ = vec_push(out, r[0]) in
+            [r[1], s[1] + 1]
+          )) in
+          {bp: st[0], vals: vec_to_list(out)}
+        )
+      }
+    ),
+    false => (
+      let st = loop_while([bp1, 0], fn(s) => s[1] < count, fn(s) => (
+        let u = _fl_unary(bs, s[0]) in
+        let r = _fl_getbits(bs, u["bp"], param) in
+        let uv = u["q"] * _fl_p2[param] + r[0] in
+        let sv = when uv % 2 == 0 { true => floor(uv / 2), false => -floor((uv + 1) / 2) } in
+        let _ = vec_push(out, sv) in
+        [r[1], s[1] + 1]
+      )) in
+      {bp: st[0], vals: vec_to_list(out)}
+    )
+  }
+)
+
+_fl_residual = (bs, bp, block_size, order, method, po) => (
+  let kbits = when method { 0 => 4, 1 => 5, _ => fail("flac_decode: bad residual coding method", "audio") } in
+  let parts = _fl_p2[po] in
+  let psize = floor(block_size / parts) in
+  when psize * parts != block_size { true => fail("flac_decode: block size not divisible by partition order", "audio"), false => (
+    let out = vec_new() in
+    let st = loop_while({p: 0, bp: bp}, fn(s) => s["p"] < parts, fn(s) => (
+      let n = when s["p"] == 0 { true => psize - order, false => psize } in
+      when n < 0 { true => fail("flac_decode: invalid partition sample count", "audio"), false => (
+        let r = _fl_rice_block(bs, s["bp"], n, kbits) in
+        let _ = vec_extend(out, r["vals"]) in
+        {p: s["p"] + 1, bp: r["bp"]}
+      )}
+    )) in
+    {bp: st["bp"], vals: vec_to_list(out)}
+  )}
+)
+
+_fl_fixed_recon = (warm, res, order) => (
+  let v = vec_new() in
+  let _ = vec_extend(v, warm) in
+  let _ = fold(res, nil, fn(_, r) => (
+    let L = vec_len(v) in
+    let pred = when order {
+      0 => 0,
+      1 => vec_get(v, L - 1),
+      2 => 2 * vec_get(v, L - 1) - vec_get(v, L - 2),
+      3 => 3 * vec_get(v, L - 1) - 3 * vec_get(v, L - 2) + vec_get(v, L - 3),
+      _ => 4 * vec_get(v, L - 1) - 6 * vec_get(v, L - 2) + 4 * vec_get(v, L - 3) - vec_get(v, L - 4)
+    } in
+    let _ = vec_push(v, pred + r) in
+    nil
+  )) in
+  vec_to_list(v)
+)
+
+_fl_lpc_recon = (warm, res, coeffs, shift, order) => (
+  when shift < 0 or shift > 40 { true => fail("flac_decode: invalid LPC shift", "audio"), false => (
+    let v = vec_new() in
+    let _ = vec_extend(v, warm) in
+    let _ = fold(res, nil, fn(_, r) => (
+      let L = vec_len(v) in
+      let pred = fold(range(order), 0, fn(acc, j) => acc + coeffs[j] * vec_get(v, L - 1 - j)) in
+      let s = floor(pred / _fl_p2[shift]) + r in
+      let _ = vec_push(v, s) in
+      nil
+    )) in
+    vec_to_list(v)
+  )}
+)
+
+_fl_read_samples = (bs, bp, n, nbits) => (
+  let out = vec_new() in
+  let st = loop_while([bp, 0], fn(s) => s[1] < n, fn(s) => (
+    let r = _fl_rbits_s(bs, s[0], nbits) in
+    let _ = vec_push(out, r[0]) in
+    [r[1], s[1] + 1]
+  )) in
+  {bp: st[0], vals: vec_to_list(out)}
+)
+
+_fl_subframe = (bs, bp, bps, block_size) => (
+  let z = _fl_getbits(bs, bp, 1) in
+  when z[0] != 0 { true => fail("flac_decode: bad subframe zero bit", "audio"), false => (
+    let ty = _fl_getbits(bs, z[1], 6) in
+    let typ = ty[0] in
+    let wf = _fl_getbits(bs, ty[1], 1) in
+    let wflag = wf[0] in
+    let bp1 = wf[1] in
+    let wres = when wflag == 1 { true => (let u = _fl_unary(bs, bp1) in [u["q"] + 1, u["bp"]]), false => [0, bp1] } in
+    let wasted = wres[0] in
+    let bp2 = wres[1] in
+    let eff = bps - wasted in
+    when eff < 1 or eff > 32 { true => fail("flac_decode: invalid wasted-bits count", "audio"), false => (
+      let sh = s => s * _fl_p2[wasted] in
+      when typ == 0 {
+        true => (
+          let r = _fl_rbits_s(bs, bp2, eff) in
+          {bp: r[1], samples: map(range(block_size), fn(_) => sh(r[0]))}
+        ),
+        false => when typ == 1 {
+          true => (
+            let r = _fl_read_samples(bs, bp2, block_size, eff) in
+            {bp: r["bp"], samples: map(r["vals"], fn(x) => sh(x))}
+          ),
+          false => when typ >= 8 and typ <= 12 {
+            true => (
+              let order = typ - 8 in
+              let wr = _fl_read_samples(bs, bp2, order, eff) in
+              let m = _fl_getbits(bs, wr["bp"], 2) in
+              let method = m[0] in
+              let pr = _fl_getbits(bs, m[1], 4) in
+              let po = pr[0] in
+              let rr = _fl_residual(bs, pr[1], block_size, order, method, po) in
+              let rec = _fl_fixed_recon(wr["vals"], rr["vals"], order) in
+              {bp: rr["bp"], samples: map(rec, fn(x) => sh(x))}
+            ),
+            false => when typ >= 32 {
+              true => (
+                let order = (typ % 32) + 1 in
+                let wr = _fl_read_samples(bs, bp2, order, eff) in
+                let pr = _fl_getbits(bs, wr["bp"], 4) in
+                let pminus = pr[0] in
+                when pminus == 15 { true => fail("flac_decode: invalid LPC precision", "audio"), false => (
+                  let prec = pminus + 1 in
+                  let sr = _fl_getbits(bs, pr[1], 5) in
+                  let shift = sr[0] in
+                  let cr = _fl_read_samples(bs, sr[1], order, prec) in
+                  let m = _fl_getbits(bs, cr["bp"], 2) in
+                  let method = m[0] in
+                  let po_r = _fl_getbits(bs, m[1], 4) in
+                  let rr = _fl_residual(bs, po_r[1], block_size, order, method, po_r[0]) in
+                  let rec = _fl_lpc_recon(wr["vals"], rr["vals"], cr["vals"], shift, order) in
+                  {bp: rr["bp"], samples: map(rec, fn(x) => sh(x))}
+                )}
+              ),
+              false => fail("flac_decode: reserved subframe type " + str(typ), "audio")
+            }
+          }
+        }
+      }
+    )}
+  )}
+)
+
+_fl_decode_frame = (bs, start, sinfo) => (
+  let h = _fl_getbits(bs, start * 8, 16) in
+  let hv = h[0] in
+  when floor(hv / 4) != 16382 or floor(hv / 2) % 2 != 0 {
+    true => fail("flac_decode: bad frame sync", "audio"),
+    false => (
+      let bp = h[1] in
+      let rb = _fl_getbits(bs, bp, 4) in
+      let bcode = rb[0] in
+      let rr = _fl_getbits(bs, rb[1], 4) in
+      let rcode = rr[0] in
+      let rc = _fl_getbits(bs, rr[1], 4) in
+      let ccode = rc[0] in
+      let rs = _fl_getbits(bs, rc[1], 3) in
+      let scode = rs[0] in
+      let rz = _fl_getbits(bs, rs[1], 1) in
+      let _ = when rz[0] != 0 { true => fail("flac_decode: reserved frame header bit set", "audio"), _ => nil } in
+      let bp1 = _fl_skip_utf8(bs, rz[1]) in
+      let be = when bcode { 6 => 8, 7 => 16, _ => 0 } in
+      let re = when rcode { 12 => 8, 13 => 16, 14 => 16, _ => 0 } in
+      let br = when be > 0 { true => _fl_getbits(bs, bp1, be), false => [0, bp1] } in
+      let block_size = when bcode {
+        1 => 192,
+        2 => 576,
+        3 => 1152,
+        4 => 2304,
+        5 => 4608,
+        6 => br[0] + 1,
+        7 => br[0] + 1,
+        _ => 256 * _fl_p2[bcode - 8]
+      } in
+      let rr2 = when re > 0 { true => _fl_getbits(bs, br[1], re), false => [0, br[1]] } in
+      let rate = when rcode {
+        0 => sinfo["rate"],
+        1 => 88200,
+        2 => 176400,
+        3 => 192000,
+        4 => 8000,
+        5 => 16000,
+        6 => 22050,
+        7 => 24000,
+        8 => 32000,
+        9 => 44100,
+        10 => 48000,
+        11 => 96000,
+        12 => rr2[0] * 1000,
+        13 => rr2[0],
+        _ => rr2[0] * 10
+      } in
+      let nch = when ccode <= 7 { true => ccode + 1, false => 2 } in
+      let bps = when scode {
+        0 => sinfo["bps"],
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        _ => fail("flac_decode: invalid frame sample-size code", "audio")
+      } in
+      let ch_bps = when ccode {
+        8 => [bps, bps + 1],
+        9 => [bps + 1, bps],
+        10 => [bps, bps + 1],
+        _ => map(range(nch), fn(_) => bps)
+      } in
+      let crc8 = _fl_getbits(bs, rr2[1], 8) in
+      let chans = vec_new() in
+      let st = loop_while([crc8[1], 0], fn(s) => s[1] < nch, fn(s) => (
+        let r = _fl_subframe(bs, s[0], ch_bps[s[1]], block_size) in
+        let _ = vec_push(chans, r["samples"]) in
+        [r["bp"], s[1] + 1]
+      )) in
+      let aligned_bits = floor((st[0] + 7) / 8) * 8 in
+      let next_off = floor(aligned_bits / 8) + 2 in
+      when next_off > len(bs) { true => fail("flac_decode: truncated frame footer", "audio"), false => {
+        rate: rate, channels: nch, bits: bps, block_size: block_size, ccode: ccode,
+        ch_samples: vec_to_list(chans), next: next_off
+      }}
+    )
+  }
+)
+
+_fl_interleave = (chans, nch, block_size, ccode, bps) => (
+  let scale = _fl_p2[bps - 1] in
+  when ccode <= 7 {
+    true => flat_map(range(block_size), fn(i) => map(range(nch), fn(c) => chans[c][i] / scale)),
+    false => flat_map(range(block_size), fn(i) => (
+      let a = chans[0][i] in
+      let b = chans[1][i] in
+      when ccode {
+        8 => (let l = a in let r = l - b in [l / scale, r / scale]),
+        9 => (let r = b in let l = a + r in [l / scale, r / scale]),
+        _ => (
+          let mid = a in
+          let side = b in
+          let l = floor((2 * mid + side + 1) / 2) in
+          let r = l - side in
+          [l / scale, r / scale]
+        )
+      }
+    ))
+  }
+)
+
+flac_decode = bytes => (
+  let bs = bytes_to_ints(bytes) in
+  when len(bs) < 42 or bytes_to_text(bytes_slice(bytes, 0, 4)) != "fLaC" {
+    true => fail("flac_decode: not a FLAC stream", "audio"),
+    false => (
+      let meta = loop_while({off: 4, info: nil, done: false}, fn(s) => not s["done"] and s["off"] + 4 <= len(bs), fn(s) => (
+        let off = s["off"] in
+        let h = bs[off] in
+        let last = h >= 128 in
+        let typ = h % 128 in
+        let sz = bs[off + 1] * 65536 + bs[off + 2] * 256 + bs[off + 3] in
+        let p = off + 4 in
+        when p + sz > len(bs) { true => fail("flac_decode: truncated metadata block", "audio"), false => (
+          let info = when typ == 0 {
+            true => (
+              when sz < 34 { true => fail("flac_decode: short STREAMINFO", "audio"), false => (
+                let rate = bs[p + 10] * 4096 + bs[p + 11] * 16 + floor(bs[p + 12] / 16) in
+                let ch = floor(bs[p + 12] / 2) % 8 + 1 in
+                let bps = (bs[p + 12] % 2) * 16 + floor(bs[p + 13] / 16) + 1 in
+                let total = (bs[p + 13] % 16) * 4294967296 + bs[p + 14] * 16777216 + bs[p + 15] * 65536 + bs[p + 16] * 256 + bs[p + 17] in
+                {rate: rate, channels: ch, bps: bps, total: total}
+              )}
+            ),
+            false => s["info"]
+          } in
+          {off: p + sz, info: info, done: last}
+        )}
+      )) in
+      when meta["info"] == nil { true => fail("flac_decode: missing STREAMINFO", "audio"), false => (
+        let sinfo = meta["info"] in
+        let start_off = meta["off"] in
+        let out = vec_new() in
+        let st = loop_while({off: start_off}, fn(s) => s["off"] + 2 <= len(bs) and bs[s["off"]] == 255 and floor(bs[s["off"] + 1] / 4) == 62, fn(s) => (
+          let fr = _fl_decode_frame(bs, s["off"], sinfo) in
+          let ccode = fr["ccode"] in
+          let inter = _fl_interleave(fr["ch_samples"], fr["channels"], fr["block_size"], ccode, fr["bits"]) in
+          let _ = vec_extend(out, inter) in
+          {off: fr["next"]}
+        )) in
+        when vec_len(out) < 1 { true => fail("flac_decode: no audio frames", "audio"), false => (
+          let ch = sinfo["channels"] in
+          let total_out = vec_len(out) in
+          when total_out % ch != 0 { true => fail("flac_decode: channel count mismatch", "audio"), false => {
+            rate: sinfo["rate"], channels: ch, bits_per_sample: sinfo["bps"],
+            samples: vec_to_list(out)
+          }}
+        )}
+      )}
+    )
+  }
+)
+# ---------------- FLAC encoder (16-bit fixed-predictor + Rice, fallback verbatim) ----------------
+_flac_put_u16be = (buf, n) => (let _ = buf_push(buf, floor(n / 256) % 256) in buf_push(buf, n % 256))
+_flac_put_u24be = (buf, n) => (let _ = buf_push(buf, floor(n / 65536) % 256) in let _ = buf_push(buf, floor(n / 256) % 256) in buf_push(buf, n % 256))
+
+_fl_xor_byte = (a, b) => (
+  let st = loop_while([0, a, b, 0], fn(s) => s[3] < 8, fn(s) => (
+    let bit = ((s[1] % 2) + (s[2] % 2)) % 2 in
+    [s[0] + bit * _fl_p2[s[3]], floor(s[1] / 2), floor(s[2] / 2), s[3] + 1]
+  )) in
+  st[0]
+)
+
+_fl_xor16 = (a, b) => _fl_xor_byte(a % 256, b % 256) + 256 * _fl_xor_byte(floor(a / 256) % 256, floor(b / 256) % 256)
+
+_fl_crc8 = (bytes, start, end) => (
+  let st = loop_while([0, start], fn(s) => s[1] < end, fn(s) => (
+    let crc = _fl_xor_byte(s[0], bytes[s[1]]) in
+    let crc2 = fold(range(8), crc, fn(c, _) => (
+      let top = floor(c / 128) in
+      let c2 = (c * 2) % 256 in
+      when top == 1 { true => _fl_xor_byte(c2, 7), false => c2 }
+    )) in
+    [crc2, s[1] + 1]
+  )) in
+  st[0]
+)
+
+_fl_crc16 = (bytes, start, end) => (
+  let st = loop_while([0, start], fn(s) => s[1] < end, fn(s) => (
+    let crc = _fl_xor16(s[0], bytes[s[1]] * 256) in
+    let crc2 = fold(range(8), crc, fn(c, _) => (
+      let top = floor(c / 32768) in
+      let c2 = (c * 2) % 65536 in
+      when top == 1 { true => _fl_xor16(c2, 32773), false => c2 }
+    )) in
+    [crc2, s[1] + 1]
+  )) in
+  st[0]
+)
+
+_fl_utf8 = n => (
+  let k = when n < 128 { true => 1, false => when n < 2048 { true => 2, false => when n < 65536 { true => 3, false => when n < 2097152 { true => 4, false => when n < 67108864 { true => 5, false => when n < 2147483648 { true => 6, false => fail("flac_encode: frame number too large", "audio") } } } } } } in
+  let v = vec_new() in
+  let _ = when k == 1 { true => vec_push(v, n), false => vec_push(v, (256 - _fl_p2[8 - k]) + floor(n / _fl_p2[6 * (k - 1)])) } in
+  let _ = fold(range(k - 1), nil, fn(_, i) => (
+    let j = k - 2 - i in
+    let _ = vec_push(v, 128 + floor(n / _fl_p2[6 * j]) % 64) in
+    nil
+  )) in
+  vec_to_list(v)
+)
+
+_flac_wbit = (st, bit) => (
+  let cur = st["cur"] * 2 + bit in
+  let n = st["n"] + 1 in
+  when n == 8 {
+    true => (let _ = buf_push(st["b"], cur) in {b: st["b"], cur: 0, n: 0}),
+    false => {b: st["b"], cur: cur, n: n}
+  }
+)
+
+_flac_wbits = (st, val, n) => (
+  let s0 = st in
+  let s1 = fold(range(n), s0, fn(s, i) => _flac_wbit(s, floor(val / _fl_p2[n - 1 - i]) % 2)) in
+  s1
+)
+
+_flac_wuint = (st, val, n) => fold(range(n), st, fn(s, i) => _flac_wbit(s, floor(val / _fl_p2[n - 1 - i]) % 2))
+
+_flac_wzeros = (st, n) => fold(range(n), st, fn(s, _) => _flac_wbit(s, 0))
+
+_flac_zig = r => when r >= 0 { true => r * 2, false => -r * 2 - 1 }
+_flac_unzig = u => when u % 2 == 0 { true => floor(u / 2), false => -floor((u + 1) / 2) }
+
+_flac_fixed_res = (samples, order) => flat_map(range(len(samples) - order), fn(k) => (
+  let i = k + order in
+  let x = samples[i] in
+  let pred = when order {
+    0 => 0,
+    1 => samples[i - 1],
+    2 => 2 * samples[i - 1] - samples[i - 2],
+    3 => 3 * samples[i - 1] - 3 * samples[i - 2] + samples[i - 3],
+    _ => 4 * samples[i - 1] - 6 * samples[i - 2] + 4 * samples[i - 3] - samples[i - 4]
+  } in
+  [x - pred]
+))
+
+_flac_choose = samples => (
+  let n = len(samples) in
+  fold(range(5), {o: 0, res: [], bits: 1000000000000, k: 0}, fn(prev, o) => (
+    when o >= n { true => prev, false => (
+      let res = _flac_fixed_res(samples, o) in
+      let cnt = len(res) in
+      let su = sum(map(res, fn(r) => _flac_zig(r))) in
+      let mean = when cnt > 0 { true => floor(su / cnt), false => 0 } in
+      let k = when mean <= 0 { true => 0, false => (
+        let l = floor(log2(mean)) in
+        when l < 0 { true => 0, false => when l > 14 { true => 14, false => int(l) } }
+      )} in
+      let unary = when k <= 0 { true => su, false => floor(su / _fl_p2[k]) } in
+      let bits = 8 + o * 16 + 10 + cnt * (1 + k) + unary in
+      when bits < prev["bits"] {
+        true => {o: o, res: res, bits: bits, k: k},
+        false => prev
+      }
+    )}
+  ))
+)
+
+flac_encode = audio => (
+  let a = _audio_check(audio, "flac_encode") in
+  let ch = a["channels"] in
+  let rate = a["rate"] in
+  let ss = a["samples"] in
+  when ch > 8 { true => fail("flac_encode: at most 8 channels supported", "audio"), false => (
+    when rate > 1048575 { true => fail("flac_encode: sample rate exceeds FLAC 20-bit limit", "audio"), false => (
+      let frames = floor(len(ss) / ch) in
+      when frames < 1 { true => fail("flac_encode: no audio frames", "audio"), false => (
+        let q = vec_new() in
+        let _ = fold(range(frames * ch), nil, fn(_, i) => (
+          let v = _audio_clip(ss[i]) in
+          let x = int(floor(v * 32767.0 + 0.5)) in
+          let x2 = when x < -32768 { true => -32768, false => when x > 32767 { true => 32767, _ => x } } in
+          let _ = vec_push(q, x2) in
+          nil
+        )) in
+        let min_bs = when frames <= 4096 { true => frames, false => when frames % 4096 == 0 { true => 4096, false => frames % 4096 } } in
+        let max_bs = when frames < 4096 { true => frames, _ => 4096 } in
+        let out = buf_new(0) in
+        let _ = fold(bytes_to_ints(bytes_from_text("fLaC")), out, fn(b, x) => (let _ = buf_push(b, x) in b)) in
+        let _ = buf_push(out, 128) in
+        let _ = _flac_put_u24be(out, 34) in
+        let _ = _flac_put_u16be(out, min_bs) in
+        let _ = _flac_put_u16be(out, max_bs) in
+        let _ = _flac_put_u24be(out, 0) in
+        let _ = _flac_put_u24be(out, 0) in
+        let _ = buf_push(out, floor(rate / 4096) % 256) in
+        let _ = buf_push(out, floor(rate / 16) % 256) in
+        let bps = 16 in
+        let _ = buf_push(out, (rate % 16) * 16 + (ch - 1) * 2 + floor((bps - 1) / 16)) in
+        let _ = buf_push(out, ((bps - 1) % 16) * 16 + floor(frames / 4294967296) % 16) in
+        let _ = buf_push(out, floor(frames / 16777216) % 256) in
+        let _ = buf_push(out, floor(frames / 65536) % 256) in
+        let _ = buf_push(out, floor(frames / 256) % 256) in
+        let _ = buf_push(out, frames % 256) in
+        let _ = fold(range(16), nil, fn(_, _) => (let _ = buf_push(out, 0) in nil)) in
+        let nframes = floor((frames + 4095) / 4096) in
+        let _ = fold(range(nframes), nil, fn(_, fi) => (
+          let base = fi * 4096 in
+          let n = when frames - base > 4096 { true => 4096, false => frames - base } in
+          let hb = buf_new(0) in
+          let _ = buf_push(hb, 255) in
+          let _ = buf_push(hb, 248) in
+          let _ = buf_push(hb, 7 * 16) in
+          let _ = buf_push(hb, (ch - 1) * 16 + 4 * 2) in
+          let _ = fold(_fl_utf8(fi), hb, fn(b, x) => (let _ = buf_push(b, x) in b)) in
+          let _ = _flac_put_u16be(hb, n - 1) in
+          let hlist = bytes_to_ints(buf_to_bytes(hb)) in
+          let c8 = _fl_crc8(hlist, 0, len(hlist)) in
+          let _ = buf_push(hb, c8) in
+          let st0 = {b: hb, cur: 0, n: 0} in
+          let st1 = fold(range(ch), st0, fn(st, c) => (
+            let sm = map(range(n), fn(i) => vec_get(q, (base + i) * ch + c)) in
+            let best = _flac_choose(sm) in
+            let use_pred = best["bits"] < 16 * n + 8 in
+            let order = when use_pred { true => best["o"], false => -1 } in
+            let st = when order >= 0 {
+              true => (
+                let s1 = _flac_wbits(st, (8 + order) * 2, 8) in
+                let s2 = fold(range(order), s1, fn(s, i) => (
+                  let v = sm[i] in
+                  let u = when v < 0 { true => v + 65536, false => v } in
+                  _flac_wbits(s, u, 16)
+                )) in
+                let k = best["k"] in
+                let s3 = _flac_wbits(s2, 0, 2) in
+                let s4 = _flac_wbits(s3, 0, 4) in
+                let s5 = _flac_wbits(s4, k, 4) in
+                let res = best["res"] in
+                fold(res, s5, fn(s, r) => (
+                  let u = _flac_zig(r) in
+                  let qv = floor(u / _fl_p2[k]) in
+                  let s6 = _flac_wzeros(s, qv) in
+                  let s7 = _flac_wbit(s6, 1) in
+                  _flac_wbits(s7, u % _fl_p2[k], k)
+                ))
+              ),
+              false => (
+                let s1 = _flac_wbits(st, 2, 8) in
+                fold(range(n), s1, fn(s, i) => (
+                  let v = sm[i] in
+                  let u = when v < 0 { true => v + 65536, false => v } in
+                  _flac_wbits(s, u, 16)
+                ))
+              )
+            } in
+            st
+          )) in
+          let st2 = when st1["n"] > 0 { true => {b: st1["b"], cur: st1["cur"] * _fl_p2[8 - st1["n"]], n: 8}, false => st1 } in
+          let _ = when st2["n"] == 8 { true => buf_push(st2["b"], st2["cur"]), _ => nil } in
+          let flist = bytes_to_ints(buf_to_bytes(st2["b"])) in
+          let c16 = _fl_crc16(flist, 0, len(flist)) in
+          let _ = fold(flist, out, fn(b, x) => (let _ = buf_push(b, x) in b)) in
+          let _ = _flac_put_u16be(out, c16) in
+          nil
+        )) in
+        buf_to_bytes(out)
+      )}
+    )}
+  )}
+)
+
+
+# ---------------- MP3 via libmp3lame / libmpg123 (FFI) ----------------
+
+_au_try_libs = names => fold(names, nil, fn(acc, n) => when acc != nil { true => acc, false => attempt(fn() => ffi_open(n), fn(_) => nil) })
+
+_au_lame_lib = fn() => (
+  let h = _au_try_libs(["libmp3lame.so.0", "libmp3lame.so", "libmp3lame.0.dylib", "libmp3lame.dylib", "mp3lame.dll"]) in
+  when h == nil { true => fail("mp3_encode: libmp3lame not found (install libmp3lame)", "audio"), false => h }
+)
+
+_au_mpg123_lib = fn() => (
+  let h = _au_try_libs(["libmpg123.so.0", "libmpg123.so", "libmpg123.0.dylib", "libmpg123.dylib", "libmpg123.dll"]) in
+  when h == nil { true => fail("mp3_decode: libmpg123 not found (install libmpg123)", "audio"), false => h }
+)
+
+mp3_encode = audio => (
+  let a = _audio_check(audio, "mp3_encode") in
+  let ch = a["channels"] in
+  when ch != 1 and ch != 2 { true => fail("mp3_encode: mono or stereo only", "audio"), false => (
+    let frames = floor(len(a["samples"]) / ch) in
+    when frames < 1 { true => fail("mp3_encode: no audio frames", "audio"), false => (
+      let rate = a["rate"] in
+      let h = _au_lame_lib() in
+      let gfp = ffi_call(h, "lame_init", "ptr()", []) in
+      when gfp == nil or gfp == 0 { true => fail("mp3_encode: lame_init failed", "audio"), false => (
+        let s1 = ffi_call(h, "lame_set_in_samplerate", "int(ptr, int)", [gfp, rate]) in
+        let s2 = ffi_call(h, "lame_set_num_channels", "int(ptr, int)", [gfp, ch]) in
+        let br = when rate < 16000 { true => 32, false => when rate < 32000 { true => 64, _ => 128 } } in
+        let s3 = ffi_call(h, "lame_set_brate", "int(ptr, int)", [gfp, br]) in
+        let s4 = ffi_call(h, "lame_set_quality", "int(ptr, int)", [gfp, 3]) in
+        let s5 = ffi_call(h, "lame_init_params", "int(ptr)", [gfp]) in
+        when s1 < 0 or s2 < 0 or s3 < 0 or s4 < 0 or s5 < 0 {
+          true => (let _ = ffi_call(h, "lame_close", "int(ptr)", [gfp]) in fail("mp3_encode: lame parameter setup failed", "audio")),
+          false => (
+            let lp = ffi_alloc(frames * 4) in
+            let rp = when ch == 2 { true => ffi_alloc(frames * 4), false => lp } in
+            let _ = fold(range(frames), nil, fn(_, i) => (
+              let _ = ffi_set(lp + i * 4, "float", a["samples"][i * ch]) in
+              let _ = when ch == 2 { true => ffi_set(rp + i * 4, "float", a["samples"][i * ch + 1]), false => nil } in
+              nil
+            )) in
+            let cap = frames * 4 + 16384 in
+            let ob = ffi_alloc(cap) in
+            let libc = ffi_open("") in
+            let total = loop_while({off: 0, out: 0, err: false}, fn(st) => st["off"] < frames and not st["err"], fn(st) => (
+              let off = st["off"] in
+              let n = when frames - off > 1152 { true => 1152, false => frames - off } in
+              let rc = ffi_call(h, "lame_encode_buffer_ieee_float", "int(ptr, ptr, ptr, int, ptr, int)", [gfp, lp + off * 4, rp + off * 4, n, ob + st["out"], cap - st["out"]]) in
+              when rc < 0 { true => {off: frames, out: st["out"], err: true}, false => {off: off + n, out: st["out"] + rc, err: false} }
+            )) in
+            when total["err"] {
+              true => (
+                let _ = ffi_free(lp) in
+                let _ = when ch == 2 { true => ffi_free(rp), false => nil } in
+                let _ = ffi_free(ob) in
+                let _ = ffi_call(h, "lame_close", "int(ptr)", [gfp]) in
+                fail("mp3_encode: lame_encode_buffer failed", "audio")
+              ),
+              false => (
+                let fl = ffi_call(h, "lame_encode_flush", "int(ptr, ptr, int)", [gfp, ob + total["out"], cap - total["out"]]) in
+                when fl < 0 {
+                  true => (
+                    let _ = ffi_free(lp) in
+                    let _ = when ch == 2 { true => ffi_free(rp), false => nil } in
+                    let _ = ffi_free(ob) in
+                    let _ = ffi_call(h, "lame_close", "int(ptr)", [gfp]) in
+                    fail("mp3_encode: lame_encode_flush failed", "audio")
+                  ),
+                  false => (
+                    let n = total["out"] + fl in
+                    let tagbuf = ffi_alloc(cap) in
+                    let tsz = ffi_call(h, "lame_get_lametag_frame", "ulong(ptr, ptr, ulong)", [gfp, tagbuf, cap]) in
+                    let dst = buf_new(n) in
+                    let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [dst, ob, n]) in
+                    let _ = when tsz > 0 and tsz <= n {
+                      true => (
+                        let tb = buf_new(tsz) in
+                        let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [tb, tagbuf, tsz]) in
+                        buf_copy(dst, 0, buf_to_bytes(tb), 0, tsz)
+                      ),
+                      false => nil
+                    } in
+                    let out = buf_to_bytes(dst) in
+                    let _ = ffi_free(lp) in
+                    let _ = when ch == 2 { true => ffi_free(rp), false => nil } in
+                    let _ = ffi_free(ob) in
+                    let _ = ffi_free(tagbuf) in
+                    let _ = ffi_call(h, "lame_close", "int(ptr)", [gfp]) in
+                    out
+                  )
+                }
+              )
+            }
+          )
+        }
+      )}
+    )}
+  )}
+)
+
+mp3_decode = bytes => (
+  when len(bytes) < 4 { true => fail("mp3_decode: empty or truncated MP3 data", "audio"), false => (
+    let h = _au_mpg123_lib() in
+    let libc = ffi_open("") in
+    let _ = ffi_call(h, "mpg123_init", "int()", []) in
+    let errp = ffi_alloc("int") in
+    let mh = ffi_call(h, "mpg123_new", "ptr(char*, ptr)", [nil, errp]) in
+    when mh == nil or mh == 0 { true => (let _ = ffi_free(errp) in fail("mp3_decode: mpg123_new failed", "audio")), false => (
+      let open_rc = ffi_call(h, "mpg123_open_feed", "int(ptr)", [mh]) in
+      let inb = buf_from_bytes(bytes) in
+      let feed_rc = ffi_call(h, "mpg123_feed", "int(ptr, buffer, ulong)", [mh, inb, len(bytes)]) in
+      let ratep = ffi_alloc("long") in
+      let chp = ffi_alloc("int") in
+      let encp = ffi_alloc("int") in
+      let gf = ffi_call(h, "mpg123_getformat", "int(ptr, ptr, ptr, ptr)", [mh, ratep, chp, encp]) in
+      when open_rc != 0 or feed_rc != 0 or gf != 0 {
+        true => (
+          let _ = ffi_call(h, "mpg123_delete", "void(ptr)", [mh]) in
+          let _ = ffi_call(h, "mpg123_exit", "void()", []) in
+          let _ = ffi_free(errp) in
+          let _ = ffi_free(ratep) in
+          let _ = ffi_free(chp) in
+          let _ = ffi_free(encp) in
+          fail("mp3_decode: libmpg123 could not parse MP3 stream", "audio")
+        ),
+        false => (
+          let rate = ffi_get(ratep, "long") in
+          let ch = ffi_get(chp, "int") in
+          let enc = ffi_get(encp, "int") in
+          let outptr = ffi_alloc(8192) in
+          let donep = ffi_alloc("ulong") in
+          let chunks = vec_new() in
+          let _ = loop_while({stop: false}, fn(st) => not st["stop"], fn(st) => (
+            let rc = ffi_call(h, "mpg123_read", "int(ptr, ptr, ulong, ptr)", [mh, outptr, 8192, donep]) in
+            let _ = when rc == -1 { true => fail("mp3_decode: libmpg123 decode error", "audio"), false => nil } in
+            let done = ffi_get(donep, "ulong") in
+            let _ = when done > 0 {
+              true => (
+                let cb = buf_new(done) in
+                let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [cb, outptr, done]) in
+                let _ = vec_push(chunks, buf_to_bytes(cb)) in
+                nil
+              ),
+              false => nil
+            } in
+            {stop: rc != 0}
+          )) in
+          let _ = ffi_call(h, "mpg123_delete", "void(ptr)", [mh]) in
+          let _ = ffi_call(h, "mpg123_exit", "void()", []) in
+          let _ = ffi_free(errp) in
+          let _ = ffi_free(ratep) in
+          let _ = ffi_free(chp) in
+          let _ = ffi_free(encp) in
+          let _ = ffi_free(outptr) in
+          let _ = ffi_free(donep) in
+          when ch < 1 or ch > 2 or (enc != 208 and enc != 192) {
+            true => fail("mp3_decode: unsupported mpg123 output encoding " + str(enc), "audio"),
+            false => (
+              let all = fold(vec_to_list(chunks), bytes_from_ints([]), fn(acc, c) => bytes_concat(acc, c)) in
+              let bs = bytes_to_ints(all) in
+              let nframes = floor(len(bs) / (2 * ch)) in
+              when nframes < 1 { true => fail("mp3_decode: no decoded audio", "audio"), false => (
+                let big = enc == 192 in
+                let samples = flat_map(range(nframes * ch), fn(i) => (
+                  let b0 = bs[i * 2] in
+                  let b1 = bs[i * 2 + 1] in
+                  let v = when big { true => b0 * 256 + b1, false => b0 + b1 * 256 } in
+                  let sv = when v >= 32768 { true => v - 65536, false => v } in
+                  sv / 32768.0
+                )) in
+                {rate: rate, channels: ch, samples: samples}
+              )}
+            )
+          }
+        )
+      }
+    )}
+  )}
+)
+
+
+# ---------------- Ogg Opus via libopus (FFI) + pure-AIL Ogg mux/parse ----------------
+
+_au_p2 = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648]
+
+_au_b2 = [1, 256, 65536, 16777216, 4294967296, 1099511627776, 281474976710656, 72057594037927936]
+_au_u16le_i = n => [n % 256, floor(n / 256) % 256]
+_au_u32le_i = n => [n % 256, floor(n / 256) % 256, floor(n / 65536) % 256, floor(n / 16777216) % 256]
+_au_u64le_i = n => map(range(8), fn(i) => floor(n / _au_b2[i]) % 256)
+_au_u16le_b = n => bytes_from_ints(_au_u16le_i(n))
+_au_u32le_b = n => bytes_from_ints(_au_u32le_i(n))
+
+_au_xor32 = (a, b) => fold(range(32), 0, fn(acc, i) => (
+  let p = _au_p2[i] in
+  let ba = floor(a / p) % 2 in
+  let bb = floor(b / p) % 2 in
+  when ba != bb { true => acc + p, false => acc }
+))
+
+_au_ogg_crc_byte = (c, b) => (
+  let x = _au_xor32(c, b * 16777216) in
+  loop_while({v: x, i: 0}, fn(s) => s["i"] < 8, fn(s) => (
+    let v = s["v"] in
+    let top = floor(v / 2147483648) % 2 in
+    let sh = v * 2 - (when top == 1 { true => 4294967296, false => 0 }) in
+    {v: when top == 1 { true => _au_xor32(sh, 79764919), false => sh }, i: s["i"] + 1}
+  ))["v"]
+)
+
+_au_ogg_crc = bs => fold(bs, 0, fn(c, b) => _au_ogg_crc_byte(c, b))
+
+_au_ogg_lacing = n => (
+  let st = loop_while({r: n, out: vec_new()}, fn(s) => s["r"] >= 255, fn(s) => (
+    let _ = vec_push(s["out"], 255) in
+    {r: s["r"] - 255, out: s["out"]}
+  )) in
+  let _ = vec_push(st["out"], st["r"]) in
+  vec_to_list(st["out"])
+)
+
+_au_ogg_page = (pkt, gran, seq, bos, eos) => (
+  let pk = bytes_to_ints(pkt) in
+  let segs = _au_ogg_lacing(len(pk)) in
+  let ht = (when bos { true => 2, false => 0 }) + (when eos { true => 4, false => 0 }) in
+  let hdr = flat_map([[79, 103, 103, 83, 0, ht], _au_u64le_i(gran), [18, 52, 86, 120], _au_u32le_i(seq), [0, 0, 0, 0], [len(segs)], segs], fn(x) => x) in
+  let body = flat_map([hdr, pk], fn(x) => x) in
+  let c = _au_ogg_crc(body) in
+  let cb = _au_u32le_i(c) in
+  let fin = map(range(len(body)), fn(i) => when i >= 22 and i < 26 { true => cb[i - 22], false => body[i] }) in
+  bytes_from_ints(fin)
+)
+
+_au_rd_u64le = (bs, o) => fold(range(8), 0, fn(acc, i) => acc + bs[o + i] * _au_b2[i])
+_au_rd_u32le = (bs, o) => bs[o] + bs[o + 1] * 256 + bs[o + 2] * 65536 + bs[o + 3] * 16777216
+
+_au_opus_lib = fn() => (
+  let h = _au_try_libs(["libopus.so.0", "libopus.so", "libopus.0.dylib", "libopus.dylib", "opus.dll"]) in
+  when h == nil { true => fail("opus: libopus not found (install libopus)", "audio"), false => h }
+)
+
+_au_ogg_parse = bytes => (
+  let bs = bytes_to_ints(bytes) in
+  when len(bs) < 27 or bytes_to_text(bytes_slice(bytes, 0, 4)) != "OggS" {
+    true => fail("opus_decode: not an Ogg stream", "audio"),
+    false => (
+      let st = loop_while(
+        {off: 0, cur: vec_new(), packets: vec_new(), grans: vec_new()},
+        fn(s) => s["off"] + 27 <= len(bs),
+        fn(s) => (
+          let o = s["off"] in
+          when bytes_to_text(bytes_from_ints(slice(bs, o, o + 4))) != "OggS" {
+            true => fail("opus_decode: bad Ogg page", "audio"),
+            false => (
+              let nsegs = bs[o + 26] in
+              when o + 27 + nsegs > len(bs) {
+                true => fail("opus_decode: truncated Ogg header", "audio"),
+                false => (
+                  let body_off = o + 27 + nsegs in
+                  let body_len = fold(range(nsegs), 0, fn(acc, i) => acc + bs[o + 27 + i]) in
+                  when body_off + body_len > len(bs) {
+                    true => fail("opus_decode: truncated Ogg page", "audio"),
+                    false => (
+                      let is_neg1 = fold(range(8), true, fn(acc, i) => acc and bs[o + 6 + i] == 255) in
+                      let gran = when is_neg1 { true => -1, false => _au_rd_u64le(bs, o + 6) } in
+                      let before = vec_len(s["packets"]) in
+                      let r = loop_while(
+                        {i: 0, bo: body_off, cur: s["cur"]},
+                        fn(t) => t["i"] < nsegs,
+                        fn(t) => (
+                          let l = bs[o + 27 + t["i"]] in
+                          let _ = fold(range(l), nil, fn(_, k) => (let _ = vec_push(t["cur"], bs[t["bo"] + k]) in nil)) in
+                          when l < 255 {
+                            true => (
+                              let _ = vec_push(s["packets"], bytes_from_ints(vec_to_list(t["cur"]))) in
+                              let _ = vec_push(s["grans"], 0) in
+                              {i: t["i"] + 1, bo: t["bo"] + l, cur: vec_new()}
+                            ),
+                            false => {i: t["i"] + 1, bo: t["bo"] + l, cur: t["cur"]}
+                          }
+                        )
+                      ) in
+                      let after = vec_len(s["packets"]) in
+                      let _ = when after > before and gran >= 0 {
+                        true => vec_set(s["grans"], after - 1, gran),
+                        false => nil
+                      } in
+                      {off: body_off + body_len, cur: r["cur"], packets: s["packets"], grans: s["grans"]}
+                    )
+                  }
+                )
+              }
+            )
+          }
+        )
+      ) in
+      {packets: vec_to_list(st["packets"]), grans: vec_to_list(st["grans"])}
+    )
+  }
+)
+
+opus_encode = audio => (
+  let a = _audio_check(audio, "opus_encode") in
+  let ch = a["channels"] in
+  when ch != 1 and ch != 2 { true => fail("opus_encode: mono or stereo only", "audio"), false => (
+    let orig_rate = a["rate"] in
+    let src = when orig_rate != 48000 { true => audio_resample(a, 48000), false => a } in
+    let frames = floor(len(src["samples"]) / ch) in
+    when frames < 1 { true => fail("opus_encode: no audio frames", "audio"), false => (
+      let h = _au_opus_lib() in
+      let libc = ffi_open("") in
+      let errp = ffi_alloc("int") in
+      let enc = ffi_call(h, "opus_encoder_create", "ptr(int, int, int, ptr)", [48000, ch, 2049, errp]) in
+      when enc == nil or enc == 0 {
+        true => (let _ = ffi_free(errp) in fail("opus_encode: opus_encoder_create failed", "audio")),
+        false => (
+          let pcm = ffi_alloc(960 * ch * 4) in
+          let ob = ffi_alloc(4000) in
+          let packets = vec_new() in
+          let grans = vec_new() in
+          let _ = loop_while({off: 0}, fn(s) => s["off"] < frames, fn(s) => (
+            let off = s["off"] in
+            let real = when frames - off < 960 { true => frames - off, false => 960 } in
+            let _ = fold(range(960), nil, fn(_, j) => (
+              let _ = fold(range(ch), nil, fn(_, c) => (
+                let v = when j < real { true => src["samples"][(off + j) * ch + c], false => 0.0 } in
+                let _ = ffi_set(pcm + (j * ch + c) * 4, "float", v) in
+                nil
+              )) in
+              nil
+            )) in
+            let n = ffi_call(h, "opus_encode_float", "int(ptr, ptr, int, ptr, int)", [enc, pcm, 960, ob, 4000]) in
+            let _ = when n < 0 { true => fail("opus_encode: opus_encode_float failed (" + str(n) + ")", "audio"), false => nil } in
+            let b = buf_new(n) in
+            let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [b, ob, n]) in
+            let _ = vec_push(packets, buf_to_bytes(b)) in
+            let _ = vec_push(grans, when off + 960 < frames { true => off + 960, false => frames }) in
+            {off: off + 960}
+          )) in
+          let np = vec_len(packets) in
+          let head = bytes_concat(bytes_from_text("OpusHead"), bytes_from_ints([1, ch]), _au_u16le_b(0), _au_u32le_b(orig_rate), _au_u16le_b(0), bytes_from_ints([0])) in
+          let tags = bytes_concat(bytes_from_text("OpusTags"), _au_u32le_b(4), bytes_from_text("ail"), _au_u32le_b(0)) in
+          let pages = map(range(np), fn(i) => _au_ogg_page(vec_get(packets, i), vec_get(grans, i), i + 2, false, i == np - 1)) in
+          let rest = fold(pages, bytes_from_ints([]), fn(acc, p) => bytes_concat(acc, p)) in
+          let out = bytes_concat(_au_ogg_page(head, 0, 0, true, false), _au_ogg_page(tags, 0, 1, false, false), rest) in
+          let _ = ffi_free(pcm) in
+          let _ = ffi_free(ob) in
+          let _ = ffi_free(errp) in
+          let _ = ffi_call(h, "opus_encoder_destroy", "void(ptr)", [enc]) in
+          out
+        )
+      }
+    )}
+  )}
+)
+
+opus_decode = bytes => (
+  let og = _au_ogg_parse(bytes) in
+  let pkts = og["packets"] in
+  let grans = og["grans"] in
+  when len(pkts) < 3 {
+    true => fail("opus_decode: missing Opus headers", "audio"),
+    false => (
+      when bytes_to_text(bytes_slice(pkts[0], 0, 8)) != "OpusHead" {
+        true => fail("opus_decode: missing OpusHead", "audio"),
+        false => (
+          let hd = bytes_to_ints(pkts[0]) in
+          let ch = hd[9] in
+          when ch < 1 or ch > 2 {
+            true => fail("opus_decode: unsupported channel count " + str(ch), "audio"),
+            false => (
+              let preskip = hd[10] + hd[11] * 256 in
+              let orig_rate = _au_rd_u32le(hd, 12) in
+              let h = _au_opus_lib() in
+              let errp = ffi_alloc("int") in
+              let dec = ffi_call(h, "opus_decoder_create", "ptr(int, int, ptr)", [48000, ch, errp]) in
+              when dec == nil or dec == 0 {
+                true => (let _ = ffi_free(errp) in fail("opus_decode: opus_decoder_create failed", "audio")),
+                false => (
+                  let pcm = ffi_alloc(5760 * ch * 4) in
+                  let samples = vec_new() in
+                  let audio_pkts = slice(pkts, 2, len(pkts)) in
+                  let _ = fold(range(len(audio_pkts)), nil, fn(_, i) => (
+                    let pkt = audio_pkts[i] in
+                    let pb = buf_from_bytes(pkt) in
+                    let n = ffi_call(h, "opus_decode_float", "int(ptr, buffer, int, ptr, int, int)", [dec, pb, len(pkt), pcm, 5760, 0]) in
+                    let _ = when n < 0 { true => fail("opus_decode: opus_decode_float failed (" + str(n) + ")", "audio"), false => nil } in
+                    let _ = fold(range(n * ch), nil, fn(_, j) => (let _ = vec_push(samples, ffi_get(pcm + j * 4, "float")) in nil)) in
+                    nil
+                  )) in
+                  let last_gran = when len(grans) > 2 { true => grans[len(grans) - 1], false => 0 } in
+                  let total = floor(vec_len(samples) / ch) in
+                  let start = when preskip <= total { true => preskip, false => total } in
+                  let tend = when last_gran > 0 and last_gran <= total { true => last_gran, false => total } in
+                  let valid = when tend > start { true => vec_slice(samples, start * ch, tend * ch), false => [] } in
+                  let _ = ffi_call(h, "opus_decoder_destroy", "void(ptr)", [dec]) in
+                  let _ = ffi_free(pcm) in
+                  let _ = ffi_free(errp) in
+                  let base = {rate: 48000, channels: ch, samples: valid} in
+                  when orig_rate > 0 and orig_rate != 48000 { true => audio_resample(base, orig_rate), false => base }
+                )
+              }
+            )
+          }
+        )
+      }
+    )
+  }
+)
+
+
+# ---------------- Ogg Vorbis via libsndfile virtual I/O (FFI) ----------------
+
+_au_sf_lib = fn() => (
+  let h = _au_try_libs(["libsndfile.so.1", "libsndfile.so", "libsndfile.1.dylib", "libsndfile.dylib", "sndfile.dll"]) in
+  when h == nil { true => fail("vorbis: libsndfile not found (install libsndfile)", "audio"), false => h }
+)
+
+_au_sf_register = fn() => (
+  let _ = ffi_struct("SF_VIRTUAL_IO", "ptr get_filelen; ptr seek; ptr read; ptr write; ptr tell") in
+  let _ = ffi_struct("SF_INFO", "long frames; int samplerate; int channels; int format; int sections; int seekable") in
+  nil
+)
+
+_au_sf_callbacks = fn() => (
+  let cb_len = ffi_callback("long(void*)", fn(ud) => ffi_get(ud + 8, "long")) in
+  let cb_seek = ffi_callback("long(long, int, void*)", fn(off, whence, ud) => (
+    let pos = ffi_get(ud, "long") in
+    let len = ffi_get(ud + 8, "long") in
+    let np = when whence { 0 => off, 1 => pos + off, _ => len + off } in
+    let cl = when np < 0 { true => 0, false => np } in
+    let _ = ffi_set(ud, "long", cl) in
+    cl
+  )) in
+  let cb_read = ffi_callback("long(void*, long, void*)", fn(dst, count, ud) => (
+    let pos = ffi_get(ud, "long") in
+    let len = ffi_get(ud + 8, "long") in
+    let avail = when len - pos > 0 { true => len - pos, false => 0 } in
+    let n = when count < avail { true => count, false => avail } in
+    when n > 0 {
+      true => (
+        let libc = ffi_get(ud + 32, "long") in
+        let data = ffi_get(ud + 16, "long") in
+        let _ = ffi_call(libc, "memcpy", "ptr(ptr, ptr, ulong)", [dst, data + pos, n]) in
+        let _ = ffi_set(ud, "long", pos + n) in
+        n
+      ),
+      false => 0
+    }
+  )) in
+  let cb_write = ffi_callback("long(void*, long, void*)", fn(src, count, ud) => (
+    let pos = ffi_get(ud, "long") in
+    let len = ffi_get(ud + 8, "long") in
+    let cap = ffi_get(ud + 24, "long") in
+    when count <= 0 {
+      true => 0,
+      false => when pos + count > cap {
+        true => 0,
+        false => (
+          let libc = ffi_get(ud + 32, "long") in
+          let data = ffi_get(ud + 16, "long") in
+          let _ = ffi_call(libc, "memcpy", "ptr(ptr, ptr, ulong)", [data + pos, src, count]) in
+          let np = pos + count in
+          let _ = ffi_set(ud, "long", np) in
+          let _ = when np > len { true => ffi_set(ud + 8, "long", np), false => nil } in
+          count
+        )
+      }
+    }
+  )) in
+  let cb_tell = ffi_callback("long(void*)", fn(ud) => ffi_get(ud, "long")) in
+  { vio: {get_filelen: cb_len, seek: cb_seek, read: cb_read, write: cb_write, tell: cb_tell},
+    cbs: [cb_len, cb_seek, cb_read, cb_write, cb_tell] }
+)
+
+_au_sf_free_cbs = cbs => (let _ = fold(cbs, nil, fn(acc, cb) => (let _ = ffi_callback_free(cb) in nil)) in nil)
+
+_au_sf_state_set = (sp, len, data, cap, libc) => (
+  let _ = ffi_set(sp, "long", 0) in
+  let _ = ffi_set(sp + 8, "long", len) in
+  let _ = ffi_set(sp + 16, "long", data) in
+  let _ = ffi_set(sp + 24, "long", cap) in
+  let _ = ffi_set(sp + 32, "long", libc) in
+  nil
+)
+
+vorbis_encode = audio => (
+  let a = _audio_check(audio, "vorbis_encode") in
+  let ch = a["channels"] in
+  when ch != 1 and ch != 2 { true => fail("vorbis_encode: mono or stereo only", "audio"), false => (
+    let frames = floor(len(a["samples"]) / ch) in
+    when frames < 1 { true => fail("vorbis_encode: no audio frames", "audio"), false => (
+      let rate = a["rate"] in
+      let h = _au_sf_lib() in
+      let libc = ffi_open("") in
+      let _ = _au_sf_register() in
+      let cbs = _au_sf_callbacks() in
+      let raw = frames * ch * 4 in
+      let cap = raw * 2 + 65536 in
+      let data = ffi_alloc(cap) in
+      let sp = ffi_alloc(40) in
+      let _ = _au_sf_state_set(sp, 0, data, cap, libc) in
+      let info = ffi_alloc(32) in
+      let _ = ffi_set(info, "long", 0) in
+      let _ = ffi_set(info + 8, "int", rate) in
+      let _ = ffi_set(info + 12, "int", ch) in
+      let _ = ffi_set(info + 16, "int", 2097248) in
+      let _ = ffi_set(info + 20, "int", 0) in
+      let _ = ffi_set(info + 24, "int", 0) in
+      let sf = ffi_call(h, "sf_open_virtual", "ptr(SF_VIRTUAL_IO*, int, SF_INFO*, ptr)", [cbs["vio"], 32, info, sp]) in
+      when sf == nil or sf == 0 {
+        true => (
+          let _ = _au_sf_free_cbs(cbs["cbs"]) in
+          let _ = ffi_free(data) in
+          let _ = ffi_free(sp) in
+          let _ = ffi_free(info) in
+          fail("vorbis_encode: sf_open_virtual failed", "audio")
+        ),
+        false => (
+          let fbuf = ffi_alloc(frames * ch * 4) in
+          let _ = fold(range(frames * ch), nil, fn(_, i) => (
+            let _ = ffi_set(fbuf + i * 4, "float", a["samples"][i]) in
+            nil
+          )) in
+          let got = ffi_call(h, "sf_writef_float", "long(ptr, ptr, long)", [sf, fbuf, frames]) in
+          let _ = ffi_call(h, "sf_close", "int(ptr)", [sf]) in
+          let out_len = ffi_get(sp + 8, "long") in
+          let ob = buf_new(out_len) in
+          let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [ob, data, out_len]) in
+          let out = buf_to_bytes(ob) in
+          let _ = ffi_free(fbuf) in
+          let _ = ffi_free(data) in
+          let _ = ffi_free(sp) in
+          let _ = ffi_free(info) in
+          let _ = _au_sf_free_cbs(cbs["cbs"]) in
+          when got != frames { true => fail("vorbis_encode: sf_writef_float failed", "audio"), false => out }
+        )
+      }
+    )}
+  )}
+)
+
+vorbis_decode = bytes => (
+  when len(bytes) < 4 { true => fail("vorbis_decode: empty data", "audio"), false => (
+    let h = _au_sf_lib() in
+    let libc = ffi_open("") in
+    let _ = _au_sf_register() in
+    let cbs = _au_sf_callbacks() in
+    let data = ffi_alloc(len(bytes)) in
+    let inb = buf_from_bytes(bytes) in
+    let _ = ffi_call(libc, "memcpy", "ptr(ptr, buffer, ulong)", [data, inb, len(bytes)]) in
+    let sp = ffi_alloc(40) in
+    let _ = _au_sf_state_set(sp, len(bytes), data, 0, libc) in
+    let info = ffi_alloc(32) in
+    let _ = ffi_set(info, "long", 0) in
+    let _ = ffi_set(info + 8, "int", 0) in
+    let _ = ffi_set(info + 12, "int", 0) in
+    let _ = ffi_set(info + 16, "int", 0) in
+    let _ = ffi_set(info + 20, "int", 0) in
+    let _ = ffi_set(info + 24, "int", 0) in
+    let sf = ffi_call(h, "sf_open_virtual", "ptr(SF_VIRTUAL_IO*, int, SF_INFO*, ptr)", [cbs["vio"], 16, info, sp]) in
+    when sf == nil or sf == 0 {
+      true => (
+        let _ = _au_sf_free_cbs(cbs["cbs"]) in
+        let _ = ffi_free(data) in
+        let _ = ffi_free(sp) in
+        let _ = ffi_free(info) in
+        fail("vorbis_decode: sf_open_virtual failed", "audio")
+      ),
+      false => (
+        let frames = ffi_get(info, "long") in
+        let rate = ffi_get(info + 8, "int") in
+        let ch = ffi_get(info + 12, "int") in
+        let nframe = when frames > 0 { true => frames, false => 0 } in
+        let fbuf = ffi_alloc(when nframe * ch > 0 { true => nframe * ch * 4, false => 4 }) in
+        let got = ffi_call(h, "sf_readf_float", "long(ptr, ptr, long)", [sf, fbuf, nframe]) in
+        let _ = ffi_call(h, "sf_close", "int(ptr)", [sf]) in
+        let samples = flat_map(range(got * ch), fn(i) => ffi_get(fbuf + i * 4, "float")) in
+        let _ = ffi_free(fbuf) in
+        let _ = ffi_free(data) in
+        let _ = ffi_free(sp) in
+        let _ = ffi_free(info) in
+        let _ = _au_sf_free_cbs(cbs["cbs"]) in
+        when got < 1 or ch < 1 or rate < 1 {
+          true => fail("vorbis_decode: no decoded audio", "audio"),
+          false => {rate: rate, channels: ch, samples: samples}
+        }
+      )
+    }
+  )}
+)
+
+# ---- AAC via system ffmpeg (probed at runtime; no build-time dependency) ----
+#   au::aac_encode(audio, opts?) -> bytes
+#     opts: {bitrate?: bits/s (default 128000), mux?: "m4a" (default) | "adts"}
+#   au::aac_decode(bytes) -> audio (16-bit PCM normalized via internal WAV decode)
+# Missing ffmpeg or codec failures raise E_AUDIO; temp files are always cleaned up.
+
+_au_tmp = suffix => join_path(temp_dir(), "ail_audio_" + uuid() + suffix)
+
+_au_cleanup = paths => fold(paths, nil, fn(acc, p) => (let _ = attempt(fn() => remove_file(p), fn(_) => nil) in acc))
+
+_au_ffmpeg = (who, args, cleanup, read_out) => (
+  let r = attempt(fn() => (
+    let x = exec("ffmpeg", args) in
+    when x["code"] == 0 {
+      true => read_out(),
+      false => fail(who + ": ffmpeg exited " + str(x["code"]) + ": " + trim(x["err"]), "audio")
+    }
+  ), e => {__err__: e}) in
+  let _ = _au_cleanup(cleanup) in
+  when r {
+    m: map => when has(m, "__err__") {
+      true => (
+        let e = m["__err__"] in
+        when e["code"] == "E_IO" {
+          true => fail(who + ": cannot run ffmpeg (install ffmpeg): " + e["msg"], "audio"),
+          false => fail(e["msg"], {code: e["code"], data: e["data"]})
+        }
+      ),
+      false => r
+    },
+    _ => r
+  }
+)
+
+aac_encode = (audio, opts) => (
+  let a = _audio_check(audio, "aac_encode") in
+  let o = when opts {
+    nil => {},
+    m: map => m,
+    _ => fail("aac_encode: opts must be a map", "audio")
+  } in
+  let br = get_or(o, "bitrate", 128000) in
+  let mux = get_or(o, "mux", "m4a") in
+  let okbr = when br { n: number => n >= 8000 and n <= 512000 and floor(n) == n, _ => false } in
+  let okmux = mux == "m4a" or mux == "adts" in
+  let _ = when okbr { true => nil, false => fail("aac_encode: bitrate must be an integer in 8000..512000", "audio") } in
+  let _ = when okmux { true => nil, false => fail("aac_encode: mux must be \"m4a\" or \"adts\"", "audio") } in
+  let wavp = _au_tmp(".wav") in
+  let outp = _au_tmp(when mux == "adts" { true => ".aac", false => ".m4a" }) in
+  let _ = write_bytes(wavp, wav_encode16(a)) in
+  let brs = str(floor(br)) in
+  let args = when mux == "adts" {
+    true => ["-hide_banner", "-loglevel", "error", "-y", "-i", wavp, "-c:a", "aac", "-b:a", brs, "-f", "adts", outp],
+    false => ["-hide_banner", "-loglevel", "error", "-y", "-i", wavp, "-c:a", "aac", "-b:a", brs, "-movflags", "+faststart", outp]
+  } in
+  _au_ffmpeg("aac_encode", args, [wavp, outp], fn() => when file_exists(outp) {
+    true => read_bytes(outp),
+    false => fail("aac_encode: ffmpeg produced no output", "audio")
+  })
+)
+
+aac_decode = bytes => (
+  when len(bytes) < 4 {
+    true => fail("aac_decode: empty or truncated AAC data", "audio"),
+    false => (
+      let inp = _au_tmp(".aac") in
+      let outp = _au_tmp(".wav") in
+      let _ = write_bytes(inp, bytes) in
+      let args = ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-vn", "-f", "wav", "-acodec", "pcm_s16le", outp] in
+      _au_ffmpeg("aac_decode", args, [inp, outp], fn() => when file_exists(outp) {
+        true => (
+          let wav = read_bytes(outp) in
+          let d = wav_decode(wav) in
+          {rate: d["rate"], channels: d["channels"], bits: 16, samples: d["samples"]}
+        ),
+        false => fail("aac_decode: ffmpeg produced no audio (not a valid AAC stream?)", "audio")
+      })
+    )
+  }
+)

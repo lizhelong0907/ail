@@ -20,7 +20,7 @@
     "prompt_tokens": 4283,
     "source": "use \"std/autodiff\" as ad\n\nw = ad::ad_var(\"w\")\nb = ad::ad_var(\"b\")\n\nterm1 = ad::ad_pow(ad::ad_sub(ad::ad_add(ad::ad_mul(w, ad::ad_const(1)), b), ad::ad_const(3)), 2)\nterm2 = ad::ad_pow(ad::ad_sub(ad::ad_add(ad::ad_mul(w, ad::ad_const(2)), b), ad::ad_const(5)), 2)\nterm3 = ad::ad_pow(ad::ad_sub(ad::ad_add(ad::ad_mul(w, ad::ad_const(3)), b), ad::ad_const(7)), 2)\nloss = ad::ad_add(ad::ad_add(term1, term2), term3)\n\nres = ad::ad_adam(loss, [\"w\", \"b\"], {w: 0, b: 0}, {lr: 0.05, steps: 600})\nw_fit = res[\"params\"][\"w\"]\nb_fit = res[\"params\"][\"b\"]\nloss_fit = res[\"value\"]\n\nreport = {w: w_fit, b: b_fit, loss: loss_fit}\nwrote = write_json(\"report.json\", report)\n\nprint(\"DONE\")\nprint(json(report))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval6/main.ail2: line 3 col 3: unexpected character: '.'\",\"stack\":[],\"data\":null}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval6/main.ail: line 3 col 3: unexpected character: '.'\",\"stack\":[],\"data\":null}"
     ]
   },
   {

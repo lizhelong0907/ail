@@ -1,6 +1,6 @@
 //! ChaCha20 (RFC 8439) with an AVX2 8-block-parallel path (x86_64, runtime detected) plus a
 //! portable scalar implementation, and Poly1305 (donna64, 44-bit limbs).
-//! `available()` is false when AVX2 is missing or `AIL2_NO_CHACHA_AVX2=1`; results are identical
+//! `available()` is false when AVX2 is missing or `AIL_NO_CHACHA_AVX2=1`; results are identical
 //! either way (pinned by `chacha20_avx2_matches_scalar` in stdlib.rs unit tests).
 
 pub fn available() -> bool {
@@ -8,7 +8,7 @@ pub fn available() -> bool {
     {
         static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAIL.get_or_init(|| {
-            if std::env::var("AIL2_NO_CHACHA_AVX2").is_ok() { return false; }
+            if std::env::var("AIL_NO_CHACHA_AVX2").is_ok() { return false; }
             is_x86_feature_detected!("avx2")
         })
     }
@@ -334,7 +334,7 @@ mod poly_avx2 {
 }
 
 /// Poly1305 one-time MAC (RFC 8439). Uses a 4-block AVX2 path when available
-/// (`AIL2_NO_CHACHA_AVX2=1` forces the scalar donna64 path; outputs are identical).
+/// (`AIL_NO_CHACHA_AVX2=1` forces the scalar donna64 path; outputs are identical).
 pub fn poly1305(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     #[cfg(target_arch = "x86_64")]
     {

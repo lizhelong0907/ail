@@ -1,4 +1,4 @@
-//! `ail2 lsp` — minimal Language Server (stdio, JSON-RPC 2.0) and `ail2 doc` markdown generator.
+//! `ail lsp` — minimal Language Server (stdio, JSON-RPC 2.0) and `ail doc` markdown generator.
 //! No external crates: framing, JSON parsing (shared value::parse_json) and static checking
 //! (parser + load_plan + eval::static_check) are reused from the compiler front-end.
 
@@ -83,7 +83,7 @@ fn analyze(src: &str, path: Option<&str>) -> (Vec<Diag>, Option<Plan>) {
     let resolved: Option<Plan> = match path {
         Some(p) if !p.is_empty() && Path::new(p).parent().is_some() => {
             let dir = Path::new(p).parent().unwrap().to_path_buf();
-            let tmp = dir.join(format!(".ail2_lsp_{}.ail2", std::process::id()));
+            let tmp = dir.join(format!(".ail_lsp_{}.ail", std::process::id()));
             if std::fs::write(&tmp, src).is_ok() {
                 let res = crate::load_plan(&tmp, &mut Vec::new(), &mut std::collections::HashSet::new());
                 let _ = std::fs::remove_file(&tmp);
@@ -137,7 +137,7 @@ impl LspState {
         let (diags, plan) = analyze(src, pstr.as_deref());
         self.docs.insert(uri.to_string(), (src.to_string(), path, plan));
         let items: Vec<String> = diags.iter().map(|d| {
-            format!("{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"code\":{},\"source\":\"ail2\",\"message\":{}}}",
+            format!("{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"code\":{},\"source\":\"ail\",\"message\":{}}}",
                 d.line, d.col, d.line, d.end_col, json_quote(&d.code), json_quote(&d.msg))
         }).collect();
         format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":[{}]}}}}", json_quote(uri), items.join(","))
@@ -291,7 +291,7 @@ pub fn run_lsp() -> i32 {
         match method.as_str() {
             "initialize" => {
                 let res = format!(
-                    "{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\":\"]}},\"hoverProvider\":true,\"documentSymbolProvider\":true}},\"serverInfo\":{{\"name\":\"ail2\",\"version\":{}}}}}",
+                    "{{\"capabilities\":{{\"textDocumentSync\":1,\"completionProvider\":{{\"triggerCharacters\":[\":\"]}},\"hoverProvider\":true,\"documentSymbolProvider\":true}},\"serverInfo\":{{\"name\":\"ail\",\"version\":{}}}}}",
                     json_quote(crate::VERSION));
                 write_message(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", id_json, res));
             }
@@ -332,7 +332,7 @@ pub fn run_lsp() -> i32 {
             "textDocument/documentSymbol" => write_message(&mut out, &symbols_json(&state, &params, &id_json)),
             _ => {
                 if id.is_some() {
-                    write_message(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":{}}}}}", id_json, json_quote(&format!("ail2 lsp: unsupported method {method}"))));
+                    write_message(&mut out, &format!("{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":{}}}}}", id_json, json_quote(&format!("ail lsp: unsupported method {method}"))));
                 }
             }
         }
@@ -340,7 +340,7 @@ pub fn run_lsp() -> i32 {
     0
 }
 
-// ---------------- `ail2 doc` — markdown reference from a plan ----------------
+// ---------------- `ail doc` — markdown reference from a plan ----------------
 
 fn expr_idents(e: &Expr, out: &mut Vec<String>) {
     match e {
@@ -393,20 +393,20 @@ pub fn run_doc(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "-o" | "--output" => { i += 1; if i >= args.len() { eprintln!("ail2 doc: -o needs a path"); return 2; } out_path = Some(args[i].clone()); }
+            "-o" | "--output" => { i += 1; if i >= args.len() { eprintln!("ail doc: -o needs a path"); return 2; } out_path = Some(args[i].clone()); }
             a if !a.starts_with('-') => { if file.is_none() { file = Some(a.to_string()); } }
-            other => { eprintln!("ail2 doc: unknown option {other}"); return 2; }
+            other => { eprintln!("ail doc: unknown option {other}"); return 2; }
         }
         i += 1;
     }
-    let Some(file) = file else { eprintln!("usage: ail2 doc <file.ail2> [-o out.md]"); return 2; };
+    let Some(file) = file else { eprintln!("usage: ail doc <file.ail> [-o out.md]"); return 2; };
     let src = match std::fs::read_to_string(&file) {
         Ok(s) => s,
-        Err(e) => { eprintln!("ail2 doc: cannot read {file}: {e}"); return 1; }
+        Err(e) => { eprintln!("ail doc: cannot read {file}: {e}"); return 1; }
     };
     let plan = match crate::parser::parse(&src) {
         Ok(p) => p,
-        Err(msg) => { eprintln!("ail2 doc: {file}: {msg}"); return 1; }
+        Err(msg) => { eprintln!("ail doc: {file}: {msg}"); return 1; }
     };
     let lines: Vec<&str> = src.lines().collect();
     let node_names: BTreeSet<String> = plan.nodes.iter().map(|n| n.name.clone()).collect();
@@ -425,7 +425,7 @@ pub fn run_doc(args: &[String]) -> i32 {
     if !plan.types.is_empty() {
         md.push_str("## Types\n\n");
         for t in &plan.types {
-            md.push_str(&format!("### `{}` (line {})\n\n```ail2\ntype {} = {}\n```\n\n", t.name, t.line, t.name, t.ty.show()));
+            md.push_str(&format!("### `{}` (line {})\n\n```ail\ntype {} = {}\n```\n\n", t.name, t.line, t.name, t.ty.show()));
         }
     }
     md.push_str("## Nodes\n\n");
@@ -451,13 +451,13 @@ pub fn run_doc(args: &[String]) -> i32 {
         let end = end.min(lines.len());
         let snippet = lines.get(start..end).unwrap_or(&[]).join("\n");
         if !snippet.trim().is_empty() {
-            md.push_str(&format!("\n```ail2\n{}\n```\n", snippet.trim_end()));
+            md.push_str(&format!("\n```ail\n{}\n```\n", snippet.trim_end()));
         }
         md.push('\n');
     }
     match out_path {
         Some(p) => {
-            if let Err(e) = std::fs::write(&p, &md) { eprintln!("ail2 doc: cannot write {p}: {e}"); return 1; }
+            if let Err(e) = std::fs::write(&p, &md) { eprintln!("ail doc: cannot write {p}: {e}"); return 1; }
             println!("wrote {p} ({} bytes)", md.len());
         }
         None => print!("{md}"),

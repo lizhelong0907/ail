@@ -6,11 +6,11 @@ use std::time::Instant;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-fn bin() -> &'static str { env!("CARGO_BIN_EXE_ail2") }
+fn bin() -> &'static str { env!("CARGO_BIN_EXE_ail") }
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let p = std::env::temp_dir().join(format!("ail2-test-{}-{}-{}", std::process::id(), tag, n));
+    let p = std::env::temp_dir().join(format!("ail-test-{}-{}-{}", std::process::id(), tag, n));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -75,12 +75,12 @@ fn wait_ready_line(child: &mut std::process::Child, want: &str) {
 }
 
 fn write_plan(dir: &Path, src: &str) -> PathBuf {
-    let p = dir.join("plan.ail2");
+    let p = dir.join("plan.ail");
     fs::write(&p, src).unwrap();
     p
 }
 
-/// Cap concurrent `ail2 build` invocations (each spawns a rustc that uses ~0.6–1.5 GB) so the
+/// Cap concurrent `ail build` invocations (each spawns a rustc that uses ~0.6–1.5 GB) so the
 /// full suite stays below the 8G memory cap even with 18 test threads running AOT tests.
 static BUILD_SLOTS: std::sync::Mutex<usize> = std::sync::Mutex::new(5);
 static BUILD_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -103,7 +103,7 @@ fn acquire_build_slot() -> BuildSlot {
 
 fn run(args: &[&str]) -> (i32, String, String) {
     let _slot = if args.first() == Some(&"build") { Some(acquire_build_slot()) } else { None };
-    let out = Command::new(bin()).args(args).output().expect("spawn ail2");
+    let out = Command::new(bin()).args(args).output().expect("spawn ail");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).to_string(),
@@ -133,7 +133,7 @@ fn contract_pass_fail_and_exit_code() {
     let (code, _, err) = run(&["run", good.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 
-    let bad = dir.join("bad.ail2");
+    let bad = dir.join("bad.ail");
     fs::write(&bad, "x: number = \"nope\"\n").unwrap();
     // Literal mismatches are caught statically now.
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
@@ -141,7 +141,7 @@ fn contract_pass_fail_and_exit_code() {
     assert!(err.contains("E_STATIC") && err.contains("\"node\":\"x\""), "stderr: {err}");
 
     // A value whose kind cannot be inferred is caught at runtime with E_CONTRACT.
-    let runtime_bad = dir.join("runtime_bad.ail2");
+    let runtime_bad = dir.join("runtime_bad.ail");
     fs::write(&runtime_bad, "m = parse_json(\"{\\\"k\\\": \\\"s\\\"}\")\nx: number = get(m, \"k\")\n").unwrap();
     let (code, _, err) = run(&["run", runtime_bad.to_str().unwrap()]);
     assert_eq!(code, 10, "stderr: {err}");
@@ -155,7 +155,7 @@ fn record_and_optional_contracts() {
     let (code, _, err) = run(&["run", ok.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 
-    let bad = dir.join("bad.ail2");
+    let bad = dir.join("bad.ail");
     fs::write(&bad, "p: record{x: number} = {x: \"s\"}\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 15, "literal record field mismatch is now E_STATIC, stderr: {err}");
@@ -192,7 +192,7 @@ mixed: list<number | string> = [1, "a"]
         ("type Point = record{x: number, y: number}\ntype Line = record{a: Point, b: Point}\nl: Line = {a: {x: 1, y: 2}, b: {x: 3, y: \"z\"}}\n", "at field `b`"),
     ];
     for (i, (src, want)) in cases.iter().enumerate() {
-        let f = dir.join(format!("bad{i}.ail2"));
+        let f = dir.join(format!("bad{i}.ail"));
         fs::write(&f, src).unwrap();
         let (code, out, _) = run(&["check", f.to_str().unwrap()]);
         assert_eq!(code, 15, "case {i} should be E_STATIC: {out}");
@@ -228,14 +228,14 @@ print(len(b), len(m), len(r), pt2)
         ("a: list<number> = [1]\nb: list<string> = a\n", "contract list<string> element"),
     ];
     for (i, (src, want)) in cases.iter().enumerate() {
-        let f = dir.join(format!("badref{i}.ail2"));
+        let f = dir.join(format!("badref{i}.ail"));
         fs::write(&f, src).unwrap();
         let (code, out, _) = run(&["check", f.to_str().unwrap()]);
         assert_eq!(code, 15, "case {i} should be E_STATIC: {out}");
         assert!(out.contains("E_STATIC") && out.contains(want), "case {i} want `{want}`, got: {out}");
     }
     // the same errors are caught at run time too (exit 15, before execution)
-    let bad = dir.join("badref0.ail2");
+    let bad = dir.join("badref0.ail");
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 15, "run must also reject at check time: {err}");
 }
@@ -277,13 +277,13 @@ fn check_reports_static_errors_as_json_exit_15() {
     assert_eq!(code, 0);
     assert!(out.contains("\"ok\":true"), "stdout: {out}");
 
-    let bad = dir.join("bad.ail2");
+    let bad = dir.join("bad.ail");
     fs::write(&bad, "a = unknown_thing + 1\n").unwrap();
     let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
     assert_eq!(code, 15);
     assert!(out.contains("E_STATIC") && out.contains("unknown_thing"), "stdout: {out}");
 
-    let dup = dir.join("dup.ail2");
+    let dup = dir.join("dup.ail");
     fs::write(&dup, "a = 1\na = 2\n").unwrap();
     let (code, out, _) = run(&["check", dup.to_str().unwrap()]);
     assert_eq!(code, 15);
@@ -412,10 +412,10 @@ alias2mx = net_resolve("alias2mx.test", {server: "127.0.0.1", port: __P__, timeo
 big = net_resolve("big.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "A"})
 miss = attempt(fn() => net_resolve("missing.test", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "MX"}), e => e["code"])
 ipl = attempt(fn() => net_resolve("203.0.113.9", {server: "127.0.0.1", port: __P__, timeout_ms: 3000, type: "MX"}), e => e["code"])
-v = verify(a == ["203.0.113.7"] and aaaa == ["2001:db8::7"] and mx == [{preference: 10, exchange: "mail1.example.test"}, {preference: 20, exchange: "mail2.example.test"}] and srv == [{priority: 5, weight: 10, port: 5060, target: "sip.example.test"}, {priority: 10, weight: 0, port: 5061, target: "sip2.example.test"}] and txt == ["v=spf1 -all"] and txt2 == ["part1part2"] and alias == ["203.0.113.7"] and alias2 == ["203.0.113.7"] and alias2mx == [{preference: 10, exchange: "mail1.example.test"}, {preference: 20, exchange: "mail2.example.test"}] and big == ["198.51.100.9"] and miss == "E_NET" and ipl == "E_NET", "dns MX/SRV/TXT + CNAME + TCP fallback")
+v = verify(a == ["203.0.113.7"] and aaaa == ["2001:db8::7"] and mx == [{preference: 10, exchange: "mail1.example.test"}, {preference: 20, exchange: "mail.example.test"}] and srv == [{priority: 5, weight: 10, port: 5060, target: "sip.example.test"}, {priority: 10, weight: 0, port: 5061, target: "sip2.example.test"}] and txt == ["v=spf1 -all"] and txt2 == ["part1part2"] and alias == ["203.0.113.7"] and alias2 == ["203.0.113.7"] and alias2mx == [{preference: 10, exchange: "mail1.example.test"}, {preference: 20, exchange: "mail.example.test"}] and big == ["198.51.100.9"] and miss == "E_NET" and ipl == "E_NET", "dns MX/SRV/TXT + CNAME + TCP fallback")
 print("dns-ok", v)
 "#.replace("__P__", &port.to_string());
-    let plan = dir.join("dnsrec.ail2");
+    let plan = dir.join("dnsrec.ail");
     fs::write(&plan, src).unwrap();
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
     let _ = c1.kill(); let _ = c1.wait();
@@ -458,11 +458,11 @@ v3 = verify(r["err"] == "", "empty stderr")
 #[test]
 fn example_scan_report_and_hole_plan_run() {
     let root = env!("CARGO_MANIFEST_DIR");
-    let scan = format!("{root}/examples/scan_report.ail2");
+    let scan = format!("{root}/examples/scan_report.ail");
     let (code, _, err) = run(&["run", &scan]);
     assert_eq!(code, 0, "scan_report stderr: {err}");
 
-    let hole = format!("{root}/examples/hole_plan.ail2");
+    let hole = format!("{root}/examples/hole_plan.ail");
     let values = format!("{root}/examples/hole_values.json");
     let (code, _, err) = run(&["run", &hole, "--holes", &values]);
     assert_eq!(code, 0, "hole_plan stderr: {err}");
@@ -493,11 +493,11 @@ sum = when [10, 20] {
 }
 ok2 = verify(sum == 30, "list destructure")
 
-labeled = when {name: "ail", n: 2} {
+labeled = when {name: "ail", n: 1} {
   {name: n, extra: _} => "bad",
   {name: n, n: k} => n + str(k)
 }
-ok3 = verify(labeled == "ail2", "map pattern: " + labeled)
+ok3 = verify(labeled == "ail1", "map pattern: " + labeled)
 
 nested = when [1, [2, 3]] {
   [x, [y, z]] => x + y + z
@@ -515,13 +515,13 @@ ok5 = verify(fallthrough == "str:x", "typed binding fallthrough")
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 
-    let bad_static = dir.join("nomatch_static.ail2");
+    let bad_static = dir.join("nomatch_static.ail");
     fs::write(&bad_static, "x = when 7 { 0 => 1 }\n").unwrap();
     let (code, _, err) = run(&["run", bad_static.to_str().unwrap()]);
     assert_eq!(code, 15, "literal when with no matching arm should be E_STATIC, stderr: {err}");
     assert!(err.contains("E_STATIC"), "stderr: {err}");
 
-    let bad = dir.join("nomatch.ail2");
+    let bad = dir.join("nomatch.ail");
     fs::write(&bad, "n = int(\"7\")\nx = when n { 0 => 1 }\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 13, "stderr: {err}");
@@ -548,7 +548,7 @@ ok = verify(sub == 5 && div == 2 && mul == 60 && swapped == 6 && words == "ab", 
 fn bare_nodes_lambda_sugar_and_list_builtins() {
     let dir = tmp_dir("sugar");
     let plan = write_plan(&dir, r#"
-make = mkdir(join_path("/tmp", "ail2-sugar-test"))
+make = mkdir(join_path("/tmp", "ail-sugar-test"))
 f = write_file(join_path(make, "x.txt"), "a\n\nb\n")
 verify(count_lines(read_file(f)) == 2, "two non-empty lines")
 xs = [3, 1, 2]
@@ -564,29 +564,29 @@ print("sugar ok")
 "#);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
-    let _ = fs::remove_dir_all("/tmp/ail2-sugar-test");
+    let _ = fs::remove_dir_all("/tmp/ail-sugar-test");
 }
 
 #[test]
 fn effect_conflict_detected_and_resolved_by_data_dependency() {
     let dir = tmp_dir("effects");
     let conflict = write_plan(&dir, r#"
-a = write_file("/tmp/ail2-conflict.txt", "1")
-b = write_file("/tmp/ail2-conflict.txt", "2")
+a = write_file("/tmp/ail-conflict.txt", "1")
+b = write_file("/tmp/ail-conflict.txt", "2")
 "#);
     let (code, out, _) = run(&["check", conflict.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out}");
     assert!(out.contains("E_EFFECT") && out.contains("writes"), "stdout: {out}");
 
-    let ordered = dir.join("ordered.ail2");
+    let ordered = dir.join("ordered.ail");
     fs::write(&ordered, r#"
-a = write_file("/tmp/ail2-conflict.txt", "1")
-b = write_file("/tmp/ail2-conflict.txt", read_file(a))
+a = write_file("/tmp/ail-conflict.txt", "1")
+b = write_file("/tmp/ail-conflict.txt", read_file(a))
 v = verify(read_file(b) == "1", "second write depends on the first")
 "#).unwrap();
     let (code, _, err) = run(&["run", ordered.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
-    let _ = fs::remove_file("/tmp/ail2-conflict.txt");
+    let _ = fs::remove_file("/tmp/ail-conflict.txt");
 }
 
 #[test]
@@ -614,14 +614,14 @@ fn resolve_cmd_fills_hole_verifies_and_caches() {
 fn read_write_json_roundtrip() {
     let dir = tmp_dir("jsonio");
     let plan = write_plan(&dir, r#"
-root = mkdir(join_path("/tmp", "ail2-jsonio-test"))
+root = mkdir(join_path("/tmp", "ail-jsonio-test"))
 p = write_json(join_path(root, "x.json"), {a: 1, b: [2, 3], s: "ok"})
 back = read_json(p)
 verify(back["a"] == 1 && sum(back["b"]) == 5 && back["s"] == "ok", "json roundtrip")
 "#);
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
-    let _ = fs::remove_dir_all("/tmp/ail2-jsonio-test");
+    let _ = fs::remove_dir_all("/tmp/ail-jsonio-test");
 }
 
 #[test]
@@ -681,13 +681,13 @@ verify(map([0, 1], classify) == ["zero", "other"], "when falls back to interpret
 #[test]
 fn errors_carry_line_numbers() {
     let dir = tmp_dir("lines");
-    let bad = dir.join("contract.ail2");
+    let bad = dir.join("contract.ail");
     fs::write(&bad, "a = 1\n\nb: number = \"nope\"\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 15);
     assert!(err.contains("\"node\":\"b\"") && err.contains("\"line\":3"), "stderr: {err}");
 
-    let static_bad = dir.join("static.ail2");
+    let static_bad = dir.join("static.ail");
     fs::write(&static_bad, "ok = 1\nmissing = ghost + 1\n").unwrap();
     let (code, out, _) = run(&["check", static_bad.to_str().unwrap()]);
     assert_eq!(code, 15);
@@ -735,19 +735,19 @@ v9 = verify(sorted_big[0] == 0 && sorted_big[4999] == 4999, "sort 5000 items")
 #[test]
 fn static_contract_kind_check_and_unbound_suggestion() {
     let dir = tmp_dir("static_kind");
-    let bad = dir.join("kind.ail2");
+    let bad = dir.join("kind.ail");
     fs::write(&bad, "count: string = 42\n").unwrap();
     let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out}");
     assert!(out.contains("contract string wants string, expression is number"), "stdout: {out}");
 
-    let hole_bad = dir.join("hole.ail2");
+    let hole_bad = dir.join("hole.ail");
     fs::write(&hole_bad, "x: number = ?{string}\n").unwrap();
     let (code, out, _) = run(&["check", hole_bad.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out}");
     assert!(out.contains("E_STATIC"), "stdout: {out}");
 
-    let typo = dir.join("typo.ail2");
+    let typo = dir.join("typo.ail");
     fs::write(&typo, "counter = 1\ntotal = countr + 1\n").unwrap();
     let (code, out, _) = run(&["check", typo.to_str().unwrap()]);
     assert_eq!(code, 15);
@@ -758,40 +758,40 @@ fn static_contract_kind_check_and_unbound_suggestion() {
 fn env_and_cwd_builtins() {
     let dir = tmp_dir("env");
     let plan = write_plan(&dir, r#"
-v = env("AIL2_TEST_VAR")
-missing = env("AIL2_TEST_MISSING_XYZ")
-fallback = env("AIL2_TEST_MISSING_XYZ", "default")
+v = env("AIL_TEST_VAR")
+missing = env("AIL_TEST_MISSING_XYZ")
+fallback = env("AIL_TEST_MISSING_XYZ", "default")
 here = cwd()
 v1 = verify(v == "hello" && missing == nil && fallback == "default", "env")
 v2 = verify(contains(here, "/"), "cwd is a path")
 "#);
-    let out = Command::new(bin()).args(["run", plan.to_str().unwrap()]).env("AIL2_TEST_VAR", "hello").output().unwrap();
+    let out = Command::new(bin()).args(["run", plan.to_str().unwrap()]).env("AIL_TEST_VAR", "hello").output().unwrap();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
 fn use_imports_plans_and_detects_cycles() {
     let dir = tmp_dir("use");
-    fs::write(dir.join("lib.ail2"), "double = x => x * 2\n").unwrap();
+    fs::write(dir.join("lib.ail"), "double = x => x * 2\n").unwrap();
     fs::create_dir_all(dir.join("sub")).unwrap();
-    fs::write(dir.join("sub/inner.ail2"), "use \"../lib.ail2\"\nquad = x => double(double(x))\n").unwrap();
-    let main = dir.join("main.ail2");
-    fs::write(&main, "use \"sub/inner.ail2\"\nverify(quad(3) == 12, \"nested use works\")\nverify(double(5) == 10, \"lib node visible\")\n").unwrap();
+    fs::write(dir.join("sub/inner.ail"), "use \"../lib.ail\"\nquad = x => double(double(x))\n").unwrap();
+    let main = dir.join("main.ail");
+    fs::write(&main, "use \"sub/inner.ail\"\nverify(quad(3) == 12, \"nested use works\")\nverify(double(5) == 10, \"lib node visible\")\n").unwrap();
     let (code, _, err) = run(&["run", main.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
     let (code, out, _) = run(&["check", main.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {out}");
 
     // cycle
-    fs::write(dir.join("a.ail2"), "use \"b.ail2\"\nx = 1\n").unwrap();
-    fs::write(dir.join("b.ail2"), "use \"a.ail2\"\ny = 2\n").unwrap();
-    let (code, _, err) = run(&["run", dir.join("a.ail2").to_str().unwrap()]);
+    fs::write(dir.join("a.ail"), "use \"b.ail\"\nx = 1\n").unwrap();
+    fs::write(dir.join("b.ail"), "use \"a.ail\"\ny = 2\n").unwrap();
+    let (code, _, err) = run(&["run", dir.join("a.ail").to_str().unwrap()]);
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("E_IMPORT") && err.contains("cycle"), "stderr: {err}");
 
     // missing file
-    let missing = dir.join("missing.ail2");
-    fs::write(&missing, "use \"nope.ail2\"\nz = 3\n").unwrap();
+    let missing = dir.join("missing.ail");
+    fs::write(&missing, "use \"nope.ail\"\nz = 3\n").unwrap();
     let (code, _, err) = run(&["run", missing.to_str().unwrap()]);
     assert_eq!(code, 13, "stderr: {err}");
     assert!(err.contains("E_IO"), "stderr: {err}");
@@ -843,7 +843,7 @@ v4 = verify(map([{kind: "a", n: 4}, {kind: "b"}, {kind: "c"}], rec) == [5, 0, -1
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 
-    let bad = dir.join("nomatch_vm.ail2");
+    let bad = dir.join("nomatch_vm.ail");
     fs::write(&bad, "f = x => when x { 0 => \"zero\" }\nv = map([1], f)\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 13, "stderr: {err}");
@@ -853,17 +853,17 @@ v4 = verify(map([{kind: "a", n: 4}, {kind: "b"}, {kind: "c"}], rec) == [5, 0, -1
 #[test]
 fn read_after_literal_write_is_an_effect_conflict() {
     let dir = tmp_dir("rw_conflict");
-    let bad = dir.join("bad.ail2");
-    fs::write(&bad, "w = write_file(\"/tmp/ail2-rw.txt\", \"hi\")\nr = read_file(\"/tmp/ail2-rw.txt\")\nv = verify(r == \"hi\", \"read it\")\n").unwrap();
+    let bad = dir.join("bad.ail");
+    fs::write(&bad, "w = write_file(\"/tmp/ail-rw.txt\", \"hi\")\nr = read_file(\"/tmp/ail-rw.txt\")\nv = verify(r == \"hi\", \"read it\")\n").unwrap();
     let (code, out, _) = run(&["check", bad.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out}");
     assert!(out.contains("E_EFFECT") && out.contains("bind the write"), "stdout: {out}");
 
-    let good = dir.join("good.ail2");
-    fs::write(&good, "w = write_file(\"/tmp/ail2-rw.txt\", \"hi\")\nr = read_file(w)\nv = verify(r == \"hi\", \"read it\")\n").unwrap();
+    let good = dir.join("good.ail");
+    fs::write(&good, "w = write_file(\"/tmp/ail-rw.txt\", \"hi\")\nr = read_file(w)\nv = verify(r == \"hi\", \"read it\")\n").unwrap();
     let (code, _, err) = run(&["run", good.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
-    let _ = fs::remove_file("/tmp/ail2-rw.txt");
+    let _ = fs::remove_file("/tmp/ail-rw.txt");
 }
 
 #[test]
@@ -873,7 +873,7 @@ fn and_or_not_aliases_and_parse_error_lines() {
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 
-    let eqmap = dir.join("eqmap.ail2");
+    let eqmap = dir.join("eqmap.ail");
     fs::write(&eqmap, "m = {a = 1, b = 2}\nv = verify(m[\"a\"] + m[\"b\"] == 3, \"eq map\")\n").unwrap();
     let (code, _, err) = run(&["run", eqmap.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
@@ -882,9 +882,9 @@ fn and_or_not_aliases_and_parse_error_lines() {
 #[test]
 fn effect_conflict_keys_cover_node_paths_and_nested_reads() {
     let dir = tmp_dir("eff_keys");
-    let bad = dir.join("bad.ail2");
+    let bad = dir.join("bad.ail");
     fs::write(&bad, r#"
-dir = mkdir("/tmp/ail2-effkeys")
+dir = mkdir("/tmp/ail-effkeys")
 p = join_path(dir, "out.txt")
 write_file(p, "hi")
 check = verify(read_file(p) == "hi", "read back")
@@ -893,16 +893,16 @@ check = verify(read_file(p) == "hi", "read back")
     assert_eq!(code, 15, "stdout: {out}");
     assert!(out.contains("E_EFFECT") && out.contains("bind the write"), "stdout: {out}");
 
-    let good = dir.join("good.ail2");
+    let good = dir.join("good.ail");
     fs::write(&good, r#"
-dir = mkdir("/tmp/ail2-effkeys")
+dir = mkdir("/tmp/ail-effkeys")
 p = join_path(dir, "out.txt")
 w = write_file(p, "hi")
 check = verify(read_file(w) == "hi", "read back")
 "#).unwrap();
     let (code, _, err) = run(&["run", good.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
-    let _ = fs::remove_dir_all("/tmp/ail2-effkeys");
+    let _ = fs::remove_dir_all("/tmp/ail-effkeys");
 }
 
 #[test]
@@ -917,9 +917,9 @@ fn wrong_argument_order_error_includes_signature() {
 #[test]
 fn glob_vs_write_in_same_dir_conflict_and_parent_ordering() {
     let dir = tmp_dir("globconf");
-    let bad = dir.join("bad.ail2");
+    let bad = dir.join("bad.ail");
     fs::write(&bad, r#"
-d = mkdir("/tmp/ail2-globconf")
+d = mkdir("/tmp/ail-globconf")
 f = write_file(join_path(d, "a.txt"), "x")
 found = glob("*.txt", {root: d})
 v = verify(len(found) == 1, "one file")
@@ -928,20 +928,20 @@ v = verify(len(found) == 1, "one file")
     assert_eq!(code, 15, "stdout: {out}");
     assert!(out.contains("E_EFFECT") && out.contains("parent(path)"), "stdout: {out}");
 
-    let good = dir.join("good.ail2");
+    let good = dir.join("good.ail");
     fs::write(&good, r#"
-d = mkdir("/tmp/ail2-globconf")
+d = mkdir("/tmp/ail-globconf")
 f = write_file(join_path(d, "a.txt"), "x")
 found = glob("*.txt", {root: parent(f)})
 v = verify(len(found) == 1 && found[0] == f, "one file")
 "#).unwrap();
     let (code, _, err) = run(&["run", good.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
-    let _ = fs::remove_dir_all("/tmp/ail2-globconf");
+    let _ = fs::remove_dir_all("/tmp/ail-globconf");
 }
 
 fn build_aot(dir: &Path, plan_src: &str, extra: &[&str]) -> (i32, PathBuf, String) {
-    let plan = dir.join("plan.ail2");
+    let plan = dir.join("plan.ail");
     fs::write(&plan, plan_src).unwrap();
     let out = dir.join("plan_bin");
     let mut args = vec!["build".to_string(), plan.to_str().unwrap().to_string(), "-o".to_string(), out.to_str().unwrap().to_string()];
@@ -1018,10 +1018,10 @@ fn build_aot_file(dir: &Path, plan: &Path, out: &Path, extra: &[&str]) -> (i32, 
 #[test]
 fn aot_build_produces_standalone_binary_handling_language_features() {
     let dir = tmp_dir("aot");
-    fs::write(dir.join("lib.ail2"), "double = x => x * 2\n").unwrap();
-    let plan = dir.join("main.ail2");
+    fs::write(dir.join("lib.ail"), "double = x => x * 2\n").unwrap();
+    let plan = dir.join("main.ail");
     fs::write(&plan, r#"
-use "lib.ail2"
+use "lib.ail"
 sq = x => x * x
 total: number = fold(range(0, 10), 0, (acc, x) => acc + sq(x))
 v1 = verify(total == 285, "sum of squares via imported lib")
@@ -1073,7 +1073,7 @@ fib = n => when n {
   _ => fib(n - 1) + fib(n - 2)
 }
 v22 = verify(fib(15) == 610, "recursive lambda fib")
-v23 = verify(attempt(fn() => read_file("/nonexistent-ail2-aot"), e => e["code"]) == "E_IO", "attempt E_IO")
+v23 = verify(attempt(fn() => read_file("/nonexistent-ail-aot"), e => e["code"]) == "E_IO", "attempt E_IO")
 v24 = verify(attempt(fn() => 21 * 2, e => 0) == 42, "attempt success")
 m = {a: 1, b: 2}
 m3 = put(m, "b", 20)
@@ -1099,7 +1099,7 @@ val37 = validate([{file: "a", lines: 3}, {file: 1, lines: "x"}], {type: "list", 
 v38 = verify(val37["ok"] == false && len(val37["errors"]) == 2, "validate")
 g37 = gather([fn() => 1 + 1, fn() => 3 * 3])
 v39 = verify(g37 == [2, 9], "gather")
-g38 = gather([fn() => read_file("/nonexistent-ail2-gather"), fn() => 42], {on_error: "collect"})
+g38 = gather([fn() => read_file("/nonexistent-ail-gather"), fn() => 42], {on_error: "collect"})
 v40 = verify(g38[0]["ok"] == false && g38[0]["error"]["code"] == "E_IO" && g38[1]["value"] == 42, "gather collect")
 tx37 = transaction([fn() => 1, fn() => 2 + 3], {rollback: fn() => 0})
 v41 = verify(tx37 == [1, 5], "transaction")
@@ -1120,7 +1120,7 @@ fn aot_parallel_layers_and_error_exit_codes() {
     let dir = tmp_dir("aot_more");
 
     // Parallel layer preserved in native binary.
-    let par = dir.join("par.ail2");
+    let par = dir.join("par.ail");
     fs::write(&par, "a = sleep_ms(220)\nb = sleep_ms(220)\nc = verify(a == nil && b == nil, \"parallel done\")\n").unwrap();
     let par_bin = dir.join("par_bin");
     let (code, _, err) = build_aot_file(&dir, &par, &par_bin, &[]);
@@ -1132,7 +1132,7 @@ fn aot_parallel_layers_and_error_exit_codes() {
     assert!(ms < 400, "native parallel layer should overlap, took {ms}ms");
 
     // verify failure -> exit 10 with JSON error.
-    let vf = dir.join("vf.ail2");
+    let vf = dir.join("vf.ail");
     fs::write(&vf, "v = verify(1 == 2, \"boom\")\n").unwrap();
     let vf_bin = dir.join("vf_bin");
     let (code, _, err) = build_aot_file(&dir, &vf, &vf_bin, &[]);
@@ -1144,7 +1144,7 @@ fn aot_parallel_layers_and_error_exit_codes() {
     assert!(vf_err.contains("\"line\":1"), "AOT error should carry source line: {vf_err}");
 
     // unresolved hole -> exit 13 E_HOLE.
-    let hole = dir.join("hole.ail2");
+    let hole = dir.join("hole.ail");
     fs::write(&hole, "x: number = ?{number}\n").unwrap();
     let hole_bin = dir.join("hole_bin");
     let (code, _, err) = build_aot_file(&dir, &hole, &hole_bin, &[]);
@@ -1154,7 +1154,7 @@ fn aot_parallel_layers_and_error_exit_codes() {
     assert!(String::from_utf8_lossy(&r.stderr).contains("E_HOLE"));
 
     // static contract error fails at build time with exit 15.
-    let bad = dir.join("bad.ail2");
+    let bad = dir.join("bad.ail");
     fs::write(&bad, "x: number = \"nope\"\n").unwrap();
     let bad_bin = dir.join("bad_bin");
     let (code, _, err) = build_aot_file(&dir, &bad, &bad_bin, &[]);
@@ -1178,7 +1178,7 @@ fib = n => when n {
   _ => fib(n - 1) + fib(n - 2)
 }
 v2 = verify(fib(15) == 610, "fibonacci")
-v3 = verify(attempt(fn() => read_file("/nonexistent-ail2"), e => e["code"]) == "E_IO", "attempt E_IO")
+v3 = verify(attempt(fn() => read_file("/nonexistent-ail"), e => e["code"]) == "E_IO", "attempt E_IO")
 v4 = verify(attempt(fn() => 21 * 2, e => 0) == 42, "attempt success")
 v5 = verify(attempt(fn() => verify(false, "boom"), e => e["code"]) == "E_VERIFY", "attempt E_VERIFY")
 one = int("1")
@@ -1190,7 +1190,7 @@ v6 = verify(attempt(fn() => when one { 0 => "a" }, e => e["code"]) == "E_MATCH",
     assert_eq!(code, 0, "stdout: {out}");
 
     // Non-function self reference is still a cycle.
-    let cyc = dir.join("cyc.ail2");
+    let cyc = dir.join("cyc.ail");
     fs::write(&cyc, "a = a + 1\n").unwrap();
     let (code, _, err) = run(&["run", cyc.to_str().unwrap()]);
     assert_eq!(code, 13, "stderr: {err}");
@@ -1220,21 +1220,21 @@ v8 = verify(s3 == 6, "fold_while full fold")
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
 
-    let bad = dir.join("bad.ail2");
+    let bad = dir.join("bad.ail");
     fs::write(&bad, "x = put({a: 1}, \"a\", 2)\n").unwrap();
     let (code, _, err) = run(&["check", bad.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {err}");
-    let bad2 = dir.join("bad2.ail2");
+    let bad2 = dir.join("bad2.ail");
     fs::write(&bad2, "x = put(1, \"a\", 2)\nprint(x)\n").unwrap();
     let (code, _, err) = run(&["run", bad2.to_str().unwrap()]);
     assert_eq!(code, 15, "wrong literal kind is caught statically: {err}");
     assert!(err.contains("builtin `put` argument 1 expects map, got number"), "stderr: {err}");
-    let bad3 = dir.join("bad3.ail2");
+    let bad3 = dir.join("bad3.ail");
     fs::write(&bad3, "x = merge({a: 1}, 2)\nprint(x)\n").unwrap();
     let (code, _, err) = run(&["run", bad3.to_str().unwrap()]);
     assert_eq!(code, 15, "wrong literal kind is caught statically: {err}");
     assert!(err.contains("builtin `merge` argument 2 expects map, got number"), "stderr: {err}");
-    let bad4 = dir.join("bad4.ail2");
+    let bad4 = dir.join("bad4.ail");
     fs::write(&bad4, "x = fold_while([1, 2], 0)\nprint(x)\n").unwrap();
     let (code, _, err) = run(&["run", bad4.to_str().unwrap()]);
     assert_eq!(code, 15, "wrong builtin arity is caught statically: {err}");
@@ -1282,13 +1282,13 @@ miss = validate({}, {file: "string"})
 v5 = verify(miss["ok"] == false && contains(miss["errors"][0], "missing required key"), "validate missing")
 g = gather([fn() => 1 + 1, fn() => 3 * 3])
 v6 = verify(g == [2, 9], "gather order")
-g2 = gather([fn() => read_file("/nonexistent-ail2-gather"), fn() => 42], {on_error: "collect"})
+g2 = gather([fn() => read_file("/nonexistent-ail-gather"), fn() => 42], {on_error: "collect"})
 v7 = verify(g2[0]["ok"] == false && g2[0]["error"]["code"] == "E_IO" && g2[1]["ok"] == true && g2[1]["value"] == 42, "gather collect")
-g3 = attempt(fn() => gather([fn() => read_file("/nonexistent-ail2-gather"), fn() => 42]), e => e["code"])
+g3 = attempt(fn() => gather([fn() => read_file("/nonexistent-ail-gather"), fn() => 42]), e => e["code"])
 v8 = verify(g3 == "E_IO", "gather fail")
 t = transaction([fn() => 1, fn() => 2 + 3], {rollback: fn() => 0})
 v9 = verify(t == [1, 5], "transaction ok")
-marker = "/tmp/ail2-test-tx-marker.txt"
+marker = "/tmp/ail-test-tx-marker.txt"
 r1 = attempt(fn() => transaction([fn() => 7, fn() => verify(false, "tx boom")], {rollback: e => write_file(marker, e["code"])}), e => e["code"])
 v10 = verify(r1 == "E_VERIFY" && read_file(marker) == "E_VERIFY", "transaction rollback")
 "#);
@@ -1296,7 +1296,7 @@ v10 = verify(r1 == "E_VERIFY" && read_file(marker) == "E_VERIFY", "transaction r
     assert_eq!(code, 0, "stderr: {err}");
 
     // Parallel gather: two 180ms sleeps should overlap.
-    let par = dir.join("par.ail2");
+    let par = dir.join("par.ail");
     fs::write(&par, "r = gather([fn() => sleep_ms(180), fn() => sleep_ms(180)])\nv = verify(len(r) == 2, \"par\")\n").unwrap();
     let t0 = Instant::now();
     let (code, _, err) = run(&["run", par.to_str().unwrap()]);
@@ -1305,7 +1305,7 @@ v10 = verify(r1 == "E_VERIFY" && read_file(marker) == "E_VERIFY", "transaction r
     assert!(ms < 340, "gather should run thunks in parallel, took {ms}ms");
 
     // Hole hint/must: runtime, AOT, and resolver hint env.
-    let hp = dir.join("holes.ail2");
+    let hp = dir.join("holes.ail");
     fs::write(&hp, "rows = ?{list<number>, hint: \"load rows from data\", must: len(rows) > 0}\nv = verify(len(rows) > 0, \"nonempty\")\n").unwrap();
     let good_h = dir.join("good.json");
     fs::write(&good_h, "{\"rows\": [1, 2]}").unwrap();
@@ -1331,10 +1331,10 @@ v10 = verify(r1 == "E_VERIFY" && read_file(marker) == "E_VERIFY", "transaction r
     assert_eq!(o.status.code().unwrap_or(-1), 10);
     assert!(String::from_utf8_lossy(&o.stderr).contains("violated `must`"));
 
-    let hint_plan = dir.join("hint.ail2");
+    let hint_plan = dir.join("hint.ail");
     fs::write(&hint_plan, "x = ?{string, hint: \"hello-hint\"}\nprint(x)\n").unwrap();
     let res_script = dir.join("resolve.sh");
-    fs::write(&res_script, "#!/bin/sh\nprintf '\"%s\"' \"$AIL2_HINT\"\n").unwrap();
+    fs::write(&res_script, "#!/bin/sh\nprintf '\"%s\"' \"$AIL_HINT\"\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1801,23 +1801,23 @@ v43 = verify(attempt(fn() => fail("boom"), (e) => e["code"] == "E_USER" && e["ms
 fn stdlib_http_server_client_import_dedup_and_search_path_work() {
     let dir = tmp_dir("stdlib_http_imports");
     // import dedup + extension-less import + diamond
-    fs::write(dir.join("lib.ail2"), "shared = 40 + 2\n").unwrap();
-    fs::write(dir.join("a.ail2"), "use \"lib\"\na = shared + 1\n").unwrap();
-    fs::write(dir.join("b.ail2"), "use \"lib\"\nb = shared + 2\n").unwrap();
-    let main = dir.join("main.ail2");
+    fs::write(dir.join("lib.ail"), "shared = 40 + 2\n").unwrap();
+    fs::write(dir.join("a.ail"), "use \"lib\"\na = shared + 1\n").unwrap();
+    fs::write(dir.join("b.ail"), "use \"lib\"\nb = shared + 2\n").unwrap();
+    let main = dir.join("main.ail");
     fs::write(&main, "use \"a\"\nuse \"b\"\nv = verify(a == 43 && b == 44, \"imports dedup\")\n").unwrap();
     let (code, _, err) = run(&["run", main.to_str().unwrap()]);
     assert_eq!(code, 0, "imports stderr: {err}");
-    // AIL2_PATH search path
+    // AIL_PATH search path
     let pathdir = tmp_dir("stdlib_path");
-    fs::write(pathdir.join("extlib.ail2"), "answer = 7 * 6\n").unwrap();
-    let usemain = dir.join("use_path.ail2");
+    fs::write(pathdir.join("extlib.ail"), "answer = 7 * 6\n").unwrap();
+    let usemain = dir.join("use_path.ail");
     fs::write(&usemain, "use \"extlib\"\nv = verify(answer == 42, \"search path\")\n").unwrap();
-    let o = Command::new(bin()).env("AIL2_PATH", &pathdir).args(["run", usemain.to_str().unwrap()]).output().unwrap();
+    let o = Command::new(bin()).env("AIL_PATH", &pathdir).args(["run", usemain.to_str().unwrap()]).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "path stderr: {}", String::from_utf8_lossy(&o.stderr));
     // file utilities
     let opsdir = dir.join("ops");
-    let fileplan = dir.join("files.ail2");
+    let fileplan = dir.join("files.ail");
     fs::write(&fileplan, r#"d = mkdir("__OPS__")
 f = join_path(d, "a.txt")
 w = write_file(f, "one")
@@ -1868,7 +1868,7 @@ v8 = verify(client[7]["status"] == 200 && client[7]["bytes"] == 1024 && read_byt
     assert_eq!(o.status.code().unwrap_or(-1), 0, "http aot stderr: {}", String::from_utf8_lossy(&o.stderr));
     // raw HTTP/1.1 checks: keep-alive, chunked request body, pipelined requests
     let port2 = port + 1;
-    let raw_plan_path = dir.join("http_raw_server.ail2");
+    let raw_plan_path = dir.join("http_raw_server.ail");
     let raw_src = r#"server = http_serve(__PORT__, req => when req["path"] { "/hi" => "hello", "/echo" => {status: 200, body: {body: req["body"], blen: len(req["body_bytes"])}}, _ => nil }, {max_requests: 5, timeout_ms: 8000})
 v = verify(server["served"] == 5, "raw server served")
 "#.replace("__PORT__", &port2.to_string());
@@ -1948,7 +1948,7 @@ v = verify(server["served"] == 5, "raw server served")
     let raw_out = srv.wait_with_output().unwrap();
     assert_eq!(raw_out.status.code().unwrap_or(-1), 0, "raw server stderr: {}", String::from_utf8_lossy(&raw_out.stderr));
     // cli spec separate-value form in interpreter
-    let spec_plan = dir.join("cli_spec.ail2");
+    let spec_plan = dir.join("cli_spec.ail");
     fs::write(&spec_plan, "cs = cli({flags: {port: \"int\", verbose: \"bool\", name: \"string\", ratio: \"number\"}, defaults: {port: 1, name: \"none\"}})\nv = verify(cs[\"flags\"][\"port\"] == 9000 && cs[\"flags\"][\"verbose\"] == true && cs[\"flags\"][\"name\"] == \"alice\" && cs[\"flags\"][\"ratio\"] == 0.5 && cs[\"positional\"] == [\"p1\", \"p2\"], \"cli spec\")\n").unwrap();
     let (code, _, err) = run(&["run", spec_plan.to_str().unwrap(), "--", "--port", "9000", "--verbose", "--name", "alice", "--ratio", "0.5", "p1", "p2"]);
     assert_eq!(code, 0, "cli spec stderr: {err}");
@@ -1958,7 +1958,7 @@ v = verify(server["served"] == 5, "raw server served")
 fn cli_test_fmt_repl_deps_and_aot_trace_work() {
     let dir = tmp_dir("tooling");
     // error provenance deps in interpreter and AOT
-    let deps_plan = dir.join("deps.ail2");
+    let deps_plan = dir.join("deps.ail");
     fs::write(&deps_plan, "a = 1\nb = a + 2\nc = verify(b == 99, \"bad\")\n").unwrap();
     let (code, _, err) = run(&["run", deps_plan.to_str().unwrap()]);
     assert_eq!(code, 10, "deps interp err: {err}");
@@ -1970,25 +1970,25 @@ fn cli_test_fmt_repl_deps_and_aot_trace_work() {
     assert_eq!(o.status.code().unwrap_or(-1), 10);
     let ae = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(ae.contains("\"deps\":[\"a\",\"b\"]"), "deps aot json: {ae}");
-    // ail2 test runner
+    // ail test runner
     let tdir = dir.join("testsuite");
     fs::create_dir_all(tdir.join("sub")).unwrap();
-    fs::write(tdir.join("sub/pass.ail2"), "a = 1\nv = verify(a == 1, \"pass\")\n").unwrap();
-    fs::write(tdir.join("fail.ail2"), "a = 1\nv = verify(a == 2, \"fail\")\n").unwrap();
+    fs::write(tdir.join("sub/pass.ail"), "a = 1\nv = verify(a == 1, \"pass\")\n").unwrap();
+    fs::write(tdir.join("fail.ail"), "a = 1\nv = verify(a == 2, \"fail\")\n").unwrap();
     let (code, out, err) = run(&["test", tdir.to_str().unwrap()]);
     assert_eq!(code, 10, "test dir exit: {err}");
     assert!(out.contains("\"ok\":false") && out.contains("\"passed\":1") && out.contains("\"failed\":1") && out.contains("\"deps\":[\"a\"]"), "test summary: {out}");
-    let (code, out, _) = run(&["test", tdir.join("sub/pass.ail2").to_str().unwrap()]);
+    let (code, out, _) = run(&["test", tdir.join("sub/pass.ail").to_str().unwrap()]);
     assert_eq!(code, 0);
     assert!(out.contains("\"ok\":true") && out.contains("\"passed\":1"), "pass summary: {out}");
     // fmt canonical + check + write + parse/run
-    let fmt_in = dir.join("fmt.ail2");
+    let fmt_in = dir.join("fmt.ail");
     let src = "a: number = 1+2\nb = map([1,2,3], x => x * 2)\nd = n => when n { 0 => 1, _ if n > 0 => let y = n - 1 in d(y), _ => fail(\"neg\") }\nh = ?{number, hint: \"answer\", must: a == 3}\nm = {\"Content-Type\": \"text/plain\", plain: true}\ns = \"line\\nquote\\\"slash\\\\\"\n";
     fs::write(&fmt_in, src).unwrap();
     let (code, formatted, err) = run(&["fmt", fmt_in.to_str().unwrap()]);
     assert_eq!(code, 0, "fmt stderr: {err}");
     assert!(formatted.contains("a: number = (1 + 2)") && formatted.contains("\"Content-Type\": \"text/plain\""), "formatted: {formatted}");
-    let fmt_out = dir.join("fmt_out.ail2");
+    let fmt_out = dir.join("fmt_out.ail");
     fs::write(&fmt_out, &formatted).unwrap();
     let (code, chk, err) = run(&["check", fmt_out.to_str().unwrap()]);
     assert_eq!(code, 0, "formatted check: {chk} {err}");
@@ -1998,7 +1998,7 @@ fn cli_test_fmt_repl_deps_and_aot_trace_work() {
     assert_eq!(code, 0, "fmt -w: {err}");
     let (code, _, err) = run(&["fmt", "--check", fmt_in.to_str().unwrap()]);
     assert_eq!(code, 0, "fmt check after write: {err}");
-    let run_plan = dir.join("fmt_run.ail2");
+    let run_plan = dir.join("fmt_run.ail");
     fs::write(&run_plan, "a = 1 + 2\nb = map([1,2,3], x => x * 2)\nc = when b { [2,4,6] => \"yes\", _ => \"no\" }\nv = verify(a == 3 && c == \"yes\", \"fmt roundtrip\")\n").unwrap();
     let (code, formatted, err) = run(&["fmt", run_plan.to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
@@ -2013,14 +2013,14 @@ fn cli_test_fmt_repl_deps_and_aot_trace_work() {
     assert_eq!(out.status.code().unwrap_or(-1), 0);
     let ro = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(ro.contains("{\"name\":\"x\",\"value\":3}") && ro.contains("\n9\n") && ro.contains("\n6\n") && ro.contains("{\"name\":\"poly\",\"value\":3}") && ro.contains("\n12\n") && ro.contains("\"x\":3"), "repl stdout: {ro}");
-    // AOT trace via AIL2_TRACE
-    let trace_plan = dir.join("trace.ail2");
+    // AOT trace via AIL_TRACE
+    let trace_plan = dir.join("trace.ail");
     fs::write(&trace_plan, "a = 1\nb = sleep_ms(20)\nc = a + 1\n").unwrap();
     let trace_bin = dir.join("trace_bin");
     let (code, _, err) = run(&["build", trace_plan.to_str().unwrap(), "-o", trace_bin.to_str().unwrap()]);
     assert_eq!(code, 0, "trace build: {err}");
     let trace_file = dir.join("trace.jsonl");
-    let o = Command::new(&trace_bin).env("AIL2_TRACE", &trace_file).output().unwrap();
+    let o = Command::new(&trace_bin).env("AIL_TRACE", &trace_file).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0);
     let tr = fs::read_to_string(&trace_file).unwrap();
     assert!(tr.contains("\"node\":\"a\"") && tr.contains("\"node\":\"b\"") && tr.contains("\"node\":\"c\"") && tr.contains("\"deps\":[\"a\"]") && tr.contains("\"ms\":"), "aot trace: {tr}");
@@ -2031,18 +2031,18 @@ fn module_aliases_manifest_and_vendoring_work() {
     let dir = tmp_dir("pkg");
     let src = dir.join("mathsrc");
     fs::create_dir_all(&src).unwrap();
-    fs::write(src.join("main.ail2"), "base = 10\ntwice = base * 2\nadd = x => x + twice\n").unwrap();
+    fs::write(src.join("main.ail"), "base = 10\ntwice = base * 2\nadd = x => x + twice\n").unwrap();
     let proj = dir.join("proj");
     fs::create_dir_all(&proj).unwrap();
-    let main = proj.join("main.ail2");
+    let main = proj.join("main.ail");
     fs::write(&main, "use \"math\" as m\nuse \"math\" as n\nv = verify(m::base == 10 && m::twice == 20 && m::add(5) == 25 && n::base + m::twice == 30, \"aliases\")\n").unwrap();
     let out = Command::new(bin()).current_dir(&proj).args(["add", "math", src.to_str().unwrap()]).output().unwrap();
     assert_eq!(out.status.code().unwrap_or(-1), 0, "add stderr: {}", String::from_utf8_lossy(&out.stderr));
     let out_s = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out_s.contains("\"alias\":\"math\""), "add output: {out_s}");
-    let manifest = fs::read_to_string(proj.join("ail2.json")).unwrap();
-    assert!(manifest.contains("\"math\":\"vendor/math/main.ail2\""), "manifest: {manifest}");
-    assert!(proj.join("vendor/math/main.ail2").is_file());
+    let manifest = fs::read_to_string(proj.join("ail.json")).unwrap();
+    assert!(manifest.contains("\"math\":\"vendor/math/main.ail\""), "manifest: {manifest}");
+    assert!(proj.join("vendor/math/main.ail").is_file());
     let (code, _, err) = run(&["run", main.to_str().unwrap()]);
     assert_eq!(code, 0, "alias run stderr: {err}");
     let bin_path = dir.join("alias_bin");
@@ -2051,15 +2051,15 @@ fn module_aliases_manifest_and_vendoring_work() {
     let o = Command::new(&bin_path).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "alias aot stderr: {}", String::from_utf8_lossy(&o.stderr));
     // file module vendoring + manifest resolution
-    let util = dir.join("util.ail2");
+    let util = dir.join("util.ail");
     fs::write(&util, "val = 42\n").unwrap();
-    let use_file = proj.join("use_file.ail2");
+    let use_file = proj.join("use_file.ail");
     fs::write(&use_file, "use \"util\" as u\nv = verify(u::val == 42, \"file alias\")\n").unwrap();
     let out = Command::new(bin()).current_dir(&proj).args(["add", "util", util.to_str().unwrap()]).output().unwrap();
     assert_eq!(out.status.code().unwrap_or(-1), 0, "add file stderr: {}", String::from_utf8_lossy(&out.stderr));
     let (code, _, err) = run(&["run", use_file.to_str().unwrap()]);
     assert_eq!(code, 0, "file alias stderr: {err}");
-    assert!(proj.join("vendor/util.ail2").is_file());
+    assert!(proj.join("vendor/util.ail").is_file());
     // verify fmt preserves aliases
     let (code, formatted, err) = run(&["fmt", main.to_str().unwrap()]);
     assert_eq!(code, 0, "fmt aliases stderr: {err}");
@@ -2119,7 +2119,7 @@ v14 = verify(len(rawgz["body_bytes"]) < 200, "decompress default off")
        .replace("__KEY__", key.to_str().unwrap())
        .replace("__DLPATH__", dl_path.to_str().unwrap())
        .replace("__DLPATH2__", dir.join("tls_dl2.bin").to_str().unwrap());
-    let plan = dir.join("tls.ail2");
+    let plan = dir.join("tls.ail");
     fs::write(&plan, src).unwrap();
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     let _ = srv.kill();
@@ -2185,7 +2185,7 @@ v7 = verify(cl2[1]["status"] == 200 && cl2[1]["body"] == "mtls ok", "mtls client
    .replace("__KEY__", key.to_str().unwrap())
    .replace("__PORT__", &port.to_string())
    .replace("__PORT2__", &port2.to_string());
-    let plan = dir.join("tls_server.ail2");
+    let plan = dir.join("tls_server.ail");
     fs::write(&plan, src).unwrap();
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "tls server interp stderr: {err}");
@@ -2257,7 +2257,7 @@ vm4 = verify(attempt(fn() => multipart_encode([{name: "x\r\ny", value: "z"}]), (
         .replace("__ZIPIN__", zip_in.to_str().unwrap())
         .replace("__ZIPOUT__", zip_out.to_str().unwrap())
         .replace("__ZIPCREATED__", dir.join("created.zip").to_str().unwrap());
-    let plan = dir.join("newcaps.ail2");
+    let plan = dir.join("newcaps.ail");
     fs::write(&plan, src).unwrap();
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "newcaps interp stderr: {err}");
@@ -2415,7 +2415,7 @@ v24 = verify(attempt(fn() => ini_parse("[a]\nx=1\n[a]\n"), (e) => e["code"]) == 
         .replace("__YAMLIN__", yaml_file.to_str().unwrap())
         .replace("__YAMLOUT__", dir.join("out.yaml").to_str().unwrap())
         .replace("__DIR__", dir.to_str().unwrap());
-    let plan = dir.join("formats.ail2");
+    let plan = dir.join("formats.ail");
     fs::write(&plan, src).unwrap();
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "formats interp stderr: {err}");
@@ -2471,7 +2471,7 @@ v4 = verify(len(m2) == 2 && m2[0]["data"] == "S:secure" && bytes_to_ints(m2[1]["
    .replace("__PORT2__", &port2.to_string())
    .replace("__CERT__", cert.to_str().unwrap())
    .replace("__KEY__", key.to_str().unwrap());
-    let plan = dir.join("ws.ail2");
+    let plan = dir.join("ws.ail");
     fs::write(&plan, src).unwrap();
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "ws interp stderr: {err}");
@@ -2602,7 +2602,7 @@ srv = http_serve(__PORT__, req => when req["path"] {
 "#.replace("__PORT__", &curl_port.to_string())
    .replace("__CERT__", cert.to_str().unwrap())
    .replace("__KEY__", key.to_str().unwrap());
-    let curl_plan = dir.join("curl_h2.ail2");
+    let curl_plan = dir.join("curl_h2.ail");
     fs::write(&curl_plan, curl_src).unwrap();
     let curl_has_h2 = Command::new("curl").arg("-V").output().map(|o| String::from_utf8_lossy(&o.stdout).contains("HTTP2")).unwrap_or(false);
     let mut child = Command::new(bin()).args(["run", curl_plan.to_str().unwrap()]).spawn().unwrap();
@@ -2752,7 +2752,7 @@ root = ffi_call(lm, "sqrt", "double(double)", [9])
 bad_sym = attempt(fn() => ffi_call(h, "no_such_symbol_xyz", "int()", []), e => e["code"])
 bad_sig = attempt(fn() => ffi_call(h, "strlen", "wat(char*)", ["x"]), e => e["code"])
 bad_arity = attempt(fn() => ffi_call(h, "strlen", "long(char*)", []), e => e["code"])
-bad_lib = attempt(fn() => ffi_open("/no/such/ail2/lib.so"), e => e["code"])
+bad_lib = attempt(fn() => ffi_open("/no/such/ail/lib.so"), e => e["code"])
 # 副作用没有隐式顺序：用数据流把 close 排在调用之后（when 只是把依赖串起来）
 g1 = verify(pid > 0 && n == 5 && absn == 42 && dup == "ail" && len(dup) == 3 && root == 3, "calls")
 g2 = verify(bad_sym == "E_FFI" && bad_sig == "E_FFI" && bad_arity == "E_ARGS" && bad_lib == "E_FFI", "errors")
@@ -2773,7 +2773,7 @@ r = ffi_call(h2, "memcpy", "ptr(buffer, buffer, ulong)", [dst, src, 5])
 after = bytes_to_text(buf_to_bytes(when r { _ => dst }))
 verify(after == "hello", "libc memcpy wrote into the buffer")
 "#;
-    let plan2 = dir.join("plan2.ail2");
+    let plan2 = dir.join("plan2.ail");
     fs::write(&plan2, src2).unwrap();
     let (c2, _, e2) = run(&["run", plan2.to_str().unwrap()]);
     assert_eq!(c2, 0, "ffi buffer interp stderr: {e2}");
@@ -2935,10 +2935,10 @@ v2 = verify(soft > 4.4 && soft < 4.6, "range float fallback path")
 #[test]
 fn named_types_work_in_contracts_patterns_imports_and_errors() {
     let dir = tmp_dir("types");
-    let lib = dir.join("lib.ail2");
+    let lib = dir.join("lib.ail");
     fs::write(&lib, "type Pair = record{a: number, b: number}\n").unwrap();
     let src = r#"
-use "lib.ail2"
+use "lib.ail"
 type Point = record{x: number, y: number}
 type Points = list<Point>
 type MaybePoint = Point?
@@ -2966,28 +2966,28 @@ verify(s1["kind"] == "dot" && s1["at"]["x"] == 1 && s2["r"] == 5 && opt == nil, 
     assert_eq!(o.status.code().unwrap_or(-1), 0, "types aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 
     // literal record missing a field is now caught statically through the alias (E_STATIC, exit 15)
-    let bad = dir.join("bad.ail2");
+    let bad = dir.join("bad.ail");
     fs::write(&bad, "type Point = record{x: number, y: number}\np: Point = {x: 1}\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 15, "missing literal record field should be exit 15, stderr: {err}");
     assert!(err.contains("E_STATIC") && err.contains("missing field `y`"), "stderr: {err}");
 
     // unknown type name -> E_STATIC (exit 15)
-    let unk = dir.join("unknown.ail2");
+    let unk = dir.join("unknown.ail");
     fs::write(&unk, "x: Nope = 1\n").unwrap();
     let (code, _, err) = run(&["check", unk.to_str().unwrap()]);
     assert_eq!(code, 15, "unknown type should be exit 15, stderr: {err}");
     assert!(err.contains("E_STATIC") && err.contains("unknown type name: Nope"), "stderr: {err}");
 
     // cyclic alias -> E_STATIC
-    let cyc = dir.join("cycle.ail2");
+    let cyc = dir.join("cycle.ail");
     fs::write(&cyc, "type A = list<B>\ntype B = list<A>\nx: A = []\n").unwrap();
     let (code, _, err) = run(&["check", cyc.to_str().unwrap()]);
     assert_eq!(code, 15, "cyclic type should be exit 15, stderr: {err}");
     assert!(err.contains("E_STATIC") && err.contains("cyclic type alias"), "stderr: {err}");
 
     // conflicting duplicate declaration -> E_STATIC
-    let dup = dir.join("dup.ail2");
+    let dup = dir.join("dup.ail");
     fs::write(&dup, "type A = number\ntype A = string\nx: A = 1\n").unwrap();
     let (code, _, err) = run(&["check", dup.to_str().unwrap()]);
     assert_eq!(code, 15, "duplicate type should be exit 15, stderr: {err}");
@@ -3023,7 +3023,7 @@ verify(1073741824 == 2 * 512 * 1024 * 1024 and 1.5e3 == 1500 and 2e-3 == 0.002, 
     assert_eq!(o.status.code().unwrap_or(-1), 0, "std/json aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 
     // unknown embedded module name is E_IMPORT (exit 13)
-    let unk = dir.join("unk.ail2");
+    let unk = dir.join("unk.ail");
     fs::write(&unk, "use \"std/nope\"\nx = 1\n").unwrap();
     let (code, _, err) = run(&["check", unk.to_str().unwrap()]);
     assert_eq!(code, 13, "unknown std module should be exit 13, stderr: {err}");
@@ -3071,7 +3071,7 @@ verify(parity == [true, false, true, false, true, false], "group value usable as
     assert_eq!(o.status.code().unwrap_or(-1), 0, "mutual aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 
     // a cycle touching a non-lambda node is still E_CYCLE (exit 13)
-    let cyc = dir.join("cyc.ail2");
+    let cyc = dir.join("cyc.ail");
     fs::write(&cyc, "x = y + 1\ny = x + 1\n").unwrap();
     let (code, _, err) = run(&["run", cyc.to_str().unwrap()]);
     assert_eq!(code, 13, "non-lambda cycle should be exit 13, stderr: {err}");
@@ -3082,7 +3082,7 @@ verify(parity == [true, false, true, false, true, false], "group value usable as
 fn static_checks_catch_arity_and_when_exhaustiveness() {
     let dir = tmp_dir("staticcheck");
     // wrong argument count to a lambda node is rejected at check time
-    let p1 = dir.join("arity.ail2");
+    let p1 = dir.join("arity.ail");
     fs::write(&p1, "f = (a, b) => a + b\nbad = f(1)\n").unwrap();
     let (code, out, err) = run(&["check", p1.to_str().unwrap()]);
     assert_eq!(code, 15, "arity should fail check with exit 15, stdout: {out} stderr: {err}");
@@ -3093,28 +3093,28 @@ fn static_checks_catch_arity_and_when_exhaustiveness() {
     assert!(err.contains("E_STATIC"), "stderr: {err}");
 
     // when over a literal with no matching arm is a static error
-    let p2 = dir.join("nomatch_lit.ail2");
+    let p2 = dir.join("nomatch_lit.ail");
     fs::write(&p2, "x = when 7 { 0 => 1 }\n").unwrap();
     let (code, out, err) = run(&["check", p2.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out} stderr: {err}");
     assert!(out.contains("E_STATIC") && out.contains("no matching arm"), "stdout: {out} stderr: {err}");
 
     // when over bool must cover both arms
-    let p3 = dir.join("bool_exh.ail2");
+    let p3 = dir.join("bool_exh.ail");
     fs::write(&p3, "b: bool = 1 == 1\nx = when b { true => 1 }\n").unwrap();
     let (code, out, err) = run(&["check", p3.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out} stderr: {err}");
     assert!(out.contains("E_STATIC") && out.contains("not exhaustive") && out.contains("false"), "stdout: {out} stderr: {err}");
 
     // when over nil needs a nil arm
-    let p4 = dir.join("nil_exh.ail2");
+    let p4 = dir.join("nil_exh.ail");
     fs::write(&p4, "x = when nil { 1 => 2 }\n").unwrap();
     let (code, out, err) = run(&["check", p4.to_str().unwrap()]);
     assert_eq!(code, 15, "stdout: {out} stderr: {err}");
     assert!(out.contains("E_STATIC"), "stdout: {out} stderr: {err}");
 
     // shadowing a lambda node name with a local param must not trigger the arity check
-    let ok = dir.join("ok.ail2");
+    let ok = dir.join("ok.ail");
     fs::write(&ok, "f = (a, b) => a + b\ng = f => f(1)\nok1 = g(x => x * 10)\nb: bool = 2 > 1\nok2 = when b { true => 1, false => 2 }\nok3 = map([1, 2], f2 => f2 + 1)\nverify(ok1 == 10 and ok2 == 1 and ok3 == [2, 3], \"valid plan passes static checks\")\nprint(\"static ok\")\n").unwrap();
     let (code, _, err) = run(&["run", ok.to_str().unwrap()]);
     assert_eq!(code, 0, "valid plan stderr: {err}");
@@ -3154,7 +3154,7 @@ verify(c::csv_write_opts(rowsm[1], {header: false}) == "\"q\"\"z\",true\n", "hea
     assert_eq!(o.status.code().unwrap_or(-1), 0, "std/csv aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 
     // flat import shadows the builtins with the AIL implementations
-    let flat = dir.join("flat.ail2");
+    let flat = dir.join("flat.ail");
     fs::write(&flat, "use \"std/csv\"\nt = csv_parse(\"a,b\\n1,2\\n\")\nr = csv_write(records)\nrecords = csv_records(\"a,b\\n1,2\\n\")\nverify(t[\"headers\"] == [\"a\", \"b\"] and records == [{a: \"1\", b: \"2\"}] and r == \"a,b\\n1,2\\n\", \"flat import\")\n").unwrap();
     let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
     assert_eq!(code, 0, "std/csv flat stderr: {err}");
@@ -3189,7 +3189,7 @@ verify(attempt(fn() => i::ini_write(1), e => e["code"]) == "E_TYPE", "ini_write 
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "std/ini aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 
-    let flat = dir.join("flat.ail2");
+    let flat = dir.join("flat.ail");
     fs::write(&flat, "use \"std/ini\"\nm = ini_parse(\"[s]\\nk = v\\n\")\ns = ini_write(m)\nverify(m == {s: {k: \"v\"}} and s == \"[s]\\nk = v\\n\", \"flat import shadows builtins\")\n").unwrap();
     let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
     assert_eq!(code, 0, "std/ini flat stderr: {err}");
@@ -3233,7 +3233,7 @@ verify(attempt(fn() => d::date_from_parts({year: 2024, month: 7, day: 15, tz: "A
     let o = Command::new(&out).output().unwrap();
     assert_eq!(o.status.code().unwrap_or(-1), 0, "std/date aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 
-    let flat = dir.join("flat.ail2");
+    let flat = dir.join("flat.ail");
     fs::write(&flat, "use \"std/date\"\nms = date_parse(\"2024-07-15T12:34:56Z\")\nverify(ms == 1721046896000 and date_parts(ms)[\"year\"] == 2024 and date_format(ms) == \"2024-07-15T12:34:56.000Z\" and date_add(ms, 1, \"h\") - ms == 3600000, \"flat import shadows builtins\")\n").unwrap();
     let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
     assert_eq!(code, 0, "std/date flat stderr: {err}");
@@ -3277,7 +3277,7 @@ verify(r::re_find_all("\\d+", big) == re_find_all("\\d+", big) and r::re_replace
     assert_eq!(o.status.code().unwrap_or(-1), 0, "std/regex aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 
     // flat import shadows the builtins (same arities)
-    let flat = dir.join("flat.ail2");
+    let flat = dir.join("flat.ail");
     fs::write(&flat, "use \"std/regex\"\nverify(re_test(\"a+\", \"baaa\") and re_find(\"\\\\d+\", \"x42\") == \"42\" and re_replace(\"(\\\\d+)\", \"n7\", \"[$1]\") == \"n[7]\" and re_split(\",\", \"a,b\") == [\"a\", \"b\"] and re_find_all(\"a\", \"aa\") == [\"a\", \"a\"], \"flat import shadows builtins\")\n").unwrap();
     let (code, _, err) = run(&["run", flat.to_str().unwrap()]);
     assert_eq!(code, 0, "std/regex flat stderr: {err}");
@@ -3455,7 +3455,7 @@ print(b1, bs, lp, gr, ov)
     assert!(aout.starts_with("[5, 5]true[3, [5, 8]][820, 100]"), "unexpected output: {aout}");
     assert!(aout.contains("92233720368547760000000, 4]"), "overflow should fall back to f64 like generic path: {aout}");
     // `% 0` inside a pure-int loop must fall back and raise the same E_TYPE error as the generic path
-    let bad = dir.join("rem0.ail2");
+    let bad = dir.join("rem0.ail");
     fs::write(&bad, "x = loop_while([0, 0], fn(s) => s[1] < 3, fn(s) => [s[0] + (10 % s[1]), s[1] + 1])\nprint(x)\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 13, "modulo by zero should be E_TYPE, stderr: {err}");
@@ -3516,7 +3516,7 @@ _ = seq([fn() => print(json([s1, s2, s3, t1, n1, n2, n3, f1, nf, tr, ov, ok])), 
     assert!(aout.starts_with("[1000000,21,0,[1,1000],[[500,4],[2,3]],[[300,601],[2,303]],[[1,40],[3,4]],[[5.5,1.5],[2.5,3.5]],[[10.5,false],[9,false]],2,[[21267647892944573000000000000000000000,4]],true]"), "unexpected output: {aout}");
     assert!(aout.contains("map-oktrue"), "map loop fast path check failed: {aout}");
     // `% 0` inside a nested fast-path loop must fall back and raise the same E_TYPE error
-    let bad = dir.join("nested_rem0.ail2");
+    let bad = dir.join("nested_rem0.ail");
     fs::write(&bad, "x = loop_while([[0, 0]], fn(s) => s[0][1] < 3, fn(s) => [[s[0][0] % s[0][1], s[0][1] + 1]])\nprint(x)\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 13, "nested modulo by zero should be E_TYPE, stderr: {err}");
@@ -3648,7 +3648,7 @@ v6 = verify(contains(pc["out"], "ail ecdsa tls") and sd["served"] == 1, "openssl
 "#.replace("__CA__", &ca).replace("__SRVPEM__", &srvpem).replace("__SRVKEY__", &srvkey)
    .replace("__CLIPEM__", &clipem).replace("__CLIKEY__", &clikey).replace("__PEER__", &peer)
    .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string());
-    let plan = dir.join("pure_tls.ail2");
+    let plan = dir.join("pure_tls.ail");
     fs::write(&plan, src).unwrap();
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     let _ = s1.kill(); let _ = s1.wait();
@@ -3742,7 +3742,7 @@ v6 = verify(mtrs[1]["topic"] == "echo/t/1" and mtrs[1]["payload"] == "secure" an
 "#.replace("__CA__", &ca)
    .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
    .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string()).replace("__P6__", &p6.to_string()).replace("__P7__", &p7.to_string());
-    let plan = dir.join("proto.ail2");
+    let plan = dir.join("proto.ail");
     fs::write(&plan, src).unwrap();
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
     for c in children.iter_mut() { let _ = c.kill(); let _ = c.wait(); }
@@ -3845,7 +3845,7 @@ fn static_checks_v5_elem_kinds_map_values_and_dead_when_arms() {
         ("v = pow(\"a\", 2)\n", "`pow` argument 1 expects number"),
     ];
     for (i, (src, needle)) in cases.iter().enumerate() {
-        let f = dir.join(format!("bad{i}.ail2"));
+        let f = dir.join(format!("bad{i}.ail"));
         fs::write(&f, src).unwrap();
         let (code, out, err) = run(&["check", f.to_str().unwrap()]);
         assert_eq!(code, 15, "case {i} should fail static check: out={out} err={err}");
@@ -3872,7 +3872,7 @@ o: map<string, number> = {a: 1}
 o2: map<string, number> = put(o, "b", 2)
 fallthrough = when "x" { n: number => n, t: string => "str:" + t, _ => "other" }
 "#;
-    let f = dir.join("good.ail2");
+    let f = dir.join("good.ail");
     fs::write(&f, good).unwrap();
     let (code, out, err) = run(&["check", f.to_str().unwrap()]);
     assert_eq!(code, 0, "good plan should pass check: out={out} err={err}");
@@ -4109,7 +4109,7 @@ print("proto2-ok", v1 and v2 and v3 and v4 and v5)
 "#.replace("__CA__", &ca)
    .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
    .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string()).replace("__P6__", &p6.to_string()).replace("__P7__", &p7.to_string());
-    let plan = dir.join("proto2.ail2");
+    let plan = dir.join("proto2.ail");
     fs::write(&plan, src).unwrap();
     let mut children: Vec<std::process::Child> = Vec::new();
     spawn_all(&mut children);
@@ -4221,7 +4221,7 @@ rs = seq([
 v = verify(rs[0]["rows"] == [["1", "hi", nil]] and rs[2]["tag"] == "INSERT 0 2" and rs[3]["rows"] == [["1", "alice"], ["2", nil]] and rs[4] == "E_POSTGRES" and rs[5], "real postgres")
 print("pg-real-ok")
 "#);
-        let real_plan = dir.join("pg_real.ail2");
+        let real_plan = dir.join("pg_real.ail");
         fs::write(&real_plan, real_src).unwrap();
         let (code, out, err) = run(&["run", real_plan.to_str().unwrap()]);
         assert_eq!(code, 0, "real postgres stdout: {out} stderr: {err}");
@@ -4277,7 +4277,7 @@ print("pgpool-ok", v1, v2, v3, v4)
     fs::create_dir_all(&mig2).unwrap();
     fs::write(mig2.join("0001_init.sql"), "INSERT INTO ail_mig_items VALUES (10);\n").unwrap();
     fs::write(mig2.join("0002_bad.sql"), "ERROR boom\n").unwrap();
-    let plan = dir.join("pgpool.ail2");
+    let plan = dir.join("pgpool.ail");
     let body = src.replace("__P__", &port.to_string()).replace("__MIG1__", mig1.to_str().unwrap()).replace("__MIG2__", mig2.to_str().unwrap());
     fs::write(&plan, &body).unwrap();
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
@@ -4291,7 +4291,7 @@ m = seq([fn() => pg::pg_migrate(h, "__MIG2__"), fn() => pg::pg_migrate(h, "__MIG
 v = verify(m[0] == ["0002_bad"] and m[1] == [] and m[2], "migration retry only applies the previously failed file")
 print("pgretry-ok", v)
 "#.replace("__P__", &port.to_string()).replace("__MIG2__", mig2.to_str().unwrap());
-    let plan2 = dir.join("pgretry.ail2");
+    let plan2 = dir.join("pgretry.ail");
     fs::write(&plan2, src2).unwrap();
     let (code, out, err) = run(&["run", plan2.to_str().unwrap()]);
     let _ = srv.kill(); let _ = srv.wait();
@@ -4354,7 +4354,7 @@ print("mysql-ok", v1, v2)
 "#.replace("__P1__", &p_nat.to_string()).replace("__P2__", &p_cache.to_string())
    .replace("__P3__", &p_switch.to_string()).replace("__P4__", &p_full_tls.to_string())
    .replace("__P5__", &p_full_plain.to_string()).replace("__CA__", &ca);
-    let plan = dir.join("mysql.ail2");
+    let plan = dir.join("mysql.ail");
     fs::write(&plan, src).unwrap();
     let mut children: Vec<std::process::Child> = Vec::new();
     spawn_servers(&mut children);
@@ -4438,7 +4438,7 @@ print("m10:", a[0], a[1]["n"], a[2], bada["code"], contains(bada["msg"], "Authen
 "#
         .replace("__P1__", &p_plain.to_string())
         .replace("__P2__", &p_auth.to_string());
-    let plan = dir.join("mongo.ail2");
+    let plan = dir.join("mongo.ail");
     fs::write(&plan, &src).unwrap();
     let spawn_servers = |children: &mut ChildGuard| {
         children.spawn_py(vec![fx("mongo_fake.py"), p_plain.to_string()]);
@@ -4524,7 +4524,7 @@ ms = seq([
 v = verify(rs[0] == [["1", "hi", nil]] and rs[1] == "E_MYSQL" and rs[2] == [["1", "hi", nil]] and both[0] == [["1", "alice"], ["2", nil]] and closed == 2 and ms[0] == ["0001_init", "0002_more"] and ms[1] == [] and ms[2] == "E_MYSQL" and ms[3], "mysql pool + migrations")
 print("mypool-ok", v)
 "#;
-    let plan = dir.join("mypool.ail2");
+    let plan = dir.join("mypool.ail");
     fs::write(&plan, src.replace("__P__", &port.to_string()).replace("__MIG1__", mig1.to_str().unwrap()).replace("__MIG2__", mig2.to_str().unwrap())).unwrap();
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "mypool stderr: {err}");
@@ -4537,7 +4537,7 @@ m = seq([fn() => my::mysql_migrate(h, "__MIG2__"), fn() => my::mysql_migrate(h, 
 v = verify(m[0] == ["0002_bad"] and m[1] == [] and m[2], "mysql migration retry only applies the previously failed file")
 print("myretry-ok", v)
 "#.replace("__P__", &port.to_string()).replace("__MIG2__", mig2.to_str().unwrap());
-    let plan2 = dir.join("myretry.ail2");
+    let plan2 = dir.join("myretry.ail");
     fs::write(&plan2, src2).unwrap();
     let (code, out, err) = run(&["run", plan2.to_str().unwrap()]);
     let _ = srv.kill(); let _ = srv.wait();
@@ -4583,7 +4583,7 @@ print("tls12-ok", v1, v2, v3)
 "#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
    .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string())
    .replace("__CERT__", &rsa_cert).replace("__CA__", &ca).replace("__CLI__", &clipem).replace("__CLIKEY__", &clikey);
-    let plan = dir.join("tls12.ail2");
+    let plan = dir.join("tls12.ail");
     fs::write(&plan, src).unwrap();
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
     drop(children);
@@ -4632,7 +4632,7 @@ r6 = fetch(__P6__, "localhost", {ca_file: "__PURE_CA__", cert_file: "__EDCLI__",
 r7 = fetch(__P7__, "localhost", {ca_file: "__PURE_CA__", cert_file: "__P384CLI__", key_file: "__P384CLIKEY__"})
 r8 = fetch(__P8__, "localhost", {ca_file: "__PURE_CA__", cert_file: "__P384CLI__", key_file: "__P384CLIKEY__"})
 v3 = verify(bad1 == "E_TLS" && bad2 == "E_TLS", "Ed25519 and P-384 certificates reject a mismatched CA")
-v4 = verify(contains(bytes_to_text(r5[1]), "peer=ail2 ed25519 client") && contains(bytes_to_text(r6[1]), "peer=ail2 ed25519 client") && contains(bytes_to_text(r7[1]), "peer=ail2 p384 client") && contains(bytes_to_text(r8[1]), "peer=ail2 p384 client"), "Ed25519 and P-384 client certificates sign CertificateVerify on TLS 1.3 and 1.2 (mTLS)")
+v4 = verify(contains(bytes_to_text(r5[1]), "peer=ail") && contains(bytes_to_text(r5[1]), "ed25519 client") && contains(bytes_to_text(r6[1]), "peer=ail") && contains(bytes_to_text(r6[1]), "ed25519 client") && contains(bytes_to_text(r7[1]), "peer=ail") && contains(bytes_to_text(r7[1]), "p384 client") && contains(bytes_to_text(r8[1]), "peer=ail") && contains(bytes_to_text(r8[1]), "p384 client"), "Ed25519 and P-384 client certificates sign CertificateVerify on TLS 1.3 and 1.2 (mTLS)")
 print("ed384-ok", v1, v2, v3, v4)
 "#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string())
    .replace("__P3__", &p3.to_string()).replace("__P4__", &p4.to_string())
@@ -4642,7 +4642,7 @@ print("ed384-ok", v1, v2, v3, v4)
    .replace("__PURE_CA__", &fx("pure_tls_ca.pem"))
    .replace("__EDCLIKEY__", &fx("ed25519_cli.key")).replace("__EDCLI__", &fx("ed25519_cli.pem"))
    .replace("__P384CLIKEY__", &fx("p384_cli.key")).replace("__P384CLI__", &fx("p384_cli.pem"));
-    let plan = dir.join("ed384.ail2");
+    let plan = dir.join("ed384.ail");
     fs::write(&plan, &src).unwrap();
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "ed384 interp stderr: {err}");
@@ -4674,11 +4674,11 @@ print("ed384srv-ok", handled)
 "#;
     for (name, port, cert, key) in [("ed", p9, fx("ed25519_srv.pem"), fx("ed25519_srv.key")), ("p384", p10, fx("p384_srv.pem"), fx("p384_srv.key"))] {
         let srcs = srv_tpl.replace("__PORT__", &port.to_string()).replace("__CERT__", &cert).replace("__KEY__", &key);
-        fs::write(dir.join(format!("srv_{name}.ail2")), srcs).unwrap();
+        fs::write(dir.join(format!("srv_{name}.ail")), srcs).unwrap();
     }
     let mut srvs = ChildGuard::new();
     for name in ["ed", "p384"] {
-        srvs.0.push(Command::new(bin()).args(["run", dir.join(format!("srv_{name}.ail2")).to_str().unwrap()])
+        srvs.0.push(Command::new(bin()).args(["run", dir.join(format!("srv_{name}.ail")).to_str().unwrap()])
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap());
     }
     for c in srvs.0.iter_mut() { wait_ready_line(c, "ready-tls12:"); }
@@ -4751,7 +4751,7 @@ print("tls12srv-ok", handled)
     let src_b = mk(pb, &fx("pure_tls_srv.pem"), &fx("pure_tls_srv.key"), "", 2);
     let src_c = mk(pc, &fx("pure_tls_srv.pem"), &fx("pure_tls_srv.key"), &format!(", {{client_ca: \"{}\"}}", fx("pure_tls_ca.pem")), 2);
     for (name, src) in [("a", &src_a), ("b", &src_b), ("c", &src_c)] {
-        fs::write(dir.join(format!("srv_{name}.ail2")), src).unwrap();
+        fs::write(dir.join(format!("srv_{name}.ail")), src).unwrap();
     }
     let py = r#"import ssl, socket, sys
 fx = sys.argv[1]
@@ -4795,7 +4795,7 @@ print("py-client-ok")
     // interp servers
     let mut srvs = ChildGuard::new();
     for n in ["a", "b", "c"] {
-        let c = Command::new(bin()).args(["run", dir.join(format!("srv_{n}.ail2")).to_str().unwrap()])
+        let c = Command::new(bin()).args(["run", dir.join(format!("srv_{n}.ail")).to_str().unwrap()])
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         srvs.0.push(c);
     }
@@ -4952,9 +4952,9 @@ st = loop_while({conns: dict_new(), n: 0, idle: 0}, fn(s) => s["idle"] < 15, fn(
 verify(st["n"] == __CLIENTS__, "epoll echo server served every client")
 print("evsrv-ok", st["n"])
 "#.replace("__PORT__", &p_srv.to_string()).replace("__CLIENTS__", "30");
-    fs::write(dir.join("evsrv.ail2"), &srv_src).unwrap();
+    fs::write(dir.join("evsrv.ail"), &srv_src).unwrap();
     let mut srv = Command::new(bin())
-        .args(["run", dir.join("evsrv.ail2").to_str().unwrap()])
+        .args(["run", dir.join("evsrv.ail").to_str().unwrap()])
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     wait_ready_line(&mut srv, "ready-ev:");
     let pyclients = r#"import socket, threading, sys
@@ -5119,7 +5119,7 @@ struct LspProc {
 impl LspProc {
     fn start() -> LspProc {
         use std::process::Stdio;
-        let mut child = Command::new(bin()).arg("lsp").stdin(Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn ail2 lsp");
+        let mut child = Command::new(bin()).arg("lsp").stdin(Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn ail lsp");
         let stdin = child.stdin.take().unwrap();
         let out = std::io::BufReader::new(child.stdout.take().unwrap());
         LspProc { child, stdin, out }
@@ -5152,18 +5152,18 @@ impl Drop for LspProc {
 #[test]
 fn lsp_server_and_doc_generation_work() {
     let dir = tmp_dir("lspdoc");
-    let plan_path = dir.join("demo.ail2");
+    let plan_path = dir.join("demo.ail");
     let uri = format!("file://{}", plan_path.display());
     let mut p = LspProc::start();
     p.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#);
     let init = p.recv();
     assert!(init.contains("\"completionProvider\"") && init.contains("\"hoverProvider\""), "init: {init}");
-    assert!(init.contains("\"name\":\"ail2\""), "init: {init}");
+    assert!(init.contains("\"name\":\"ail\""), "init: {init}");
     p.send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
 
     let good = "use \"std/json\" as json\n\ndouble = fn(x) => x * 2\n\nok = double(21)\n";
     fs::write(&plan_path, good).unwrap();
-    let open = format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"ail2","version":1,"text":{}}}}}}}"#, json_str(good));
+    let open = format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"ail","version":1,"text":{}}}}}}}"#, json_str(good));
     p.send(&open);
     let d0 = p.recv();
     assert!(d0.contains("\"method\":\"textDocument/publishDiagnostics\"") && d0.contains("\"diagnostics\":[]"), "clean doc diags: {d0}");
@@ -5213,12 +5213,12 @@ fn lsp_server_and_doc_generation_work() {
     let status = p.child.wait().unwrap();
     assert_eq!(status.code(), Some(0), "lsp exit status");
 
-    // `ail2 doc` markdown reference
+    // `ail doc` markdown reference
     let doc_plan = "type Point = record{x: number, y: number}\np: Point = {x: 1, y: 2}\ndouble = fn(x) => x * 2\nsum2: number = double(p[\"x\"]) + double(p[\"y\"])\n";
     let dp = write_plan(&dir, doc_plan);
     let (code, out, err) = run(&["doc", dp.to_str().unwrap()]);
     assert_eq!(code, 0, "doc stderr: {err}");
-    for needle in ["## Types", "type Point = record{x: number, y: number}", "### `sum2`: number", "- deps: `double`, `p`", "```ail2"] {
+    for needle in ["## Types", "type Point = record{x: number, y: number}", "### `sum2`: number", "- deps: `double`, `p`", "```ail"] {
         assert!(out.contains(needle), "doc missing {needle:?} in:\n{out}");
     }
     let out_md = dir.join("demo.md");
@@ -5247,7 +5247,7 @@ fn json_str(s: &str) -> String {
 fn run_with_stdin(args: &[&str], input: &str) -> (i32, String, String) {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new(bin()).args(args).stdin(Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("spawn ail2");
+    let mut child = Command::new(bin()).args(args).stdin(Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("spawn ail");
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
@@ -5267,7 +5267,7 @@ fn plan_graph_debugger_steps_breaks_and_inspects() {
     assert!(err.contains("[debug] layer 1: a = 2"), "stderr: {err}");
     assert!(err.contains("[debug] layer 2: b = 6") && err.contains("[debug] layer 2: d = 12"), "stderr: {err}");
     assert!(err.contains("[debug] layer 3: * c = 7"), "breakpoint marker missing: {err}");
-    assert!(err.contains("(ail2) "), "prompt missing: {err}");
+    assert!(err.contains("(ail) "), "prompt missing: {err}");
 
     // --break only: stops at breakpoints, not at every layer
     let (code2, out2, err2) = run_with_stdin(&["run", pf, "--break", "d"], "c\n");
@@ -5411,8 +5411,8 @@ print("sha", a, b, c, d, len(e))
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "interp stderr: {ierr}");
     assert!(iout.contains(expect) && iout.contains(empty) && iout.contains(hmac), "interp out: {iout}");
-    let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/ail2");
-    let sw = Command::new(&exe).env("AIL2_NO_SHANI", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let exe = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/ail");
+    let sw = Command::new(&exe).env("AIL_NO_SHANI", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert_eq!(sw.status.code(), Some(0), "sw interp stderr: {}", String::from_utf8_lossy(&sw.stderr));
     assert_eq!(String::from_utf8_lossy(&sw.stdout).trim(), iout.trim(), "interp hardware/software parity");
     let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
@@ -5420,7 +5420,7 @@ print("sha", a, b, c, d, len(e))
     let aout = Command::new(&aot_bin).output().unwrap();
     assert_eq!(aout.status.code(), Some(0), "aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
     assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
-    let asw = Command::new(&aot_bin).env("AIL2_NO_SHANI", "1").output().unwrap();
+    let asw = Command::new(&aot_bin).env("AIL_NO_SHANI", "1").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&asw.stdout).trim(), iout.trim(), "AOT hardware/software parity");
 }
 
@@ -5458,7 +5458,7 @@ print("chacha", hex_encode(x), hex_encode(e["ciphertext"]), hex_encode(e["tag"])
         assert!(iout.contains(needle), "interp out missing {needle:?}: {iout}");
     }
     assert!(iout.contains("true65536"), "big roundtrip: {iout}");
-    let sw = Command::new(bin()).env("AIL2_NO_CHACHA_AVX2", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let sw = Command::new(bin()).env("AIL_NO_CHACHA_AVX2", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert_eq!(sw.status.code(), Some(0), "sw interp stderr: {}", String::from_utf8_lossy(&sw.stderr));
     assert_eq!(String::from_utf8_lossy(&sw.stdout).trim(), iout.trim(), "interp avx2/scalar parity");
     let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
@@ -5466,7 +5466,7 @@ print("chacha", hex_encode(x), hex_encode(e["ciphertext"]), hex_encode(e["tag"])
     let aout = Command::new(&aot_bin).output().unwrap();
     assert_eq!(aout.status.code(), Some(0), "aot stderr: {}", String::from_utf8_lossy(&aout.stderr));
     assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "interp/AOT parity");
-    let asw = Command::new(&aot_bin).env("AIL2_NO_CHACHA_AVX2", "1").output().unwrap();
+    let asw = Command::new(&aot_bin).env("AIL_NO_CHACHA_AVX2", "1").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&asw.stdout).trim(), iout.trim(), "AOT avx2/scalar parity");
 }
 
@@ -5514,7 +5514,7 @@ v1 = verify(contains(bytes_to_text(r1[1]), "hello tls"), "TLS 1.2 ChaCha20-Poly1
 {extra}v3 = verify(true, "placeholder")
 print("chacha-client-ok", v1, v3)
 "#, cert = fx("tls_cert.pem"), extra = extra_client);
-    let client_plan = dir.join("client.ail2");
+    let client_plan = dir.join("client.ail");
     fs::write(&client_plan, &client_src).unwrap();
     let (code, out, err) = run(&["run", client_plan.to_str().unwrap()]);
     assert_eq!(code, 0, "chacha client stderr: {err}");
@@ -5538,7 +5538,7 @@ handled = when ready {{ rp => loop_while(0, fn(i) => i < {n}, fn(i) => when net_
 verify(handled == {n}, "chacha tls server handled all connections")
 print("chacha-srv-ok", handled)
 "#, cert = fx("tls_cert.pem"), key = fx("tls_key.pem"));
-    let srv_plan = dir.join("srv.ail2");
+    let srv_plan = dir.join("srv.ail");
     fs::write(&srv_plan, &srv_src).unwrap();
     let mut srv = Command::new(bin()).args(["run", srv_plan.to_str().unwrap()])
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
@@ -5628,7 +5628,7 @@ print("lamtype-ok", ok, a, b, c, r, eo1, eo2, ys)
         ("z = (fn(x: number) => x)(\"s\")\n", "lambda parameter `x` expects number, got string"),
     ];
     for (i, (s, needle)) in bad_cases.iter().enumerate() {
-        let f = dir.join(format!("bad{i}.ail2"));
+        let f = dir.join(format!("bad{i}.ail"));
         fs::write(&f, s).unwrap();
         let (code, out, err) = run(&["check", f.to_str().unwrap()]);
         assert_eq!(code, 15, "lamtype bad {i} should fail static check: out={out} err={err}");
@@ -5671,7 +5671,7 @@ print("wheninfer-ok", ok, v, g, w)
         ("m = {k: \"s\"}\nx: number = get(m, \"k\")\n", "expression is string"),
     ];
     for (i, (s, needle)) in bad.iter().enumerate() {
-        let f = dir.join(format!("bad{i}.ail2"));
+        let f = dir.join(format!("bad{i}.ail"));
         fs::write(&f, s).unwrap();
         let (code, out, err) = run(&["check", f.to_str().unwrap()]);
         assert_eq!(code, 15, "wheninfer bad {i} should fail static check: out={out} err={err}");
@@ -5766,7 +5766,7 @@ fn daemonize_detaches_with_pidfile_interp_and_aot() {
     let src0 = format!(r#"d = daemonize({{fork: false, pid_file: "{}", stdout: "{}", stderr: "{}", chdir: "{}"}})
 write_bytes("{}", bytes_from_text("pid=" + str(d["pid"]) + " forked=" + str(d["forked"]) + " cwd=" + cwd()))
 "#, pidf0.display(), logf0.display(), logf0.display(), chdir0.display(), outf0.display());
-    let p0 = dir.join("d0.ail2");
+    let p0 = dir.join("d0.ail");
     fs::write(&p0, src0).unwrap();
     let (code, _, err) = run(&["run", p0.to_str().unwrap()]);
     assert_eq!(code, 0, "daemonize fork:false stderr: {err}");
@@ -5786,7 +5786,7 @@ work = when d {{ info => seq([
   fn() => write_bytes("{}", bytes_from_text("alive pid=" + str(info["pid"]) + " forked=" + str(info["forked"]) + " respawned=" + str(info["respawned"]) + " cwd=" + cwd()))
 ]) }}
 "#, pidf.display(), logf.display(), logf.display(), work.display(), outf.display());
-        let plan = dir.join(format!("{tag}.ail2"));
+        let plan = dir.join(format!("{tag}.ail"));
         fs::write(&plan, &src).unwrap();
         let pms;
         if use_aot {
@@ -6265,8 +6265,8 @@ fn package_registry_pack_and_remote_add_work() {
     let dir = tmp_dir("pkgreg");
     let pkg = dir.join("pkgproj");
     fs::create_dir_all(&pkg).unwrap();
-    fs::write(pkg.join("ail2.json"), r#"{"name": "pkg", "version": "1.0.0"}"#).unwrap();
-    fs::write(pkg.join("lib.ail2"), "pkg_double = x => x * 2\npkg_hello = s => \"hello \" + s\n").unwrap();
+    fs::write(pkg.join("ail.json"), r#"{"name": "pkg", "version": "1.0.0"}"#).unwrap();
+    fs::write(pkg.join("lib.ail"), "pkg_double = x => x * 2\npkg_hello = s => \"hello \" + s\n").unwrap();
     let reg = dir.join("reg");
     fs::create_dir_all(reg.join("pkg")).unwrap();
     let zip_path = reg.join("pkg/pkg-1.0.0.zip");
@@ -6303,7 +6303,7 @@ fn package_registry_pack_and_remote_add_work() {
     let (c3, o3, e3) = run_in(&["add", "pkg3", "pkg", "--registry", &base]);
     assert_eq!(c3, 0, "add registry latest failed: {e3}\n{o3}");
     // manifest registry field (no --registry flag needed)
-    let mf = cons.join("ail2.json");
+    let mf = cons.join("ail.json");
     let mut m: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for (k, v) in [("registry", base.as_str())] { m.insert(k.to_string(), v.to_string()); }
     // keep existing deps by simple string edit instead of full JSON round-trip
@@ -6314,8 +6314,8 @@ fn package_registry_pack_and_remote_add_work() {
     let (c4, o4, e4) = run_in(&["add", "pkg4", "pkg"]) ;
     assert_eq!(c4, 0, "add via manifest registry failed: {e4}\n{o4}");
     let main = "use \"pkg\" as a\nuse \"pkg2\" as b\nuse \"pkg3\" as c\nuse \"pkg4\" as d\nprint(a::pkg_double(21), b::pkg_hello(\"x\"), c::pkg_double(4), d::pkg_hello(\"y\"))\n";
-    fs::write(cons.join("main.ail2"), main).unwrap();
-    let (rc, ro, re) = run_in(&["run", "main.ail2"]);
+    fs::write(cons.join("main.ail"), main).unwrap();
+    let (rc, ro, re) = run_in(&["run", "main.ail"]);
     assert_eq!(rc, 0, "consumer run failed: {re}");
     assert!(ro.contains("42hello x8hello y"), "consumer stdout: {ro}");
     let (bc, _, be) = run_in(&["add", "bad", &url, "--sha256", "0000"]);
@@ -6560,7 +6560,7 @@ print("sh-basic", ok)
     assert_eq!(ao.status.code(), Some(0), "aot run failed: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "interp/AOT stdout mismatch");
     // Multiple processes contending: increments + transactions must not lose updates
-    let conc_path = dir.join("conc.ail2");
+    let conc_path = dir.join("conc.ail");
     let conc_src = r#"p = "__DB__"
 a = fold(range(0, 20), 0, fn(acc, i) => shared_state_incr(p, "n", 1))
 b = fold(range(0, 10), 0, fn(acc, i) => shared_state_tx(p, fn(st) => {state: put(st, "tx", get_or(st, "tx", 0) + 1), result: get_or(st, "tx", 0)})["result"])
@@ -6583,7 +6583,7 @@ print(json([shared_state_get(p, "n"), shared_state_get(p, "tx")]))
     assert_eq!(fc, 0, "final read failed: {fe}");
     assert!(fo.contains("[80,40]"), "expected n=80 tx=40 after 4 processes, got: {fo}");
     // Cross-process wait: child waits for a key the parent sets
-    let wait_path = dir.join("wait.ail2");
+    let wait_path = dir.join("wait.ail");
     fs::write(&wait_path, format!("p = {:?}\nr = shared_state_wait(p, \"go\", fn(v) => v == \"yes\", 3000)\nprint(json(r))\n", db_s)).unwrap();
     let mut child = Command::new(bin()).args(["run", wait_path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(150));
@@ -6686,7 +6686,7 @@ fn tcp_serve_framework_errors_workers_and_aot_parity() {
 )"#;
     let spawn_server = |port: u16, extra_opts: &str, handler_src: &str, dir: &PathBuf| -> ProcGuard {
         let src = format!("use \"std/tcp_server\" as ts\n{handler_src}\nr = ts::tcp_serve({port}, h, {{{extra_opts}}})\nprint(json(r))\n");
-        let path = dir.join(format!("srv_{port}.ail2"));
+        let path = dir.join(format!("srv_{port}.ail"));
         fs::write(&path, src).unwrap();
         ProcGuard::new(Command::new(bin()).args(["run", path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap())
     };
@@ -6889,13 +6889,13 @@ print("pkt-ok", ok, rawkind)
 fn systemd_unit_generation_and_service_cli() {
     let dir = tmp_dir("systemdunit");
     let src = r##"u1 = systemd_unit({name: "my-app", binary: "/opt/bin/my app", args: ["serve", "hello world", "50%"], workdir: "/srv/app", env: {B: "two words", A: "1"}, restart: "always", restart_sec: 10, user: "svc", group: "svc", after: ["network-online.target", "time-sync.target"], wanted_by: "multi-user.target", env_file: "/etc/app.env"})
-u2 = systemd_unit({name: "run-plan", plan: "/opt/plans/x.ail2", description: "My plan"})
+u2 = systemd_unit({name: "run-plan", plan: "/opt/plans/x.ail", description: "My plan"})
 u3 = systemd_unit({name: "raw", command: "/usr/bin/echo hi"})
 bad = attempt(fn() => systemd_unit({name: "x"}), e => e["code"])
 badname = attempt(fn() => systemd_unit({name: "bad name!", command: "/bin/true"}), e => e["code"])
 ok = verify(
-  contains(u1, "# Generated by AIL-2 systemd_unit")
-  and contains(u1, "[Unit]") and contains(u1, "Description=AIL-2 service my-app") and contains(u1, "After=network-online.target time-sync.target")
+  contains(u1, "# Generated by AIL systemd_unit")
+  and contains(u1, "[Unit]") and contains(u1, "Description=AIL service my-app") and contains(u1, "After=network-online.target time-sync.target")
   and contains(u1, "[Service]") and contains(u1, "Type=simple")
   and contains(u1, "ExecStart=\"/opt/bin/my app\" serve \"hello world\" \"50%%\"")
   and contains(u1, "WorkingDirectory=/srv/app") and contains(u1, "User=svc") and contains(u1, "Group=svc")
@@ -6903,7 +6903,7 @@ ok = verify(
   and contains(u1, "Environment=\"A=1\"") and contains(u1, "Environment=\"B=two words\"")
   and contains(u1, "Restart=always") and contains(u1, "RestartSec=10")
   and contains(u1, "[Install]") and contains(u1, "WantedBy=multi-user.target")
-  and contains(u2, "run /opt/plans/x.ail2") and contains(u2, "Description=My plan") and contains(u2, "WantedBy=default.target") and contains(u2, "Restart=on-failure")
+  and contains(u2, "run /opt/plans/x.ail") and contains(u2, "Description=My plan") and contains(u2, "WantedBy=default.target") and contains(u2, "Restart=on-failure")
   and contains(u3, "ExecStart=/usr/bin/echo hi")
   and bad == "E_TYPE" and badname == "E_TYPE", "unit")
 print("unit-ok", ok)
@@ -6918,7 +6918,7 @@ print("unit-ok", ok)
     assert_eq!(ao.status.code(), Some(0), "unit AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), out, "unit interp/AOT mismatch");
     // CLI: write a unit for a plan
-    let app = dir.join("app.ail2");
+    let app = dir.join("app.ail");
     fs::write(&app, "print(\"svc\")\n").unwrap();
     let units = dir.join("units");
     let o = Command::new(bin()).args(["service", app.to_str().unwrap(), "--name", "demo-app", "--dir", units.to_str().unwrap(), "--env", "A=B", "--env", "MSG=hello world", "--restart", "always"]).output().unwrap();
@@ -6928,7 +6928,7 @@ print("unit-ok", ok)
     let unit_path = units.join("demo-app.service");
     assert!(unit_path.is_file(), "unit file missing");
     let utext = fs::read_to_string(&unit_path).unwrap();
-    assert!(utext.contains("Description=AIL-2 service demo-app"), "unit: {utext}");
+    assert!(utext.contains("Description=AIL service demo-app"), "unit: {utext}");
     assert!(utext.contains(&format!("run {}", app.to_str().unwrap())), "unit ExecStart: {utext}");
     assert!(utext.contains(&format!("WorkingDirectory={}", app.parent().unwrap().to_str().unwrap())), "unit workdir: {utext}");
     assert!(utext.contains("Environment=\"A=B\"") && utext.contains("Environment=\"MSG=hello world\""), "unit env: {utext}");
@@ -6947,7 +6947,7 @@ print("unit-ok", ok)
     assert!(btext.contains(&format!("ExecStart={}", bin())), "binary unit: {btext}");
     assert!(!btext.contains(" run "), "binary unit should not add run: {btext}");
     // missing target + invalid name errors are JSON
-    let o4 = Command::new(bin()).args(["service", dir.join("missing.ail2").to_str().unwrap()]).output().unwrap();
+    let o4 = Command::new(bin()).args(["service", dir.join("missing.ail").to_str().unwrap()]).output().unwrap();
     assert!(!o4.status.success(), "missing target should fail");
     assert!(String::from_utf8_lossy(&o4.stderr).contains("E_IO"), "missing stderr: {}", String::from_utf8_lossy(&o4.stderr));
     let o5 = Command::new(bin()).args(["service", app.to_str().unwrap(), "--name", "bad name!", "--print"]).output().unwrap();
@@ -7143,7 +7143,7 @@ print(a, b, c, d, e, f, g, h2, k, vf, vg, vh, vk, lv[0], lc[9])
     let aout = String::from_utf8_lossy(&o.stdout).trim().to_string();
     assert_eq!(iout.trim(), aout, "AOT side-effect fast loop must match interp");
     // runtime error inside the side call falls back and reports the same E_TYPE in both modes
-    let bad = dir.join("badside.ail2");
+    let bad = dir.join("badside.ail");
     fs::write(&bad, "z = loop_while(0, fn(i) => i < 3, fn(i) => when vec_push(123, i) { _ => i + 1 })\nprint(z)\n").unwrap();
     let (code, _, err) = run(&["run", bad.to_str().unwrap()]);
     assert_eq!(code, 13, "bad side call interp stderr: {err}");
@@ -7371,16 +7371,16 @@ badstrs = ["", "a", "abc", "zz", "!!!", "====", "AA=A", "0x12", " 12 "]
 hexr = map(badstrs, fn(s) => safe(fn() => hex_decode(s)))
 b64r = map(badstrs, fn(s) => safe(fn() => b64_decode(s)))
 verify(all(hexr, fn(r) => r["ok"] == true or r["code"] == "E_ENCODING") and all(b64r, fn(r) => r["ok"] == true or r["code"] == "E_ENCODING"), "encoding malformed strings")
-tlsr = safe(fn() => http_get("https://127.0.0.1:" + env("AIL2_BAD_TLS_PORT") + "/", {verify_tls: false, timeout_ms: 3000}))
+tlsr = safe(fn() => http_get("https://127.0.0.1:" + env("AIL_BAD_TLS_PORT") + "/", {verify_tls: false, timeout_ms: 3000}))
 verify(tlsr["ok"] == false and tlsr["code"] == "E_TLS", "malformed TLS server rejected with E_TLS")
 print("crypto-fuzz-ok", len(gcm) + len(cbc) + len(cc) + len(ccx) + len(poly) + len(xbad) + len(edpub) + len(edsign) + len(edver) + len(p256) + len(p521) + len(rsa) + len(hexr) + len(b64r))
 "#;
     let plan = write_plan(&dir, src);
     let ires = Command::new(bin()).args(["run", plan.to_str().unwrap()])
-        .env("AIL2_BAD_TLS_PORT", &port).output().unwrap();
+        .env("AIL_BAD_TLS_PORT", &port).output().unwrap();
     let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
     let ares = if bc == 0 {
-        Some(Command::new(&aot_bin).env("AIL2_BAD_TLS_PORT", &port).output().unwrap())
+        Some(Command::new(&aot_bin).env("AIL_BAD_TLS_PORT", &port).output().unwrap())
     } else { None };
     stop.store(true, Ordering::Relaxed);
     srv.join().unwrap();
@@ -7464,7 +7464,7 @@ fn function_and_interface_contracts_static_and_runtime_errors() {
         ("type I = interface{f: fn(number) => number}\ny: I = {f: fn() => 1}\n", "expects 1 parameter(s), lambda has 0"),
     ];
     for (i, (src, needle)) in bad_cases.iter().enumerate() {
-        let f = dir.join(format!("bad{i}.ail2"));
+        let f = dir.join(format!("bad{i}.ail"));
         fs::write(&f, src).unwrap();
         let (code, out, err) = run(&["check", f.to_str().unwrap()]);
         assert_eq!(code, 15, "iface bad {i} should fail static check: out={out} err={err}");
@@ -7541,7 +7541,7 @@ print("EMBED", json({ok: true, r: r, w: w, c: c, e: e, extra: svc["extra"]}))
         ("type R = interface{read: fn() => string}\ntype RW = interface{R, write: fn(string) => number}\nx: RW = {read: fn() => \"a\"}\n", "missing field `write`"),
     ];
     for (i, (bad, needle)) in bad_cases.iter().enumerate() {
-        let f = dir.join(format!("bad{i}.ail2"));
+        let f = dir.join(format!("bad{i}.ail"));
         fs::write(&f, bad).unwrap();
         let (code, out, err) = run(&["check", f.to_str().unwrap()]);
         assert_eq!(code, 15, "embed bad {i} should fail static check: out={out} err={err}");
@@ -7558,7 +7558,7 @@ print("EMBED", json({ok: true, r: r, w: w, c: c, e: e, extra: svc["extra"]}))
     let (fcode, fout, ferr) = run(&["fmt", fmt_plan.to_str().unwrap()]);
     assert_eq!(fcode, 0, "fmt failed: {ferr}");
     assert!(fout.contains("fn() =>"), "zero-arg lambda format must stay parseable: {fout}");
-    let ftmp = dir.join("fmt_out.ail2");
+    let ftmp = dir.join("fmt_out.ail");
     fs::write(&ftmp, &fout).unwrap();
     let (cc, _, ce) = run(&["check", ftmp.to_str().unwrap()]);
     assert_eq!(cc, 0, "formatted source must check: {ce}");
@@ -7585,7 +7585,7 @@ fn static_checks_catch_builtin_arity_errors() {
         ("x = len(1, 2)\n", "builtin `len` expects 1 arg, got 2"),
     ];
     for (i, (src, want)) in bad.iter().enumerate() {
-        let p = dir.join(format!("bad{i}.ail2"));
+        let p = dir.join(format!("bad{i}.ail"));
         fs::write(&p, src).unwrap();
         let (code, out, err) = run(&["check", p.to_str().unwrap()]);
         assert_eq!(code, 15, "check must reject wrong builtin arity ({src}): out={out} err={err}");
@@ -7610,13 +7610,13 @@ sh = fn(len) => len + 1
 k = sh(4)
 s = slice("abcdef", 1, 3)
 "#;
-    let gp = dir.join("good.ail2");
+    let gp = dir.join("good.ail");
     fs::write(&gp, good).unwrap();
     let (code, out, err) = run(&["check", gp.to_str().unwrap()]);
     assert_eq!(code, 0, "valid builtin calls must pass check: out={out} err={err}");
     // module-defined functions shadowing builtin names keep their own arity
     let shadow = "use \"std/json\" as j\nx = j::json_encode({a: 1})\ny = j::json_decode(x)\nverify(y[\"a\"] == 1, \"shadow ok\")\n";
-    let sp = dir.join("shadow.ail2");
+    let sp = dir.join("shadow.ail");
     fs::write(&sp, shadow).unwrap();
     let (code, out, err) = run(&["check", sp.to_str().unwrap()]);
     assert_eq!(code, 0, "qualified module calls unaffected: out={out} err={err}");
@@ -7643,7 +7643,7 @@ fn static_checks_catch_builtin_argument_kinds() {
         ("x: list = str(1)\n", "contract list wants list, expression is string"),
     ];
     for (i, (src, want)) in bad.iter().enumerate() {
-        let p = dir.join(format!("kbad{i}.ail2"));
+        let p = dir.join(format!("kbad{i}.ail"));
         fs::write(&p, src).unwrap();
         let (code, out, err) = run(&["check", p.to_str().unwrap()]);
         assert_eq!(code, 15, "check must reject wrong arg kind ({src}): out={out} err={err}");
@@ -7675,7 +7675,7 @@ dyn = parse_json("{\"a\": 1}")
 u2 = upper(get(dyn, "a"))
 g = map([1, 2], fn() => {x: 1})
 "#;
-    let gp = dir.join("kgood.ail2");
+    let gp = dir.join("kgood.ail");
     fs::write(&gp, good).unwrap();
     let (code, out, err) = run(&["check", gp.to_str().unwrap()]);
     assert_eq!(code, 0, "valid kinds must pass check: out={out} err={err}");
@@ -7747,7 +7747,7 @@ print("sandbox-ok", ok)
     assert_eq!(ao.status.code(), Some(0), "sandbox AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "sandbox interp/AOT mismatch");
 
-    // CLI --sandbox / env / @file / embedded AOT policy / `ail2 test --sandbox`
+    // CLI --sandbox / env / @file / embedded AOT policy / `ail test --sandbox`
     let cli_plan = write_plan(&dir, &format!("print(read_file(\"{a}/a.txt\"))\n"));
     let pol_json = format!("{{\"read\":[\"{a}\"]}}");
     let (c, out, err) = run(&["run", cli_plan.to_str().unwrap(), "--sandbox", &pol_json]);
@@ -7766,11 +7766,11 @@ print("sandbox-ok", ok)
     let (c, out, err) = run(&["run", cli_plan.to_str().unwrap()]);
     assert_eq!(c, 0, "no sandbox: {err}");
     assert_eq!(out.trim(), "hi");
-    // AIL2_SANDBOX env honored by interpreter
-    let o = Command::new(bin()).args(["run", cli_plan.to_str().unwrap()]).env("AIL2_SANDBOX", &pol_json).output().unwrap();
+    // AIL_SANDBOX env honored by interpreter
+    let o = Command::new(bin()).args(["run", cli_plan.to_str().unwrap()]).env("AIL_SANDBOX", &pol_json).output().unwrap();
     assert_eq!(o.status.code(), Some(0), "env inline stderr: {}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hi");
-    let o = Command::new(bin()).args(["run", cli_plan.to_str().unwrap()]).env("AIL2_SANDBOX", "strict").output().unwrap();
+    let o = Command::new(bin()).args(["run", cli_plan.to_str().unwrap()]).env("AIL_SANDBOX", "strict").output().unwrap();
     assert_eq!(o.status.code(), Some(13), "env strict should deny");
     assert!(String::from_utf8_lossy(&o.stderr).contains("E_SANDBOX"));
     // AOT baked --sandbox policy + runtime env tightening
@@ -7780,14 +7780,14 @@ print("sandbox-ok", ok)
     let o = Command::new(&binp).output().unwrap();
     assert_eq!(o.status.code(), Some(0), "baked policy stderr: {}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hi");
-    let o = Command::new(&binp).env("AIL2_SANDBOX", "strict").output().unwrap();
+    let o = Command::new(&binp).env("AIL_SANDBOX", "strict").output().unwrap();
     assert_eq!(o.status.code(), Some(13), "baked + env strict should deny");
     assert!(String::from_utf8_lossy(&o.stderr).contains("E_SANDBOX"));
     let pol_other = format!("{{\"read\":[\"{}\"]}}", outside.display());
-    let o = Command::new(&binp).env("AIL2_SANDBOX", &pol_other).output().unwrap();
+    let o = Command::new(&binp).env("AIL_SANDBOX", &pol_other).output().unwrap();
     assert_eq!(o.status.code(), Some(13), "env cannot loosen baked policy");
     assert!(String::from_utf8_lossy(&o.stderr).contains("cannot loosen"));
-    // ail2 test --sandbox
+    // ail test --sandbox
     let (c, out, _) = run(&["test", cli_plan.to_str().unwrap(), "--sandbox", "strict"]);
     assert_eq!(c, 13, "test --sandbox strict exit");
     assert!(out.contains("\"failed\":1") && out.contains("E_SANDBOX"), "test --sandbox output: {out}");
@@ -8312,7 +8312,7 @@ update = (st, ev) => when ev["action"] {
 app = gui::gui_app("Counter App", initial, view, update)
 r = (let s = seq([fn() => print("ready"), fn() => gui::gui_serve(app, {port: __PORT__, max_requests: 4, timeout_ms: 8000})]) in print(json(s[1])))
 "##.replace("__PORT__", &port.to_string());
-    let srv_plan = dir.join("gui_srv.ail2");
+    let srv_plan = dir.join("gui_srv.ail");
     fs::write(&srv_plan, srv_src).unwrap();
     let mut child = Command::new(bin()).args(["run", srv_plan.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let get_req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -8363,7 +8363,7 @@ print("crypto-ok", p_ok, s_ok, round, sha512(big), hex_encode(poly1305(key, big)
     };
     let iout = run_plan(&[]);
     assert!(iout.starts_with("crypto-oktruetruetrue"), "crypto stdout: {iout}");
-    let iout_scalar = run_plan(&[("AIL2_NO_CHACHA_AVX2", "1")]);
+    let iout_scalar = run_plan(&[("AIL_NO_CHACHA_AVX2", "1")]);
     assert_eq!(iout_scalar, iout, "poly1305 avx2/scalar interp parity");
     let (bcode, aot_bin, berr) = build_aot(&dir, src, &[]);
     assert_eq!(bcode, 0, "crypto AOT build failed: {berr}");
@@ -8371,7 +8371,7 @@ print("crypto-ok", p_ok, s_ok, round, sha512(big), hex_encode(poly1305(key, big)
     assert_eq!(aout.status.code(), Some(0), "crypto AOT stderr: {}", String::from_utf8_lossy(&aout.stderr));
     let astr = String::from_utf8_lossy(&aout.stdout).trim().to_string();
     assert_eq!(astr, iout, "crypto interp/AOT parity");
-    let asw = Command::new(&aot_bin).env("AIL2_NO_CHACHA_AVX2", "1").output().unwrap();
+    let asw = Command::new(&aot_bin).env("AIL_NO_CHACHA_AVX2", "1").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&asw.stdout).trim(), iout, "crypto AOT avx2/scalar parity");
 }
 
@@ -8423,7 +8423,7 @@ verify(handled == __N__, "p521 server handled all connections")
 print("p521srv-ok", handled)
 "#.replace("__PORT__", &p6.to_string()).replace("__N__", &n_conn.to_string())
    .replace("__CERT__", &fx("p521_srv.pem")).replace("__KEY__", &fx("p521_srv.key"));
-    let srv_plan = dir.join("p521_srv.ail2");
+    let srv_plan = dir.join("p521_srv.ail");
     fs::write(&srv_plan, &srv_src).unwrap();
     let mut srv_child = Command::new(bin()).args(["run", srv_plan.to_str().unwrap()])
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
@@ -8474,7 +8474,7 @@ r3 = fetch(__P3__, "localhost", {ca_file: "__PURECA__", cert_file: "__CLI__", ke
 r4 = fetch(__P4__, "localhost", {ca_file: "__PURECA__", cert_file: "__CLI__", key_file: "__CLIKEY__"})
 bad = attempt(fn() => fetch(__P1__, "localhost", {ca_file: "__PURECA__"}), e => e["code"])
 v1 = verify(contains(bytes_to_text(r1[1]), "hello ") && contains(bytes_to_text(r2[1]), "hello "), "TLS 1.3 and 1.2 with P-521 server certificates")
-v2 = verify(contains(bytes_to_text(r3[1]), "peer=ail2 p521 client") && contains(bytes_to_text(r4[1]), "peer=ail2 p521 client"), "TLS 1.3 and 1.2 P-521 client certificates (mTLS)")
+v2 = verify(contains(bytes_to_text(r3[1]), "peer=ail") && contains(bytes_to_text(r3[1]), "p521 client") && contains(bytes_to_text(r4[1]), "peer=ail") && contains(bytes_to_text(r4[1]), "p521 client"), "TLS 1.3 and 1.2 P-521 client certificates (mTLS)")
 v3 = verify(bad == "E_TLS", "P-521 certificate rejects a mismatched CA")
 extra = "__EXTRA__"
 v4 = when extra { "" => true, _ => when fetch(__P5__, "localhost", {ca_file: "__CA__", curve: "p521"}) { rr => verify(contains(bytes_to_text(rr[1]), "200 ok") or contains(bytes_to_text(rr[1]), "AIL"), "TLS 1.3 client curve p521 key share") } }
@@ -8484,7 +8484,7 @@ print("p521-ok", v_ok, v_no, v_arg, v1, v2, v3, v4)
    .replace("__CA__", &fx("p521_ca.pem")).replace("__PURECA__", &fx("pure_tls_ca.pem"))
    .replace("__CLI__", &fx("p521_cli.pem")).replace("__CLIKEY__", &fx("p521_cli.key"))
    .replace("__P5__", &p5.to_string()).replace("__EXTRA__", if have_openssl { "p521" } else { "" });
-    let plan = dir.join("p521.ail2");
+    let plan = dir.join("p521.ail");
     fs::write(&plan, &src).unwrap();
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "p521 interp stderr: {err}");
@@ -8542,13 +8542,13 @@ ok = verify(
 print("pollwatch-ok", ok)
 "#.replace("__DIR__", &w);
     let plan = write_plan(&dir, &src);
-    let o1 = Command::new(bin()).env("AIL2_WATCH_POLL", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
+    let o1 = Command::new(bin()).env("AIL_WATCH_POLL", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert_eq!(o1.status.code(), Some(0), "pollwatch interp stderr: {}", String::from_utf8_lossy(&o1.stderr));
     let out1 = String::from_utf8_lossy(&o1.stdout).to_string();
     assert!(out1.contains("pollwatch-oktrue"), "pollwatch stdout: {out1}");
     let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
     assert_eq!(bcode, 0, "pollwatch AOT build failed: {berr}");
-    let o2 = Command::new(&aot_bin).env("AIL2_WATCH_POLL", "1").output().unwrap();
+    let o2 = Command::new(&aot_bin).env("AIL_WATCH_POLL", "1").output().unwrap();
     assert_eq!(o2.status.code(), Some(0), "pollwatch AOT stderr: {}\nstdout: {}", String::from_utf8_lossy(&o2.stderr), String::from_utf8_lossy(&o2.stdout));
     assert_eq!(String::from_utf8_lossy(&o2.stdout), out1, "pollwatch interp/AOT parity");
 }
@@ -8632,7 +8632,7 @@ done = when handled { _ => print("srv-done") }
     for (name, port, cert, key, n, opt) in specs.iter() {
         let srcs = srv_tpl.replace("__PORT__", &port.to_string()).replace("__N__", &n.to_string())
             .replace("__CERT__", cert).replace("__KEY__", key).replace("__OPT__", opt);
-        let p = dir.join(format!("srv_{name}.ail2")); fs::write(&p, srcs).unwrap();
+        let p = dir.join(format!("srv_{name}.ail")); fs::write(&p, srcs).unwrap();
         let c = Command::new(bin()).args(["run", p.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         srv_children.push(c);
     }
@@ -9251,7 +9251,7 @@ print("ext-ok", ok, open_ok)
     assert_eq!(ao.status.code(), Some(0), "gui extended AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "gui extended interp/AOT mismatch");
 
-    let gui_src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("std/gui.ail2")).unwrap();
+    let gui_src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("std/gui.ail")).unwrap();
     for needle in [
         "_g_cocoa_run", "objc_msgSend", "objc_allocateClassPair", "class_addMethod",
         "NSApplication", "NSWindow", "NSView", "NSRectFill", "nextEventMatchingMask:untilDate:inMode:dequeue:",
@@ -9259,7 +9259,7 @@ print("ext-ok", ok, open_ok)
     ] {
         assert!(gui_src.contains(needle), "Cocoa backend missing {needle}");
     }
-    let (cc, cout, cerr) = run(&["check", Path::new(env!("CARGO_MANIFEST_DIR")).join("std/gui.ail2").to_str().unwrap()]);
+    let (cc, cout, cerr) = run(&["check", Path::new(env!("CARGO_MANIFEST_DIR")).join("std/gui.ail").to_str().unwrap()]);
     assert_eq!(cc, 0, "std/gui check failed: {cerr}");
     assert!(cout.contains("\"ok\":true"), "std/gui check output: {cout}");
     if !cfg!(target_os = "macos") {
@@ -9510,7 +9510,7 @@ fn error_code_registry_covers_sources_and_matches_exit_codes() {
     }
     assert!(registered.contains("E_VERIFY") && registered.contains("E_TYPE") && registered.len() >= 60, "registered: {} codes", registered.len());
     assert!(out.contains("\"code\":\"E_VERIFY\",\"exit_code\":10,\"category\":\"core\""), "registry entry missing fields: {out}");
-    // Every E_* literal in src/*.rs (excluding the registry itself) and std/*.ail2 must be registered.
+    // Every E_* literal in src/*.rs (excluding the registry itself) and std/*.ail must be registered.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found: BTreeSet<String> = BTreeSet::new();
     let mut scan_file = |path: &std::path::Path| -> bool {
@@ -9538,7 +9538,7 @@ fn error_code_registry_covers_sources_and_matches_exit_codes() {
     }
     for entry in fs::read_dir(root.join("std")).unwrap() {
         let p = entry.unwrap().path();
-        if p.extension().map(|x| x == "ail2").unwrap_or(false) { scan_file(&p); }
+        if p.extension().map(|x| x == "ail").unwrap_or(false) { scan_file(&p); }
     }
     let missing: Vec<&String> = found.difference(&registered).collect();
     assert!(missing.is_empty(), "unregistered E_* codes: {missing:?}");
@@ -9564,7 +9564,7 @@ fn error_code_registry_covers_sources_and_matches_exit_codes() {
     let (sc, _, se) = run(&["run", static_plan.to_str().unwrap()]);
     assert_eq!(sc, 15, "static contract exit: {se}");
     assert!(se.contains("\"code\":\"E_STATIC\""));
-    let parse_plan = dir.join("parse_bad.ail2");
+    let parse_plan = dir.join("parse_bad.ail");
     fs::write(&parse_plan, "a = (\n").unwrap();
     let (pc, _, pe) = run(&["run", parse_plan.to_str().unwrap()]);
     assert_eq!(pc, 13, "parse exit: {pe}");

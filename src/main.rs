@@ -23,36 +23,36 @@ use value::{parse_json, Value};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> ! {
-    eprintln!("usage: ail2 <command> [args]");
-    eprintln!("  ail2 run <file.ail2> [--holes holes.json] [--resolve-cmd CMD] [--sandbox POLICY] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]");
-    eprintln!("  ail2 check <file.ail2>");
-    eprintln!("  ail2 build <file.ail2> -o <out> [--holes holes.json] [--sandbox POLICY] [--opt-level 0..3|--fast] [--target TRIPLE] [--windows-subsystem|--gui] [--icon FILE.ico] [--emit-rs FILE]   (AOT: generate Rust and compile with rustc)");
-    eprintln!("  ail2 test <file-or-dir>... [--sandbox POLICY]   run plans, print JSON summary");
-    eprintln!("  ail2 fmt [--write|-w] [--check] <file.ail2>");
-    eprintln!("  ail2 repl                             interactive/pipe expression + assignment REPL");
-    eprintln!("  ail2 profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL2_TRACE");
-    eprintln!("  ail2 add <alias> <file-or-dir|url|name[@version]> [--sha256 HEX] [--registry URL]");
-    eprintln!("  ail2 service <plan.ail2|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR] [--env K=V]... [--restart MODE] [--print] [--reload] [--now]");
-    eprintln!("                                        vendor a local/remote module under ./vendor and record in ail2.json");
-    eprintln!("  ail2 pack [out.zip] [dir]             package ail2.json + *.ail2 files as a zip (for a registry)");
-    eprintln!("  ail2 lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)");
-    eprintln!("  ail2 doc <file.ail2> [-o out.md]      generate a markdown reference (types, nodes, contracts, deps, source)");
-    eprintln!("  ail2 errors [--json] [CODE...]        print the error-code registry (code, exit code, category, summary)");
-    eprintln!("  sandbox POLICY: JSON inline (e.g. '{{\"read\":[\"/tmp/app\"],\"net\":[\"api.example.com:443\"]}}'), @file, file path, or `strict` (deny all); AIL2_SANDBOX env is also honored");
-    eprintln!("  ail2 --version");
+    eprintln!("usage: ail <command> [args]");
+    eprintln!("  ail run <file.ail> [--holes holes.json] [--resolve-cmd CMD] [--sandbox POLICY] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]");
+    eprintln!("  ail check <file.ail>");
+    eprintln!("  ail build <file.ail> -o <out> [--holes holes.json] [--sandbox POLICY] [--opt-level 0..3|--fast] [--target TRIPLE] [--windows-subsystem|--gui] [--icon FILE.ico] [--emit-rs FILE]   (AOT: generate Rust and compile with rustc)");
+    eprintln!("  ail test <file-or-dir>... [--sandbox POLICY]   run plans, print JSON summary");
+    eprintln!("  ail fmt [--write|-w] [--check] <file.ail>");
+    eprintln!("  ail repl                             interactive/pipe expression + assignment REPL");
+    eprintln!("  ail profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL_TRACE");
+    eprintln!("  ail add <alias> <file-or-dir|url|name[@version]> [--sha256 HEX] [--registry URL]");
+    eprintln!("  ail service <plan.ail|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR] [--env K=V]... [--restart MODE] [--print] [--reload] [--now]");
+    eprintln!("                                        vendor a local/remote module under ./vendor and record in ail.json");
+    eprintln!("  ail pack [out.zip] [dir]             package ail.json + *.ail files as a zip (for a registry)");
+    eprintln!("  ail lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)");
+    eprintln!("  ail doc <file.ail> [-o out.md]      generate a markdown reference (types, nodes, contracts, deps, source)");
+    eprintln!("  ail errors [--json] [CODE...]        print the error-code registry (code, exit code, category, summary)");
+    eprintln!("  sandbox POLICY: JSON inline (e.g. '{{\"read\":[\"/tmp/app\"],\"net\":[\"api.example.com:443\"]}}'), @file, file path, or `strict` (deny all); AIL_SANDBOX env is also honored");
+    eprintln!("  ail --version");
     exit(2);
 }
 
 fn try_module_path(p: PathBuf) -> Option<PathBuf> {
     if p.is_file() { return Some(p); }
     if p.is_dir() {
-        for f in ["main.ail2", "mod.ail2", "lib.ail2"] {
+        for f in ["main.ail", "mod.ail", "lib.ail"] {
             let q = p.join(f);
             if q.is_file() { return Some(q); }
         }
     }
     if p.extension().is_none() {
-        let q = p.with_extension("ail2");
+        let q = p.with_extension("ail");
         if q.is_file() { return Some(q); }
     }
     None
@@ -61,12 +61,12 @@ fn try_module_path(p: PathBuf) -> Option<PathBuf> {
 fn manifest_dep(from: &Path, rel: &str) -> Option<PathBuf> {
     let mut dir = from.parent()?.to_path_buf();
     loop {
-        let mf = dir.join("ail2.json");
+        let mf = dir.join("ail.json");
         if mf.is_file() {
             let text = std::fs::read_to_string(&mf).ok()?;
             let v = parse_json(&text).ok()?;
             let deps = v.as_map_ref()?.get("deps")?.as_map_ref()?;
-            let key = rel.strip_suffix(".ail2").unwrap_or(rel);
+            let key = rel.strip_suffix(".ail").unwrap_or(rel);
             for k in [rel, key] {
                 if let Some(p) = deps.get(k).and_then(|x| x.as_str_ref()) {
                     return Some(dir.join(p));
@@ -82,7 +82,7 @@ fn resolve_import(from: &Path, rel: &str) -> PathBuf {
     let base = from.parent().unwrap_or_else(|| Path::new("."));
     if let Some(p) = try_module_path(base.join(rel)) { return p; }
     if let Some(p) = manifest_dep(from, rel).and_then(try_module_path) { return p; }
-    if let Ok(dirs) = std::env::var("AIL2_PATH") {
+    if let Ok(dirs) = std::env::var("AIL_PATH") {
         for d in std::env::split_paths(&dirs) {
             if !d.as_os_str().is_empty() {
                 if let Some(p) = try_module_path(d.join(rel)) { return p; }
@@ -96,38 +96,38 @@ fn resolve_import(from: &Path, rel: &str) -> PathBuf {
 }
 
 /// Self-hosted stdlib modules (`use "std/json"`) are embedded into the binary (AI CORE M6).
-const STD_JSON: &str = include_str!("../std/json.ail2");
-const STD_CSV: &str = include_str!("../std/csv.ail2");
-const STD_INI: &str = include_str!("../std/ini.ail2");
-const STD_DATE: &str = include_str!("../std/date.ail2");
-const STD_REGEX: &str = include_str!("../std/regex.ail2");
-const STD_REDIS: &str = include_str!("../std/redis.ail2");
-const STD_SMTP: &str = include_str!("../std/smtp.ail2");
-const STD_MQTT: &str = include_str!("../std/mqtt.ail2");
-const STD_POSTGRES: &str = include_str!("../std/postgres.ail2");
-const STD_MYSQL: &str = include_str!("../std/mysql.ail2");
-const STD_MONGO: &str = include_str!("../std/mongo.ail2");
-const STD_ASYNC: &str = include_str!("../std/async.ail2");
-const STD_POP3: &str = include_str!("../std/pop3.ail2");
-const STD_FTP: &str = include_str!("../std/ftp.ail2");
-const STD_IMAP: &str = include_str!("../std/imap.ail2");
-const STD_PROTOBUF: &str = include_str!("../std/protobuf.ail2");
-const STD_GRPC: &str = include_str!("../std/grpc.ail2");
-const STD_SSH: &str = include_str!("../std/ssh.ail2");
-const STD_TCP_SERVER: &str = include_str!("../std/tcp_server.ail2");
-const STD_AMQP: &str = include_str!("../std/amqp.ail2");
-const STD_KAFKA: &str = include_str!("../std/kafka.ail2");
-const STD_IMAGE: &str = include_str!("../std/image.ail2");
-const STD_LINALG: &str = include_str!("../std/linalg.ail2");
-const STD_STATS: &str = include_str!("../std/stats.ail2");
-const STD_ML: &str = include_str!("../std/ml.ail2");
-const STD_TENSOR: &str = include_str!("../std/tensor.ail2");
-const STD_GUI: &str = include_str!("../std/gui.ail2");
-const STD_AUDIO: &str = include_str!("../std/audio.ail2");
-const STD_VIDEO: &str = include_str!("../std/video.ail2");
-const STD_BROWSER: &str = include_str!("../std/browser.ail2");
-const STD_DATAFRAME: &str = include_str!("../std/dataframe.ail2");
-const STD_AUTODIFF: &str = include_str!("../std/autodiff.ail2");
+const STD_JSON: &str = include_str!("../std/json.ail");
+const STD_CSV: &str = include_str!("../std/csv.ail");
+const STD_INI: &str = include_str!("../std/ini.ail");
+const STD_DATE: &str = include_str!("../std/date.ail");
+const STD_REGEX: &str = include_str!("../std/regex.ail");
+const STD_REDIS: &str = include_str!("../std/redis.ail");
+const STD_SMTP: &str = include_str!("../std/smtp.ail");
+const STD_MQTT: &str = include_str!("../std/mqtt.ail");
+const STD_POSTGRES: &str = include_str!("../std/postgres.ail");
+const STD_MYSQL: &str = include_str!("../std/mysql.ail");
+const STD_MONGO: &str = include_str!("../std/mongo.ail");
+const STD_ASYNC: &str = include_str!("../std/async.ail");
+const STD_POP3: &str = include_str!("../std/pop3.ail");
+const STD_FTP: &str = include_str!("../std/ftp.ail");
+const STD_IMAP: &str = include_str!("../std/imap.ail");
+const STD_PROTOBUF: &str = include_str!("../std/protobuf.ail");
+const STD_GRPC: &str = include_str!("../std/grpc.ail");
+const STD_SSH: &str = include_str!("../std/ssh.ail");
+const STD_TCP_SERVER: &str = include_str!("../std/tcp_server.ail");
+const STD_AMQP: &str = include_str!("../std/amqp.ail");
+const STD_KAFKA: &str = include_str!("../std/kafka.ail");
+const STD_IMAGE: &str = include_str!("../std/image.ail");
+const STD_LINALG: &str = include_str!("../std/linalg.ail");
+const STD_STATS: &str = include_str!("../std/stats.ail");
+const STD_ML: &str = include_str!("../std/ml.ail");
+const STD_TENSOR: &str = include_str!("../std/tensor.ail");
+const STD_GUI: &str = include_str!("../std/gui.ail");
+const STD_AUDIO: &str = include_str!("../std/audio.ail");
+const STD_VIDEO: &str = include_str!("../std/video.ail");
+const STD_BROWSER: &str = include_str!("../std/browser.ail");
+const STD_DATAFRAME: &str = include_str!("../std/dataframe.ail");
+const STD_AUTODIFF: &str = include_str!("../std/autodiff.ail");
 
 fn embedded_std_module(name: &str) -> Option<&'static str> {
     match name {
@@ -169,7 +169,7 @@ fn embedded_std_module(name: &str) -> Option<&'static str> {
 
 fn std_module_name(rel: &str) -> Option<&str> {
     let r = rel.strip_prefix("std/").or_else(|| rel.strip_prefix("std:"))?;
-    Some(r.strip_suffix(".ail2").unwrap_or(r))
+    Some(r.strip_suffix(".ail").unwrap_or(r))
 }
 
 fn rename_pattern_binds(p: &ast::Pattern, out: &mut Vec<String>) {
@@ -453,7 +453,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { usage(); }
     match args[1].as_str() {
-        "--version" | "-V" => { println!("ail2 {VERSION}"); exit(0); }
+        "--version" | "-V" => { println!("ail {VERSION}"); exit(0); }
         "check" => {
             if args.len() != 3 { usage(); }
             let plan = match load_plan(Path::new(&args[2]), &mut Vec::new(), &mut std::collections::HashSet::new()) {
@@ -653,12 +653,12 @@ fn main() {
                     fail(&AilError::new("E_IO", format!("cannot write --emit-rs {ep}: {e}")));
                 }
             }
-            let rustc = std::env::var("AIL2_RUSTC").unwrap_or_else(|_| "rustc".to_string());
+            let rustc = std::env::var("AIL_RUSTC").unwrap_or_else(|_| "rustc".to_string());
             // Runtime rlib: compiled once per runtime hash into a cache dir, then linked.
-            let cache_dir = std::env::var("AIL2_CACHE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-                std::env::var("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ail2"))
-                    .or_else(|_| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".cache").join("ail2")))
-                    .unwrap_or_else(|_| std::env::temp_dir().join("ail2-cache"))
+            let cache_dir = std::env::var("AIL_CACHE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+                std::env::var("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ail"))
+                    .or_else(|_| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".cache").join("ail")))
+                    .unwrap_or_else(|_| std::env::temp_dir().join("ail-cache"))
             });
             if let Err(e) = std::fs::create_dir_all(&cache_dir) { fail(&AilError::new("E_AOT", format!("cannot create cache dir {}: {e}", cache_dir.display()))); }
             let rt_src = codegen::runtime_source();
@@ -676,7 +676,7 @@ fn main() {
                 let rlib_tmp = cache_dir.join(format!("librt_{hash:016x}{key_suffix}_{pid}.rlib.tmp"));
                 if let Err(e) = std::fs::write(&rsrc, &rt_src) { fail(&AilError::new("E_AOT", format!("cannot write runtime source: {e}"))); }
                 let mut rt_cmd = Command::new(&rustc);
-                rt_cmd.arg("-O").arg("--edition").arg("2021").arg("--crate-type").arg("rlib").arg("--crate-name").arg("ail2rt");
+                rt_cmd.arg("-O").arg("--edition").arg("2021").arg("--crate-type").arg("rlib").arg("--crate-name").arg("ailrt");
                 if let Some(t) = &target_arg { rt_cmd.arg("--target").arg(t); }
                 rt_cmd.arg(&rsrc).arg("-o").arg(&rlib_tmp);
                 let ro = match rt_cmd.output()
@@ -696,13 +696,13 @@ fn main() {
             }
             let mut tmp = std::env::temp_dir();
             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            tmp.push(format!("ail2_aot_{}_{}.rs", std::process::id(), nonce));
+            tmp.push(format!("ail_aot_{}_{}.rs", std::process::id(), nonce));
             if let Err(e) = std::fs::write(&tmp, &src) { fail(&AilError::new("E_AOT", format!("cannot write temp source: {e}"))); }
             // Optional .ico -> .rc -> COFF resource object for Windows targets.
             let mut res_files: Vec<PathBuf> = Vec::new();
             let res_obj: Option<PathBuf> = if let Some(ic) = &icon_path {
-                let rc_path = std::env::temp_dir().join(format!("ail2_icon_{}_{}.rc", std::process::id(), nonce));
-                let obj_path = std::env::temp_dir().join(format!("ail2_icon_{}_{}.o", std::process::id(), nonce));
+                let rc_path = std::env::temp_dir().join(format!("ail_icon_{}_{}.rc", std::process::id(), nonce));
+                let obj_path = std::env::temp_dir().join(format!("ail_icon_{}_{}.o", std::process::id(), nonce));
                 let ic_clean = ic.replace('\\', "/").replace('"', "");
                 let rc_src = format!("1 ICON \"{}\"\n", ic_clean);
                 if let Err(e) = std::fs::write(&rc_path, rc_src) {
@@ -712,7 +712,7 @@ fn main() {
                 let target_str = target_arg.as_deref().unwrap_or("");
                 let is_msvc = target_str.contains("msvc");
                 let mut candidates: Vec<String> = Vec::new();
-                if let Ok(t) = std::env::var("AIL2_WINDRES") { if !t.is_empty() { candidates.push(t); } }
+                if let Ok(t) = std::env::var("AIL_WINDRES") { if !t.is_empty() { candidates.push(t); } }
                 let defaults: &[&str] = if is_msvc { &["llvm-rc", "rc.exe", "rc", "x86_64-w64-mingw32-windres", "windres"] }
                     else { &["x86_64-w64-mingw32-windres", "windres", "llvm-rc"] };
                 for c in defaults { if !candidates.iter().any(|x| x.eq_ignore_ascii_case(c)) { candidates.push((*c).to_string()); } }
@@ -737,7 +737,7 @@ fn main() {
                     let _ = std::fs::remove_file(&tmp);
                     let _ = std::fs::remove_file(&rc_path);
                     let _ = std::fs::remove_file(&obj_path);
-                    fail(&AilError::new("E_AOT", format!("cannot build icon resource (need windres/llvm-rc; set AIL2_WINDRES): {}", last_err.unwrap_or_else(|| "no resource compiler found".to_string()))));
+                    fail(&AilError::new("E_AOT", format!("cannot build icon resource (need windres/llvm-rc; set AIL_WINDRES): {}", last_err.unwrap_or_else(|| "no resource compiler found".to_string()))));
                 }
                 res_files.push(rc_path);
                 res_files.push(obj_path.clone());
@@ -753,7 +753,7 @@ fn main() {
             }
             if let Some(obj) = &res_obj { pcmd.arg("-C").arg(format!("link-arg={}", obj.display())); }
             pcmd.arg(&tmp)
-                .arg("--extern").arg(format!("ail2rt={}", rlib.display()))
+                .arg("--extern").arg(format!("ailrt={}", rlib.display()))
                 .arg("-L").arg(format!("dependency={}", cache_dir.display()))
                 .arg("-o").arg(&out_path);
             let output = match pcmd.output() {
@@ -841,7 +841,7 @@ fn main() {
                         let hint_s = hint.unwrap_or("");
                         let payload = format!("{{\"node\":{},\"contract\":{},\"hint\":{}}}", value::json_quote(&node.name), value::json_quote(&contract_s), value::json_quote(hint_s));
                         let mut child = match eval::shell_command(cmd)
-                            .env("AIL2_NODE", &node.name).env("AIL2_CONTRACT", &contract_s).env("AIL2_HINT", hint_s)
+                            .env("AIL_NODE", &node.name).env("AIL_CONTRACT", &contract_s).env("AIL_HINT", hint_s)
                             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
                         {
                             Ok(c) => c,
@@ -950,12 +950,12 @@ fn main() {
             let alias = positional[0].clone();
             let source = positional[1].clone();
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let mf = cwd.join("ail2.json");
+            let mf = cwd.join("ail.json");
             let mut manifest: BTreeMap<String, Value> = if mf.is_file() {
                 let text = std::fs::read_to_string(&mf).unwrap_or_default();
                 match parse_json(&text) {
                     Ok(v) => v.as_map_ref().map(|m| m.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()).unwrap_or_default(),
-                    Err(e) => fail(&AilError::new("E_IO", format!("add: invalid ail2.json: {e}"))),
+                    Err(e) => fail(&AilError::new("E_IO", format!("add: invalid ail.json: {e}"))),
                 }
             } else {
                 let mut m = BTreeMap::new();
@@ -971,8 +971,8 @@ fn main() {
             if !is_url && local.exists() {
                 // ---- local file or directory (original behavior) ----
                 if local.is_dir() {
-                    let entry = if local.join("main.ail2").is_file() { "main.ail2" } else if local.join("lib.ail2").is_file() { "lib.ail2" } else {
-                        fail(&AilError::new("E_IO", "add: directory module must contain main.ail2 or lib.ail2"));
+                    let entry = if local.join("main.ail").is_file() { "main.ail" } else if local.join("lib.ail").is_file() { "lib.ail" } else {
+                        fail(&AilError::new("E_IO", "add: directory module must contain main.ail or lib.ail"));
                     };
                     let dest = vendor.join(&alias);
                     let _ = std::fs::remove_dir_all(&dest);
@@ -981,7 +981,7 @@ fn main() {
                     dest_display = dest.to_string_lossy().to_string();
                     entry_display = dest.join(entry).to_string_lossy().to_string();
                 } else if local.is_file() {
-                    let fname = if alias.ends_with(".ail2") { alias.clone() } else { format!("{alias}.ail2") };
+                    let fname = if alias.ends_with(".ail") { alias.clone() } else { format!("{alias}.ail") };
                     let dest = vendor.join(&fname);
                     if let Err(e) = std::fs::copy(&local, &dest) { fail(&AilError::new("E_IO", format!("add: copy {}: {e}", local.display()))); }
                     dep_rel = format!("vendor/{fname}");
@@ -1004,11 +1004,11 @@ fn main() {
                     };
                     let reg = reg_flag.clone()
                         .or_else(|| manifest.get("registry").and_then(|v| v.as_str_ref()).map(|s| s.to_string()))
-                        .or_else(|| std::env::var("AIL2_REGISTRY").ok())
-                        .unwrap_or_else(|| fail(&AilError::new("E_IO", "add: no registry configured (set \"registry\" in ail2.json, AIL2_REGISTRY, or --registry URL)")));
+                        .or_else(|| std::env::var("AIL_REGISTRY").ok())
+                        .unwrap_or_else(|| fail(&AilError::new("E_IO", "add: no registry configured (set \"registry\" in ail.json, AIL_REGISTRY, or --registry URL)")));
                     let base = reg.trim_end_matches('/').to_string();
                     let idx_url = format!("{base}/{}/{}.json", name, ver.unwrap_or_else(|| "latest".to_string()));
-                    let idx_path = std::env::temp_dir().join(format!("ail2_idx_{}_{}.json", std::process::id(), alias));
+                    let idx_path = std::env::temp_dir().join(format!("ail_idx_{}_{}.json", std::process::id(), alias));
                     if let Err(e) = package_download(&idx_url, &idx_path) { fail(&e); }
                     let idx_text = std::fs::read_to_string(&idx_path).unwrap_or_default();
                     let _ = std::fs::remove_file(&idx_path);
@@ -1027,7 +1027,7 @@ fn main() {
                     };
                     entry_hint = idx.as_map_ref().and_then(|m| m.get("entry")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
                 }
-                let tmp_archive = std::env::temp_dir().join(format!("ail2_pkg_{}_{}.bin", std::process::id(), alias));
+                let tmp_archive = std::env::temp_dir().join(format!("ail_pkg_{}_{}.bin", std::process::id(), alias));
                 if let Err(e) = package_download(&final_url, &tmp_archive) { fail(&e); }
                 let got_sha = match package_sha256(&tmp_archive) { Ok(h) => h, Err(e) => { let _ = std::fs::remove_file(&tmp_archive); fail(&e); } };
                 if let Some(want) = &expected_sha {
@@ -1037,8 +1037,8 @@ fn main() {
                     }
                 }
                 let url_path = final_url.split('?').next().unwrap_or(&final_url).to_string();
-                if url_path.ends_with(".ail2") {
-                    let fname = if alias.ends_with(".ail2") { alias.clone() } else { format!("{alias}.ail2") };
+                if url_path.ends_with(".ail") {
+                    let fname = if alias.ends_with(".ail") { alias.clone() } else { format!("{alias}.ail") };
                     let dest = vendor.join(&fname);
                     if let Err(e) = std::fs::copy(&tmp_archive, &dest) { let _ = std::fs::remove_file(&tmp_archive); fail(&AilError::new("E_IO", format!("add: write {}: {e}", dest.display()))); }
                     let _ = std::fs::remove_file(&tmp_archive);
@@ -1053,7 +1053,7 @@ fn main() {
                     let entry = match entry_hint {
                         Some(h) if dest.join(&h).is_file() => h,
                         Some(h) => fail(&AilError::new("E_IO", format!("add: registry entry \"{h}\" not found in package"))),
-                        None => package_find_entry(&dest).unwrap_or_else(|| fail(&AilError::new("E_IO", "add: package must contain main.ail2 or lib.ail2 (or a single .ail2 file), or declare \"entry\""))),
+                        None => package_find_entry(&dest).unwrap_or_else(|| fail(&AilError::new("E_IO", "add: package must contain main.ail or lib.ail (or a single .ail file), or declare \"entry\""))),
                     };
                     dep_rel = format!("vendor/{alias}/{entry}");
                     dest_display = dest.to_string_lossy().to_string();
@@ -1064,7 +1064,7 @@ fn main() {
             deps.insert(alias.clone(), Value::str(dep_rel.as_str()));
             manifest.insert("deps".to_string(), Value::map(deps));
             if let Err(e) = std::fs::write(&mf, Value::map(manifest).to_json().unwrap_or_else(|_| "{}".into())) {
-                fail(&AilError::new("E_IO", format!("add: write ail2.json: {e}")));
+                fail(&AilError::new("E_IO", format!("add: write ail.json: {e}")));
             }
             println!("{{\"alias\":{},\"path\":{},\"entry\":{},\"manifest\":{}}}",
                 value::json_quote(&alias), value::json_quote(&dest_display), value::json_quote(&entry_display), value::json_quote(&mf.to_string_lossy()));
@@ -1074,7 +1074,7 @@ fn main() {
             let positional: Vec<String> = args[2..].iter().cloned().collect();
             let dir = if positional.len() >= 2 { PathBuf::from(&positional[1]) } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")) };
             if !dir.is_dir() { fail(&AilError::new("E_IO", format!("pack: {} is not a directory", dir.display()))); }
-            let mf = dir.join("ail2.json");
+            let mf = dir.join("ail.json");
             let (pname, pver) = if mf.is_file() {
                 let text = std::fs::read_to_string(&mf).unwrap_or_default();
                 let m = parse_json(&text).ok();
@@ -1087,7 +1087,7 @@ fn main() {
             let out = if !positional.is_empty() { PathBuf::from(&positional[0]) } else { dir.join(format!("{pname}-{pver}.zip")) };
             let mut entries: BTreeMap<String, Value> = BTreeMap::new();
             package_walk(&dir, &dir, &mut entries);
-            if entries.is_empty() { fail(&AilError::new("E_IO", format!("pack: no .ail2 files or ail2.json in {}", dir.display()))); }
+            if entries.is_empty() { fail(&AilError::new("E_IO", format!("pack: no .ail files or ail.json in {}", dir.display()))); }
             let nfiles = entries.len();
             cli_builtin("zip_create", vec![Value::str(out.to_string_lossy().as_ref()), Value::map(entries)])
                 .unwrap_or_else(|e| fail(&e));
@@ -1131,12 +1131,12 @@ fn main() {
                 }
                 i += 1;
             }
-            let target = target.unwrap_or_else(|| fail(&AilError::new("E_ARGS", "service: expected a plan (.ail2) or binary path")));
+            let target = target.unwrap_or_else(|| fail(&AilError::new("E_ARGS", "service: expected a plan (.ail) or binary path")));
             let tpath = PathBuf::from(&target);
             let abs = std::fs::canonicalize(&tpath).unwrap_or_else(|_| tpath.clone());
             if !abs.exists() { fail(&AilError::new("E_IO", format!("service: {} does not exist", abs.display()))); }
-            let is_plan = abs.extension().and_then(|e| e.to_str()) == Some("ail2");
-            let default_name = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("ail2-app").chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect::<String>();
+            let is_plan = abs.extension().and_then(|e| e.to_str()) == Some("ail");
+            let default_name = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("ail-app").chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect::<String>();
             let name = name_opt.unwrap_or(default_name);
             let mut opts: BTreeMap<String, Value> = BTreeMap::new();
             opts.insert("name".to_string(), Value::str(name.as_str()));
@@ -1211,7 +1211,7 @@ fn main() {
                 }
                 let p = PathBuf::from(&args[ti]);
                 if p.is_dir() {
-                    collect_ail2_files(&p, &mut files);
+                    collect_ail_files(&p, &mut files);
                 } else {
                     files.push(p);
                 }
@@ -1369,13 +1369,13 @@ fn package_sha256(path: &Path) -> Result<String, AilError> {
 
 fn package_find_entry(dir: &Path) -> Option<String> {
     let mut files = Vec::new();
-    collect_ail2_files(dir, &mut files);
+    collect_ail_files(dir, &mut files);
     if files.is_empty() { return None; }
     let mut best: Option<(u8, usize, String)> = None;
     for f in &files {
         let rel = f.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
         let name = f.file_name().and_then(|x| x.to_str()).unwrap_or("");
-        let score = if name == "main.ail2" { 0u8 } else if name == "lib.ail2" { 1 } else { 2 };
+        let score = if name == "main.ail" { 0u8 } else if name == "lib.ail" { 1 } else { 2 };
         let comps = rel.split('/').count();
         let better = match &best { None => true, Some((bs, bc, _)) => (score, comps) < (*bs, *bc) };
         if better { best = Some((score, comps, rel)); }
@@ -1405,7 +1405,7 @@ fn package_walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Value>) {
         if p.is_dir() {
             if name == "vendor" || name == "target" || name == ".git" || name.starts_with('.') { continue; }
             package_walk(&p, base, out);
-        } else if p.extension().and_then(|x| x.to_str()) == Some("ail2") || name == "ail2.json" {
+        } else if p.extension().and_then(|x| x.to_str()) == Some("ail") || name == "ail.json" {
             if let Ok(rel) = p.strip_prefix(base) {
                 if let Ok(data) = std::fs::read(&p) {
                     out.insert(rel.to_string_lossy().replace('\\', "/"), Value::bytes(data));
@@ -1415,13 +1415,13 @@ fn package_walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Value>) {
     }
 }
 
-fn collect_ail2_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_ail_files(dir: &Path, out: &mut Vec<PathBuf>) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
         entries.sort();
         for p in entries {
-            if p.is_dir() { collect_ail2_files(&p, out); }
-            else if p.extension().and_then(|x| x.to_str()) == Some("ail2") { out.push(p); }
+            if p.is_dir() { collect_ail_files(&p, out); }
+            else if p.extension().and_then(|x| x.to_str()) == Some("ail") { out.push(p); }
         }
     }
 }
@@ -1504,7 +1504,7 @@ fn repl() {
     let mut node_sources: Vec<String> = Vec::new();
     let empty_holes: HashMap<String, Value> = HashMap::new();
     loop {
-        if interactive { eprint!("ail2> "); let _ = std::io::stderr().flush(); }
+        if interactive { eprint!("ail> "); let _ = std::io::stderr().flush(); }
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
             Ok(0) => break,

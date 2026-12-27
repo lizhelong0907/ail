@@ -1,0 +1,270 @@
+# std/kafka.ail — self-hosted Kafka wire-protocol client (classic protocol, legacy MessageSet v0),
+# pure AIL on net_* (+ optional TLS via net_tls_connect).
+#   use "std/kafka" as kafka
+#   h = kafka::kafka_connect({host?: "127.0.0.1", port?: 9092, tls?: false, ca_file?, ca_path?,
+#                             verify_tls?, timeout_ms?: 10000}) -> handle
+#   amqp-like rule: chain calls on one handle inside a single node (`let ... in`) or with seq([...]);
+#   independent plan nodes run in parallel. One in-flight request per connection (correlation id = 1).
+#   meta = kafka::kafka_metadata(h, topics, opts) -> {brokers: [{node_id, host, port}],
+#              topics: [{name, error_code, partitions: [{partition, leader, error_code, replicas, isr}]}]}
+#              topics: [] => all topics; opts: {timeout_ms?}
+#   kafka::kafka_create_topic(h, topic, partitions, replication_factor, opts) -> {topic, error_code}
+#              (nil partitions/replication => 1; opts: {timeout_ms?}; error_code 0 or 36 = already exists)
+#   kafka::kafka_produce(h, topic, partition, messages, opts) -> {topic, partition, offset, count}
+#              messages: list of strings/bytes or {key?, value}; opts: {acks?: 1, timeout_ms?: 5000}
+#              (acks: 0 => fire-and-forget, returns {topic, partition, offset: nil, count}; acks 1/-1 wait)
+#   kafka::kafka_fetch(h, topic, partition, offset, opts) -> {topic, partition, high_watermark,
+#              messages: [{offset, magic, attributes, key: bytes|nil, value: bytes}]}
+#              opts: {max_bytes?: 1048576, max_wait_ms?: 0, min_bytes?: 1, timeout_ms?: 10000}
+#   kafka::kafka_list_offsets(h, topic, partition, timestamp, opts) -> {topic, partition, offsets: [int]}
+#              timestamp: -2 = earliest, -1 = latest; opts: {timeout_ms?}
+#   kafka::kafka_earliest_offset(h, topic, partition) -> int
+#   kafka::kafka_latest_offset(h, topic, partition) -> int
+#   kafka::kafka_error_name(code) -> string
+#   kafka::kafka_close(h) -> true
+# Protocol: ApiVersions not negotiated; Metadata v0, Produce v0, Fetch v0, ListOffsets v0, CreateTopics v0;
+# message format magic 0 (no compression, no headers/record batches v2 — use string keys/values, CRC-32 IEEE
+# over magic..value via the crc32 builtin). Non-zero error codes raise E_KAFKA (create_topic returns the code).
+# Limits: no consumer groups/offsets commit, no SASL, no compression, no idempotence/transactions.
+
+kafka_u8 = n => bytes_from_ints([n % 256])
+kafka_u16 = n => bytes_from_ints([floor(n / 256) % 256, n % 256])
+kafka_u32 = n => bytes_from_ints([floor(n / 16777216) % 256, floor(n / 65536) % 256, floor(n / 256) % 256, n % 256])
+kafka_i16 = n => kafka_u16(when n < 0 { true => n + 65536, _ => n })
+kafka_i32 = n => kafka_u32(when n < 0 { true => n + 4294967296, _ => n })
+kafka_i64 = n => (let hi = floor(n / 4294967296) in let lo = n - hi * 4294967296 in bytes_concat(kafka_u32(hi + when hi < 0 { true => 4294967296, _ => 0 }), kafka_u32(lo)))
+kafka_u64 = n => (let hi = floor(n / 4294967296) in let lo = n - hi * 4294967296 in bytes_concat(kafka_u32(hi), kafka_u32(lo)))
+
+kafka_rd_u16 = (b, off) => when bytes_to_ints(bytes_slice(b, off, off + 2)) { [hi, lo] => [hi * 256 + lo, off + 2] }
+kafka_rd_u32 = (b, off) => when bytes_to_ints(bytes_slice(b, off, off + 4)) { [a, c, d, e] => [((a * 256 + c) * 256 + d) * 256 + e, off + 4] }
+kafka_s16 = u => when u >= 32768 { true => u - 65536, _ => u }
+kafka_s32 = u => when u >= 2147483648 { true => u - 4294967296, _ => u }
+kafka_rd_i16 = (b, off) => when kafka_rd_u16(b, off) { [v, o] => [kafka_s16(v), o] }
+kafka_rd_i32 = (b, off) => when kafka_rd_u32(b, off) { [v, o] => [kafka_s32(v), o] }
+kafka_rd_i64 = (b, off) => when kafka_rd_u32(b, off) { [hi, o1] => when kafka_rd_u32(b, o1) { [lo, o2] => [
+  when hi >= 2147483648 { true => (hi - 4294967296) * 4294967296 + lo, _ => hi * 4294967296 + lo }, o2] } }
+
+kafka_string = s => (let b = bytes_from_text(str(s)) in bytes_concat(kafka_i16(len(b)), b))
+kafka_bytes = v => when v {
+  nil => kafka_i32(-1),
+  _ => when type(v) { "bytes" => bytes_concat(kafka_i32(len(v)), v), _ => (let b = bytes_from_text(str(v)) in bytes_concat(kafka_i32(len(b)), b)) }
+}
+kafka_rd_string = (b, off) => when kafka_rd_i16(b, off) { [n, o1] => when n < 0 { true => [nil, o1], _ => [bytes_to_text(bytes_slice(b, o1, o1 + n)), o1 + n] } }
+kafka_rd_bytes = (b, off) => when kafka_rd_i32(b, off) { [n, o1] => when n < 0 { true => [nil, o1], _ => [bytes_slice(b, o1, o1 + n), o1 + n] } }
+kafka_arr_bytes = items => bytes_concat(kafka_i32(len(items)), fold(items, bytes_from_ints([]), fn(acc, x) => bytes_concat(acc, x)))
+kafka_rd_i32_arr = (b, off) => (let r = kafka_rd_i32(b, off) in let n = r[0] in
+  let st = fold(range(n), {off: r[1], xs: []}, fn(s, _i) => (
+    let x = kafka_rd_i32(b, s["off"]) in {off: x[1], xs: flat_map([s["xs"], [x[0]]], fn(v) => v)})) in
+  [st["xs"], st["off"]])
+
+kafka_error_name = code => when code {
+  0 => "NONE", 1 => "OFFSET_OUT_OF_RANGE", 2 => "CORRUPT_MESSAGE", 3 => "UNKNOWN_TOPIC_OR_PARTITION",
+  4 => "INVALID_FETCH_SIZE", 5 => "LEADER_NOT_AVAILABLE", 6 => "NOT_LEADER_FOR_PARTITION",
+  7 => "REQUEST_TIMED_OUT", 8 => "BROKER_NOT_AVAILABLE", 9 => "REPLICA_NOT_AVAILABLE",
+  10 => "MESSAGE_TOO_LARGE", 11 => "STALE_CONTROLLER_EPOCH", 12 => "OFFSET_METADATA_TOO_LARGE",
+  17 => "INVALID_TOPIC_EXCEPTION", 18 => "RECORD_LIST_TOO_LARGE", 19 => "NOT_ENOUGH_REPLICAS",
+  29 => "TOPIC_AUTHORIZATION_FAILED", 36 => "TOPIC_ALREADY_EXISTS", 37 => "INVALID_PARTITIONS",
+  38 => "INVALID_REPLICATION_FACTOR", _ => "ERROR_" + str(code)
+}
+kafka_check = (code, what) => when code {
+  0 => true,
+  _ => fail("kafka " + what + ": " + kafka_error_name(code) + " (" + str(code) + ")", "kafka")
+}
+
+kafka_tmo = opts => when opts { nil => 10000, _ => get_or(opts, "timeout_ms", 10000) }
+
+kafka_connect = cfg => (
+  let host = get_or(cfg, "host", "127.0.0.1") in
+  let port = get_or(cfg, "port", 9092) in
+  let tmo = get_or(cfg, "timeout_ms", 10000) in
+  let tcp = net_tcp_connect(host, port, {timeout_ms: tmo}) in
+  when get_or(cfg, "tls", false) { true => net_tls_connect(tcp, host, cfg), _ => tcp })
+
+kafka_close = h => net_close(h)
+
+kafka_call = (h, api_key, api_ver, body, tmo) => (
+  let head = bytes_concat(bytes_concat(kafka_i16(api_key), kafka_i16(api_ver)), bytes_concat(kafka_i32(1), kafka_string("ail"))) in
+  let req = bytes_concat(kafka_i32(len(head) + len(body)), bytes_concat(head, body)) in
+  let _ = net_write(h, req, {timeout_ms: tmo}) in
+  let lb = net_read_exact(h, 4, {timeout_ms: tmo}) in
+  let n = kafka_rd_i32(lb, 0)[0] in
+  when n < 8 { true => fail("kafka: short response frame (" + str(n) + " bytes)", "kafka"), _ => (
+    let rb = net_read_exact(h, n, {timeout_ms: tmo}) in
+    let cid = kafka_rd_i32(rb, 0) in
+    when cid[0] {
+      1 => bytes_slice(rb, 4, n),
+      c => fail("kafka: response correlation id " + str(c) + " (expected 1)", "kafka")
+    }
+  )})
+
+# ---------------- Metadata (api 3, v0) ----------------
+
+kafka_meta_broker = (b, off) => (
+  let r1 = kafka_rd_i32(b, off) in let id = r1[0] in
+  let r2 = kafka_rd_string(b, r1[1]) in let host = r2[0] in
+  let r3 = kafka_rd_i32(b, r2[1]) in
+  [{node_id: id, host: host, port: r3[0]}, r3[1]])
+
+kafka_meta_partition = (b, off) => (
+  let r1 = kafka_rd_i16(b, off) in let ec = r1[0] in
+  let r2 = kafka_rd_i32(b, r1[1]) in let part = r2[0] in
+  let r3 = kafka_rd_i32(b, r2[1]) in let leader = r3[0] in
+  let r4 = kafka_rd_i32_arr(b, r3[1]) in let reps = r4[0] in
+  let r5 = kafka_rd_i32_arr(b, r4[1]) in
+  [{partition: part, leader: leader, error_code: ec, replicas: reps, isr: r5[0]}, r5[1]])
+
+kafka_meta_topic = (b, off) => (
+  let r1 = kafka_rd_i16(b, off) in let ec = r1[0] in
+  let r2 = kafka_rd_string(b, r1[1]) in let name = r2[0] in
+  let r3 = kafka_rd_i32(b, r2[1]) in let n = r3[0] in
+  let st = fold(range(n), {off: r3[1], ps: []}, fn(s, _i) => (
+    let p = kafka_meta_partition(b, s["off"]) in
+    {off: p[1], ps: flat_map([s["ps"], [p[0]]], fn(v) => v)})) in
+  [{name: name, error_code: ec, partitions: st["ps"]}, st["off"]])
+
+kafka_metadata = (h, topics, opts) => (
+  let tmo = kafka_tmo(opts) in
+  let body = kafka_arr_bytes(map(topics, fn(t) => kafka_string(t))) in
+  let rb = kafka_call(h, 3, 0, body, tmo) in
+  let r1 = kafka_rd_i32(rb, 0) in let nb = r1[0] in
+  let sb = fold(range(nb), {off: r1[1], xs: []}, fn(s, _i) => (
+    let x = kafka_meta_broker(rb, s["off"]) in
+    {off: x[1], xs: flat_map([s["xs"], [x[0]]], fn(v) => v)})) in
+  let r2 = kafka_rd_i32(rb, sb["off"]) in let nt = r2[0] in
+  let stt = fold(range(nt), {off: r2[1], xs: []}, fn(s, _i) => (
+    let x = kafka_meta_topic(rb, s["off"]) in
+    {off: x[1], xs: flat_map([s["xs"], [x[0]]], fn(v) => v)})) in
+  {brokers: sb["xs"], topics: stt["xs"]})
+
+# ---------------- CreateTopics (api 19, v0) ----------------
+
+kafka_create_topic = (h, topic, partitions, replication_factor, opts) => (
+  let tmo = kafka_tmo(opts) in
+  let np = when partitions { nil => 1, v => v } in
+  let rf = when replication_factor { nil => 1, v => v } in
+  let treq = bytes_concat(kafka_string(topic), bytes_concat(kafka_i32(np), bytes_concat(kafka_i16(rf), bytes_concat(kafka_i32(0), kafka_i32(0))))) in
+  let body = bytes_concat(kafka_arr_bytes([treq]), kafka_i32(5000)) in
+  let rb = kafka_call(h, 19, 0, body, tmo) in
+  let r1 = kafka_rd_i32(rb, 0) in let n = r1[0] in
+  let r2 = kafka_rd_string(rb, r1[1]) in let ename = r2[0] in
+  let r3 = kafka_rd_i16(rb, r2[1]) in let ec = r3[0] in
+  when n < 1 { true => {topic: topic, error_code: 0}, _ => {topic: ename, error_code: ec} })
+
+# ---------------- MessageSet v0 ----------------
+
+kafka_msg_entry = (key, value) => (
+  let kb = when key { nil => nil, k => when type(k) { "bytes" => k, _ => bytes_from_text(str(k)) } } in
+  let vb = when type(value) { "bytes" => value, _ => bytes_from_text(str(value)) } in
+  let body = bytes_concat(bytes_from_ints([0, 0]), bytes_concat(kafka_bytes(kb), kafka_bytes(vb))) in
+  let msg = bytes_concat(kafka_i32(crc32(body)), body) in
+  bytes_concat(kafka_i64(0), bytes_concat(kafka_i32(len(msg)), msg)))
+
+kafka_parse_set = b => (
+  let st = loop_while({off: 0, out: []}, fn(s) => s["off"] + 12 <= len(b), fn(s) => (
+    let r1 = kafka_rd_i64(b, s["off"]) in let offv = r1[0] in
+    let r2 = kafka_rd_i32(b, r1[1]) in let msize = r2[0] in
+    when msize < 6 or r2[1] + msize > len(b) {
+      true => stop(s),
+      _ => (
+        let mraw = bytes_slice(b, r2[1], r2[1] + msize) in
+        let rcrc = kafka_rd_i32(mraw, 0) in let raw_crc = rcrc[0] in
+        let mbody = bytes_slice(mraw, 4, msize) in
+        let want_crc = kafka_s32(crc32(mbody)) in
+        let _ = when want_crc == raw_crc { true => true, _ => fail("kafka: message CRC mismatch at offset " + str(offv), "kafka") } in
+        let magic = bytes_to_ints(bytes_slice(mbody, 0, 1)) in
+        let attrs = bytes_to_ints(bytes_slice(mbody, 1, 2)) in
+        let rk = kafka_rd_bytes(mbody, 2) in let key = rk[0] in
+        let rv = kafka_rd_bytes(mbody, rk[1]) in let value = rv[0] in
+        continue({off: r2[1] + msize, out: flat_map([s["out"], [{offset: offv, magic: magic[0], attributes: attrs[0], key: key, value: value}]], fn(v) => v)})
+      )
+    })) in
+  st["out"])
+
+# ---------------- Produce (api 0, v0) ----------------
+
+kafka_produce = (h, topic, partition, messages, opts) => (
+  let o = when opts { nil => {}, _ => opts } in
+  let tmo = kafka_tmo(o) in
+  let acks = get_or(o, "acks", 1) in
+  let ms = fold(messages, bytes_from_ints([]), fn(acc, m) => when type(m) {
+    "map" => bytes_concat(acc, kafka_msg_entry(get_or(m, "key", nil), m["value"])),
+    _ => bytes_concat(acc, kafka_msg_entry(nil, m))
+  }) in
+  let pdata = bytes_concat(kafka_i32(partition), kafka_bytes(ms)) in
+  let tdata = bytes_concat(kafka_string(topic), kafka_arr_bytes([pdata])) in
+  let body = bytes_concat(kafka_i16(acks), bytes_concat(kafka_i32(tmo), kafka_arr_bytes([tdata]))) in
+  let head = bytes_concat(bytes_concat(kafka_i16(0), kafka_i16(0)), bytes_concat(kafka_i32(1), kafka_string("ail"))) in
+  let req = bytes_concat(kafka_i32(len(head) + len(body)), bytes_concat(head, body)) in
+  let _ = net_write(h, req, {timeout_ms: tmo}) in
+  when acks {
+    0 => {topic: topic, partition: partition, offset: nil, count: len(messages)},
+    _ => (
+      let lb = net_read_exact(h, 4, {timeout_ms: tmo}) in
+      let n = kafka_rd_i32(lb, 0)[0] in
+      let rb0 = net_read_exact(h, n, {timeout_ms: tmo}) in
+      let cid = kafka_rd_i32(rb0, 0) in
+      let _ = when cid[0] == 1 { true => true, _ => fail("kafka: response correlation id " + str(cid[0]) + " (expected 1)", "kafka") } in
+      let rb = bytes_slice(rb0, 4, n) in
+      let r1 = kafka_rd_i32(rb, 0) in let nt = r1[0] in
+      let r2 = kafka_rd_string(rb, r1[1]) in let rtopic = r2[0] in
+      let r3 = kafka_rd_i32(rb, r2[1]) in let np = r3[0] in
+      let r4 = kafka_rd_i32(rb, r3[1]) in let rpart = r4[0] in
+      let r5 = kafka_rd_i16(rb, r4[1]) in let ec = r5[0] in
+      let r6 = kafka_rd_i64(rb, r5[1]) in let offv = r6[0] in
+      let _ = when nt == 0 or np == 0 { true => fail("kafka produce: empty response", "kafka"), _ => nil } in
+      let _ = kafka_check(ec, "produce " + topic + "/" + str(partition)) in
+      {topic: rtopic, partition: rpart, offset: offv, count: len(messages)}
+    )
+  })
+
+# ---------------- Fetch (api 1, v0) ----------------
+
+kafka_fetch = (h, topic, partition, offset, opts) => (
+  let o = when opts { nil => {}, _ => opts } in
+  let tmo = kafka_tmo(o) in
+  let maxb = get_or(o, "max_bytes", 1048576) in
+  let maxw = get_or(o, "max_wait_ms", 0) in
+  let minb = get_or(o, "min_bytes", 1) in
+  let pdata = bytes_concat(kafka_i32(partition), bytes_concat(kafka_i64(offset), kafka_i32(maxb))) in
+  let tdata = bytes_concat(kafka_string(topic), kafka_arr_bytes([pdata])) in
+  let body = bytes_concat(kafka_i32(-1), bytes_concat(kafka_i32(maxw), bytes_concat(kafka_i32(minb), kafka_arr_bytes([tdata])))) in
+  let rb = kafka_call(h, 1, 0, body, tmo) in
+  let r1 = kafka_rd_i32(rb, 0) in let nt = r1[0] in
+  let r2 = kafka_rd_string(rb, r1[1]) in let rtopic = r2[0] in
+  let r3 = kafka_rd_i32(rb, r2[1]) in let np = r3[0] in
+  let _ = when nt == 0 or np == 0 { true => fail("kafka fetch: empty response", "kafka"), _ => nil } in
+  let r4 = kafka_rd_i32(rb, r3[1]) in let rpart = r4[0] in
+  let r5 = kafka_rd_i16(rb, r4[1]) in let ec = r5[0] in
+  let r6 = kafka_rd_i64(rb, r5[1]) in let hw = r6[0] in
+  let r7 = kafka_rd_bytes(rb, r6[1]) in let set = r7[0] in
+  let _ = kafka_check(ec, "fetch " + topic + "/" + str(partition)) in
+  let msgs = when set { nil => [], _ => kafka_parse_set(set) } in
+  {topic: rtopic, partition: rpart, high_watermark: hw, messages: msgs})
+
+# ---------------- ListOffsets (api 2, v0) ----------------
+
+kafka_list_offsets = (h, topic, partition, timestamp, opts) => (
+  let tmo = kafka_tmo(opts) in
+  let pdata = bytes_concat(kafka_i32(partition), bytes_concat(kafka_i64(timestamp), kafka_i32(1))) in
+  let tdata = bytes_concat(kafka_string(topic), kafka_arr_bytes([pdata])) in
+  let body = bytes_concat(kafka_i32(-1), kafka_arr_bytes([tdata])) in
+  let rb = kafka_call(h, 2, 0, body, tmo) in
+  let r1 = kafka_rd_i32(rb, 0) in let nt = r1[0] in
+  let r2 = kafka_rd_string(rb, r1[1]) in let rtopic = r2[0] in
+  let r3 = kafka_rd_i32(rb, r2[1]) in let np = r3[0] in
+  let _ = when nt == 0 or np == 0 { true => fail("kafka list_offsets: empty response", "kafka"), _ => nil } in
+  let r4 = kafka_rd_i32(rb, r3[1]) in let rpart = r4[0] in
+  let r5 = kafka_rd_i16(rb, r4[1]) in let ec = r5[0] in
+  let r6 = kafka_rd_i32(rb, r5[1]) in let no = r6[0] in
+  let so = fold(range(no), {off: r6[1], xs: []}, fn(s, _i) => (
+    let x = kafka_rd_i64(rb, s["off"]) in {off: x[1], xs: flat_map([s["xs"], [x[0]]], fn(v) => v)})) in
+  let _ = kafka_check(ec, "list_offsets " + topic + "/" + str(partition)) in
+  {topic: rtopic, partition: rpart, offsets: so["xs"]})
+
+kafka_earliest_offset = (h, topic, partition) => (
+  let r = kafka_list_offsets(h, topic, partition, -2, {}) in
+  when r["offsets"] { [] => fail("kafka: no offsets returned", "kafka"), xs => xs[0] })
+
+kafka_latest_offset = (h, topic, partition) => (
+  let r = kafka_list_offsets(h, topic, partition, -1, {}) in
+  when r["offsets"] { [] => fail("kafka: no offsets returned", "kafka"), xs => xs[0] })

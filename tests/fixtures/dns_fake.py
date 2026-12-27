@@ -2,7 +2,7 @@
 """Minimal DNS fake server (UDP + TCP on the same port) for tests.
 argv: port
 Records:
-  example.test        A 203.0.113.7, AAAA 2001:db8::7, MX 20 mail2 / 10 mail1, TXT "v=spf1 -all"
+  example.test        A 203.0.113.7, AAAA 2001:db8::7, MX 20 mail / 10 mail1, TXT "v=spf1 -all"
   _sip._tcp.example.test SRV (5,10,5060,sip.example.test) (10,0,5061,sip2.example.test)
   long.example.test   TXT split in two character-strings "part1" "part2"
   alias.test          CNAME example.test + A + MX (same packet)
@@ -61,7 +61,7 @@ def answer(name, qtype, tcp):
         elif qtype == 28:
             rrs.append(rr(28, socket.inet_pton(socket.AF_INET6, "2001:db8::7")))
         elif qtype == 15:
-            rrs.append(rr(15, struct.pack(">H", 20) + enc("mail2.example.test")))
+            rrs.append(rr(15, struct.pack(">H", 20) + enc("mail.example.test")))
             rrs.append(rr(15, struct.pack(">H", 10) + enc("mail1.example.test")))
         elif qtype == 16:
             t = b"v=spf1 -all"

@@ -1,9 +1,9 @@
-# AIL-2 standard library
+# AIL standard library
 
 > For AI-oriented reading order, task recipes and common-error fixes see `docs/AI_MANUAL.md`; for the
 > compact paste-as-system-prompt cheat sheet see `docs/AI_PROMPT.md`.
 
-AIL-2 keeps the language small and puts practical tooling in structured builtins
+AIL keeps the language small and puts practical tooling in structured builtins
 available in both the interpreter and AOT binaries (the runtime embeds
 `src/stdlib.rs`). Design rules:
 
@@ -13,7 +13,7 @@ available in both the interpreter and AOT binaries (the runtime embeds
   `E_TOML`, `E_YAML`, `E_INI`, `E_MATH`, `E_WS`, `E_ENCODING`, `E_USER`, `E_TLS`, plus
   the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes. The complete 70-code registry (code, exit
   code, category, summary) lives in `src/errors.rs`, is embedded in the AOT runtime, and is
-  printed by `ail2 errors [--json] [CODE...]` (unknown filter -> `E_ARGS`).
+  printed by `ail errors [--json] [CODE...]` (unknown filter -> `E_ARGS`).
 - **No hidden global state.** SQLite opens a connection per call or per batch;
   HTTP is a request -> response function; regex/date/CSV are pure.
 - **Parallel by default, explicit sequencing.** Nodes without a data dependency
@@ -22,32 +22,32 @@ available in both the interpreter and AOT binaries (the runtime embeds
   the path it wrote). `transaction([fn() => ...], {rollback: fn})` additionally
   rolls back on failure. SQLite write/read calls are tracked by the effect
   checker; either connect them with a data dependency or wrap them in `seq`.
-- **Modules resolve through local files, `ail2.json` deps, and `AIL2_PATH`.**
-  `use "lib"` searches relative to the importing file (adding `.ail2` when no
-  extension; directories try `main.ail2`/`mod.ail2`/`lib.ail2`), then `deps`
-  entries in the nearest ancestor `ail2.json`, then directories in `AIL2_PATH`
+- **Modules resolve through local files, `ail.json` deps, and `AIL_PATH`.**
+  `use "lib"` searches relative to the importing file (adding `.ail` when no
+  extension; directories try `main.ail`/`mod.ail`/`lib.ail`), then `deps`
+  entries in the nearest ancestor `ail.json`, then directories in `AIL_PATH`
   (platform path separator). Diamond imports are loaded once; cycles are
   `E_IMPORT`. Unaliased imports merge nodes flat into the importing plan.
   `use "lib" as m` creates a namespace: imported nodes become `m::name`,
   internal references are rewritten, and expressions reference `m::name`; the
   same module may be imported under multiple aliases (they are independent copies).
-- **Vendoring and packages (`ail2.json` + `ail2 add` + `ail2 pack`).**
-  `ail2 add <alias> <source> [--sha256 HEX] [--registry URL]` copies a module into
-  `./vendor/` (`vendor/<alias>.ail2` for a file, `vendor/<alias>/` with
-  `main.ail2`/`lib.ail2` for a directory/package) and records
-  `"deps": {"<alias>": "vendor/..."}` in `./ail2.json`. `<source>` may be:
+- **Vendoring and packages (`ail.json` + `ail add` + `ail pack`).**
+  `ail add <alias> <source> [--sha256 HEX] [--registry URL]` copies a module into
+  `./vendor/` (`vendor/<alias>.ail` for a file, `vendor/<alias>/` with
+  `main.ail`/`lib.ail` for a directory/package) and records
+  `"deps": {"<alias>": "vendor/..."}` in `./ail.json`. `<source>` may be:
   - a local file or directory (original behavior);
   - an `http://`/`https://` URL to an archive (`.zip` or `.tar`/`.tar.gz`) or a
-    single `.ail2` file; `--sha256` verifies the download;
+    single `.ail` file; `--sha256` verifies the download;
   - a registry name `pkg` or `pkg@1.2.3`: the CLI fetches
     `<registry>/<pkg>/<latest|version>.json` (registry from `--registry`, the
-    `"registry"` field in `ail2.json`, or `AIL2_REGISTRY`), expecting
+    `"registry"` field in `ail.json`, or `AIL_REGISTRY`), expecting
     `{"name", "version", "url", "sha256"?, "entry"?}`; `url` may be absolute or
     relative to `<registry>/<pkg>/`; `sha256` is verified and `entry` selects the
-    module file inside the archive (otherwise the shallowest `main.ail2` /
-    `lib.ail2`, or the only `.ail2` file). `--sha256` and the registry hash must
+    module file inside the archive (otherwise the shallowest `main.ail` /
+    `lib.ail`, or the only `.ail` file). `--sha256` and the registry hash must
     agree. Errors are `E_IO`/`E_HTTP` JSON with `"code"`.
-  `ail2 pack [out.zip] [dir]` zips `ail2.json` + all `*.ail2` files (skipping
+  `ail pack [out.zip] [dir]` zips `ail.json` + all `*.ail` files (skipping
   `vendor/`, `target/`, `.git/`, hidden dirs) with default name
   `<name>-<version>.zip` — the archive a registry serves.
 
@@ -101,7 +101,7 @@ Number literals accept exponents (`1.5e3`, `2e-3`) — lexed as `Num`.
 
 | builtin | behavior |
 |---|---|
-| `args()` | list of script arguments (`ail2 run plan.ail2 -- a b` or AOT binary argv) |
+| `args()` | list of script arguments (`ail run plan.ail -- a b` or AOT binary argv) |
 | `cli(spec?)` | parse script args -> `{positional: [...], flags: {...}}`. Without spec: `--key=value` string, `--flag` `true`, `--` ends flags. With `spec = {flags: {name: "bool"\|"string"\|"int"\|"number"}, defaults: {...}}`: supports `--name value`, `--name=value`; booleans use `--name`/`--name=false`; unknown flags are `E_ARGS`. |
 | `arg(name, default?)` | simple lookup in flags (accepts `--name` or `name`), else default/`nil` |
 | `read_stdin()` | read all of stdin as string |
@@ -198,7 +198,7 @@ All timestamps are integer milliseconds since Unix epoch (Int).
   Zones are parsed from TZif files (`TZDIR`, then `/usr/share/zoneinfo`,
   `/usr/share/lib/zoneinfo`, ...). A compressed tzdata bundle (~499 zones,
   gzip+base64) is embedded as a fallback, so IANA zones work on Windows and on
-  hosts without system tzdata; `AIL2_TZ_BUILTIN=1` forces the embedded copy.
+  hosts without system tzdata; `AIL_TZ_BUILTIN=1` forces the embedded copy.
   DST transitions are honored. Fixed-offset strings (`"Z"`, `"UTC"`, `"UTC+8"`,
   `"+08:00"`) are also accepted. `date_parts` reports the active
   `tz_offset_min`. An unknown zone is `E_DATE`. `date_parse` understands ISO
@@ -261,7 +261,7 @@ rowid tables: page 1 `sqlite_master`, multi-page table B-trees with interior
 pages and splits, overflow-page record chains, `INTEGER PRIMARY KEY` rowid
 aliasing, autoindex B-trees for single/composite `PRIMARY KEY` and `UNIQUE`
 constraints, and `AUTOINCREMENT` via `sqlite_sequence`. Files produced by
-`ail2` pass `PRAGMA integrity_check` and are readable/writable by standard
+`ail` pass `PRAGMA integrity_check` and are readable/writable by standard
 `sqlite3` tools (and vice versa); complex SQL is executed in Rust, file
 compatibility is the subset described below. All errors are `E_DB`.
 
@@ -310,22 +310,22 @@ executed, matching `sqlite_prepare`). Explicit indexes from externally-created
 files are ignored (table scans still work); rewriting such a file preserves
 tables/autoindexes/`sqlite_sequence`, not other index metadata.
 
-## systemd units (`systemd_unit`, `ail2 service`)
+## systemd units (`systemd_unit`, `ail service`)
 
 - `systemd_unit(opts) -> string` builds a systemd `.service` unit (pure string generation, works in
   interpreter and AOT). `opts`:
-  - exactly one of `plan` (path to a `.ail2` plan -> `ExecStart="<current ail2 binary>" run "<plan>"`),
+  - exactly one of `plan` (path to a `.ail` plan -> `ExecStart="<current ail binary>" run "<plan>"`),
     `binary` (executable path), or `command` (raw ExecStart command line, used verbatim);
   - `args` (list of strings, quoted/escaped for `plan`/`binary`; paths/args with spaces are
     double-quoted, `%` -> `%%`, `$` -> `$$`);
-  - `name` (unit base name, default `ail2-app`; letters/digits/`-_.` only, `.service` stripped),
-    `description` (default `AIL-2 service <name>`), `after` (string or list, default
+  - `name` (unit base name, default `ail-app`; letters/digits/`-_.` only, `.service` stripped),
+    `description` (default `AIL service <name>`), `after` (string or list, default
     `network.target`), `wanted_by` (string or list, default `default.target`),
     `workdir` -> `WorkingDirectory=`, `user`/`group`, `env` (map -> sorted
     `Environment="K=V"` lines with values escaped), `env_file` (string/list),
     `type` (default `simple`), `restart` (default `on-failure`), `restart_sec` (default `5`).
   Errors: `E_TYPE` for missing exec source / bad name / wrong option types.
-- CLI `ail2 service <plan.ail2|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR]
+- CLI `ail service <plan.ail|binary> [--name N] [--user|--system] [--dir DIR] [--workdir DIR]
   [--env K=V]... [--restart MODE] [--print] [--reload] [--now]`:
   resolves the target to an absolute path, generates the unit with `systemd_unit`, and writes
   `<dir>/<name>.service` (default dir: `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`
@@ -574,7 +574,7 @@ entities decoded) both return a document node:
     entries are pruned past 100k keys. Rejected requests still count toward `max_requests`.
   - `bearer_token`: requires `Authorization: Bearer <token>` (scheme compared case-insensitively,
     token compared in constant time via `ct_equal`); otherwise `401` JSON `{"error":"unauthorized"}`
-    with `WWW-Authenticate: Bearer realm="ail2"`.
+    with `WWW-Authenticate: Bearer realm="ail"`.
   - `auth: fn(req) => ...`: return `true` to allow, `false`/`nil` → `401` JSON; return
     `{allow: false, status?, body?, headers?}` for a custom denial (default status 401, JSON body);
     an error raised inside the callback becomes `500` with its error JSON. Return `{allow: true}`
@@ -717,7 +717,7 @@ entities decoded) both return a document node:
   comparison for bytes/strings); hash inputs accept strings or `bytes`.
   SHA-256 (builtin, `hmac_sha256`, `pbkdf2_hmac("sha256", ...)`, TLS transcript
   hashing) uses the x86 SHA-NI instructions when the CPU supports them (~6–10×
-  faster than the portable path); `AIL2_NO_SHANI=1` forces software.
+  faster than the portable path); `AIL_NO_SHANI=1` forces software.
 - `pbkdf2_hmac(algo, password, salt, iterations [, dklen]) -> bytes` with
   `algo` `sha256`/`sha512`/`sha1` (iterations 1..10M, default dklen = hash size),
   `uuid()` (random v4), `random_int(lo, hi)` (inclusive, OS CSPRNG),
@@ -732,7 +732,7 @@ entities decoded) both return a document node:
     (16-byte IV, PKCS#7 padding; bad padding/key is `E_CRYPTO`).
 - ChaCha20 / Poly1305 (RFC 8439, pure Rust; ChaCha20 uses AVX2 8-block parallelism (~3 GB/s) and
   Poly1305 uses an AVX2 8-block 26-bit-limb path with precomputed r^1..r^8 (~3.5 GB/s) when the
-  CPU supports AVX2; `AIL2_NO_CHACHA_AVX2=1` forces the scalar paths):
+  CPU supports AVX2; `AIL_NO_CHACHA_AVX2=1` forces the scalar paths):
   - `chacha20_xor(key, nonce, data, counter?) -> bytes` — raw stream XOR; key 32 bytes, nonce
     12 bytes, `counter` block counter (int `0..2^32-1`, default 0); `data` string or bytes.
   - `chacha20_poly1305_encrypt(key, plaintext, opts?) -> {nonce, ciphertext, tag}`; opts
@@ -748,7 +748,7 @@ entities decoded) both return a document node:
     (RFC 8032; wrong sizes `E_ARGS`).
   - `poly1305(key, msg) -> bytes` — 16-byte MAC (RFC 8439, 32-byte one-time key). AVX2 8-block
     path for >=64-byte messages (4-block remainder, scalar 44-bit donna64 tail); identical outputs
-    with and without `AIL2_NO_CHACHA_AVX2=1`.
+    with and without `AIL_NO_CHACHA_AVX2=1`.
   - `rsa_verify_sha256(n, e, msg, sig) -> bool` — RSASSA-PKCS1-v1_5 SHA-256 with big-endian modulus
     `n` / exponent `e` (signature left-padded to the modulus length, as in SSH).
   - `ecdsa_p256_verify(x, y, msg, r, s) -> bool` — ECDSA P-256 over SHA-256 with 32-byte affine
@@ -988,9 +988,9 @@ install denies that category (default deny); on a later call absent keys keep th
 `E_SANDBOX` (`cannot loosen`). Unknown keys raise `E_ARGS`, bad value types `E_TYPE`. Denied
 operations raise `E_SANDBOX` with the action and target.
 
-The same policy can be supplied before the plan runs with `ail2 run/build/test ... --sandbox POLICY`
-(inline JSON, `@file`, file path, or `strict`) or `AIL2_SANDBOX` (interpreter and AOT binaries;
-`--sandbox` passed to `ail2 build` is baked into the binary and env policies can only tighten it).
+The same policy can be supplied before the plan runs with `ail run/build/test ... --sandbox POLICY`
+(inline JSON, `@file`, file path, or `strict`) or `AIL_SANDBOX` (interpreter and AOT binaries;
+`--sandbox` passed to `ail build` is baked into the binary and env policies can only tighten it).
 `fail("...", "sandbox")` raises `E_SANDBOX`. The policy gates AIL builtins (file/archive/network/
 exec/env/FFI/sqlite/shared-state/daemonize/TLS key reads); it is not an OS-level sandbox.
 
@@ -1060,7 +1060,7 @@ r = await(t)
   detaches the process. opts: `{pid_file?, chdir?, stdin?: "/dev/null", stdout?: "/dev/null", stderr?: stdout,
   fork?: true, setsid?: true}` — on Unix `stdout`/`stderr` default to `/dev/null`, `fork: false` detaches
   in-process (`setsid` + `chdir` + `dup2` stdio + pid file). With the default `fork: true` the runtime
-  re-execs itself as a detached child running the same plan with `AIL2_DAEMON_CHILD=1` (forking a threaded
+  re-execs itself as a detached child running the same plan with `AIL_DAEMON_CHILD=1` (forking a threaded
   evaluator is unsafe) and the parent exits 0 immediately; the child's `daemonize()` returns the PID
   without respawning. On Windows the defaults are `NUL`; `fork: true` re-execs with
   `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` plus stdio redirection/chdir/pid_file and reports
@@ -1087,7 +1087,7 @@ r = await(t)
   inotify (`create`, `modify`, `close_write`, `attrib`, `delete`, `moved_from`, `moved_to`,
   `delete_self`, `move_self`; with `recursive: true` every existing subdirectory is watched and new
   subdirectories are added when a directory `create`/`moved_to` event is processed). On non-Linux
-  platforms (and on Linux when `AIL2_WATCH_POLL=1` forces it) a portable 40 ms polling snapshot
+  platforms (and on Linux when `AIL_WATCH_POLL=1` forces it) a portable 40 ms polling snapshot
   watcher reports `create`/`modify`/`close_write`/`attrib`/`delete`/`moved_from`/`moved_to` for
   recursively scanned paths: file identity comes from `dev`/`ino` on Unix and
   `CreateFileW`/`GetFileInformationByHandle` volume serial + file index on Windows, so renames are
@@ -1103,20 +1103,20 @@ r = await(t)
 
 ## Testing
 
-AIL-2 plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`
+AIL plans are tests: `verify(cond, "msg")` and `verify_eq(actual, expected)`
 exit 10 on failure with the node/line; `validate(value, schema)` checks shapes;
 `attempt(fn() => expr, e => fallback)` captures structured error maps
 `{code, msg, node, line, stack, data}`; `stack` lists lambda call frames
 (innermost first, interpreter and AOT; formatted `name @ call_node` where AOT
 reuses the outer plan-node context), `data` is the
 JSON-decoded payload from `fail(msg, {code, data})` / third arg. `debug`/`log`
-inspect intermediate values without changing results. Run tests with `ail2 run tests.ail2 --trace trace.jsonl`.
+inspect intermediate values without changing results. Run tests with `ail run tests.ail --trace trace.jsonl`.
 
 
 ## Headless browser rendering / WebGL (`use "std/browser"`)
 
 `browser_path(opts?) -> string` locates an installed Chromium-based browser (Microsoft Edge / Google Chrome /
-Chromium on Windows, Linux, macOS; `opts.browser` or `AIL2_BROWSER` overrides).
+Chromium on Windows, Linux, macOS; `opts.browser` or `AIL_BROWSER` overrides).
 `browser_dom(html, opts?) -> {dom, text, title, result}` serves the page on a loopback port, injects a bridge
 script, drives headless Chromium/Edge (real DOM/CSS/JS execution), and returns the rendered DOM, visible text,
 document title and `window.__ail_result` (any JSON value set by page JS). `browser_screenshot(html, opts?) ->

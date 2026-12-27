@@ -10,7 +10,7 @@ mod imp {
     pub fn available() -> bool {
         static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAIL.get_or_init(|| {
-            if std::env::var("AIL2_NO_AESNI").is_ok() { return false; }
+            if std::env::var("AIL_NO_AESNI").is_ok() { return false; }
             is_x86_feature_detected!("aes")
                 && is_x86_feature_detected!("pclmulqdq")
                 && is_x86_feature_detected!("sse2")

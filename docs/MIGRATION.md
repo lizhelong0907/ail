@@ -1,14 +1,14 @@
 # Python migration suite
 
 Four representative scripts were written twice — once in Python 3 using only
-the standard library, once in AIL-2 using built-ins — and their JSON outputs
+the standard library, once in AIL using built-ins — and their JSON outputs
 are compared byte-for-byte after parsing. Run everything with:
 
 ```sh
 python3 examples/migrations/compare.py
 ```
 
-| Script | Python LOC / tokens | AIL-2 LOC / tokens | Output parity |
+| Script | Python LOC / tokens | AIL LOC / tokens | Output parity |
 |---|---|---|---|
 | `01_csv_report` (`csv_report`) | 24 / 75 | 13 / 73 | exact JSON match |
 | `02_log_analyzer` (`log_analyzer`) | 31 / 116 | 22 / 138 | exact JSON match |
@@ -49,7 +49,7 @@ python3 examples/migrations/compare.py
 8. **No `kwargs`/optional named parameters** on user functions — options are
    passed as a map (standard-library convention, e.g. `{max_requests: 5}`).
 9. **Ecosystem**: no pip equivalent. Local modules use `use`, aliases
-   (`use "mod" as m`, `m::name`), and vendoring via `ail2 add` + `ail2.json`.
+   (`use "mod" as m`, `m::name`), and vendoring via `ail add` + `ail.json`.
    Anything outside built-ins must be local or invoked through `sh`/`exec`.
 10. **Native TLS/networking**: HTTP/1.1 and HTTP/2 (TLS ALPN h2 + h2c prior
     knowledge), HTTPS client/server and mTLS are native (pure-Rust TLS 1.3 (was dynamic OpenSSL) with
@@ -60,7 +60,7 @@ python3 examples/migrations/compare.py
     no C compiler, no build.rs, no runtime library), embedded IANA tzdata (works on Windows
     without TZDIR), rich DOM selectors and gzip/deflate HTTP response decoding.
     On Unix OpenSSL is loaded from the system at runtime (Windows bundles
-    OpenSSL 3 DLLs inside `ail2.exe` / beside AOT outputs); the only optional
+    OpenSSL 3 DLLs inside `ail.exe` / beside AOT outputs); the only optional
     dynamic library is zlib (pure-Rust DEFLATE fallback exists).
 
 All four scripts passed in both interpreter and AOT-compiled forms (AOT build

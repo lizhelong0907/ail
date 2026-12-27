@@ -1911,7 +1911,7 @@ pub struct RunOptions {
 fn debug_prompt(d: &mut DebugOpts, values: &BTreeMap<String, Value>, layer_nodes: &[String]) -> Result<bool, AilError> {
     use std::io::{BufRead, Write};
     loop {
-        eprint!("(ail2) ");
+        eprint!("(ail) ");
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         let n = std::io::stdin().lock().read_line(&mut line).unwrap_or(0);
@@ -5408,8 +5408,8 @@ fn loop_while_finish(mut state: Value, cond: &Value, body: &Value, node: &str, h
         if !c.truthy() { break; }
         let next = call_value(body, &[state.clone()], node, holes)?;
         if let Some(m) = next.as_map_ref() {
-            if m.len() == 1 && m.contains_key("__ail2_stop__") { return Ok(m["__ail2_stop__"].clone()); }
-            if m.len() == 1 && m.contains_key("__ail2_continue__") { state = m["__ail2_continue__"].clone(); continue; }
+            if m.len() == 1 && m.contains_key("__ail_stop__") { return Ok(m["__ail_stop__"].clone()); }
+            if m.len() == 1 && m.contains_key("__ail_continue__") { state = m["__ail_continue__"].clone(); continue; }
         }
         if next.is_nil() { break; }
         state = next;
@@ -7525,7 +7525,7 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
         }
         "stop" | "continue" => {
             need_args(name, &args, 1, 1, node)?;
-            let key = if name == "stop" { "__ail2_stop__" } else { "__ail2_continue__" };
+            let key = if name == "stop" { "__ail_stop__" } else { "__ail_continue__" };
             let mut m = BTreeMap::new();
             m.insert(key.to_string(), args[0].clone());
             Ok(Value::map(m))
@@ -7548,8 +7548,8 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                     crate::stdlib::check_cancel(node)?;
                     let next = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
                     if let Some(m) = next.as_map_ref() {
-                        if m.len() == 1 && m.contains_key("__ail2_stop__") { return Ok(m["__ail2_stop__"].clone()); }
-                        if m.len() == 1 && m.contains_key("__ail2_continue__") { acc = m["__ail2_continue__"].clone(); continue; }
+                        if m.len() == 1 && m.contains_key("__ail_stop__") { return Ok(m["__ail_stop__"].clone()); }
+                        if m.len() == 1 && m.contains_key("__ail_continue__") { acc = m["__ail_continue__"].clone(); continue; }
                     }
                     if next.is_nil() { break; }
                     acc = next;
@@ -7563,8 +7563,8 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                     if !keep.truthy() { break; }
                     let next = call_value(f, &[acc.clone(), x.clone()], node, holes)?;
                     if let Some(m) = next.as_map_ref() {
-                        if m.len() == 1 && m.contains_key("__ail2_stop__") { return Ok(m["__ail2_stop__"].clone()); }
-                        if m.len() == 1 && m.contains_key("__ail2_continue__") { acc = m["__ail2_continue__"].clone(); continue; }
+                        if m.len() == 1 && m.contains_key("__ail_stop__") { return Ok(m["__ail_stop__"].clone()); }
+                        if m.len() == 1 && m.contains_key("__ail_continue__") { acc = m["__ail_continue__"].clone(); continue; }
                     }
                     if next.is_nil() { break; }
                     acc = next;

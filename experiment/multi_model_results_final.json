@@ -2,7 +2,7 @@
   {
     "model": "deepseek-flash",
     "task": "t1_primes",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -26,7 +26,7 @@
   {
     "model": "deepseek-flash",
     "task": "t2_file",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -52,7 +52,7 @@
   {
     "model": "deepseek-flash",
     "task": "t3_classify",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -60,7 +60,7 @@
     "prompt_tokens": 1348,
     "code": "classify = n => when n {\n  0 => \"zero\",\n  x if x < 0 => \"neg\",\n  x if x < 10 => \"small\",\n  _ => \"big\"\n}\n\nnums = [-5, 0, 3, 12]\nlabels = map(nums, classify)\nverify(labels == [\"neg\", \"zero\", \"small\", \"big\"], \"expected [neg, zero, small, big]\")\nprint(json(labels))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 1: expected Eq, got Arrow\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 1: expected Eq, got Arrow\"}"
     ]
   },
   {
@@ -78,7 +78,7 @@
   {
     "model": "deepseek-flash",
     "task": "t4_scan",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -102,7 +102,7 @@
   {
     "model": "deepseek-flash",
     "task": "t5_glob",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -126,7 +126,7 @@
   {
     "model": "deepseek-v4-pro",
     "task": "t1_primes",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -152,7 +152,7 @@
   {
     "model": "deepseek-v4-pro",
     "task": "t2_file",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -176,7 +176,7 @@
   {
     "model": "deepseek-v4-pro",
     "task": "t3_classify",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -200,7 +200,7 @@
   {
     "model": "deepseek-v4-pro",
     "task": "t4_scan",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 3,
     "first_success": false,
@@ -208,8 +208,8 @@
     "prompt_tokens": 2853,
     "code": "dir = \"/tmp/ail-exp/data\"\nfiles = glob(\"*.txt\", {root: dir})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), line => trim(line) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\na_rows = filter(rows, r => contains(r[\"file\"], \"a.txt\"))\nb_rows = filter(rows, r => contains(r[\"file\"], \"b.txt\"))\nverify(len(a_rows) == 1, \"expected a.txt\")\nverify(len(b_rows) == 1, \"expected b.txt\")\nverify(a_rows[0][\"lines\"] == 3, \"a.txt should have 3 non-empty lines\")\nverify(b_rows[0][\"lines\"] == 5, \"b.txt should have 5 non-empty lines\")\nprint(json(rows))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 13 col 1: unexpected character: '.'\"}",
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 4: map entries use `key: value`, found `=` after `content`\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 13 col 1: unexpected character: '.'\"}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 4: map entries use `key: value`, found `=` after `content`\"}"
     ]
   },
   {
@@ -227,7 +227,7 @@
   {
     "model": "deepseek-v4-pro",
     "task": "t5_glob",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -235,7 +235,7 @@
     "prompt_tokens": 1497,
     "code": "files = glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), l => trim(l) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(rows[1][\"lines\"] == 5, \"expected second row to have 5 lines\")\nprint(json(rows))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 5 col 1: unexpected character: '.'\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 5 col 1: unexpected character: '.'\"}"
     ]
   },
   {
@@ -253,7 +253,7 @@
   {
     "model": "kimi-k2.7-code",
     "task": "t1_primes",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -277,7 +277,7 @@
   {
     "model": "kimi-k2.7-code",
     "task": "t2_file",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -303,7 +303,7 @@
   {
     "model": "kimi-k2.7-code",
     "task": "t3_classify",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -327,7 +327,7 @@
   {
     "model": "kimi-k2.7-code",
     "task": "t4_scan",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -335,7 +335,7 @@
     "prompt_tokens": 1372,
     "code": "data_dir = \"/tmp/ail-exp/data\"\nfiles = glob(\"*.txt\", {root: data_dir})\nrows = map(files, f => {\n  file: f,\n  lines: len(filter(lines(read_file(f)), line => trim(line) != \"\"))\n})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\na_row = filter(rows, r => contains(get(r, \"file\"), \"a.txt\"))[0]\nb_row = filter(rows, r => contains(get(r, \"file\"), \"b.txt\"))[0]\nverify(get(a_row, \"lines\") == 3, \"expected a.txt to have 3 non-empty lines\")\nverify(get(b_row, \"lines\") == 5, \"expected b.txt to have 5 non-empty lines\")\nprint(json(rows))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 9 col 6: unexpected character: '.'\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 9 col 6: unexpected character: '.'\"}"
     ]
   },
   {
@@ -353,7 +353,7 @@
   {
     "model": "kimi-k2.7-code",
     "task": "t5_glob",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 3,
     "first_success": false,
@@ -361,8 +361,8 @@
     "prompt_tokens": 2338,
     "code": "files = sort(glob(\"**/*.txt\", {root: \"/tmp/ail-exp/data\"}))\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), l => trim(l) != \"\"))})\nwrite_json(\"/tmp/ail-exp/report5.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(get(rows[1], \"lines\") == 5, \"expected second file to have 5 non-empty lines\")\nprint(json(rows))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 9 col 1: unexpected character: '.'\"}",
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 3: map entries use `key: value`, found `=` after `text`\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 9 col 1: unexpected character: '.'\"}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 3: map entries use `key: value`, found `=` after `text`\"}"
     ]
   },
   {
@@ -380,7 +380,7 @@
   {
     "model": "MiniMax-M3.1-Flash",
     "task": "t1_primes",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -404,7 +404,7 @@
   {
     "model": "MiniMax-M3.1-Flash",
     "task": "t2_file",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -430,7 +430,7 @@
   {
     "model": "MiniMax-M3.1-Flash",
     "task": "t3_classify",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -454,7 +454,7 @@
   {
     "model": "MiniMax-M3.1-Flash",
     "task": "t4_scan",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -478,7 +478,7 @@
   {
     "model": "MiniMax-M3.1-Flash",
     "task": "t5_glob",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,

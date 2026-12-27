@@ -1,4 +1,4 @@
-//! Optional OS-level hardening for the AIL-2 sandbox (`os: true` in the sandbox policy).
+//! Optional OS-level hardening for the AIL sandbox (`os: true` in the sandbox policy).
 //!
 //! On Linux this installs a Landlock filesystem ruleset derived from the read/write/exec
 //! allowlists and a seccomp-BPF filter that refuses privileged syscalls (and all socket

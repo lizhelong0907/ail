@@ -2,7 +2,7 @@
   {
     "model": "deepseek-v4-pro",
     "task": "t2_file",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -16,7 +16,7 @@
   {
     "model": "deepseek-v4-pro",
     "task": "t4_scan",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 3,
     "first_success": false,
@@ -25,13 +25,13 @@
     "code": "dir = \"/tmp/ail-exp/data\"\nfiles = glob(\"*.txt\", {root: dir})\nrows = map(files, f => {file: f, lines: len(filter(lines(read_file(f)), line => line != \"\"))})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(files) == 2, \"expected 2 files\")\nverify(rows[0][\"lines\"] == 3, \"a.txt should have 3 lines\")\nverify(rows[1][\"lines\"] == 5, \"b.txt should have 5 lines\")\nprint(json(rows))",
     "errors": [
       "no fenced code block in response",
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 12 col 1: unexpected character: '.'\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 12 col 1: unexpected character: '.'\"}"
     ]
   },
   {
     "model": "kimi-k2.7-code",
     "task": "t2_file",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,
@@ -43,7 +43,7 @@
   {
     "model": "kimi-k2.7-code",
     "task": "t4_scan",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -51,13 +51,13 @@
     "prompt_tokens": 1356,
     "code": "files = glob(\"*.txt\", {root: \"/tmp/ail-exp/data\"})\nrows = map(files, f => {\n  file: f,\n  lines: len(filter(lines(read_file(f)), l => len(trim(l)) > 0))\n})\nwrite_json(\"/tmp/ail-exp/report.json\", rows)\nverify(len(rows) == 2, \"expected 2 files\")\nverify(any(rows, r => contains(get(r, \"file\"), \"a.txt\") && get(r, \"lines\") == 3), \"expected a.txt to have 3 non-empty lines\")\nverify(any(rows, r => contains(get(r, \"file\"), \"b.txt\") && get(r, \"lines\") == 5), \"expected b.txt to have 5 non-empty lines\")\nprint(json(rows))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail2: line 8 col 4: unexpected character: '.'\"}"
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"msg\":\"/tmp/ail-exp/work/plan.ail: line 8 col 4: unexpected character: '.'\"}"
     ]
   },
   {
     "model": "MiniMax-M3.1-Flash",
     "task": "t2_file",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 2,
     "first_success": false,
@@ -71,7 +71,7 @@
   {
     "model": "MiniMax-M3.1-Flash",
     "task": "t4_scan",
-    "lang": "ail2",
+    "lang": "ail",
     "success": true,
     "attempts": 1,
     "first_success": true,

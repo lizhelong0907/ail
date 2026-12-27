@@ -1,0 +1,197 @@
+# std/mongo — MongoDB client (OP_MSG wire protocol, BSON, SCRAM-SHA-256, CRUD + aggregate + cursors)
+#   use "std/mongo" as mo
+#   h = mo::mongo_connect({host: "127.0.0.1", port?: 27017, user?, password?, auth_source?: "admin",
+#                          app_name?, tls?: false, ca_file?, ca_path?, verify_tls?, timeout_ms?})
+#   mo::mongo_insert(h, db, coll, [doc, ...])                 -> reply map ({n: k}; writeErrors raise E_MONGO)
+#   mo::mongo_find(h, db, coll, filter)                       -> [doc, ...]
+#   mo::mongo_find_opts(h, db, coll, filter, {sort?, projection?, limit?, skip?, batch_size?}) -> [doc, ...]
+#   mo::mongo_find_one(h, db, coll, filter)                   -> doc | nil
+#   mo::mongo_update(h, db, coll, filter, update)             -> reply map ({n, nModified, upserted?})
+#   mo::mongo_update_opts(h, db, coll, filter, update, {multi?, upsert?}) -> reply map
+#   mo::mongo_delete(h, db, coll, filter) / mo::mongo_delete_one(...) -> reply map ({n})
+#   mo::mongo_aggregate(h, db, coll, pipeline) / mo::mongo_aggregate_opts(..., opts) -> [doc, ...]
+#   mo::mongo_count(h, db, coll, filter)                      -> int
+#   mo::mongo_command(h, db, name, value, fields)             -> reply map (raw server command)
+#   mo::mongo_ping(h) -> true, mo::mongo_close(h) -> bool
+# BSON mapping: ObjectId <-> {"$oid": "24 hex"}; UTC datetime <-> {"$date": millis};
+#   timestamp -> {"$ts": [seconds, inc]}; binary subtype 0 -> bytes (other -> {"$bin": bytes, "$sub": n});
+#   regex <-> {"$regex": pat, "$options": opt}; int -> int32/int64; non-integral number -> double
+#   (force double with {"$double": n}, force int64 with {"$int64": n}).
+# Errors: server {ok: 0}/writeErrors -> fail(..., "mongo") = E_MONGO; socket/TLS errors stay E_NET/E_TLS.
+
+mg_u32le = n => let k = int(n) in let v = when k < 0 { true => k + 4294967296, _ => k } in bytes_from_ints([v % 256, floor(v / 256) % 256, floor(v / 65536) % 256, floor(v / 16777216) % 256])
+mg_lo32 = n => let r = int(n) % 4294967296 in when r < 0 { true => r + 4294967296, _ => r }
+mg_hi32 = n => let nn = int(n) in let diff = nn - mg_lo32(nn) in let st = loop_while([-2147483648, 2147483647], fn(s) => s[0] < s[1], fn(s) => let mid = floor((s[0] + s[1] + 1) / 2) in when mid * 4294967296 <= diff { true => [mid, s[1]], _ => [s[0], mid - 1] }) in int(st[0])
+mg_i64le = n => bytes_concat(mg_u32le(mg_lo32(n)), mg_u32le(mg_hi32(n)))
+
+mg_u32_at = (xs, off) => xs[off] + xs[off + 1] * 256 + xs[off + 2] * 65536 + xs[off + 3] * 16777216
+mg_i32_at = (xs, off) => let u = mg_u32_at(xs, off) in when u >= 2147483648 { true => u - 4294967296, _ => u }
+mg_i64_at = (xs, off) => let lo = mg_u32_at(xs, off) in let hi = mg_u32_at(xs, off + 4) in let hs = when hi >= 2147483648 { true => hi - 4294967296, _ => hi } in hs * 4294967296 + lo
+
+mg_bcat = xs => fold(xs, bytes_from_ints([]), fn(acc, b) => bytes_concat(acc, b))
+mg_cstr = s => bytes_concat(bytes_from_text(s), bytes_from_ints([0]))
+
+mg_xor_byte = (a, b) => fold(range(8), 0, fn(acc, k) => let p = floor(pow(2, k)) in let ba = floor(a / p) % 2 in let bb = floor(b / p) % 2 in when ba == bb { true => acc, _ => acc + p })
+mg_xor_bytes = (a, b) => let xs = bytes_to_ints(a) in let ys = bytes_to_ints(b) in bytes_from_ints(map(range(len(xs)), fn(i) => mg_xor_byte(xs[i], ys[i])))
+
+# ---- BSON encode ----
+mg_tag = (t, k, payload) => bytes_concat(bytes_from_ints([t]), bytes_concat(mg_cstr(k), payload))
+
+mg_enc_elem = (k, v) => when type(v) {
+  "nil" => mg_tag(10, k, bytes_from_ints([])),
+  "bool" => mg_tag(8, k, (when v { true => bytes_from_ints([1]), false => bytes_from_ints([0]) })),
+  "string" => let sb = bytes_from_text(v) in mg_tag(2, k, bytes_concat(mg_u32le(len(sb) + 1), bytes_concat(sb, bytes_from_ints([0])))),
+  "bytes" => mg_tag(5, k, bytes_concat(mg_u32le(len(v)), bytes_concat(bytes_from_ints([0]), v))),
+  "list" => mg_tag(4, k, mg_enc_arr(v)),
+  "number" => when floor(v) == v and v >= -9223372036854775808 and v <= 9223372036854775807 {
+    true => when v >= -2147483648 and v <= 2147483647 {
+      true => mg_tag(16, k, mg_u32le(v)),
+      _ => mg_tag(18, k, mg_i64le(v))
+    },
+    _ => mg_tag(1, k, bytes_from_f64(v))
+  },
+  "map" => when has(v, "$oid") and len(v) == 1 and type(v["$oid"]) == "string" and len(v["$oid"]) == 24 {
+    true => mg_tag(7, k, hex_decode_bytes(v["$oid"])),
+    _ => when has(v, "$date") and len(v) == 1 {
+      true => mg_tag(9, k, mg_i64le(v["$date"])),
+      _ => when has(v, "$ts") and len(v) == 1 {
+        true => let ts = v["$ts"] in mg_tag(17, k, bytes_concat(mg_u32le(ts[1]), mg_u32le(ts[0]))),
+        _ => when has(v, "$double") and len(v) == 1 {
+          true => mg_tag(1, k, bytes_from_f64(v["$double"])),
+          _ => when has(v, "$int64") and len(v) == 1 {
+            true => mg_tag(18, k, mg_i64le(v["$int64"])),
+            _ => when has(v, "$bin") and has(v, "$sub") {
+              true => let dat = v["$bin"] in mg_tag(5, k, bytes_concat(mg_u32le(len(dat)), bytes_concat(bytes_from_ints([v["$sub"]]), dat))),
+              _ => when has(v, "$regex") {
+                true => let opt = get_or(v, "$options", "") in mg_tag(11, k, bytes_concat(mg_cstr(v["$regex"]), mg_cstr(opt))),
+                _ => mg_tag(3, k, mg_enc_doc(v))
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  other => fail("mongo: cannot encode BSON value of type " + other, "mongo")
+}
+
+mg_enc_arr = xs => let body = fold(range(len(xs)), bytes_from_ints([]), fn(acc, i) => bytes_concat(acc, mg_enc_elem(str(i), xs[i]))) in bytes_concat(bytes_concat(mg_u32le(len(body) + 5), body), bytes_from_ints([0]))
+
+mg_enc_doc = m => let body = fold(entries(m), bytes_from_ints([]), fn(acc, kv) => bytes_concat(acc, mg_enc_elem(kv[0], kv[1]))) in bytes_concat(bytes_concat(mg_u32le(len(body) + 5), body), bytes_from_ints([0]))
+
+# command document: [name, value] first, then the (sorted) fields
+mg_enc_cmd = (name, val, fields) => mg_enc_doc_pairs(flat_map([[[name, val]], entries(fields)], fn(x) => x))
+mg_enc_doc_pairs = ps => let body = fold(ps, bytes_from_ints([]), fn(acc, kv) => bytes_concat(acc, mg_enc_elem(kv[0], kv[1]))) in bytes_concat(bytes_concat(mg_u32le(len(body) + 5), body), bytes_from_ints([0]))
+
+# ---- BSON decode (over an int list for cheap byte access) ----
+mg_rd_cstr = (xs, off) => let idx = find_index(slice(xs, off, len(xs)), fn(x) => x == 0) in {s: bytes_to_text_lossy(bytes_from_ints(slice(xs, off, off + idx))), next: off + idx + 1}
+
+mg_pairs_to_map = ps => fold(ps, {}, fn(acc, kv) => put(acc, kv[0], kv[1]))
+
+mg_dec_doc = (xs, off) => let total = mg_i32_at(xs, off) in let end = off + total - 1 in let st = loop_while([off + 4, []], fn(s) => s[0] < end, fn(s) => let t = xs[s[0]] in let k = mg_rd_cstr(xs, s[0] + 1) in let v = mg_dec_val(t, xs, k["next"]) in [v["next"], flat_map([s[1], [[k["s"], v["v"]]]], fn(z) => z)]) in when st { [_, ps] => {pairs: ps, next: end + 1} }
+
+mg_dec_val = (t, xs, off) => when t {
+  1 => {v: bytes_to_f64(bytes_from_ints(slice(xs, off, off + 8))), next: off + 8},
+  2 => let n = mg_i32_at(xs, off) in {v: bytes_to_text_lossy(bytes_from_ints(slice(xs, off + 4, off + 4 + n - 1))), next: off + 4 + n},
+  3 => let d = mg_dec_doc(xs, off) in {v: mg_pairs_to_map(d["pairs"]), next: d["next"]},
+  4 => let d = mg_dec_doc(xs, off) in {v: map(d["pairs"], fn(kv) => kv[1]), next: d["next"]},
+  5 => let n = mg_i32_at(xs, off) in let sub = xs[off + 4] in let dat = bytes_from_ints(slice(xs, off + 5, off + 5 + n)) in {v: (when sub { 0 => dat, _ => {"$bin": dat, "$sub": sub} }), next: off + 5 + n},
+  6 => {v: nil, next: off},
+  7 => {v: {"$oid": hex_encode(bytes_from_ints(slice(xs, off, off + 12)))}, next: off + 12},
+  8 => {v: xs[off] == 1, next: off + 1},
+  9 => {v: {"$date": mg_i64_at(xs, off)}, next: off + 8},
+  10 => {v: nil, next: off},
+  11 => let a = mg_rd_cstr(xs, off) in let b = mg_rd_cstr(xs, a["next"]) in {v: {"$regex": a["s"], "$options": b["s"]}, next: b["next"]},
+  16 => {v: mg_i32_at(xs, off), next: off + 4},
+  17 => {v: {"$ts": [mg_u32_at(xs, off + 4), mg_u32_at(xs, off)]}, next: off + 8},
+  18 => {v: mg_i64_at(xs, off), next: off + 8},
+  19 => {v: {"$dec": hex_encode(bytes_from_ints(slice(xs, off, off + 16)))}, next: off + 16},
+  127 => {v: {"$maxkey": true}, next: off},
+  255 => {v: {"$minkey": true}, next: off},
+  other => fail("mongo: unsupported BSON element type " + str(other), "mongo")
+}
+
+# ---- OP_MSG wire exchange ----
+mg_exchange = (h, name, val, fields) => let tmo = h["tmo"] in let seed = cell_get(h["ctr"]) in let rid = seed + 1 in let _ = cell_set(h["ctr"], rid) in let doc = mg_enc_cmd(name, val, fields) in let body = bytes_concat(bytes_from_ints([0, 0, 0, 0, 0]), doc) in let total = 16 + len(body) in let hdr = bytes_concat(bytes_concat(mg_u32le(total), mg_u32le(rid)), bytes_concat(mg_u32le(0), mg_u32le(2013))) in let _w = net_write(h["sock"], bytes_concat(hdr, body), {timeout_ms: tmo}) in let rh = net_read_exact(h["sock"], 16, {timeout_ms: tmo}) in let rxs = bytes_to_ints(rh) in let rlen = mg_u32_at(rxs, 0) in let rto = mg_i32_at(rxs, 8) in let rop = mg_i32_at(rxs, 12) in let rbody = net_read_exact(h["sock"], rlen - 16, {timeout_ms: tmo}) in when rto == rid and rop == 2013 {
+  false => fail("mongo: protocol desync (responseTo " + str(rto) + " op " + str(rop) + " for request " + str(rid) + ")", "mongo"),
+  true => let bx = bytes_to_ints(rbody) in let flags = mg_u32_at(bx, 0) in let kind = bx[4] in when kind {
+    0 => let d = mg_dec_doc(bx, 5) in let rep = mg_pairs_to_map(d["pairs"]) in let ok = get_or(rep, "ok", 0) in when ok == 0 { true => fail("mongo: " + mg_err_msg(rep), "mongo"), _ => when ok == false { true => fail("mongo: " + mg_err_msg(rep), "mongo"), _ => rep } },
+    other => fail("mongo: unsupported OP_MSG section kind " + str(other), "mongo")
+  }
+}
+
+mg_err_msg = rep => let cn = get_or(rep, "codeName", "") in let code = get_or(rep, "code", 0) in let msg = get_or(rep, "errmsg", "command failed") in when code == 0 { true => msg, _ => msg + " (code " + str(code) + (when cn == "" { true => "", _ => " " + cn }) + ")" }
+
+# ---- SCRAM-SHA-256 auth ----
+mg_scram_escape = s => replace(replace(s, "=", "=3D"), ",", "=2C")
+mg_scram_attrs = s => fold(split(s, ","), {}, fn(acc, p) => let parts = split(p, "=") in when len(parts) {
+  0 => acc,
+  1 => put(acc, parts[0], ""),
+  _ => put(acc, parts[0], join("=", slice(parts, 1, len(parts))))
+})
+
+mg_scram_auth = (h, cfg) => let user = cfg["user"] in let pass = get_or(cfg, "password", "") in let src = get_or(cfg, "auth_source", "admin") in let nonce = b64_encode(random_bytes(24)) in let first_bare = "n=" + mg_scram_escape(user) + ",r=" + nonce in let start = mg_exchange(h, "saslStart", 1, {"mechanism": "SCRAM-SHA-256", "payload": bytes_from_text("n,," + first_bare), "options": {"skipEmptyExchange": true}, "autoAuthorize": 1, "$db": src}) in let cid = get_or(start, "conversationId", 1) in let r1 = start["payload"] in when type(r1) == "bytes" {
+  false => fail("mongo: saslStart reply has no payload", "mongo"),
+  true => let server_first = bytes_to_text(r1) in let at = mg_scram_attrs(server_first) in let r = get_or(at, "r", "") in when startswith(r, nonce) and len(r) > len(nonce) {
+    false => fail("mongo: SCRAM server nonce mismatch", "mongo"),
+    true => let salt = b64_decode_bytes(at["s"]) in let iters = int(at["i"]) in let salted = pbkdf2_hmac("sha256", pass, salt, iters, 32) in let client_key = hex_decode_bytes(hmac_sha256(salted, "Client Key")) in let stored_key = hex_decode_bytes(sha256(client_key)) in let no_proof = "c=biws,r=" + r in let auth_msg = first_bare + "," + server_first + "," + no_proof in let client_sig = hex_decode_bytes(hmac_sha256(stored_key, auth_msg)) in let proof = mg_xor_bytes(client_key, client_sig) in let final = no_proof + ",p=" + b64_encode(proof) in let server_key = hex_decode_bytes(hmac_sha256(salted, "Server Key")) in let want_sig = b64_encode(hex_decode_bytes(hmac_sha256(server_key, auth_msg))) in let st = loop_while({done: start["done"] == true, verified: false, first: true, n: 0}, fn(s) => !s["done"] and s["n"] < 6, fn(s) => let pl = when s["first"] { true => bytes_from_text(final), _ => bytes_from_text("") } in let rep = mg_exchange(h, "saslContinue", 1, {"conversationId": cid, "payload": pl, "$db": src}) in let p = get_or(rep, "payload", bytes_from_ints([])) in when type(p) == "bytes" and len(p) > 0 {
+      true => let pat = mg_scram_attrs(bytes_to_text(p)) in let v = get_or(pat, "v", "") in when ct_equal(v, want_sig) {
+        true => {done: rep["done"] == true, verified: true, first: false, n: s["n"] + 1},
+        _ => fail("mongo: SCRAM server signature mismatch", "mongo")
+      },
+      _ => {done: rep["done"] == true, verified: s["verified"], first: false, n: s["n"] + 1}
+    }) in when st["verified"] and st["done"] {
+      false => fail("mongo: SCRAM authentication did not complete", "mongo"),
+      true => true
+    }
+  }
+}
+
+# ---- connection ----
+mg_reraise_code = code => when code { "E_NET" => "net", "E_TLS" => "tls", _ => "mongo" }
+
+mongo_connect = cfg => let host = cfg["host"] in let port = get_or(cfg, "port", 27017) in let tmo = get_or(cfg, "timeout_ms", 10000) in let tls = get_or(cfg, "tls", false) in let tcp = net_tcp_connect(host, port, {timeout_ms: tmo}) in let topts = fold(["ca_file", "ca_path", "verify_tls"], {}, fn(acc, k) => when has(cfg, k) { true => put(acc, k, cfg[k]), _ => acc }) in let sock = when tls { true => net_tls_connect(tcp, host, topts), _ => tcp } in let h = {sock: sock, ctr: cell(0), tmo: tmo} in let done = attempt(fn() => let hello = mg_exchange(h, "hello", 1, {"$db": "admin", "helloOk": true, "client": {"application": {"name": get_or(cfg, "app_name", "ail")}, "driver": {"name": "ail-mongo", "version": "1.0"}, "os": {"type": "Linux"}}}) in let mv = get_or(hello, "maxWireVersion", 0) in when mv < 6 {
+  true => fail("mongo: server does not support OP_MSG (maxWireVersion " + str(mv) + ")", "mongo"),
+  _ => when has(cfg, "user") {
+    true => when mg_scram_auth(h, cfg) { _ => {"ok": h} },
+    _ => {"ok": h}
+  }
+}, e => {"err": e}) in when done {
+  {"err": e} => when net_close(sock) { _ => fail(e["msg"], mg_reraise_code(e["code"])) },
+  o => o["ok"]
+}
+
+mongo_close = h => net_close(h["sock"])
+
+mongo_ping = h => when mg_exchange(h, "ping", 1, {"$db": "admin"}) { r => get_or(r, "ok", 0) == 1 }
+
+mongo_command = (h, db, name, value, fields) => mg_exchange(h, name, value, put(fields, "$db", db))
+
+# ---- CRUD ----
+mg_write_err = (rep, op) => let we = get_or(rep, "writeErrors", []) in when len(we) > 0 {
+  true => let e = we[0] in fail("mongo: " + op + " failed at index " + str(get_or(e, "index", -1)) + ": " + get_or(e, "errmsg", "write error") + " (code " + str(get_or(e, "code", 0)) + ")", "mongo"),
+  _ => rep
+}
+
+mongo_insert = (h, db, coll, docs) => mg_write_err(mg_exchange(h, "insert", coll, {"documents": docs, "ordered": true, "$db": db}), "insert")
+
+mongo_update_opts = (h, db, coll, filter, update, opts) => let up = {"q": filter, "u": update, "upsert": get_or(opts, "upsert", false), "multi": get_or(opts, "multi", false)} in mg_write_err(mg_exchange(h, "update", coll, {"updates": [up], "$db": db}), "update")
+mongo_update = (h, db, coll, filter, update) => mongo_update_opts(h, db, coll, filter, update, {})
+
+mongo_delete = (h, db, coll, filter) => mg_write_err(mg_exchange(h, "delete", coll, {"deletes": [{"q": filter, "limit": 0}], "$db": db}), "delete")
+mongo_delete_one = (h, db, coll, filter) => mg_write_err(mg_exchange(h, "delete", coll, {"deletes": [{"q": filter, "limit": 1}], "$db": db}), "delete")
+
+mongo_count = (h, db, coll, filter) => when mg_exchange(h, "count", coll, {"query": filter, "$db": db}) { r => get_or(r, "n", 0) }
+
+mg_ns_coll = (ns, fallback) => let parts = split(ns, ".") in when len(parts) { 0 => fallback, _ => parts[len(parts) - 1] }
+
+mg_cursor_all = (h, db, coll, rep, bs) => let cur = rep["cursor"] in let collname = mg_ns_coll(get_or(cur, "ns", coll), coll) in let init = {docs: get_or(cur, "firstBatch", []), id: get_or(cur, "id", 0)} in let st = loop_while(init, fn(s) => s["id"] != 0, fn(s) => let rep2 = mg_exchange(h, "getMore", {"$int64": s["id"]}, {"collection": collname, "batchSize": bs, "$db": db}) in let c2 = rep2["cursor"] in let more = get_or(c2, "nextBatch", get_or(c2, "firstBatch", [])) in {docs: flat_map([s["docs"], more], fn(x) => x), id: get_or(c2, "id", 0)}) in st["docs"]
+
+mongo_find_opts = (h, db, coll, filter, opts) => let bs = get_or(opts, "batch_size", 101) in let fields = fold(entries(opts), {"filter": filter, "batchSize": bs, "$db": db}, fn(acc, kv) => when kv[0] { "batch_size" => acc, _ => put(acc, kv[0], kv[1]) }) in mg_cursor_all(h, db, coll, mg_exchange(h, "find", coll, fields), bs)
+mongo_find = (h, db, coll, filter) => mongo_find_opts(h, db, coll, filter, {})
+
+mongo_find_one_opts = (h, db, coll, filter, opts) => let docs = mongo_find_opts(h, db, coll, filter, put(opts, "limit", 1)) in when len(docs) { 0 => nil, _ => docs[0] }
+mongo_find_one = (h, db, coll, filter) => mongo_find_one_opts(h, db, coll, filter, {})
+
+mongo_aggregate_opts = (h, db, coll, pipeline, opts) => let bs = get_or(opts, "batch_size", 101) in let fields = fold(entries(opts), {"pipeline": pipeline, "cursor": {"batchSize": bs}, "$db": db}, fn(acc, kv) => when kv[0] { "batch_size" => acc, _ => put(acc, kv[0], kv[1]) }) in mg_cursor_all(h, db, coll, mg_exchange(h, "aggregate", coll, fields), bs)
+mongo_aggregate = (h, db, coll, pipeline) => mongo_aggregate_opts(h, db, coll, pipeline, {})

@@ -1,0 +1,97 @@
+# std/imap.ail — self-hosted IMAP4rev1 client (plain / STARTTLS / implicit TLS).
+#   use "std/imap" as m
+#   s = m::imap_connect({host, port?: 143, tls?: "none"|"starttls"|"tls", user, pass, ca_file?, timeout_ms?})
+#   m::imap_cmd(s, "NOOP") -> {status, text, tag, untagged, raw}
+#   m::imap_select(s, mailbox) -> {exists, uidnext, uidvalidity, untagged, status, text}
+#   m::imap_list(s, ref, pattern) -> [{attrs, delim, name}]
+#   m::imap_search(s, criteria) -> [int]        (e.g. "ALL", "UNSEEN", "SEEN")
+#   m::imap_fetch(s, seq, items) -> {raw, untagged, text}   (literals inlined as text)
+#   m::imap_store(s, seq, op, flags)            (op: "+FLAGS" | "-FLAGS" | "FLAGS" | "+FLAGS.SILENT")
+#   m::imap_append(s, mailbox, flags, date, message) -> {status, text, tag}
+#   m::imap_logout(s) -> true
+# Errors: fail(..., "imap") -> E_IMAP.
+
+imap_drop = (s, n) => let b = bytes_from_text(s) in bytes_to_text_lossy(bytes_slice(b, n, len(b)))
+imap_strip_cr = s => when endswith(s, "\r") { true => let b = bytes_from_text(s) in bytes_to_text_lossy(bytes_slice(b, 0, len(b) - 1)), _ => s }
+
+imap_line = (h, tmo) => when loop_while(buf_new(0), fn(b) => true, fn(b) => when net_read(h, 1, {timeout_ms: tmo}) {
+  raw => when len(raw) {
+    0 => stop("eof"),
+    _ => when bytes_to_ints(raw) {
+      [c] => when c {
+        10 => stop(bytes_to_text(buf_slice(b, 0, len(buf_to_bytes(b)) - 1))),
+        _ => continue(buf_push(b, c))
+      }
+    }
+  }
+}) { line => imap_strip_cr(line) }
+
+# Parse a trailing RFC 2060 literal marker `{N}` at the end of a response line; nil otherwise.
+imap_lit_len = line => let b = bytes_from_text(line) in let n = len(b) in when n > 1 and b[n - 1] == 125 and b[n - 2] != 125 {
+  true => let j = loop_while(n - 1, fn(j) => j > 0 and b[j - 1] != 123, fn(j) => j - 1) in when j > 0 and b[j - 1] == 123 {
+    true => attempt(fn() => int(bytes_to_text(bytes_slice(b, j, n - 1))), e => nil),
+    _ => nil
+  },
+  _ => nil
+}
+
+imap_reply_loop = (s, tag, lines) => when imap_line(s["h"], s["tmo"]) {
+  "eof" => fail("imap: connection closed by server", "imap"),
+  line => when imap_lit_len(line) {
+    nil => when startswith(line, tag + " ") {
+      true => let rest = imap_drop(line, len(tag) + 1) in let sp = filter(split(rest, " "), fn(x) => x != "") in let status = get_or_list(sp) in {status: status, text: trim(imap_drop(rest, len(status))), tag: tag, untagged: lines, raw: join("\r\n", flat_map([lines, [line]], fn(x) => x))},
+      _ => imap_reply_loop(s, tag, flat_map([lines, [line]], fn(x) => x))
+    },
+    n => let data = net_read_exact(s["h"], n, {timeout_ms: s["tmo"]}) in let part = bytes_to_text_lossy(data) in imap_reply_loop(s, tag, flat_map([lines, [line + "\r\n" + part]], fn(x) => x))
+  }
+}
+
+get_or_list = xs => when len(xs) > 0 { true => xs[0], _ => "" }
+
+imap_next_tag = s => let n = cell_get(s["tag"]) in let c = cell_set(s["tag"], n + 1) in "A" + str(n)
+
+imap_send = (s, text) => when net_write(s["h"], text, {timeout_ms: s["tmo"]}) { _ => true }
+
+imap_cmd = (s, cmd) => let tag = imap_next_tag(s) in let w = imap_send(s, tag + " " + cmd + "\r\n") in imap_reply_loop(s, tag, [])
+
+imap_need = (s, cmd) => when imap_cmd(s, cmd) {
+  r => when r["status"] == "OK" { true => r, _ => fail("imap: `" + cmd + "` -> " + r["status"] + " " + r["text"], "imap") }
+}
+
+imap_quote = text => "\"" + replace(replace(text, "\\", "\\\\"), "\"", "\\\"") + "\""
+
+imap_connect = cfg => let host = cfg["host"] in let port = get_or(cfg, "port", 143) in let mode = get_or(cfg, "tls", "none") in let tmo = get_or(cfg, "timeout_ms", 15000) in let tcp = net_tcp_connect(host, port, {timeout_ms: tmo}) in let h0 = when mode { "tls" => net_tls_connect(tcp, host, cfg), _ => tcp } in let greet = imap_line(h0, tmo) in let s0 = {h: h0, tmo: tmo, host: host, tag: cell(1), greeting: greet} in let h1 = when mode {
+    "starttls" => let r = imap_need(s0, "STARTTLS") in net_tls_connect(h0, host, cfg),
+    _ => h0
+  } in let s1 = merge(s0, {h: h1}) in let lr = imap_need(s1, "LOGIN " + imap_quote(cfg["user"]) + " " + imap_quote(cfg["pass"])) in s1
+
+imap_num_line = line => int(split(trim(imap_drop(line, 2)), " ")[0])
+
+imap_find_untagged = (lines, pred) => let r = find(lines, pred) in r
+
+imap_bracket_num = (lines, key) => let line = find(lines, fn(l) => contains(l, "[" + key + " ")) in when line {
+  nil => nil,
+  l => let parts = split(l, "[" + key + " ") in when len(parts) >= 2 { true => attempt(fn() => int(split(parts[1], "]")[0]), e => nil), _ => nil }
+}
+
+imap_select = (s, mailbox) => let r = imap_need(s, "SELECT " + imap_quote(mailbox)) in let ex = find(r["untagged"], fn(l) => endswith(l, " EXISTS")) in {exists: when ex { nil => 0, l => imap_num_line(l) }, uidnext: imap_bracket_num(r["untagged"], "UIDNEXT"), uidvalidity: imap_bracket_num(r["untagged"], "UIDVALIDITY"), untagged: r["untagged"], status: r["status"], text: r["text"]}
+
+imap_parse_list_line = line => let q = split(line, "\"") in let name = when len(q) >= 4 { true => q[len(q) - 2], _ => "" } in let delim = when len(q) >= 3 { true => q[1], _ => "" } in let attrs = when contains(line, "(") {
+  true => let inner = split(split(line, "(")[1], ")")[0] in filter(split(inner, " "), fn(x) => x != ""),
+  _ => []
+} in {attrs: attrs, delim: delim, name: name}
+
+imap_list = (s, reference, pattern) => let r = imap_need(s, "LIST " + imap_quote(reference) + " " + imap_quote(pattern)) in map(filter(r["untagged"], fn(l) => startswith(l, "* LIST ")), imap_parse_list_line)
+
+imap_search = (s, criteria) => let r = imap_need(s, "SEARCH " + criteria) in let line = find(r["untagged"], fn(l) => startswith(l, "* SEARCH")) in when line {
+  nil => [],
+  l => let rest = trim(imap_drop(l, 8)) in when rest == "" { true => [], _ => map(filter(split(rest, " "), fn(x) => x != ""), fn(x) => int(x)) }
+}
+
+imap_fetch = (s, seq, items) => let r = imap_need(s, "FETCH " + str(seq) + " (" + items + ")") in {raw: r["raw"], untagged: r["untagged"], text: r["raw"]}
+
+imap_store = (s, seq, op, flags) => let r = imap_need(s, "STORE " + str(seq) + " " + op + " (" + flags + ")") in {untagged: r["untagged"], text: r["text"]}
+
+imap_append = (s, mailbox, flags, date, message) => let msg = when type(message) { "bytes" => message, _ => bytes_from_text(str(message)) } in let tag = imap_next_tag(s) in let fl = when flags == "" { true => "", _ => " (" + flags + ")" } in let dt = when date == "" { true => "", _ => " \"" + date + "\"" } in let head = tag + " APPEND " + imap_quote(mailbox) + fl + dt + " {" + str(len(msg)) + "}\r\n" in let w1 = imap_send(s, head) in let cont = imap_line(s["h"], s["tmo"]) in let w2 = when startswith(cont, "+") { true => imap_send(s, bytes_to_text_lossy(msg) + "\r\n"), _ => fail("imap: APPEND rejected: " + cont, "imap") } in imap_reply_loop(s, tag, [])
+
+imap_logout = s => let r = attempt(fn() => imap_cmd(s, "LOGOUT"), e => {status: "OK", text: "", tag: "", untagged: [], raw: ""}) in let c = net_close(s["h"]) in true

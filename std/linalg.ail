@@ -1,0 +1,176 @@
+# std/linalg.ail — dense matrix / vector linear algebra (pure AIL).
+#   Matrices are lists of rows: [[a00, a01, ...], [a10, ...]]; vectors are lists of numbers.
+#   use "std/linalg" as la
+#   la::zeros(rows, cols), la::full(rows, cols, v), la::identity(n), la::diag(v)
+#   la::transpose(a), la::add(a, b), la::sub(a, b), la::scale(a, s), la::hadamard(a, b)
+#   la::matmul(a, b), la::matvec(a, v), la::vecmat(v, a), la::dot(u, v), la::outer(u, v)
+#   la::norm(v), la::distance(u, v), la::normalize(v)   (L2 norm/distance/unit vector)
+#   la::trace(a), la::det(a), la::solve(a, b), la::inverse(a), la::pow(a, n)
+# Errors: fail(..., "linalg") -> E_LINALG; bad dimensions -> E_ARGS/E_TYPE.
+
+_la_need = (ok, msg) => when ok { true => true, false => fail("linalg: " + msg, "linalg") }
+
+_la_square = a => (
+  let n = len(a) in
+  let _ = _la_need(n > 0 and len(a[0]) == n, "matrix must be non-empty and square") in
+  n
+)
+
+zeros = (rows, cols) => map(range(rows), fn(_) => map(range(cols), fn(_) => 0))
+full = (rows, cols, v) => map(range(rows), fn(_) => map(range(cols), fn(_) => v))
+identity = n => map(range(n), fn(i) => map(range(n), fn(j) => when i == j { true => 1, _ => 0 }))
+diag = v => (let n = len(v) in map(range(n), fn(i) => map(range(n), fn(j) => when i == j { true => v[i], _ => 0 })))
+
+transpose = a => (
+  let _ = _la_need(len(a) > 0 and len(a[0]) > 0, "transpose: empty matrix") in
+  let r = len(a) in
+  let c = len(a[0]) in
+  let _ = _la_need(all(a, row => len(row) == c), "transpose: ragged matrix") in
+  map(range(c), fn(j) => map(range(r), fn(i) => a[i][j]))
+)
+
+_same_dims = (a, b, who) => (
+  let _ = _la_need(len(a) == len(b) and len(a) > 0 and len(a[0]) == len(b[0]) and all(a, row => len(row) == len(a[0])) and all(b, row => len(row) == len(a[0])), who + ": dimension mismatch") in
+  [len(a), len(a[0])]
+)
+
+add = (a, b) => (
+  let d = _same_dims(a, b, "add") in
+  map(range(d[0]), fn(i) => map(range(d[1]), fn(j) => a[i][j] + b[i][j]))
+)
+
+sub = (a, b) => (
+  let d = _same_dims(a, b, "sub") in
+  map(range(d[0]), fn(i) => map(range(d[1]), fn(j) => a[i][j] - b[i][j]))
+)
+
+scale = (a, s) => map(a, row => map(row, x => x * s))
+
+hadamard = (a, b) => (
+  let d = _same_dims(a, b, "hadamard") in
+  map(range(d[0]), fn(i) => map(range(d[1]), fn(j) => a[i][j] * b[i][j]))
+)
+
+matmul = (a, b) => (
+  let _ = _la_need(len(a) > 0 and len(b) > 0, "matmul: empty matrix") in
+  let r = len(a) in
+  let k = len(b) in
+  let c = len(b[0]) in
+  let _ = _la_need(len(a[0]) == k and all(a, row => len(row) == k) and all(b, row => len(row) == c), "matmul: inner dimensions mismatch") in
+  map(range(r), fn(i) => map(range(c), fn(j) => fold(range(k), 0, fn(acc, t) => acc + a[i][t] * b[t][j])))
+)
+
+matvec = (a, v) => (
+  let _ = _la_need(len(a) > 0 and all(a, row => len(row) == len(v)), "matvec: dimension mismatch") in
+  map(range(len(a)), fn(i) => fold(range(len(v)), 0, fn(acc, j) => acc + a[i][j] * v[j]))
+)
+
+vecmat = (v, a) => (
+  let _ = _la_need(len(a) > 0 and len(v) == len(a), "vecmat: dimension mismatch") in
+  let c = len(a[0]) in
+  let _ = _la_need(all(a, row => len(row) == c), "vecmat: ragged matrix") in
+  map(range(c), fn(j) => fold(range(len(v)), 0, fn(acc, i) => acc + v[i] * a[i][j]))
+)
+
+dot = (u, v) => (
+  let _ = _la_need(len(u) == len(v), "dot: vector length mismatch") in
+  fold(range(len(u)), 0, fn(acc, i) => acc + u[i] * v[i])
+)
+
+outer = (u, v) => map(range(len(u)), fn(i) => map(range(len(v)), fn(j) => u[i] * v[j]))
+
+norm = v => sqrt(fold(v, 0, fn(acc, x) => acc + x * x))
+
+distance = (u, v) => (
+  let _ = _la_need(len(u) == len(v), "distance: vector length mismatch") in
+  sqrt(fold(range(len(u)), 0, fn(acc, i) => acc + (u[i] - v[i]) * (u[i] - v[i])))
+)
+
+normalize = v => (let n = norm(v) in when n == 0 { true => fail("linalg: cannot normalize zero vector", "linalg"), _ => map(v, x => x / n) })
+
+trace = a => (let n = _la_square(a) in fold(range(n), 0, fn(acc, i) => acc + a[i][i]))
+
+# Gaussian elimination with partial pivoting on an n x (n+1) augmented matrix.
+# Returns the reduced augmented matrix, or stops with `singular: true`.
+_la_gauss_jordan = aug => (
+  let n = len(aug) in
+  let cols = len(aug[0]) in
+  let st = loop_while(
+    {m: aug, i: 0, singular: false},
+    fn(s) => s["i"] < n and not s["singular"],
+    fn(s) => (
+      let i = s["i"] in
+      let m = s["m"] in
+      let best = fold(range(i, n), [i, abs(m[i][i])], fn(acc, r) => (let v = abs(m[r][i]) in when v > acc[1] { true => [r, v], _ => acc })) in
+      when best[1] < 1e-12 {
+        true => {m: m, i: i, singular: true},
+        false => (
+          let p = best[0] in
+          let m0 = when p == i { true => m, _ => map(range(n), fn(r) => when r == i { true => m[p], false => when r == p { true => m[i], _ => m[r] } }) } in
+          let piv = m0[i][i] in
+          let mi = map(m0[i], fn(x) => x / piv) in
+          let m1 = map(range(n), fn(r) => when r == i {
+            true => mi,
+            false => (let f = m0[r][i] in map(range(cols), fn(c) => m0[r][c] - f * mi[c]))
+          }) in
+          {m: m1, i: i + 1, singular: false}
+        )
+      }
+    )
+  ) in
+  when st["singular"] { true => fail("linalg: singular matrix", "linalg"), _ => st["m"] }
+)
+
+solve = (a, b) => (
+  let n = _la_square(a) in
+  let _ = _la_need(len(b) == n, "solve: right-hand side length mismatch") in
+  let aug = map(range(n), fn(r) => flat_map([a[r], [b[r]]], fn(x) => x)) in
+  let red = _la_gauss_jordan(aug) in
+  map(range(n), fn(r) => red[r][n])
+)
+
+inverse = a => (
+  let n = _la_square(a) in
+  let aug = map(range(n), fn(r) => flat_map([a[r], map(range(n), fn(j) => when j == r { true => 1, _ => 0 })], fn(x) => x)) in
+  let red = _la_gauss_jordan(aug) in
+  map(range(n), fn(r) => slice(red[r], n, n * 2))
+)
+
+det = a => (
+  let n = _la_square(a) in
+  let st = loop_while(
+    {m: a, i: 0, det: 1, sign: 1, singular: false},
+    fn(s) => s["i"] < n and not s["singular"],
+    fn(s) => (
+      let i = s["i"] in
+      let m = s["m"] in
+      let best = fold(range(i, n), [i, abs(m[i][i])], fn(acc, r) => (let v = abs(m[r][i]) in when v > acc[1] { true => [r, v], _ => acc })) in
+      when best[1] < 1e-12 {
+        true => {m: m, i: i, det: 0, sign: s["sign"], singular: true},
+        false => (
+          let p = best[0] in
+          let swapped = p != i in
+          let m0 = when swapped { true => map(range(n), fn(r) => when r == i { true => m[p], false => when r == p { true => m[i], _ => m[r] } }), _ => m } in
+          let piv = m0[i][i] in
+          let m1 = map(range(n), fn(r) => when r <= i { true => m0[r], false => (let f = m0[r][i] / piv in map(range(n), fn(c) => when c < i { true => 0, _ => m0[r][c] - f * m0[i][c] })) }) in
+          {m: m1, i: i + 1, det: s["det"] * piv * when swapped { true => -1, _ => 1 }, sign: s["sign"] * when swapped { true => -1, _ => 1 }, singular: false}
+        )
+      }
+    )
+  ) in
+  st["det"]
+)
+
+pow = (a, n) => (
+  let sz = _la_square(a) in
+  let _ = _la_need(n >= 0 and n == floor(n), "pow: exponent must be a non-negative integer") in
+  let st = loop_while(
+    {res: identity(sz), base: a, e: n},
+    fn(s) => s["e"] > 0,
+    fn(s) => (let e = s["e"] in when e % 2 == 0 {
+      true => {res: s["res"], base: matmul(s["base"], s["base"]), e: floor(e / 2)},
+      false => {res: matmul(s["res"], s["base"]), base: matmul(s["base"], s["base"]), e: floor(e / 2)}
+    }))
+  in
+  st["res"]
+)

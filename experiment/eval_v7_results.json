@@ -7,7 +7,7 @@
     "first_success": true,
     "completion_tokens": 177,
     "prompt_tokens": 2620,
-    "code": "h = ffi_open(\"\")\nn = ffi_call(h, \"strlen\", \"ulong(char*)\", [\"ail2-tensor\"])\ncmp_eq = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abc\"])\ncmp_ne = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abd\"])\n\nverify(n == 11, \"strlen should be 11\")\nverify(cmp_eq == 0, \"strcmp equal strings should be 0\")\nverify(cmp_ne != 0, \"strcmp different strings should be nonzero\")\n\nreport = {\"len\": 11, \"cmp\": 0, \"ne_nonzero\": true}\nw = write_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
+    "code": "h = ffi_open(\"\")\nn = ffi_call(h, \"strlen\", \"ulong(char*)\", [\"ail-tensor\"])\ncmp_eq = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abc\"])\ncmp_ne = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abd\"])\n\nverify(n == 11, \"strlen should be 11\")\nverify(cmp_eq == 0, \"strcmp equal strings should be 0\")\nverify(cmp_ne != 0, \"strcmp different strings should be nonzero\")\n\nreport = {\"len\": 11, \"cmp\": 0, \"ne_nonzero\": true}\nw = write_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
     "errors": []
   },
   {
@@ -31,7 +31,7 @@
     "prompt_tokens": 9496,
     "code": "r = seq([\n  fn() => attempt(fn() => mkdir(\"watchdir\"), e => nil),\n  fn() =>\n    let h = signal_subscribe([\"usr1\"]) in\n    seq([\n      fn() => verify(pid_alive(pid()), \"pid not alive\"),\n      fn() => verify(signal_send(\"usr1\", pid()), \"signal send failed\"),\n      fn() => verify_eq(signal_next(h, 1000), \"SIGUSR1\"),\n      fn() =>\n        let wh = watch_dir(\"watchdir\", {recursive: false}) in\n        seq([\n          fn() => write_file(join_path(\"watchdir\", \"a.txt\"), \"hi\"),\n          fn() =>\n            let ev = watch_next(wh, 2000) in\n            seq([\n              fn() => watch_close(wh),\n              fn() => verify(ev != nil, \"no event\"),\n              fn() => verify(has(ev, \"events\"), \"no events key\"),\n              fn() => verify(any(ev[\"events\"], fn(e) => e == \"create\" || e == \"close_write\" || e == \"modify\"), \"event missing\"),\n              fn() =>\n                let report = {alive: true, sent: true, sig: \"SIGUSR1\", watch: true} in\n                seq([\n                  fn() => write_json(\"report.json\", report),\n                  fn() => print(\"DONE\"),\n                  fn() => print(json(report))\n                ])\n            ])\n        ])\n    ])\n])",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 1: unexpected token: RParen\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail: line 1: unexpected token: RParen\",\"stack\":[],\"data\":null}",
       "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"r\",\"line\":1,\"deps\":[],\"msg\":\"seq[1]: seq[3]: seq[1]: seq[3]: contains: string expected, got list\",\"stack\":[],\"data\":null}"
     ]
   },
@@ -98,9 +98,9 @@
     "completion_tokens": 4303,
     "prompt_tokens": 2686,
     "files": {
-      "mathutil.ail2": "gcd = (a, b) => when loop_while([a, b], fn(s) => s[1] != 0, fn(s) => [s[1], s[0] % s[1]]) { r => r[0] }\nlcm = (a, b) => int((a / gcd(a, b)) * b)",
-      "stats.ail2": "mean = xs => sum(xs) / len(xs)\nvariance = xs => let m = mean(xs) in sum(map(xs, fn(x) => (x - m) * (x - m))) / len(xs)",
-      "main.ail2": "use \"mathutil.ail2\" as mu\nuse \"stats.ail2\" as st\n\nt = read_file(\"numbers.txt\")\nnums = map(filter(lines(t), fn(s) => trim(s) != \"\"), fn(s) => int(trim(s)))\ng = fold(nums, nums[0], fn(a, x) => mu::gcd(a, x))\nm = st::mean(nums)\nv = st::variance(nums)\nreport = {gcd: g, mean: m, variance: v}\nseq([fn() => write_json(\"report.json\", report), fn() => print(\"DONE\"), fn() => print(json(report))])"
+      "mathutil.ail": "gcd = (a, b) => when loop_while([a, b], fn(s) => s[1] != 0, fn(s) => [s[1], s[0] % s[1]]) { r => r[0] }\nlcm = (a, b) => int((a / gcd(a, b)) * b)",
+      "stats.ail": "mean = xs => sum(xs) / len(xs)\nvariance = xs => let m = mean(xs) in sum(map(xs, fn(x) => (x - m) * (x - m))) / len(xs)",
+      "main.ail": "use \"mathutil.ail\" as mu\nuse \"stats.ail\" as st\n\nt = read_file(\"numbers.txt\")\nnums = map(filter(lines(t), fn(s) => trim(s) != \"\"), fn(s) => int(trim(s)))\ng = fold(nums, nums[0], fn(a, x) => mu::gcd(a, x))\nm = st::mean(nums)\nv = st::variance(nums)\nreport = {gcd: g, mean: m, variance: v}\nseq([fn() => write_json(\"report.json\", report), fn() => print(\"DONE\"), fn() => print(json(report))])"
     },
     "errors": []
   },
@@ -112,7 +112,7 @@
     "first_success": true,
     "completion_tokens": 570,
     "prompt_tokens": 2317,
-    "code": "h = ffi_open(\"\")\nn = ffi_call(h, \"strlen\", \"ulong(char*)\", [\"ail2-tensor\"])\ncmp_eq = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abc\"])\ncmp_ne = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abd\"])\nverify(n == 11, \"n == 11\")\nverify(cmp_eq == 0, \"cmp_eq == 0\")\nverify(cmp_ne != 0, \"cmp_ne != 0\")\nreport = {\"len\": n, \"cmp\": cmp_eq, \"ne_nonzero\": cmp_ne != 0}\nw = write_json(\"report.json\", report)\n_ = print(\"DONE \" + json(report))",
+    "code": "h = ffi_open(\"\")\nn = ffi_call(h, \"strlen\", \"ulong(char*)\", [\"ail-tensor\"])\ncmp_eq = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abc\"])\ncmp_ne = ffi_call(h, \"strcmp\", \"int(char*, char*)\", [\"abc\", \"abd\"])\nverify(n == 11, \"n == 11\")\nverify(cmp_eq == 0, \"cmp_eq == 0\")\nverify(cmp_ne != 0, \"cmp_ne != 0\")\nreport = {\"len\": n, \"cmp\": cmp_eq, \"ne_nonzero\": cmp_ne != 0}\nw = write_json(\"report.json\", report)\n_ = print(\"DONE \" + json(report))",
     "errors": []
   },
   {
@@ -136,7 +136,7 @@
     "prompt_tokens": 8341,
     "failure": "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"main\",\"line\":1,\"deps\":[],\"msg\":\"node `main`: builtin `any` expects 2 args, got 1\",\"stack\":[],\"data\":null}",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 2: unexpected token: Newline\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail: line 2: unexpected token: Newline\",\"stack\":[],\"data\":null}",
       "exit code 13: {\"code\":\"E_TYPE\",\"node\":\"main\",\"line\":1,\"deps\":[],\"msg\":\"contains: string expected, got list\",\"stack\":[],\"data\":null}",
       "exit code 15: {\"code\":\"E_STATIC\",\"node\":\"main\",\"line\":1,\"deps\":[],\"msg\":\"node `main`: builtin `any` expects 2 args, got 1\",\"stack\":[],\"data\":null}"
     ]
@@ -166,8 +166,8 @@
     "prompt_tokens": 9210,
     "failure": "exit code 13: {\"code\":\"E_INDEX\",\"node\":\"final\",\"line\":9,\"deps\":[\"params\",\"step_fn\",\"t::_t_back\",\"t::_t_bdata\",\"t::_t_bshape\",\"t::_t_fail\",\"t::_t_flat\",\"t::_t_gadd\",\"t::_t_gneg\",\"t::_t_grelu\",\"t::_t_gscale\",\"t::_t_gsigmoid\",\"t::_t_gtanh\",\"t::_t_is_num\",\"t::_t_ln_back\",\"t::_t_matmul_data\",\"t::_t_nums\",\"t::_t_prod\",\"t::_t_same_shape\",\"t::_t_shape\",\"t::_t_sm_row\",\"t::_t_softmax_back\",\"t::_t_softmax_back_row\",\"t::_t",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 12: expected map key, got LBrace\",\"stack\":[],\"data\":null}",
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 8: unexpected token: Newline\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail: line 12: expected map key, got LBrace\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail: line 8: unexpected token: Newline\",\"stack\":[],\"data\":null}",
       "exit code 13: {\"code\":\"E_INDEX\",\"node\":\"final\",\"line\":9,\"deps\":[\"params\",\"step_fn\",\"t::_t_back\",\"t::_t_bdata\",\"t::_t_bshape\",\"t::_t_fail\",\"t::_t_flat\",\"t::_t_gadd\",\"t::_t_gneg\",\"t::_t_grelu\",\"t::_t_gscale\",\"t::_t_gsigmoid\",\"t::_t_gtanh\",\"t::_t_is_num\",\"t::_t_ln_back\",\"t::_t_matmul_data\",\"t::_t_nums\",\"t::_t_prod\",\"t::_t_same_shape\",\"t::_t_shape\",\"t::_t_sm_row\",\"t::_t_softmax_back\",\"t::_t_softmax_back_row\",\"t::_t"
     ]
   },
@@ -181,7 +181,7 @@
     "prompt_tokens": 8213,
     "code": "url = \"https://127.0.0.1:18557/secure\"\n\nsrv = task(fn() => http_serve(18557, req => {status: 200, headers: {\"Content-Type\": \"text/plain\"}, body: \"secure ok\"}, {host: \"127.0.0.1\", max_requests: 1, timeout_ms: 8000, tls_cert: \"tls_cert.pem\", tls_key: \"tls_key.pem\"}))\n\nresponse = loop_while(0, fn(r) => r == 0, fn(r) => when attempt(fn() => http_get(url, {ca_file: \"tls_cert.pem\"}), e => nil) {\n  nil => when sleep_ms(50) { _ => 0 },\n  v => stop(v)\n})\n\nverify(response[\"status\"] == 200, \"expected status 200\")\nverify(contains(response[\"body\"], \"secure ok\"), \"expected body to contain secure ok\")\n\nawait(srv)\n\nreport = {\"status\": 200, \"secure\": true}\n_ = write_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))",
     "errors": [
-      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail2: line 10 col 1: unexpected character: '.'\",\"stack\":[],\"data\":null}",
+      "exit code 13: {\"code\":\"E_PARSE\",\"node\":null,\"line\":null,\"deps\":[],\"msg\":\"/tmp/ail-eval7/work/main.ail: line 10 col 1: unexpected character: '.'\",\"stack\":[],\"data\":null}",
       "report.json was not written"
     ]
   },
@@ -208,9 +208,9 @@
     "completion_tokens": 3488,
     "prompt_tokens": 2387,
     "files": {
-      "mathutil.ail2": "gcd = (a, b) => loop_while([a, b], fn(p) => p[1] != 0, fn(p) => [p[1], p[0] % p[1]])[0]\n\nlcm = (a, b) => when b { 0 => 0, _ => (a / gcd(a, b)) * b }",
-      "stats.ail2": "mean = xs => sum(xs) / len(xs)\n\nvariance = xs => let m = mean(xs) in sum(map(xs, x => (x - m) * (x - m))) / len(xs)",
-      "main.ail2": "use \"mathutil.ail2\" as mu\nuse \"stats.ail2\" as st\n\nnums = map(lines(read_file(\"numbers.txt\")), s => int(trim(s)))\n\ng = fold(nums, nums[0], fn(a, x) => mu::gcd(a, x))\nm = st::mean(nums)\nv = st::variance(nums)\n\nreport = {\"gcd\": g, \"mean\": m, \"variance\": v}\n\nwrite_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))"
+      "mathutil.ail": "gcd = (a, b) => loop_while([a, b], fn(p) => p[1] != 0, fn(p) => [p[1], p[0] % p[1]])[0]\n\nlcm = (a, b) => when b { 0 => 0, _ => (a / gcd(a, b)) * b }",
+      "stats.ail": "mean = xs => sum(xs) / len(xs)\n\nvariance = xs => let m = mean(xs) in sum(map(xs, x => (x - m) * (x - m))) / len(xs)",
+      "main.ail": "use \"mathutil.ail\" as mu\nuse \"stats.ail\" as st\n\nnums = map(lines(read_file(\"numbers.txt\")), s => int(trim(s)))\n\ng = fold(nums, nums[0], fn(a, x) => mu::gcd(a, x))\nm = st::mean(nums)\nv = st::variance(nums)\n\nreport = {\"gcd\": g, \"mean\": m, \"variance\": v}\n\nwrite_json(\"report.json\", report)\nprint(\"DONE\")\nprint(json(report))"
     },
     "errors": []
   }

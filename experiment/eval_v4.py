@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """AI availability evaluation v4: new-capability tasks (HTTP server/client, SQLite,
 std/image PNG, std/gui headless state+render) on the same provider keys as multi_model.py.
-Only AIL-2 programs are generated; the validator runs the real binary and inspects
-outputs / files. Keys are read from ~/.config/ail2/keys.json and never printed."""
+Only AIL programs are generated; the validator runs the real binary and inspects
+outputs / files. Keys are read from ~/.config/ail/keys.json and never printed."""
 import json, os, pathlib, re, shutil, subprocess, sys, time, urllib.request, urllib.error
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-AIL2 = ROOT / "target" / "release" / "ail2"
-KEYS = json.load(open(os.path.expanduser("~/.config/ail2/keys.json")))
+AIL = ROOT / "target" / "release" / "ail"
+KEYS = json.load(open(os.path.expanduser("~/.config/ail/keys.json")))
 OUT_JSON = ROOT / "experiment" / "eval_v4_results.json"
 LOG = ROOT / "experiment" / "eval_v4.log"
 BASE = pathlib.Path("/tmp/ail-eval4")
@@ -19,7 +19,7 @@ MODELS = [
     {"name": "MiniMax-M3.1-Flash", "base": "https://api.minimax.chat/v1", "provider": "minimax"},
 ]
 
-SYSTEM = """You write AIL-2 programs. AIL-2 is a plan-graph language, not Python/JS/any other: do not expect syntax from old languages; use its plan-graph/dataflow model and idioms.
+SYSTEM = """You write AIL programs. AIL is a plan-graph language, not Python/JS/any other: do not expect syntax from old languages; use its plan-graph/dataflow model and idioms.
 Program: lines `name = expr`; bare calls allowed. Lambdas: `x => e` or `(a, b) => e`; local binding `let x = e in body`.
 No if: `when x { pat if guard => e, _ => e }`; patterns: literals, `_`, `x`, `x: number`, `[a,b]`, `{k:p}`.
 Index `xs[0]`, `m["k"]`; lists `[1,2]`, maps `{k: v}`; ops `+ - * / % == != < <= > >= && || !` (`and or not`).
@@ -29,11 +29,11 @@ Modules: `use "std/gui" as gui` (gui_app(title, initial, view, update), gui_wind
 Return ONLY the complete program inside one fenced code block. No explanation."""
 
 TASKS = [
-    {"id": "t8_http", "prompt": "Write an AIL-2 program that starts an HTTP server on 127.0.0.1 port 18555 with max_requests 2, serving GET /health -> {\"ok\": true} (JSON with Content-Type application/json) and GET /sum -> {\"sum\": 5050} (JSON). From the same program, use http_get to request both endpoints (retry connect failures while the server task starts), verify both returned HTTP 200 and the expected JSON values, and print the word OK and 5050. The server must be started with task(fn() => http_serve(...)) and awaited at the end."},
-    {"id": "t9_sqlite", "prompt": "Write an AIL-2 program that creates an SQLite database /tmp/ail-eval4/eval.db with table items(id INTEGER PRIMARY KEY, name TEXT, qty INTEGER), inserts three rows: (1,'apple',3), (2,'banana',2), (3,'cherry',5), then queries SELECT name, qty FROM items ORDER BY qty DESC LIMIT 2. Verify the query rows contain cherry and apple and that the total quantity (SELECT SUM(qty) FROM items) is 10, and print 10 and the two rows as JSON. Order all sqlite operations in one node with seq([...]) so reads see writes."},
-    {"id": "t10_image", "prompt": "Write an AIL-2 program using `use \"std/image\" as img` that creates a 4x4 red image [255,0,0,255] with img::image_new, sets pixel (1,1) to blue [0,0,255,255] with img::image_set_pixel, encodes it as PNG bytes with img::png_encode, decodes it back with img::png_decode, verifies the decoded width and height are 4 and pixel (1,1) is blue, and prints a JSON object exactly like {\"w\": 4, \"h\": 4, \"pixel\": [0, 0, 255, 255], \"png_bytes\": 100} (png_bytes must be the actual byte length > 0)."},
-    {"id": "t11_gui", "prompt": "Write an AIL-2 program using `use \"std/gui\" as gui` that defines a counter app with initial state {count: 0}, view_fn returning gui::gui_window(\"Counter\", [gui::gui_label(\"Count: \" + str(st[\"count\"]), {}), gui::gui_button(\"+1\", \"inc\", {})], {}) and update_fn incrementing count on action \"inc\". Dispatch \"inc\" twice with gui::gui_dispatch(app, \"inc\", nil), verify gui::gui_state(after) has count 2, verify gui::gui_render(after) contains \"Count: 2\", verify gui::gui_render_text(after) contains \"[window] Counter\", and print a JSON object exactly like {\"count\": 2, \"has_text\": true, \"has_html\": true}."},
-    {"id": "t12_regex_csv", "prompt": "Write an AIL-2 program using regex and CSV builtins: given the text 'mail a@x.com, b@y.org, bad, c@z.net', extract all valid e-mail addresses with re_find_all, verify there are 3 sorted addresses, build CSV text with csv_write from rows [{email: 'a@x.com', n: 1}, {email: 'b@y.org', n: 2}, {email: 'c@z.net', n: 3}], verify the CSV text contains a@x.com and 3, and print a JSON object exactly like {\"emails\": 3, \"has_csv\": true}."},
+    {"id": "t8_http", "prompt": "Write an AIL program that starts an HTTP server on 127.0.0.1 port 18555 with max_requests 2, serving GET /health -> {\"ok\": true} (JSON with Content-Type application/json) and GET /sum -> {\"sum\": 5050} (JSON). From the same program, use http_get to request both endpoints (retry connect failures while the server task starts), verify both returned HTTP 200 and the expected JSON values, and print the word OK and 5050. The server must be started with task(fn() => http_serve(...)) and awaited at the end."},
+    {"id": "t9_sqlite", "prompt": "Write an AIL program that creates an SQLite database /tmp/ail-eval4/eval.db with table items(id INTEGER PRIMARY KEY, name TEXT, qty INTEGER), inserts three rows: (1,'apple',3), (2,'banana',2), (3,'cherry',5), then queries SELECT name, qty FROM items ORDER BY qty DESC LIMIT 2. Verify the query rows contain cherry and apple and that the total quantity (SELECT SUM(qty) FROM items) is 10, and print 10 and the two rows as JSON. Order all sqlite operations in one node with seq([...]) so reads see writes."},
+    {"id": "t10_image", "prompt": "Write an AIL program using `use \"std/image\" as img` that creates a 4x4 red image [255,0,0,255] with img::image_new, sets pixel (1,1) to blue [0,0,255,255] with img::image_set_pixel, encodes it as PNG bytes with img::png_encode, decodes it back with img::png_decode, verifies the decoded width and height are 4 and pixel (1,1) is blue, and prints a JSON object exactly like {\"w\": 4, \"h\": 4, \"pixel\": [0, 0, 255, 255], \"png_bytes\": 100} (png_bytes must be the actual byte length > 0)."},
+    {"id": "t11_gui", "prompt": "Write an AIL program using `use \"std/gui\" as gui` that defines a counter app with initial state {count: 0}, view_fn returning gui::gui_window(\"Counter\", [gui::gui_label(\"Count: \" + str(st[\"count\"]), {}), gui::gui_button(\"+1\", \"inc\", {})], {}) and update_fn incrementing count on action \"inc\". Dispatch \"inc\" twice with gui::gui_dispatch(app, \"inc\", nil), verify gui::gui_state(after) has count 2, verify gui::gui_render(after) contains \"Count: 2\", verify gui::gui_render_text(after) contains \"[window] Counter\", and print a JSON object exactly like {\"count\": 2, \"has_text\": true, \"has_html\": true}."},
+    {"id": "t12_regex_csv", "prompt": "Write an AIL program using regex and CSV builtins: given the text 'mail a@x.com, b@y.org, bad, c@z.net', extract all valid e-mail addresses with re_find_all, verify there are 3 sorted addresses, build CSV text with csv_write from rows [{email: 'a@x.com', n: 1}, {email: 'b@y.org', n: 2}, {email: 'c@z.net', n: 3}], verify the CSV text contains a@x.com and 3, and print a JSON object exactly like {\"emails\": 3, \"has_csv\": true}."},
 ]
 
 def log(msg):
@@ -130,10 +130,10 @@ def validate(task_id, code, exit_code, stdout, stderr):
 def run_program(task_id, code, workdir):
     setup_workspace()
     workdir.mkdir(parents=True, exist_ok=True)
-    path = workdir / "plan.ail2"
+    path = workdir / "plan.ail"
     path.write_text(code)
     try:
-        r = subprocess.run([str(AIL2), "run", str(path)], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([str(AIL), "run", str(path)], capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"

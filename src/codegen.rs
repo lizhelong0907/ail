@@ -1,4 +1,4 @@
-//! AOT code generator: compiles an AIL-2 plan into standalone Rust source that
+//! AOT code generator: compiles an AIL plan into standalone Rust source that
 //! embeds the runtime (ast/value/eval) and evaluates nodes as native Rust code.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1094,7 +1094,7 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
                                 let st = g.fresh("lw_state");
                                 let node_lit = rust_str(node);
                                 let generic = format!(
-                                    "{{ let mut {st} = __lw_init; let {nlv} = loop {{ if eval::rt::task_cancelled() {{ return Err(eval::rt::cancel_error({node_lit})); }} let {sp1} = {st}.clone(); let __lwc = ({condc})?; if !__lwc.truthy() {{ break {st}; }} let {sp2} = {st}.clone(); let __lwb = ({bodyc})?; if let Some(__lwm) = __lwb.as_map_ref() {{ if __lwm.len() == 1 {{ if let Some(__lws) = __lwm.get(\"__ail2_stop__\") {{ break __lws.clone(); }} if let Some(__lwc2) = __lwm.get(\"__ail2_continue__\") {{ {st} = __lwc2.clone(); continue; }} }} }} if __lwb.is_nil() {{ break {st}; }} {st} = __lwb; }}; Ok({nlv}) }}"
+                                    "{{ let mut {st} = __lw_init; let {nlv} = loop {{ if eval::rt::task_cancelled() {{ return Err(eval::rt::cancel_error({node_lit})); }} let {sp1} = {st}.clone(); let __lwc = ({condc})?; if !__lwc.truthy() {{ break {st}; }} let {sp2} = {st}.clone(); let __lwb = ({bodyc})?; if let Some(__lwm) = __lwb.as_map_ref() {{ if __lwm.len() == 1 {{ if let Some(__lws) = __lwm.get(\"__ail_stop__\") {{ break __lws.clone(); }} if let Some(__lwc2) = __lwm.get(\"__ail_continue__\") {{ {st} = __lwc2.clone(); continue; }} }} }} if __lwb.is_nil() {{ break {st}; }} {st} = __lwb; }}; Ok({nlv}) }}"
                                 );
                                 // String-accumulator fast path: `s => s + <outer-only str>` grows a single
                                 // String buffer (O(n) instead of one copy per iteration); the iteration
@@ -2105,7 +2105,7 @@ fn topo_layers(plan: &Plan, groups: &HashMap<String, Vec<String>>) -> Result<Vec
 }
 
 /// The embedded runtime (ast/value/eval/stdlib) as a standalone rlib crate source.
-/// Compiled once per runtime hash and cached by `ail2 build`; generated programs link
+/// Compiled once per runtime hash and cached by `ail build`; generated programs link
 /// against it instead of recompiling ~24k lines of runtime on every build.
 pub fn runtime_source() -> String {
     let mut out = String::new();
@@ -2345,11 +2345,11 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
 
     let mut out = String::new();
     out.push_str("#![allow(dead_code, unused_variables, unused_mut, unused_imports, unused_parens, non_snake_case)]\n");
-    out.push_str("extern crate ail2rt;\nuse ail2rt::{ast, eval, stdlib, value};\nuse ail2rt::value::Value;\n\n");
+    out.push_str("extern crate ailrt;\nuse ailrt::{ast, eval, stdlib, value};\nuse ailrt::value::Value;\n\n");
     out.push_str("type Holes = std::sync::Arc<std::collections::HashMap<String, Value>>;\n\n");
     out.push_str(&fn_defs);
     out.push_str(&format!(
-        "fn run() -> Result<(), eval::AilError> {{\n    let holes: Holes = {holes_init};\n    let mut __trace: Vec<String> = Vec::new();\n{body_code}    if let Ok(tp) = std::env::var(\"AIL2_TRACE\") {{\n        if let Ok(mut f) = std::fs::File::create(tp) {{\n            use std::io::Write;\n            for line in &__trace {{ let _ = writeln!(f, \"{{}}\", line); }}\n        }}\n    }}\n    Ok(())\n}}\n\n"
+        "fn run() -> Result<(), eval::AilError> {{\n    let holes: Holes = {holes_init};\n    let mut __trace: Vec<String> = Vec::new();\n{body_code}    if let Ok(tp) = std::env::var(\"AIL_TRACE\") {{\n        if let Ok(mut f) = std::fs::File::create(tp) {{\n            use std::io::Write;\n            for line in &__trace {{ let _ = writeln!(f, \"{{}}\", line); }}\n        }}\n    }}\n    Ok(())\n}}\n\n"
     ));
     let sandbox_line = match sandbox_policy {
         Some(pol) => format!("    if let Err(e) = stdlib::sandbox_install_json({}, \"sandbox\") {{ eprintln!(\"{{}}\", e.to_json()); std::process::exit(e.exit_code()); }}\n", rust_str(pol)),

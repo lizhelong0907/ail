@@ -6,7 +6,7 @@ Plan has 120 dependent helper lambdas in 12-wide layers plus one aggregate entry
 the generated Rust is **1,186,999 bytes / 823 lines / 242 `.spawn(` closures / only 2 `fn` names (`run`, `main`) /
 longest single line 23,581 chars** — everything is inlined into one giant `run()`.
 
-Baseline (2026-12-27, WSL2 Linux, native x86_64, release `ail2`, median of 3 runs; cold = fresh `AIL2_CACHE_DIR` incl. 28 MB runtime rlib):
+Baseline (2026-12-27, WSL2 Linux, native x86_64, release `ail`, median of 3 runs; cold = fresh `AIL_CACHE_DIR` incl. 28 MB runtime rlib):
 
 | metric | baseline |
 |---|---|
@@ -19,14 +19,14 @@ Baseline (2026-12-27, WSL2 Linux, native x86_64, release `ail2`, median of 3 run
 | Python equivalent run | 26.9 ms |
 | output cross-check | `725656` (interp == AOT == Python) |
 
-Real-project reference: the 3,000+-line Win32 GUI `auto.ail2` (1.25 MB generated Rust, 178 spawn closures) took
+Real-project reference: the 3,000+-line Win32 GUI `auto.ail` (1.25 MB generated Rust, 178 spawn closures) took
 **47–68 s** warm / **76+ s** cold cross-compiling to Windows via `rustc --target x86_64-pc-windows-gnu`.
 The gap vs the small-program numbers in the table above is dominated by the monolithic `run()` function:
 LLVM cannot split/codegen it in parallel.
 
 ### After Step 2 — per-node/per-layer function split (same command, same machine)
 
-`ail2 build` now emits each expression node as a top-level `fn node_<i>(holes, deps...)`, each topological
+`ail build` now emits each expression node as a top-level `fn node_<i>(holes, deps...)`, each topological
 layer as `fn layer_<i>(..., &mut __trace)` (parallel layers spawn closures calling `node_<i>`), mutual-recursion
 groups as `group_<i>`. Redundant `Ok(...)?` wrappers around pure subexpressions are elided, and list/map
 literals with >8 elements are built by sequential `Vec::push` instead of one huge `vec![...]` expression
@@ -57,7 +57,7 @@ All numbers: median of 5 runs unless noted; scripts in `bench/` and `experiment/
 
 Native baselines in `bench/native/native.c` (gcc -O2) and `bench/native/native.rs` (rustc -O).
 
-| workload | AIL-2 interp | AIL-2 AOT | C (-O2) | Rust (-O) |
+| workload | AIL interp | AIL AOT | C (-O2) | Rust (-O) |
 |---|---|---|---|---|
 | `sum(range(0, 1000000))` | 0.90 ms | **0.58 ms** | 0.70 ms | 0.58 ms |
 | `fold(range(1e6), 0, (acc,x) => acc + x*x)` | 1.57 ms | **1.02 ms** | 0.78 ms | 0.54 ms |
@@ -81,7 +81,7 @@ What this shows:
 
 - `Value::List`/`Value::Map` are `Arc`-shared, so node-to-node handoff and identifier reads clone a pointer instead of deep-copying lists (range-node plan: 51 → 18 ms; fold over list node: 72 → 20 ms).
 - Interpreter fast loops for pure numeric/boolean lambdas in `map/filter/fold/all/any/find/find_index` (with fallback on non-int, overflow, `% 0`); direct closed-form `sum(range)` and direct range loops for `fold/map/filter/all/any/find/find_index(range(...))` without materializing the list.
-- **AOT runtime is a cached rlib** (`~/.cache/ail2/librt_<hash>.rlib`, override dir with `AIL2_CACHE_DIR`): the 24k-line embedded runtime is compiled once per runtime hash, then each `ail2 build` only compiles the generated program (~0.7 s vs ~21 s cold). Full 83-test suite time dropped 350 s → 120 s with no runtime difference.
+- **AOT runtime is a cached rlib** (`~/.cache/ail/librt_<hash>.rlib`, override dir with `AIL_CACHE_DIR`): the 24k-line embedded runtime is compiled once per runtime hash, then each `ail build` only compiles the generated program (~0.7 s vs ~21 s cold). Full 83-test suite time dropped 350 s → 120 s with no runtime difference.
 - **Hot builtins in AOT** (`vec_*`/`dict_*`/`buf_*`/`net_read*`/`net_write`) emit `eval::rt::hot1/2/3(name, args…)` — direct stdlib dispatch over a stack array, no `Vec<Value>` allocation.
 - AOT compiles pure numeric/boolean lambda bodies to raw `i128` expressions with checked range fallback, and fuses `map(filter(range/list,...),...)`.
 - All fast paths fall back to the generic path on overflow / non-int / divide-by-zero, verified by `numeric_fast_paths_preserve_interpreter_semantics_and_fall_back` and the unboxed-list and table parity tests (51 tests total).
@@ -178,8 +178,8 @@ key mismatch, overflow or unsupported expression falls back to the generic loop,
 
 | runtime | median | relative |
 |---|---|---|
-| AIL-2 interpreter | 2.5 ms | 1× |
-| AIL-2 AOT binary | 2.0 ms | 1.27x |
+| AIL interpreter | 2.5 ms | 1× |
+| AIL AOT binary | 2.0 ms | 1.27x |
 | Python 3 | 20.1 ms | 8.01x |
 | v0 AIL (Python tree-walk) | 74.2 ms | 29.61x |
 
@@ -190,7 +190,7 @@ Outputs compared equal (same JSON rows).
 Pure-Rust software AES (byte-oriented SBOX/MixColumns) + GHASH (128-iteration bitwise multiply) vs
 the runtime-detected AES-NI/PCLMULQDQ path (`src/aesni.rs`: 4-way interleaved AES-CTR, CLMUL GHASH
 with bit-reversed phi-domain chaining, equivalent-inverse-cipher AES-CBC decrypt). Same binary,
-switched with `AIL2_NO_AESNI=1`. 1 MiB payload, 16× AES-128-GCM (AAD `"hdr"`, 12-byte nonce) or
+switched with `AIL_NO_AESNI=1`. 1 MiB payload, 16× AES-128-GCM (AAD `"hdr"`, 12-byte nonce) or
 8× AES-CBC, measured in AIL with `now_ms()` around a `seq([...])` chain:
 
 | operation | software | AES-NI + PCLMULQDQ | speedup |
@@ -204,7 +204,7 @@ Numbers include the builtin call + `Vec` copy of the result. The TLS 1.3/1.2 rec
 (`aes_gcm_encrypt_raw` / `aes_gcm_decrypt_raw`) and the `aes_gcm_*` / `aes_cbc_*` builtins all go
 through these fast paths, so bulk TLS throughput improves by the same factor. Correctness:
 `aesni_matches_software_aes_gcm_cbc` cross-checks CTR/GHASH/CBC against the software reference for
-16/24/32-byte keys and lengths 0..1000 plus NIST GCM test vectors 1 & 3. `AIL2_NO_AESNI=1`
+16/24/32-byte keys and lengths 0..1000 plus NIST GCM test vectors 1 & 3. `AIL_NO_AESNI=1`
 forces the software path (used by the benchmark and available as a diagnostic escape hatch).
 
 ## Float loop state (scalar float / float-tuple registers)
@@ -245,7 +245,7 @@ return identical values (parity checked in `float_loop_fast_path_matches_generic
 Portable SHA-256 (byte-oriented schedule/compression in `stdlib.rs`) vs the runtime-detected
 SHA-NI path (`src/sha256ni.rs`: `sha256rnds2` + `sha256msg1`/`sha256msg2` message schedule, state
 held in reversed-lane X=[F,E,B,A]/Y=[H,G,D,C] registers, padding added without copying the whole
-message). Same binary, switched with `AIL2_NO_SHANI=1`. 1 MiB payload hashed 1024 times (1 GiB
+message). Same binary, switched with `AIL_NO_SHANI=1`. 1 MiB payload hashed 1024 times (1 GiB
 total) via `map(range(1024), i => sha256(big))`:
 
 | runtime | portable | SHA-NI | speedup |
@@ -258,7 +258,7 @@ Numbers include the 1 MiB file read once and building the 1024-element result li
 through `sha256_bytes`, so TLS handshake throughput improves too. Correctness:
 `sha256ni_matches_software_sha256` cross-checks 33 lengths (0..200 000 bytes) plus NIST CAVS
 vectors; `sha256_ni_hardware_path_matches_software_vectors` checks builtin/HMAC outputs in
-interpreter and AOT with and without `AIL2_NO_SHANI=1`.
+interpreter and AOT with and without `AIL_NO_SHANI=1`.
 
 ## X25519 / Ed25519 field arithmetic (5×51-bit limbs)
 
@@ -281,7 +281,7 @@ SHA-512 is optimized scalar (no x86 SHA-512 instruction exists; single-stream ro
 ## ChaCha20 / Poly1305 (x86 AVX2)
 
 Portable scalar ChaCha20/Poly1305 vs the AVX2 paths (`src/chacha.rs`), switched with
-`AIL2_NO_CHACHA_AVX2=1`. 1 MiB payload (`read_bytes`), same binary:
+`AIL_NO_CHACHA_AVX2=1`. 1 MiB payload (`read_bytes`), same binary:
 
 - ChaCha20: 8 blocks in parallel, 16 ymm state vectors, byte-shuffle rot16/rot8, scalar lane scatter.
 - Poly1305: 8-block AVX2 path using 26-bit limbs (`vpmuludq` on 4×u64 lanes), precomputed powers
@@ -306,12 +306,12 @@ Correctness: RFC 8439 §2.3.2 block, §2.4.2 encryption, §2.5.2 Poly1305 and §
 `chacha::tests::poly1305_avx2_matches_scalar` (lengths 0..8999 crossing 16/64/128-byte boundaries
 and RFC vector); integration `poly1305_avx2_and_sha512_vectors_match_interp_and_aot` pins external
 Poly1305 tags for lengths 0..5000 and SHA-512 digests across the 111/112/127/128/239/240-byte
-padding boundaries in interpreter + AOT, with and without `AIL2_NO_CHACHA_AVX2=1`, plus a 70 KB
+padding boundaries in interpreter + AOT, with and without `AIL_NO_CHACHA_AVX2=1`, plus a 70 KB
 AEAD roundtrip.
 
 ## Interpreter register-loop optimization + tensor graph (Step 5)
 
-Reproduce: `python3 bench/loop_bench.py --bin target/release/ail2 --runs 7 --aot --json out.json`
+Reproduce: `python3 bench/loop_bench.py --bin target/release/ail --runs 7 --aot --json out.json`
 (each case is a fresh process; process-inclusive ms, median of 7 interp runs / 5 AOT runs on the same
 host; baseline is commit `90c5d67` built with the same toolchain).
 
@@ -332,7 +332,7 @@ zeroing 16/32 slots per condition/body call; `eval_num_expr` switched its checke
 Nested mixed AOT remains much faster (flattened typed native registers); interpreter int loops are now
 within ~1.4–2.4× of AOT on the tuple/nested-int workloads.
 
-Tensor graph (pure AIL, `std/tensor.ail2`): XOR MLP 2-4-2 (4 samples, 250 Adam steps, tanh + softmax CE)
+Tensor graph (pure AIL, `std/tensor.ail`): XOR MLP 2-4-2 (4 samples, 250 Adam steps, tanh + softmax CE)
 = **275.6 ms** interpreter / **57.7 ms** AOT (warm cached runtime build; identical loss 0.0001276);
 gradient checks vs finite differences max error ≤ 2e-8; OpenCL probe reports CPU fallback (no device).
 

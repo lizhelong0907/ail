@@ -1,25 +1,25 @@
-# AIL-2 多模型实测（AIL-2 vs Python）
+# AIL 多模型实测（AIL vs Python）
 
 模型：deepseek-flash、deepseek-v4-pro、kimi-k2.7-code、MiniMax-M3.1-Flash（用桌面配置里的 deepseek/kimi/minimax key；硅基流动 key 返回 401 无效；GLM 余额不足未跑）。
-任务：t1_primes、t2_file、t3_classify、t4_scan、t5_glob；每个模型每个任务分别让模型写 AIL-2 和 Python，运行验证，失败最多返工 2 次（共 3 次尝试）。
-脚本：`experiment/multi_model.py`；原始记录：`multi_model_results.json`（全量第一轮）、`multi_model_ail2_after_fixes.json`（修复后 AIL-2 重测）、`multi_model_targeted_after_fixes.json`（针对失败用例复测）。
+任务：t1_primes、t2_file、t3_classify、t4_scan、t5_glob；每个模型每个任务分别让模型写 AIL 和 Python，运行验证，失败最多返工 2 次（共 3 次尝试）。
+脚本：`experiment/multi_model.py`；原始记录：`multi_model_results.json`（全量第一轮）、`multi_model_ail_after_fixes.json`（修复后 AIL 重测）、`multi_model_targeted_after_fixes.json`（针对失败用例复测）。
 
 ## 第一轮全量（40 组）
 
 | 模型 | 语言 | 最终通过 | 一次通过 | 尝试次数合计 | completion tokens 合计 | 生成代码 token（cl100k） |
 |---|---|---|---|---|---|---|
-| deepseek-flash | AIL-2 | 5/5 | 5/5 | 5 | 3546 | 537 |
+| deepseek-flash | AIL | 5/5 | 5/5 | 5 | 3546 | 537 |
 | deepseek-flash | Python | 5/5 | 5/5 | 5 | 1761 | 943 |
-| deepseek-v4-pro | AIL-2 | 5/5 | 3/5 | 7 | 11713 | 543 |
+| deepseek-v4-pro | AIL | 5/5 | 3/5 | 7 | 11713 | 543 |
 | deepseek-v4-pro | Python | 5/5 | 5/5 | 5 | 4566 | 732 |
-| kimi-k2.7-code | AIL-2 | 5/5 | 1/5 | 9 | 6559 | 541 |
+| kimi-k2.7-code | AIL | 5/5 | 1/5 | 9 | 6559 | 541 |
 | kimi-k2.7-code | Python | 5/5 | 5/5 | 5 | 2422 | 790 |
-| MiniMax-M3.1-Flash | AIL-2 | 5/5 | 5/5 | 5 | 4466 | 703 |
+| MiniMax-M3.1-Flash | AIL | 5/5 | 5/5 | 5 | 4466 | 703 |
 | MiniMax-M3.1-Flash | Python | 5/5 | 5/5 | 5 | 3448 | 760 |
 
-- 最终代码长度：AIL-2 **2324** vs Python **3225**（**0.72×**）。
-- 模型输出 token 总量（含推理/返工）：AIL-2 26284 vs Python 12197（2.15×）。
-- prompt token 总量：AIL-2 16861 vs Python 3358（AIL-2 需要语法速查表，约 5×）。
+- 最终代码长度：AIL **2324** vs Python **3225**（**0.72×**）。
+- 模型输出 token 总量（含推理/返工）：AIL 26284 vs Python 12197（2.15×）。
+- prompt token 总量：AIL 16861 vs Python 3358（AIL 需要语法速查表，约 5×）。
 
 ## 第一轮暴露的语言摩擦（已修）
 
@@ -31,7 +31,7 @@
 | `.` 等词法错误没行列 | 词法错误带 `line L col C`；解析错误带行号 |
 | 写到文件后读，没接返回值 | 同 E_EFFECT 提示（模型改用 `w = write_file(...); read_file(w)`） |
 
-## 修复后 AIL-2 重测（20 组）
+## 修复后 AIL 重测（20 组）
 
 | 模型 | 通过 | 尝试次数 | completion tokens |
 |---|---|---|---|
@@ -44,7 +44,7 @@
 
 ## 结论
 
-- 代码长度：AIL-2 最终生成代码为 Python 的 **0.72×**，语法更短。
+- 代码长度：AIL 最终生成代码为 Python 的 **0.72×**，语法更短。
 - 模型成本：新语言有学习税——语法速查表 prompt 约 5×，模型推理 token 更多，首轮 6/20 需返工（Python 0）。
 - 返工原因基本是语法细节和副作用顺序，不是任务逻辑写不出来；修完这些语言摩擦后模型能靠结构化报错自修。
 - 运行时性能：文件 IO 任务比 Python 快 ~8×、`sum(range(1e6))` 0.02s。
@@ -56,7 +56,7 @@
 | deepseek-v4-pro | t2_file | True | 2 | 996 | "effect conflict: `content` reads `path` and is not ordered  |
 | deepseek-v4-pro | t4_scan | True | 3 | 9206 | no fenced code block in response |
 | kimi-k2.7-code | t2_file | True | 1 | 257 |  |
-| kimi-k2.7-code | t4_scan | True | 2 | 1227 | "/tmp/ail-exp/work/plan.ail2: line 8 col 4: unexpected chara |
+| kimi-k2.7-code | t4_scan | True | 2 | 1227 | "/tmp/ail-exp/work/plan.ail: line 8 col 4: unexpected chara |
 | MiniMax-M3.1-Flash | t2_file | True | 2 | 587 | "effect conflict: `text` reads `path` and is not ordered aft |
 | MiniMax-M3.1-Flash | t4_scan | True | 1 | 714 |  |
 
@@ -73,20 +73,20 @@
 
 | 模型 | 语言 | 通过 | 一次通过 | 尝试次数 | completion tokens | 最终代码 token |
 |---|---|---|---|---|---|---|
-| deepseek-flash | AIL-2 | 5/5 | 3/5 | 7 | 2589 | 580 |
+| deepseek-flash | AIL | 5/5 | 3/5 | 7 | 2589 | 580 |
 | deepseek-flash | Python | 5/5 | 5/5 | 5 | 2387 | 805 |
-| deepseek-v4-pro | AIL-2 | 5/5 | 2/5 | 9 | 19909 | 494 |
+| deepseek-v4-pro | AIL | 5/5 | 2/5 | 9 | 19909 | 494 |
 | deepseek-v4-pro | Python | 5/5 | 5/5 | 5 | 5013 | 753 |
-| kimi-k2.7-code | AIL-2 | 5/5 | 2/5 | 9 | 4648 | 498 |
+| kimi-k2.7-code | AIL | 5/5 | 2/5 | 9 | 4648 | 498 |
 | kimi-k2.7-code | Python | 5/5 | 5/5 | 5 | 2822 | 862 |
-| MiniMax-M3.1-Flash | AIL-2 | 5/5 | 4/5 | 6 | 5116 | 515 |
+| MiniMax-M3.1-Flash | AIL | 5/5 | 4/5 | 6 | 5116 | 515 |
 | MiniMax-M3.1-Flash | Python | 5/5 | 5/5 | 5 | 2164 | 749 |
-| **合计** | AIL-2 | 20/20 | 11/20 | 31 | 32262 | **2087** |
+| **合计** | AIL | 20/20 | 11/20 | 31 | 32262 | **2087** |
 | **合计** | Python | 20/20 | 20/20 | 20 | 12386 | **3169** |
 
-- 最终代码长度：AIL-2 **2087** vs Python **3169**（**0.659×**，达到 ≤0.70 目标）。
-- 模型输出 token（含推理/返工）：AIL-2 32262 vs Python 12386（**2.60×**，未达目标；大头是 deepseek-v4-pro 首次失败后重推 2 次，单个模型 19909 tokens）。
-- 一次通过率：AIL-2 11/20 vs Python 20/20；所有 AIL-2 失败均为 1–2 次重试后通过。
+- 最终代码长度：AIL **2087** vs Python **3169**（**0.659×**，达到 ≤0.70 目标）。
+- 模型输出 token（含推理/返工）：AIL 32262 vs Python 12386（**2.60×**，未达目标；大头是 deepseek-v4-pro 首次失败后重推 2 次，单个模型 19909 tokens）。
+- 一次通过率：AIL 11/20 vs Python 20/20；所有 AIL 失败均为 1–2 次重试后通过。
 
 ### 这轮仍暴露的摩擦（按出现次数）
 
@@ -102,7 +102,7 @@
 
 原始数据：`targeted_v2_*.json`、`targeted_v3_*.json`。
 
-### v2：重跑上一轮 9 个首轮失败的 AIL-2 用例（旧 prompt，4096 max_tokens）
+### v2：重跑上一轮 9 个首轮失败的 AIL 用例（旧 prompt，4096 max_tokens）
 
 | 模型 | 任务 | 旧尝试 | v2 尝试 | 说明 |
 |---|---|---|---|---|
@@ -132,42 +132,42 @@
 - v4-pro 的“无代码块”返工 2/2 消除（4096 → 8192 max_tokens 后推理+代码不再被截断，tokens 还降了）。
 - 剩余偶发：模型自己输出里的 `.` 词法错误（kimi/v4-pro 的扫描任务各一次），重试即过，属于模型侧生成噪声，未改语言。
 
-## 最终可比值：同一 harness（max_tokens 8192、更新后的系统提示）重跑 AIL-2 20 组 + Python 20 组
+## 最终可比值：同一 harness（max_tokens 8192、更新后的系统提示）重跑 AIL 20 组 + Python 20 组
 
-原始数据：`multi_model_final_ail2_v3.json`、`multi_model_final_python_v3.json`。
+原始数据：`multi_model_final_ail_v3.json`、`multi_model_final_python_v3.json`。
 
 | 模型 | 语言 | 通过 | 一次通过 | 尝试次数 | completion tokens | 最终代码 token |
 |---|---|---|---|---|---|---|
-| deepseek-flash | AIL-2 | 5/5 | 4/5 | 6 | 4318 | 487 |
+| deepseek-flash | AIL | 5/5 | 4/5 | 6 | 4318 | 487 |
 | deepseek-flash | Python | 5/5 | 5/5 | 5 | 2250 | 1049 |
-| deepseek-v4-pro | AIL-2 | 5/5 | 4/5 | 6 | 20568 | 516 |
+| deepseek-v4-pro | AIL | 5/5 | 4/5 | 6 | 20568 | 516 |
 | deepseek-v4-pro | Python | 5/5 | 5/5 | 5 | 4677 | 698 |
-| kimi-k2.7-code | AIL-2 | 5/5 | 3/5 | 7 | 8474 | 509 |
+| kimi-k2.7-code | AIL | 5/5 | 3/5 | 7 | 8474 | 509 |
 | kimi-k2.7-code | Python | 5/5 | 5/5 | 5 | 2661 | 845 |
-| MiniMax-M3.1-Flash | AIL-2 | 5/5 | 4/5 | 6 | 8015 | 527 |
+| MiniMax-M3.1-Flash | AIL | 5/5 | 4/5 | 6 | 8015 | 527 |
 | MiniMax-M3.1-Flash | Python | 5/5 | 5/5 | 5 | 2415 | 751 |
-| **合计** | AIL-2 | 20/20 | **15/20** | **25** | **41375** | **2039** |
+| **合计** | AIL | 20/20 | **15/20** | **25** | **41375** | **2039** |
 | **合计** | Python | 20/20 | 20/20 | 20 | 12003 | 3343 |
 
-- 最终代码长度：AIL-2 **2039** vs Python **3343** = **0.610×**（目标 ≤0.70 达成）。
-- 一次通过：AIL-2 **15/20** vs Python 20/20（修复前 11/20）；尝试 25 vs 20（修复前 31 vs 20）。
-- completion tokens（含推理/返工）：AIL-2 41375 vs Python 12003 = 3.45×（受 v4-pro 单次推理 9815 tokens 与 5 次重试波动影响，未达目标）。
+- 最终代码长度：AIL **2039** vs Python **3343** = **0.610×**（目标 ≤0.70 达成）。
+- 一次通过：AIL **15/20** vs Python 20/20（修复前 11/20）；尝试 25 vs 20（修复前 31 vs 20）。
+- completion tokens（含推理/返工）：AIL 41375 vs Python 12003 = 3.45×（受 v4-pro 单次推理 9815 tokens 与 5 次重试波动影响，未达目标）。
 - 剩余 5 次重试：3 次模型输出里出现 `.` 字符（词法错，重试即过）、1 次 `{{` 嵌套 map 键（`expected map key, got LBrace`）、1 次 v4-pro 又返回无代码块。均属模型生成噪声/推理长度，非语言语义缺口。
 
 ## 新增内置定向验证（只用 deepseek-flash，快）
 
-任务加进 `TASKS`：`t6_map_counts`（词频统计，需要 map 更新）、`t7_early_stop`（累加超过 100 立刻停）。分别用新 prompt（含 `put/merge/entries/values/fold_while`）和 `--prompt oldbuiltins`（旧 prompt，不含这几个内置）跑 AIL-2，再跑 Python 对照。原始数据：`flash_new_ail2.json`、`flash_old_ail2.json`、`flash_new_py.json`。
+任务加进 `TASKS`：`t6_map_counts`（词频统计，需要 map 更新）、`t7_early_stop`（累加超过 100 立刻停）。分别用新 prompt（含 `put/merge/entries/values/fold_while`）和 `--prompt oldbuiltins`（旧 prompt，不含这几个内置）跑 AIL，再跑 Python 对照。原始数据：`flash_new_ail.json`、`flash_old_ail.json`、`flash_new_py.json`。
 
-| 任务 | AIL-2 旧 prompt | AIL-2 新内置 | Python |
+| 任务 | AIL 旧 prompt | AIL 新内置 | Python |
 |---|---|---|---|
 | t6_map_counts | 1 次过，1213 tokens（用 3 个 `filter` 硬算每个词） | **1 次过，502 tokens**（`fold + put + has/get` 自然写法，-59%） | 1 次过，171 tokens |
 | t7_early_stop | 2 次过，1462 tokens（首次输出里混了 `.` 词法错） | **1 次过，1392 tokens**（`fold_while` + `nil` 提前停） | 1 次过，178 tokens |
 
-结论：在这两个真正用得上 map 增改/提前停的任务上，新内置有实测收益（t6 token 降 59%，t7 返工 1→0）；但 AIL-2 总输出 token 仍明显高于 Python（502 vs 171、1392 vs 178），因为缺省没有命令式循环/字典原语，模型要写较长的 `fold`/状态 map。
+结论：在这两个真正用得上 map 增改/提前停的任务上，新内置有实测收益（t6 token 降 59%，t7 返工 1→0）；但 AIL 总输出 token 仍明显高于 Python（502 vs 171、1392 vs 178），因为缺省没有命令式循环/字典原语，模型要写较长的 `fold`/状态 map。
 
 ## 让 AI 自己提需求：deepseek-flash 反馈 → 补 `get_or` / `update` / `let` / `stop` / `continue`
 
-直接问 deepseek-flash（用 t6/t7 代码做上下文，让它骂 AIL-2 哪里别扭），它的原话（节选）：
+直接问 deepseek-flash（用 t6/t7 代码做上下文，让它骂 AIL 哪里别扭），它的原话（节选）：
 
 - 想 `update(acc, w, 0, (v) => v + 1)` / `get_or(acc, w, 0)`，别每次 `has`+`get`+两个 `put` 分支；
 - 想 `let next = s + x in ...`，别在两个分支里重复写 `s + x`；

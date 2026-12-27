@@ -31,7 +31,7 @@ def handle(conn):
                 headers[k.strip().lower()] = v.strip()
         auth = headers.get("proxy-authorization", "")
         if AUTH and auth != AUTH:
-            conn.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ail2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            conn.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ail\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         if method == "CONNECT":
             host, port = target.rsplit(":", 1)

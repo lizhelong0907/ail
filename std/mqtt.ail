@@ -1,0 +1,78 @@
+# std/mqtt.ail — self-hosted MQTT 3.1.1 client (pure AIL on net_* + net_tls_connect).
+#   use "std/mqtt" as q
+#   h = q::mqtt_connect({host, port?: 1883|8883, tls?: false, client_id?: "ail-<ms>",
+#                        user?, pass?, ca_file?, ca_path?, verify_tls?, timeout_ms?}) -> handle
+#   q::mqtt_publish(h, topic, payload, opts?)   QoS 0 publish ({retain: bool})
+#   q::mqtt_subscribe(h, topic, packet_id)      -> SUBACK map
+#   q::mqtt_read(h, timeout_ms)                 -> {topic, payload} | nil (timeout)
+#   q::mqtt_ping(h) -> true,  q::mqtt_disconnect(h) -> closed
+# Errors: fail(..., "mqtt") -> E_MQTT.
+
+mqtt_u16 = n => bytes_from_ints([floor(n / 256) % 256, n % 256])
+
+mqtt_str = s => let b = bytes_from_text(s) in bytes_concat(mqtt_u16(len(b)), b)
+
+mqtt_vint = n => when n < 128 { true => bytes_from_ints([n]), _ => bytes_concat(bytes_from_ints([128 + n % 128]), mqtt_vint(floor(n / 128))) }
+
+mqtt_packet = (hb, body) => bytes_concat(bytes_concat(bytes_from_ints([hb]), mqtt_vint(len(body))), body)
+
+mqtt_write = (h, data) => when net_write(h, data, {timeout_ms: 30000}) { n => n }
+
+mqtt_byte = (h, tmo) => when attempt(fn() => net_read_exact(h, 1, {timeout_ms: tmo}), e => bytes_from_ints([])) {
+  b => when len(b) { 1 => bytes_to_ints(b)[0], _ => nil }
+}
+
+mqtt_read_vint = (h, i, mult, acc) => when mqtt_byte(h, 30000) {
+  nil => fail("mqtt: connection closed while reading packet length", "mqtt"),
+  b => let digit = b % 128 in let a2 = acc + digit * mult in when b < 128 {
+    true => a2,
+    _ => when i >= 3 {
+      true => fail("mqtt: malformed remaining length", "mqtt"),
+      _ => mqtt_read_vint(h, i + 1, mult * 128, a2)
+    }
+  }
+}
+
+mqtt_read_packet = (h, tmo) => when mqtt_byte(h, tmo) {
+  nil => nil,
+  hb => let vint = mqtt_read_vint(h, 0, 1, 0) in let body = when vint == 0 { true => bytes_from_ints([]), _ => net_read_exact(h, vint, {timeout_ms: tmo}) } in {type: floor(hb / 16), flags: hb % 16, body: body}
+}
+
+mqtt_connect = cfg => let host = cfg["host"] in let tls_on = get_or(cfg, "tls", false) in let port = get_or(cfg, "port", when tls_on { true => 8883, _ => 1883 }) in let tmo = get_or(cfg, "timeout_ms", 10000) in let has_u = has(cfg, "user") in let has_p = has(cfg, "pass") in let flags = 2 + when has_u { true => 128 + when has_p { true => 64, _ => 0 }, _ => 0 } in let cid = get_or(cfg, "client_id", "ail-" + str(now_ms())) in let vh = bytes_concat(bytes_concat(mqtt_str("MQTT"), bytes_from_ints([4, flags])), mqtt_u16(60)) in let pl = bytes_concat(mqtt_str(cid), when has_u { true => bytes_concat(mqtt_str(cfg["user"]), when has_p { true => mqtt_str(cfg["pass"]), _ => bytes_from_ints([]) }), _ => bytes_from_ints([]) }) in let tcp = net_tcp_connect(host, port, {timeout_ms: tmo}) in let h = when tls_on { true => net_tls_connect(tcp, host, cfg), _ => tcp } in let w = mqtt_write(h, mqtt_packet(16, bytes_concat(vh, pl))) in let ack = mqtt_read_packet(h, tmo) in when ack {
+  nil => fail("mqtt: no CONNACK from broker", "mqtt"),
+  p => when p["type"] {
+    2 => when bytes_to_ints(p["body"]) {
+      bs => when len(bs) {
+        2 => when bs[1] { 0 => h, code => fail("mqtt: connection refused (return code " + str(code) + ")", "mqtt") },
+        _ => fail("mqtt: bad CONNACK", "mqtt")
+      }
+    },
+    t => fail("mqtt: expected CONNACK, got type " + str(t), "mqtt")
+  }
+}
+
+mqtt_payload_bytes = v => when type(v) { "bytes" => v, _ => bytes_from_text(v) }
+
+mqtt_publish = (h, topic, payload, opts) => let retain = when get_or(opts, "retain", false) { true => 1, _ => 0 } in let body = bytes_concat(mqtt_str(topic), mqtt_payload_bytes(payload)) in mqtt_write(h, mqtt_packet(48 + retain, body))
+
+mqtt_subscribe = (h, topic, pid) => let body = bytes_concat(mqtt_u16(pid), bytes_concat(mqtt_str(topic), bytes_from_ints([0]))) in when mqtt_write(h, mqtt_packet(130, body)) { _ => when mqtt_read_packet(h, 10000) {
+  nil => fail("mqtt: no SUBACK", "mqtt"),
+  p => when p["type"] { 9 => p, t => fail("mqtt: expected SUBACK, got type " + str(t), "mqtt") }
+} }
+
+mqtt_read = (h, tmo) => when mqtt_read_packet(h, tmo) {
+  nil => nil,
+  p => when p["type"] {
+    3 => when bytes_to_ints(bytes_slice(p["body"], 0, 2)) {
+      hs => let tl = hs[0] * 256 + hs[1] in let topic = bytes_to_text(bytes_slice(p["body"], 2, 2 + tl)) in let payload = bytes_to_text(bytes_slice(p["body"], 2 + tl, len(p["body"]))) in {topic: topic, payload: payload}
+    },
+    _ => mqtt_read(h, tmo)
+  }
+}
+
+mqtt_ping = h => when mqtt_write(h, mqtt_packet(192, bytes_from_ints([]))) { _ => when mqtt_read_packet(h, 10000) {
+  nil => fail("mqtt: no PINGRESP", "mqtt"),
+  p => when p["type"] { 13 => true, t => fail("mqtt: expected PINGRESP, got type " + str(t), "mqtt") }
+} }
+
+mqtt_disconnect = h => when mqtt_write(h, mqtt_packet(224, bytes_from_ints([]))) { _ => net_close(h) }

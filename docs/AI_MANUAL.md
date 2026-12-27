@@ -1,6 +1,6 @@
-# AIL-2 AI Manual — read this first when writing AIL-2
+# AIL AI Manual — read this first when writing AIL
 
-This is the task-oriented manual for models (and humans) writing AIL-2 programs. It complements the
+This is the task-oriented manual for models (and humans) writing AIL programs. It complements the
 exact references rather than replacing them:
 
 | File | Read it for |
@@ -8,32 +8,32 @@ exact references rather than replacing them:
 | `docs/AI_MANUAL.md` (this file) | Mental model, workflow, pitfalls, tested recipes, where to look next |
 | `docs/AI_PROMPT.md` | Compact, paste-as-system-prompt API cheat sheet (all builtins/modules) |
 | `docs/STDLIB.md` | Exact signatures, options, return shapes, errors for every builtin and `std/*` module |
-| `docs/TOOLING.md` | `ail2 check/run/build/test/fmt/repl/errors/lsp/doc/debug/service/profile/add/pack` |
+| `docs/TOOLING.md` | `ail check/run/build/test/fmt/repl/errors/lsp/doc/debug/service/profile/add/pack` |
 | `docs/BNF.md` | Normative grammar |
 | `docs/AI_CORE.md` | Design rationale and milestone notes |
 | `docs/DESIGN.md` | Evaluator/VM/AOT internals |
-| `tests/cli.rs`, `std/*.ail2`, `experiment/RESULTS_V4..V7.md` | Working code and real model failure modes |
+| `tests/cli.rs`, `std/*.ail`, `experiment/RESULTS_V4..V7.md` | Working code and real model failure modes |
 
 **Recommended model prompt**
 
 System: paste `docs/AI_PROMPT.md` (or include this manual + the relevant `docs/STDLIB.md` sections).
-User: task description, exact input/output contract, and "reply with one fenced ```ail2 block" (or the
+User: task description, exact input/output contract, and "reply with one fenced ```ail block" (or the
 multi-file JSON format if the project has several files).
 
 **Coding loop (always use the compiler as the source of truth)**
 
 1. Write the plan.
-2. Run `ail2 check file.ail2`; fix every `E_STATIC` before running.
-3. Run `ail2 run file.ail2`; inspect the JSON error (`code`, `msg`, `node`, `line`, `deps`) and fix.
-4. Use `verify(cond, "message")` / `attempt` for assertions; `ail2 test file.ail2` reports JSON.
-5. Only after interp passes: `ail2 build file.ail2 -o app --fast` for an AOT binary if requested.
-6. Never guess an API signature: search `docs/STDLIB.md` (`grep -n "name" docs/STDLIB.md`) or `ail2 errors CODE`.
+2. Run `ail check file.ail`; fix every `E_STATIC` before running.
+3. Run `ail run file.ail`; inspect the JSON error (`code`, `msg`, `node`, `line`, `deps`) and fix.
+4. Use `verify(cond, "message")` / `attempt` for assertions; `ail test file.ail` reports JSON.
+5. Only after interp passes: `ail build file.ail -o app --fast` for an AOT binary if requested.
+6. Never guess an API signature: search `docs/STDLIB.md` (`grep -n "name" docs/STDLIB.md`) or `ail errors CODE`.
 
 ---
 
 ## 1. Mental model
 
-AIL-2 is a **plan-graph / dataflow language**, not Python/JS:
+AIL is a **plan-graph / dataflow language**, not Python/JS:
 
 - A plan is a list of top-level nodes: `name = expr` or `name: contract = expr`. A bare expression line
   is an anonymous node. All top-level nodes are evaluated; nodes connected by references form a DAG and
@@ -69,9 +69,9 @@ class definitions, or multi-statement lambda bodies. Express logic with `when`, 
 
 ### Program shape
 
-```ail2
+```ail
 # comments start with #
-use "mathutil.ail2" as mu          # import module (relative to plan / AIL2_PATH)
+use "mathutil.ail" as mu          # import module (relative to plan / AIL_PATH)
 
 type Pair = record{left: number, right: number}
 
@@ -107,7 +107,7 @@ print("DONE", json({sum: sum}))     # print concatenates args with NO spaces -> 
 
 ### Function contracts and structural interfaces
 
-```ail2
+```ail
 type Request = record{path: string}
 type Response = record{status: number, body: string}
 type Handler = interface{handle: fn(Request) => Response}
@@ -131,7 +131,7 @@ higher: fn(fn(number) => number) => number = fn(f) => f(10)
   follow the same error model as other contracts. AOT lambdas keep their arity metadata, so interp and
   AOT behave identically.
 - `interface{f1: fn(...) => ..., f2: ...}` is sugar for a `record{...}` whose fields are all function
-  types; a non-function field is rejected by `ail2 check` (`E_STATIC`). Values are ordinary maps, extra
+  types; a non-function field is rejected by `ail check` (`E_STATIC`). Values are ordinary maps, extra
   fields are allowed, and `h["f"](x)` calls a field. Missing fields/wrong field function arity fail
   statically when the literal/contract is known, otherwise at runtime with `E_CONTRACT`.
 - Interface composition uses Go-style embedding: a bare type name inside `interface{...}` (e.g.
@@ -146,7 +146,7 @@ higher: fn(fn(number) => number) => number = fn(f) => f(10)
 
 ### `when`, `loop_while`, `fold_while`
 
-```ail2
+```ail
 # loops are builtins, not syntax
 total = loop_while([0, 0], fn(s) => s[1] < 1000, fn(s) => [s[0] + s[1] + 1, s[1] + 1])
 found = loop_while(1, fn(i) => i < 1000, fn(i) => when i * i { q if q > 500 => stop(i), _ => i + 1 })
@@ -169,12 +169,12 @@ Critical loop rules:
 
 ### Modules and contracts
 
-- Local module: `use "mathutil.ail2" as mu`; call `mu::gcd(a, b)`. Flat import `use "mathutil.ail2"`
+- Local module: `use "mathutil.ail" as mu`; call `mu::gcd(a, b)`. Flat import `use "mathutil.ail"`
   merges exported top-level nodes into the current namespace. `use "std/<name>"` loads an embedded std
   module; `use "std/json" as j` namespaces it (`j::json_encode`).
 - Modules export top-level nodes; avoid duplicate names in flat imports; prefer `as alias` for multi-file
   projects.
-- `ail2 check` checks: duplicate nodes, unbound names, contract mismatches, wrong lambda/builtin arity,
+- `ail check` checks: duplicate nodes, unbound names, contract mismatches, wrong lambda/builtin arity,
   wrong builtin argument kinds, non-exhaustive/dead `when`, `get`/`get_or` value kinds, and unordered
   file-effect conflicts (`E_EFFECT`). Run it before every run.
 
@@ -184,7 +184,7 @@ Critical loop rules:
 
 **Rule: if side effects depend on each other, connect them by dataflow or `seq`.**
 
-```ail2
+```ail
 # Bad: two independent nodes write/read the same path -> E_EFFECT / race
 # write_file("a.txt", "hi")
 # read_file("a.txt")
@@ -216,7 +216,7 @@ Other ordering facts:
 dependency layer as the server (inline retries in the client node, not in a separate helper node that
 can be scheduled after `await`). Keep the server alive by making `await(srv)` depend on the client result.
 
-```ail2
+```ail
 port = 18381
 srv = task(fn() => http_serve(port, req => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hello " + req["path"]}, {host: "127.0.0.1", max_requests: 1, timeout_ms: 5000}))
 url = "http://127.0.0.1:" + str(port) + "/x"
@@ -261,11 +261,11 @@ print("DONE", json({status: resp["status"], served: sd["served"]}))
 - `verify(cond, "message")` fails with `E_VERIFY` (exit 10); `verify_eq(actual, expected, {hint}?)` prints
   expected/got; `validate(value, schema)` returns `{ok, errors}`.
 - Exit codes: `E_VERIFY`/`E_CONTRACT` -> 10, `E_STATIC`/`E_EFFECT` -> 15, `E_DEBUG` -> 5, other runtime
-  errors -> 13. `ail2 errors [--json] [CODE...]` prints the 70-code registry (`src/errors.rs`).
-- Debugging: `ail2 run file.ail2 --debug [--step] [--break a,b]` (commands `c/s/p <node>/w/v/b/d/q`);
-  `AIL2_TRACE=trace.jsonl` + `ail2 profile trace.jsonl`; `ail2 errors CODE` explains a code.
+  errors -> 13. `ail errors [--json] [CODE...]` prints the 70-code registry (`src/errors.rs`).
+- Debugging: `ail run file.ail --debug [--step] [--break a,b]` (commands `c/s/p <node>/w/v/b/d/q`);
+  `AIL_TRACE=trace.jsonl` + `ail profile trace.jsonl`; `ail errors CODE` explains a code.
 - Typical fixes:
-  - `E_STATIC` at `ail2 check`: unbound name / wrong arity / wrong kind / non-exhaustive `when` /
+  - `E_STATIC` at `ail check`: unbound name / wrong arity / wrong kind / non-exhaustive `when` /
     `E_EFFECT` file conflict. The message names the node and line.
   - `E_TYPE`: wrong value kind at runtime (e.g. `+` on lists, `get` on a string, `contains` on a list).
   - `E_ARITY`: lambda fixed arity; check the definition (`gui_dispatch` is 3 args, `gui_click` 2).
@@ -278,13 +278,13 @@ print("DONE", json({status: resp["status"], served: sd["served"]}))
 
 ## 5. Tested recipes (copy and adapt)
 
-All complete examples below were checked with `ail2 check` and run with `ail2 run` on the release binary.
+All complete examples below were checked with `ail check` and run with `ail run` on the release binary.
 Keep the `DONE` prefix convention if a downstream verifier expects it (`print("DONE", json(...))` outputs
 `DONE{...}` because `print` concatenates without spaces).
 
 ### Recipe 1 — JSON/file report (CLI-style)
 
-```ail2
+```ail
 data = {name: "demo", items: [1, 2, 3]}
 out = write_json("report.json", data)
 loaded = read_json(out)
@@ -295,7 +295,7 @@ print("DONE", json({total: total, name: loaded["name"]}))
 
 ### Recipe 2 — HTTP server + client with retry (same plan)
 
-```ail2
+```ail
 port = 18381
 srv = task(fn() => http_serve(port, req => {status: 200, headers: {"Content-Type": "text/plain"}, body: "hello " + req["path"]}, {host: "127.0.0.1", max_requests: 1, timeout_ms: 5000}))
 url = "http://127.0.0.1:" + str(port) + "/x"
@@ -310,7 +310,7 @@ print("DONE", json({status: resp["status"], served: sd["served"]}))
 
 ### Recipe 3 — Ordered SQLite writes and query
 
-```ail2
+```ail
 db = "recipes.db"
 r = seq([
   fn() => sqlite_exec(db, "CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, body TEXT)"),
@@ -325,17 +325,17 @@ print("DONE", json({rows: rows}))
 
 ### Recipe 4 — Multi-file project
 
-`mathutil.ail2`:
+`mathutil.ail`:
 
-```ail2
+```ail
 gcd = (a, b) => (loop_while([a, b], fn(s) => s[1] != 0, fn(s) => [s[1], s[0] % s[1]]))[0]
 lcm = (a, b) => (a / gcd(a, b)) * b
 ```
 
-`main.ail2`:
+`main.ail`:
 
-```ail2
-use "mathutil.ail2" as mu
+```ail
+use "mathutil.ail" as mu
 g = mu::gcd(48, 18)
 verify(g == 6 and mu::lcm(4, 6) == 12, "module functions")
 print("DONE", json({gcd: g}))
@@ -343,7 +343,7 @@ print("DONE", json({gcd: g}))
 
 ### Recipe 5 — Concurrency: task + channel + await
 
-```ail2
+```ail
 ch = channel()
 producer = task(fn() => seq([
   fn() => send(ch, 1),
@@ -361,9 +361,9 @@ print("DONE", json({values: values}))
 
 ### Recipe 6 — FFI against libc (Linux/macOS; on Windows load a DLL with `ffi_open("path.dll")`)
 
-```ail2
+```ail
 h = ffi_open("")
-n = ffi_call(h, "strlen", "ulong(char*)", ["AIL-2"])
+n = ffi_call(h, "strlen", "ulong(char*)", ["AIL"])
 eq = ffi_call(h, "strcmp", "int(char*, char*)", ["abc", "abc"])
 verify(int(n) == 5 and eq == 0, "ffi calls")
 print("DONE", json({len: int(n), cmp: eq}))
@@ -376,7 +376,7 @@ typed tail (`"int(const char*, ...:int,int)"`), otherwise `E_FFI`.
 
 ### Recipe 7 — Audio roundtrip (pure AIL WAV)
 
-```ail2
+```ail
 use "std/audio" as au
 tone = au::audio_tone(8000, 440, 0.1, 0.5)
 wav = au::wav_encode16(tone)
@@ -392,7 +392,7 @@ AAC and video use system `ffmpeg`/`ffprobe` (runtime-probed; missing binaries gi
 
 ### Recipe 8 — GUI state, dispatch, HTML/local state, accessibility
 
-```ail2
+```ail
 use "std/gui" as gui
 app = gui::gui_app("Demo", {count: 0}, fn(s) => gui::gui_window("Demo", [
   gui::gui_label("count = " + str(s["count"]), {}),
@@ -424,7 +424,7 @@ window (`win32`/`cocoa`/`wayland`/`x11`, auto-selected by OS/display; Cocoa requ
 
 ### Recipe 9 — Tensor graph autograd + SGD
 
-```ail2
+```ail
 use "std/tensor" as t
 xs = t::tensor([4, 1], [0.0, 1.0, 2.0, 3.0])
 ys = t::tensor([4, 1], [1.0, 3.0, 5.0, 7.0])
@@ -452,7 +452,7 @@ probe-only (`tensor_opencl_probe()`) and execution is CPU.
 Requires `tls_cert.pem` and `tls_key.pem` in the planning directory (self-signed cert with SAN matching
 the client URL, e.g. `127.0.0.1`). This is the same shape as Recipe 2 with TLS options:
 
-```ail2
+```ail
 srv = task(fn() => http_serve(18557, req => {status: 200, headers: {"Content-Type": "text/plain"}, body: "secure ok"}, {host: "127.0.0.1", max_requests: 1, timeout_ms: 8000, tls_cert: "tls_cert.pem", tls_key: "tls_key.pem"}))
 url = "https://127.0.0.1:18557/secure"
 resp = loop_while(0, fn(r) => r == 0, fn(r) => when attempt(fn() => http_get(url, {ca_file: "tls_cert.pem"}), e => nil) {
@@ -582,8 +582,8 @@ For any module not listed above, search `docs/STDLIB.md` module table; unknown `
 
 ## 8. Verification checklist before returning code
 
-- [ ] `ail2 check file.ail2` passes (no `E_STATIC` / `E_EFFECT`).
-- [ ] `ail2 run file.ail2` exits 0 and prints the requested output/files.
+- [ ] `ail check file.ail` passes (no `E_STATIC` / `E_EFFECT`).
+- [ ] `ail run file.ail` exits 0 and prints the requested output/files.
 - [ ] Inputs/outputs match the task contract exactly (keys, JSON types, filenames, `DONE` prefix).
 - [ ] Side effects are ordered (`seq`/data dependency); no two independent nodes touch the same file/handle.
 - [ ] Every lambda call uses the exact arity; optional opts are positional (`nil` if unused).
@@ -591,5 +591,5 @@ For any module not listed above, search `docs/STDLIB.md` module table; unknown `
 - [ ] Loops terminate; `loop_while` bodies never accidentally return `nil`.
 - [ ] Module errors are caught with `attempt` only where a fallback is intended; unexpected errors remain visible.
 - [ ] For multi-file tasks, reply with the exact requested format (single fenced ```json mapping filenames to
-      full source, or separate fenced ```ail2 blocks as requested) — no extra prose inside code blocks.
-- [ ] If asked for AOT: `ail2 build file.ail2 -o out` succeeds and running `out` matches `ail2 run file.ail2`.
+      full source, or separate fenced ```ail blocks as requested) — no extra prose inside code blocks.
+- [ ] If asked for AOT: `ail build file.ail -o out` succeeds and running `out` matches `ail run file.ail`.

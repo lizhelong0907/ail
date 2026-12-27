@@ -1,6 +1,6 @@
-# AIL-2 roadmap: closing the Python gap (AI-first)
+# AIL roadmap: closing the Python gap (AI-first)
 
-Goal: make AIL-2 a real replacement for AI-authored automation/data scripts,
+Goal: make AIL a real replacement for AI-authored automation/data scripts,
 without turning it into Python. Keep the plan-graph model, structured JSON
 errors, explicit dataflow/`seq`, deterministic single-file modules, and AOT
 deployment. Work is ordered by how often real scripts hit the missing piece.
@@ -13,8 +13,8 @@ deployment. Work is ordered by how often real scripts hit the missing piece.
 | 4 | Regex + time depth | regex lookahead/lookbehind, named captures/backrefs (`(?P<name>...)`, `(?<name>...)`, `\k<name>`, `named` map, `${name}` replacement); fixed offsets plus IANA TZif time zones (`America/New_York`, DST, `tz_offset`, `date_from_parts({..., tz})`) for format/parts/from_parts | targeted regex/date tests interp + AOT | **Done** (gzip deferred to step 5) |
 | 5 | Crypto + compression suite | pure-Rust AES-128/192/256-GCM + CBC-PKCS7, SHA-512, `ct_equal`, `random_bytes` (OS CSPRNG), zlib/gzip via dynamic system zlib with pure-Rust RFC 1951 inflate + stored-deflate fallback, ZIP archives (`zip_list`/`zip_read`/`zip_extract`/`zip_create`) | known-answer tests (NIST GCM/CBC, SHA-512); Python-generated DEFLATE/zlib/gzip fixtures; `E_CRYPTO`/`E_ZLIB`/`E_ZIP` on invalid data | **Done** |
 | 6 | Streaming/interactive I/O | `file_stat`, `read_bytes_range`, `write_bytes_at`, `read_lines`, `read_stdin_bytes(max)`; `exec_stream`/`sh_stream` with stdin/env/cwd/line callbacks and binary outputs; `http_download` streaming to file + server `body_file` streaming responses | streamed large/binary data and interactive commands without full buffering; interp + AOT tests | **Done** |
-| 7 | Diagnostics/test workflow | JSON errors include transitive `deps` (interp + AOT); `ail2 test <files/dirs>` JSON summary runner; `ail2 fmt [--write|--check]` canonical AST printer; `ail2 repl` line REPL (assignments/expressions/commands); AOT trace via `AIL2_TRACE` JSONL | failing nodes show dependency chain; verify plans run as a suite with summary | **Done** (`docs/TOOLING.md`) |
-| 8 | Modules/packages + migration suite | `use "mod" as alias` namespaces (`alias::name`, multi-alias copies); nearest `ail2.json` manifest deps + `ail2 add` local vendoring; 4 Python/AIL-2 migration pairs with output comparison and report | migration report in `docs/MIGRATION.md`; `examples/migrations/compare.py` matches all JSON outputs | **Done** |
+| 7 | Diagnostics/test workflow | JSON errors include transitive `deps` (interp + AOT); `ail test <files/dirs>` JSON summary runner; `ail fmt [--write|--check]` canonical AST printer; `ail repl` line REPL (assignments/expressions/commands); AOT trace via `AIL_TRACE` JSONL | failing nodes show dependency chain; verify plans run as a suite with summary | **Done** (`docs/TOOLING.md`) |
+| 8 | Modules/packages + migration suite | `use "mod" as alias` namespaces (`alias::name`, multi-alias copies); nearest `ail.json` manifest deps + `ail add` local vendoring; 4 Python/AIL migration pairs with output comparison and report | migration report in `docs/MIGRATION.md`; `examples/migrations/compare.py` matches all JSON outputs | **Done** |
 
 Post-roadmap additions (also completed, with interp + AOT tests):
 - Built-in `https://` TLS client via runtime-pure-Rust TLS 1.3 (was dynamic OpenSSL) (cert/hostname/IP
@@ -46,16 +46,16 @@ Post-roadmap additions (also completed, with interp + AOT tests):
   multi-document streams.
 - **Bundled tzdata**: compressed ~499-zone IANA TZif bundle embedded in the
   runtime so IANA zones work on Windows and hosts without system tzdata
-  (`AIL2_TZ_BUILTIN=1` forces it).
+  (`AIL_TZ_BUILTIN=1` forces it).
 - **Pure-Rust SQLite engine**: built-in SQLite 3 file-format-compatible
   database (multi-page B-trees, overflow pages, autoindexes for PK/UNIQUE,
   `AUTOINCREMENT`/`sqlite_sequence`, type affinity) implemented in Rust with
   no C compiler, no `build.rs`, no amalgamation, and no runtime library; SQL
   subset covers DDL/DML/SELECT/joins/groups/aggregates/expressions/parameters.
 - **Windows TLS self-contained**: OpenSSL 3 DLLs are vendored in
-  `vendor/windows/`, embedded in `ail2.exe` (extracted on startup), copied next
-  to AOT outputs by `ail2 build`, and also auto-discovered from exe dir, PATH,
-  `AIL2_DLL_DIR`, Git for Windows, MSYS2, OpenSSL and Python directories.
+  `vendor/windows/`, embedded in `ail.exe` (extracted on startup), copied next
+  to AOT outputs by `ail build`, and also auto-discovered from exe dir, PATH,
+  `AIL_DLL_DIR`, Git for Windows, MSYS2, OpenSSL and Python directories.
 
 Notes:
 - Step 1 keeps `Bytes` on the existing 0xFFF0 tag via a payload discriminator
@@ -66,4 +66,4 @@ Notes:
   with legacy TLS 1.0/1.1 compatibility-only).
   `sh`/`exec` remain escape hatches, not the target architecture. (Since this
   note was first written, SSH/SFTP, AMQP/Kafka modules and the remote package
-  registry (`ail2 add` URL/registry + `ail2 pack`) have landed.)
+  registry (`ail add` URL/registry + `ail pack`) have landed.)

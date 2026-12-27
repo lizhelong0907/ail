@@ -1,12 +1,12 @@
 [package]
-name = "ail2"
+name = "ail"
 version = "0.1.0"
 edition = "2021"
-description = "AIL-2: plan-graph language for AI (contracts, holes, provenance, parallel by default)"
+description = "AIL: plan-graph language for AI (contracts, holes, provenance, parallel by default)"
 license = "MIT"
 
 [[bin]]
-name = "ail2"
+name = "ail"
 path = "src/main.rs"
 
 [profile.release]

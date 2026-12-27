@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Multi-model AIL-2 vs Python experiment on SiliconFlow-compatible provider APIs.
+"""Multi-model AIL vs Python experiment on SiliconFlow-compatible provider APIs.
 
 Measures: first-attempt success, attempts needed, completion tokens generated.
-Keys are read from ~/.config/ail2/keys.json (never printed).
+Keys are read from ~/.config/ail/keys.json (never printed).
 """
 import json, os, pathlib, re, shutil, subprocess, sys, time, urllib.request, urllib.error
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-AIL2 = ROOT / "target" / "release" / "ail2"
-KEYS = json.load(open(os.path.expanduser("~/.config/ail2/keys.json")))
+AIL = ROOT / "target" / "release" / "ail"
+KEYS = json.load(open(os.path.expanduser("~/.config/ail/keys.json")))
 OUT_JSON = ROOT / "experiment" / "multi_model_results.json"
 LOG = ROOT / "experiment" / "multi_model.log"
 
@@ -19,8 +19,8 @@ MODELS = [
     {"name": "MiniMax-M3.1-Flash", "base": "https://api.minimax.chat/v1", "provider": "minimax"},
 ]
 
-AIL2_SYSTEM = """You write AIL-2 programs. AIL-2 is a plan-graph language.
-AIL-2 is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. Ideas that would make AIL-2 genuinely stronger are welcome (mention them outside the code block).
+AIL_SYSTEM = """You write AIL programs. AIL is a plan-graph language.
+AIL is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. Ideas that would make AIL genuinely stronger are welcome (mention them outside the code block).
 Syntax cheat sheet:
 - A program is a list of line nodes: `name = expr` or `name: contract = expr`. A bare expression line like `verify(...)` or `print(...)` is allowed.
 - Lambdas: `x => expr` or `(a, b) => expr`. Local binding: `let x = expr in body`.
@@ -39,7 +39,7 @@ print(json(rows))
 ```
 Return ONLY the complete program inside one fenced code block. No explanation."""
 
-AIL2_COMPACT_SYSTEM = """You write AIL-2 (plan-graph language). AIL-2 is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. Ideas that would make AIL-2 genuinely stronger are welcome (mention them outside the code block).
+AIL_COMPACT_SYSTEM = """You write AIL (plan-graph language). AIL is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. Ideas that would make AIL genuinely stronger are welcome (mention them outside the code block).
 Program: lines `name = expr`; bare calls allowed. Lambdas: `x => e` or `(a, b) => e`.
 No if: `when x { pat if guard => e, _ => e }`; patterns: literals, `_`, `x`, `x: number`, `[a,b]`, `{k:p}`.
 Index `xs[0]`, `m["k"]`; lists `[1,2]`, maps `{k: v}`; ops `+ - * / % == != < <= > >= && || !` (`and or not`).
@@ -47,8 +47,8 @@ Builtins: len str int json parse_json range sum map filter fold all any sort min
 `verify(cond, msg)` fails if false. Dataflow orders effects: after `w = write_file(p, t)` read `w`, never the original `p` (else `E_EFFECT`).
 Return ONLY the full program in one fenced code block."""
 
-AIL2_SYSTEM_OLD = AIL2_SYSTEM.replace("put(m, k, v), merge(m1, m2, ...), entries(m), values(m), get_or(m, k, default), update(m, k, default, (v) => ...), fold_while(xs, init, (acc, x) => ...) (return continue(acc) or stop(value)), ", "")
-AIL2_COMPACT_SYSTEM_OLD = AIL2_COMPACT_SYSTEM.replace(" put merge entries values get_or update stop continue fold_while", "")
+AIL_SYSTEM_OLD = AIL_SYSTEM.replace("put(m, k, v), merge(m1, m2, ...), entries(m), values(m), get_or(m, k, default), update(m, k, default, (v) => ...), fold_while(xs, init, (acc, x) => ...) (return continue(acc) or stop(value)), ", "")
+AIL_COMPACT_SYSTEM_OLD = AIL_COMPACT_SYSTEM.replace(" put merge entries values get_or update stop continue fold_while", "")
 
 PY_SYSTEM = "You write Python 3 programs using only the standard library. Return ONLY the complete program inside one fenced code block. No explanation."
 
@@ -172,10 +172,10 @@ def validate(task_id, code, lang, exit_code, stdout, stderr):
 def run_program(task_id, lang, code, workdir):
     setup_workspace()
     workdir.mkdir(parents=True, exist_ok=True)
-    if lang == "ail2":
-        path = workdir / "plan.ail2"
+    if lang == "ail":
+        path = workdir / "plan.ail"
         path.write_text(code)
-        cmd = [str(AIL2), "run", str(path)]
+        cmd = [str(AIL), "run", str(path)]
     else:
         path = workdir / "task.py"
         path.write_text(code)
@@ -187,7 +187,7 @@ def run_program(task_id, lang, code, workdir):
         return 124, "", "timeout"
 
 def run_case(model, task, lang, workdir, compact_prompt=False, old_builtins=False):
-    system = ((AIL2_COMPACT_SYSTEM_OLD if old_builtins else AIL2_COMPACT_SYSTEM) if compact_prompt else (AIL2_SYSTEM_OLD if old_builtins else AIL2_SYSTEM)) if lang == "ail2" else PY_SYSTEM
+    system = ((AIL_COMPACT_SYSTEM_OLD if old_builtins else AIL_COMPACT_SYSTEM) if compact_prompt else (AIL_SYSTEM_OLD if old_builtins else AIL_SYSTEM)) if lang == "ail" else PY_SYSTEM
     messages = [{"role": "system", "content": system}, {"role": "user", "content": task["prompt"]}]
     attempts = 0
     completion_tokens = 0
@@ -235,7 +235,7 @@ def run_case(model, task, lang, workdir, compact_prompt=False, old_builtins=Fals
 
 def main():
     limit = None
-    langs = ("ail2", "python")
+    langs = ("ail", "python")
     out_path = OUT_JSON
     models = MODELS
     if "--limit" in sys.argv:

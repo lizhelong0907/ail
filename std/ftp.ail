@@ -1,0 +1,120 @@
+# std/ftp.ail — self-hosted FTP client (passive mode; plain TCP, or implicit TLS with tls: "tls").
+#   use "std/ftp" as f
+#   s = f::ftp_connect({host, port?: 21, user?: "anonymous", pass?: "anonymous@", tls?: "none"|"tls", ca_file?, timeout_ms?})
+#   f::ftp_pwd(s) -> string,  f::ftp_cwd(s, dir), f::ftp_cdup(s), f::ftp_mkd(s, dir) -> path,
+#   f::ftp_rmd(s, dir), f::ftp_size(s, remote) -> bytes, f::ftp_dele(s, remote),
+#   f::ftp_rename(s, from, to), f::ftp_quit(s)
+#   f::ftp_list(s, path?) -> [{name, size, dir, raw}]
+#   f::ftp_retr(s, remote) -> bytes,  f::ftp_stor(s, remote, data) -> {ok: true, size}
+# Errors: fail(..., "ftp") -> E_FTP.
+
+ftp_drop = (s, n) => let b = bytes_from_text(s) in bytes_to_text_lossy(bytes_slice(b, n, len(b)))
+ftp_strip_cr = s => when endswith(s, "\r") { true => let b = bytes_from_text(s) in bytes_to_text_lossy(bytes_slice(b, 0, len(b) - 1)), _ => s }
+
+ftp_line = (h, tmo) => when loop_while(buf_new(0), fn(b) => true, fn(b) => when net_read(h, 1, {timeout_ms: tmo}) {
+  raw => when len(raw) {
+    0 => stop("eof"),
+    _ => when bytes_to_ints(raw) {
+      [c] => when c {
+        10 => stop(bytes_to_text(buf_slice(b, 0, len(buf_to_bytes(b)) - 1))),
+        _ => continue(buf_push(b, c))
+      }
+    }
+  }
+}) { line => line }
+
+ftp_reply = (h, tmo) => when ftp_line(h, tmo) {
+  "eof" => fail("ftp: connection closed by server", "ftp"),
+  raw => let line = ftp_strip_cr(raw) in let b = bytes_from_text(line) in let code = int(bytes_to_text(bytes_slice(b, 0, 3))) in let sep = bytes_to_text(bytes_slice(b, 3, 4)) in let rest = ftp_drop(line, 4) in when sep {
+    "-" => ftp_multi_loop(h, tmo, code, [line]),
+    _ => {code: code, text: rest, lines: [line]}
+  }
+}
+
+ftp_multi_loop = (h, tmo, code, lines) => when ftp_line(h, tmo) {
+  "eof" => fail("ftp: connection closed in multi-line reply", "ftp"),
+  raw => let line = ftp_strip_cr(raw) in let prefix = ftp_drop(line, 0) in when startswith(line, str(code) + " ") {
+    true => let all = flat_map([lines, [line]], fn(x) => x) in {code: code, text: join("\n", all), lines: all},
+    _ => ftp_multi_loop(h, tmo, code, flat_map([lines, [line]], fn(x) => x))
+  }
+}
+
+ftp_send = (s, text) => when net_write(s["h"], text + "\r\n", {timeout_ms: s["tmo"]}) { _ => true }
+ftp_cmd = (s, text) => when ftp_send(s, text) { _ => ftp_reply(s["h"], s["tmo"]) }
+
+ftp_need = (s, text, want) => when ftp_cmd(s, text) {
+  r => when r["code"] == want { true => r, _ => fail("ftp: " + str(r["code"]) + " for `" + text + "`: " + r["text"], "ftp") }
+}
+
+ftp_quote = text => let parts = split(text, "\"") in when len(parts) >= 3 { true => parts[1], _ => "" }
+
+ftp_connect = cfg => let host = cfg["host"] in let port = get_or(cfg, "port", 21) in let tmo = get_or(cfg, "timeout_ms", 15000) in let tls = get_or(cfg, "tls", "none") in let tcp = net_tcp_connect(host, port, {timeout_ms: tmo}) in let h = when tls { "tls" => net_tls_connect(tcp, host, cfg), _ => tcp } in let s0 = {h: h, host: host, tmo: tmo} in let greet = ftp_reply(h, tmo) in let s = when greet["code"] == 220 { true => s0, _ => fail("ftp: bad greeting: " + greet["text"], "ftp") } in let user = get_or(cfg, "user", "anonymous") in let pass = get_or(cfg, "pass", "anonymous@") in let ur = ftp_cmd(s, "USER " + user) in let lr = when ur["code"] == 230 { true => ur, _ => ftp_need(s, "PASS " + pass, 230) } in merge(s, {greeting: greet["text"]})
+
+ftp_pwd = s => when ftp_need(s, "PWD", 257) { r => let p = ftp_quote(r["text"]) in when p == "" { true => r["text"], _ => p } }
+
+ftp_cwd = (s, dir) => when ftp_need(s, "CWD " + dir, 250) { _ => true }
+ftp_cdup = s => when ftp_need(s, "CDUP", 250) { _ => true }
+
+ftp_mkd = (s, dir) => when ftp_need(s, "MKD " + dir, 257) { r => let p = ftp_quote(r["text"]) in when p == "" { true => dir, _ => p } }
+
+ftp_rmd = (s, dir) => when ftp_need(s, "RMD " + dir, 250) { _ => true }
+ftp_dele = (s, remote) => when ftp_need(s, "DELE " + remote, 250) { _ => true }
+
+ftp_rename = (s, from, to) => let a = ftp_need(s, "RNFR " + from, 350) in let b = ftp_need(s, "RNTO " + to, 250) in true
+
+ftp_size = (s, remote) => when ftp_need(s, "SIZE " + remote, 213) { r => int(trim(r["text"])) }
+
+ftp_type_i = s => when ftp_need(s, "TYPE I", 200) { _ => true }
+
+ftp_pasv = s => when ftp_need(s, "PASV", 227) {
+  r => let parts = split(r["text"], "(") in when len(parts) >= 2 {
+    true => let inner = split(parts[1], ")")[0] in let nums = map(split(inner, ","), fn(x) => int(trim(x))) in when len(nums) >= 6 {
+      true => {host: s["host"], port: nums[4] * 256 + nums[5]},
+      _ => fail("ftp: bad PASV reply " + r["text"], "ftp")
+    },
+    _ => fail("ftp: bad PASV reply " + r["text"], "ftp")
+  }
+}
+
+ftp_parse_line = line => let t = filter(split(trim(line), " "), fn(x) => x != "") in when len(t) >= 9 {
+  true => let kind = bytes_to_text_lossy(bytes_slice(bytes_from_text(t[0]), 0, 1)) in when kind {
+    "d" => {name: join(" ", slice(t, 8, len(t))), size: 0, dir: true, raw: line},
+    _ => {name: join(" ", slice(t, 8, len(t))), size: int(t[4]), dir: false, raw: line}
+  },
+  _ => {name: trim(line), size: 0, dir: false, raw: line}
+}
+
+ftp_data_open = (s, cmd) => let p = ftp_pasv(s) in let dc = net_tcp_connect(p["host"], p["port"], {timeout_ms: s["tmo"]}) in let sent = ftp_send(s, cmd) in let first = ftp_reply(s["h"], s["tmo"]) in when first["code"] == 150 or first["code"] == 125 {
+  true => {ok: true, dc: dc, first: first},
+  _ => let c = net_close(dc) in {ok: false, dc: dc, first: first}
+}
+
+ftp_data_finish = (s, dc) => let c = net_close(dc) in ftp_reply(s["h"], s["tmo"])
+
+ftp_list = (s, path) => let cmd = when path == "" { true => "LIST", _ => "LIST " + path } in let op = ftp_data_open(s, cmd) in when op["ok"] {
+  true => let raw = net_read_all(op["dc"], {timeout_ms: s["tmo"]}) in let fin = ftp_data_finish(s, op["dc"]) in when fin["code"] == 226 or fin["code"] == 250 {
+    true => map(filter(split(bytes_to_text_lossy(raw), "\r\n"), fn(l) => len(l) > 0), ftp_parse_line),
+    _ => fail("ftp: " + fin["text"], "ftp")
+  },
+  _ => fail("ftp: " + op["first"]["text"], "ftp")
+}
+
+ftp_nlst = (s, path) => map(ftp_list(s, path), fn(e) => e["name"])
+
+ftp_retr = (s, remote) => let op = ftp_data_open(s, "RETR " + remote) in when op["ok"] {
+  true => let raw = net_read_all(op["dc"], {timeout_ms: s["tmo"]}) in let fin = ftp_data_finish(s, op["dc"]) in when fin["code"] == 226 or fin["code"] == 250 {
+    true => raw,
+    _ => fail("ftp: " + fin["text"], "ftp")
+  },
+  _ => fail("ftp: " + op["first"]["text"], "ftp")
+}
+
+ftp_stor = (s, remote, data) => let bs = when type(data) { "bytes" => data, _ => bytes_from_text(str(data)) } in let ti = ftp_type_i(s) in let op = ftp_data_open(s, "STOR " + remote) in when op["ok"] {
+  true => let w = net_write(op["dc"], bs, {timeout_ms: s["tmo"]}) in let fin = ftp_data_finish(s, op["dc"]) in when fin["code"] == 226 or fin["code"] == 250 {
+    true => {ok: true, size: len(bs)},
+    _ => fail("ftp: " + fin["text"], "ftp")
+  },
+  _ => fail("ftp: " + op["first"]["text"], "ftp")
+}
+
+ftp_quit = s => let q = attempt(fn() => ftp_cmd(s, "QUIT"), e => {code: 221, text: ""}) in let c = net_close(s["h"]) in true

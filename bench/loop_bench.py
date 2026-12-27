@@ -2,10 +2,10 @@
 """Microbenchmark interpreter loop_while register fast paths.
 
 Usage:
-  python3 bench/loop_bench.py --bin target/release/ail2 --runs 7 [--json out.json] [--aot]
+  python3 bench/loop_bench.py --bin target/release/ail --runs 7 [--json out.json] [--aot]
 
-Each workload runs as a fresh `ail2 run` process; times are process-inclusive ms (median of runs).
-With --aot, each plan is also AOT-compiled with the same binary (`ail2 build`) and timed.
+Each workload runs as a fresh `ail run` process; times are process-inclusive ms (median of runs).
+With --aot, each plan is also AOT-compiled with the same binary (`ail build`) and timed.
 """
 import argparse, json, os, statistics, subprocess, tempfile, time
 
@@ -29,7 +29,7 @@ def timed(cmd):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default="target/release/ail2")
+    ap.add_argument("--bin", default="target/release/ail")
     ap.add_argument("--runs", type=int, default=7)
     ap.add_argument("--json")
     ap.add_argument("--aot", action="store_true")
@@ -37,7 +37,7 @@ def main():
     rows = []
     with tempfile.TemporaryDirectory() as td:
         for name, src in CASES.items():
-            plan = os.path.join(td, name + ".ail2")
+            plan = os.path.join(td, name + ".ail")
             with open(plan, "w") as f:
                 f.write(src)
             vals, outs = [], set()
