@@ -1517,3 +1517,84 @@ vorbis_decode = bytes => (
     }
   )}
 )
+
+# ---- AAC via system ffmpeg (probed at runtime; no build-time dependency) ----
+#   au::aac_encode(audio, opts?) -> bytes
+#     opts: {bitrate?: bits/s (default 128000), mux?: "m4a" (default) | "adts"}
+#   au::aac_decode(bytes) -> audio (16-bit PCM normalized via internal WAV decode)
+# Missing ffmpeg or codec failures raise E_AUDIO; temp files are always cleaned up.
+
+_au_tmp = suffix => join_path(temp_dir(), "ail2_audio_" + uuid() + suffix)
+
+_au_cleanup = paths => fold(paths, nil, fn(acc, p) => (let _ = attempt(fn() => remove_file(p), fn(_) => nil) in acc))
+
+_au_ffmpeg = (who, args, cleanup, read_out) => (
+  let r = attempt(fn() => (
+    let x = exec("ffmpeg", args) in
+    when x["code"] == 0 {
+      true => read_out(),
+      false => fail(who + ": ffmpeg exited " + str(x["code"]) + ": " + trim(x["err"]), "audio")
+    }
+  ), e => {__err__: e}) in
+  let _ = _au_cleanup(cleanup) in
+  when r {
+    m: map => when has(m, "__err__") {
+      true => (
+        let e = m["__err__"] in
+        when e["code"] == "E_IO" {
+          true => fail(who + ": cannot run ffmpeg (install ffmpeg): " + e["msg"], "audio"),
+          false => fail(e["msg"], {code: e["code"], data: e["data"]})
+        }
+      ),
+      false => r
+    },
+    _ => r
+  }
+)
+
+aac_encode = (audio, opts) => (
+  let a = _audio_check(audio, "aac_encode") in
+  let o = when opts {
+    nil => {},
+    m: map => m,
+    _ => fail("aac_encode: opts must be a map", "audio")
+  } in
+  let br = get_or(o, "bitrate", 128000) in
+  let mux = get_or(o, "mux", "m4a") in
+  let okbr = when br { n: number => n >= 8000 and n <= 512000 and floor(n) == n, _ => false } in
+  let okmux = mux == "m4a" or mux == "adts" in
+  let _ = when okbr { true => nil, false => fail("aac_encode: bitrate must be an integer in 8000..512000", "audio") } in
+  let _ = when okmux { true => nil, false => fail("aac_encode: mux must be \"m4a\" or \"adts\"", "audio") } in
+  let wavp = _au_tmp(".wav") in
+  let outp = _au_tmp(when mux == "adts" { true => ".aac", false => ".m4a" }) in
+  let _ = write_bytes(wavp, wav_encode16(a)) in
+  let brs = str(floor(br)) in
+  let args = when mux == "adts" {
+    true => ["-hide_banner", "-loglevel", "error", "-y", "-i", wavp, "-c:a", "aac", "-b:a", brs, "-f", "adts", outp],
+    false => ["-hide_banner", "-loglevel", "error", "-y", "-i", wavp, "-c:a", "aac", "-b:a", brs, "-movflags", "+faststart", outp]
+  } in
+  _au_ffmpeg("aac_encode", args, [wavp, outp], fn() => when file_exists(outp) {
+    true => read_bytes(outp),
+    false => fail("aac_encode: ffmpeg produced no output", "audio")
+  })
+)
+
+aac_decode = bytes => (
+  when len(bytes) < 4 {
+    true => fail("aac_decode: empty or truncated AAC data", "audio"),
+    false => (
+      let inp = _au_tmp(".aac") in
+      let outp = _au_tmp(".wav") in
+      let _ = write_bytes(inp, bytes) in
+      let args = ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-vn", "-f", "wav", "-acodec", "pcm_s16le", outp] in
+      _au_ffmpeg("aac_decode", args, [inp, outp], fn() => when file_exists(outp) {
+        true => (
+          let wav = read_bytes(outp) in
+          let d = wav_decode(wav) in
+          {rate: d["rate"], channels: d["channels"], bits: 16, samples: d["samples"]}
+        ),
+        false => fail("aac_decode: ffmpeg produced no audio (not a valid AAC stream?)", "audio")
+      })
+    )
+  }
+)

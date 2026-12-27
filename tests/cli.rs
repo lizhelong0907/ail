@@ -9160,3 +9160,89 @@ print("ffinested-ok")
     assert_eq!(aout.status.code(), Some(0), "ffinested AOT stderr: {}", String::from_utf8_lossy(&aout.stderr));
     assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "ffinested interp/AOT parity");
 }
+
+#[test]
+fn aac_audio_and_video_modules_work_in_interp_and_aot() {
+    if Command::new("ffmpeg").arg("-version").output().map(|o| !o.status.success()).unwrap_or(true)
+        || Command::new("ffprobe").arg("-version").output().map(|o| !o.status.success()).unwrap_or(true)
+    {
+        eprintln!("skipping AAC/video test: ffmpeg/ffprobe not available");
+        return;
+    }
+    let dir = tmp_dir("media");
+    let src = r##"use "std/audio" as au
+use "std/video" as vid
+tone = au::audio_tone(8000, 440, 0.2, 0.5)
+m4a = au::aac_encode(tone, nil)
+adts = au::aac_encode(tone, {mux: "adts"})
+m4ad = au::aac_decode(m4a)
+adtsd = au::aac_decode(adts)
+ext_aac = au::aac_decode(read_bytes("__M4A__"))
+aac_ok = verify(
+  type(m4a) == "bytes" and type(adts) == "bytes" and len(m4a) > 500 and len(adts) > 500
+  and m4ad["rate"] == 8000 and m4ad["channels"] == 1 and len(m4ad["samples"]) >= 1600
+  and abs(au::audio_rms(m4ad) - 0.35) < 0.15 and au::audio_peak(m4ad) > 0.2
+  and adtsd["rate"] == 8000 and adtsd["channels"] == 1 and len(adtsd["samples"]) >= 1600
+  and abs(au::audio_rms(adtsd) - 0.35) < 0.15
+  and ext_aac["rate"] == 8000 and ext_aac["channels"] == 1 and au::audio_peak(ext_aac) > 0.1
+  and attempt(fn() => au::aac_decode(bytes_from_ints([1, 2, 3, 4])), e => e["code"]) == "E_AUDIO"
+  and attempt(fn() => au::aac_encode(tone, {bitrate: 10}), e => e["code"]) == "E_AUDIO"
+  and attempt(fn() => au::aac_encode(tone, {mux: "wav"}), e => e["code"]) == "E_AUDIO",
+  "aac codec"
+)
+mp4 = read_bytes("__MP4__")
+p = vid::video_probe(mp4)
+dec = vid::video_decode(mp4, nil)
+dec2 = vid::video_decode(mp4, {max_frames: 2})
+px = bytes_to_ints(bytes_slice(dec["frames"][0], 0, 4))
+probe_ok = verify(
+  p["width"] == 8 and p["height"] == 8 and abs(p["fps"] - 10) < 0.01 and p["codec"] == "h264"
+  and p["duration_ms"] >= 250 and p["duration_ms"] <= 400 and len(p["streams"]) >= 2
+  and contains(p["format"], "mp4")
+  and dec["width"] == 8 and dec["height"] == 8 and len(dec["frames"]) == 3
+  and all(dec["frames"], fn(fr) => type(fr) == "bytes" and len(fr) == 256)
+  and px[0] > 200 and px[1] < 80 and px[2] < 80 and px[3] > 200
+  and len(dec2["frames"]) == 2,
+  "video probe/decode"
+)
+red = bytes_from_ints(flat_map(range(16), fn(_) => [255, 0, 0, 255]))
+green = bytes_from_ints(flat_map(range(16), fn(_) => [0, 255, 0, 255]))
+ve = vid::video_encode({width: 4, height: 4, fps: 10, frames: [red, green]}, nil)
+vp = vid::video_probe(ve)
+vd = vid::video_decode(ve, nil)
+vpx = bytes_to_ints(bytes_slice(vd["frames"][0], 0, 4))
+enc_ok = verify(
+  type(ve) == "bytes" and len(ve) > 200 and vp["width"] == 4 and vp["height"] == 4
+  and len(vp["streams"]) >= 1 and len(vd["frames"]) == 2
+  and vpx[0] > 150 and vpx[1] < 120 and vpx[2] < 120
+  and attempt(fn() => vid::video_encode({width: 4, height: 4, fps: 10, frames: []}, nil), e => e["code"]) == "E_VIDEO"
+  and attempt(fn() => vid::video_encode({width: 4, height: 4, fps: 10, frames: [bytes_from_ints([1, 2])]}, nil), e => e["code"]) == "E_VIDEO"
+  and attempt(fn() => vid::video_encode({width: 4, height: 4, fps: 10, frames: [red]}, {codec: "no_such_codec_xyz"}), e => e["code"]) == "E_VIDEO",
+  "video encode"
+)
+ea = vid::video_extract_audio(mp4)
+audio_ok = verify(
+  ea["rate"] == 8000 and ea["channels"] == 1 and ea["bits"] == 16 and len(ea["samples"]) >= 1000
+  and au::audio_rms(ea) > 0.02
+  and attempt(fn() => vid::video_extract_audio(ve), e => e["code"]) == "E_VIDEO"
+  and attempt(fn() => vid::video_probe(bytes_from_ints([1, 2, 3, 4])), e => e["code"]) == "E_VIDEO"
+  and attempt(fn() => vid::video_decode(bytes_from_ints([1, 2, 3, 4]), nil), e => e["code"]) == "E_VIDEO"
+  and attempt(fn() => vid::video_decode(mp4, {max_frames: 0}), e => e["code"]) == "E_VIDEO",
+  "video extract/errors"
+)
+print("media-ok", aac_ok, probe_ok, enc_ok, audio_ok)
+"##;
+    let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let src = src
+        .replace("__M4A__", fixdir.join("sample.m4a").to_str().unwrap())
+        .replace("__MP4__", fixdir.join("sample.mp4").to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "media interp failed: {ierr}");
+    assert!(iout.contains("media-oktruetruetruetrue"), "media stdout: {iout}");
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "media AOT build failed: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(0), "media AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "media interp/AOT mismatch");
+}

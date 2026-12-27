@@ -2,6 +2,26 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Multimedia: AAC audio and video module (`std/video.ail2`)
+- `std/audio`: added `aac_encode(audio, opts)` / `aac_decode(bytes)` via system `ffmpeg` (runtime-probed,
+  no Cargo/build dependency): M4A (default, `movflags +faststart`) or ADTS (`mux:"adts"`), bitrate
+  8000..512000 (default 128000), 16-bit PCM normalized decode; uuid temp files in `temp_dir()` always
+  cleaned on success and error; missing ffmpeg or bad stream -> `E_AUDIO`.
+- New `std/video.ail2` embedded in `main.rs` (`STD_VIDEO`): `video_probe(bytes)` (ffprobe JSON ->
+  `{format, duration_ms, streams: [{index, codec_type, codec, width, height, fps, sample_rate,
+  channels, duration_ms}], width, height, fps, codec}`), `video_decode(bytes, opts)` (rawvideo RGBA ->
+  `{width, height, fps, duration_ms, frames: [bytes]}`; `max_frames`), `video_encode({width,height,fps,
+  frames}, opts)` (rawvideo -> MP4, default libx264 with runtime fallback to mpeg4, `codec`/`container`
+  options), `video_extract_audio(bytes)` (ffmpeg PCM16 WAV -> normalized audio). All temp files cleaned;
+  missing ffmpeg/ffprobe or invalid streams -> `E_VIDEO`.
+- Added `E_VIDEO` to `src/errors.rs` (media category, exit 13) and `fail(..., "video")` mapping; error
+  registry coverage test picks it up automatically.
+- Added tiny committed fixtures `tests/fixtures/sample.m4a` (1926 B) and `sample.mp4` (3568 B, 8x8
+  h264 + AAC); new test `aac_audio_and_video_modules_work_in_interp_and_aot` covers encode/decode/
+  probe/frames/max_frames/extract_audio/error paths and interp/AOT parity, skipping clearly when
+  ffmpeg/ffprobe are unavailable.
+- Docs: STDLIB audio/video rows, AI_PROMPT module list; gap checklist #9 updated.
+
 ### FFI completeness (nested structs/unions, bitfields, variadic callbacks)
 - `ffi_struct(name, fields, is_union?)` now accepts an optional `is_union` boolean (no new builtin;
   total remains 358). Union layout overlays members at offset 0 with max size/alignment; map encoding

@@ -77,6 +77,7 @@ pub const ALL: &[ErrorInfo] = &[
     ErrorInfo { code: "E_UNBOUND", exit_code: 13, category: "core", summary: "Reference to an unbound name" },
     ErrorInfo { code: "E_USER", exit_code: 13, category: "core", summary: "User-defined failure from fail()" },
     ErrorInfo { code: "E_VERIFY", exit_code: 10, category: "core", summary: "verify() assertion failed" },
+    ErrorInfo { code: "E_VIDEO", exit_code: 13, category: "media", summary: "Video probe, decode, or encode error" },
     ErrorInfo { code: "E_WS", exit_code: 13, category: "net", summary: "WebSocket protocol or connection error" },
     ErrorInfo { code: "E_XML", exit_code: 13, category: "data", summary: "XML parse or query error" },
     ErrorInfo { code: "E_YAML", exit_code: 13, category: "data", summary: "YAML parse or write error" },
