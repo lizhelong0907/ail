@@ -20,7 +20,18 @@ One binary, no runtime dependencies for the core language (no SQLite/OpenSSL/Pyt
 
 `install.sh` defaults to `~/.local/bin/ail` (or `/usr/local/bin/ail` as root), downloads the release archive,
 verifies `SHA256SUMS`, installs atomically and checks `ail --version`; use `--prefix DIR` or
-`AIL_INSTALL_DIR` to change location, `--help` for all options. Windows uses the release `ail.exe` zip.
+`AIL_INSTALL_DIR` to change location, `--help` for all options.
+
+Windows (PowerShell 5.1+ / 7+; installs `%LOCALAPPDATA%\ail\bin\ail.exe` and updates user PATH):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Local
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.0
+```
+
+`install.ps1` supports `-Help`, `-Local [BINARY]`, `-Binary PATH`, `-Source`, `-InstallDir`/`-Prefix`,
+`-Sha256`, `-ReleaseUrl` and `-NoPath`; it verifies `SHA256SUMS` and uses .NET SHA256/ZipFile for
+compatibility with stock Windows PowerShell.
 
 Optional capabilities dynamically probe their external tools at runtime (only install them if you use them):
 ffmpeg/ffprobe (AAC/video), libwebp (WebP), libffi (FFI/native GUI), libX11 or libwayland-client (native GUI),

@@ -66,11 +66,11 @@ jobs:
           cd artifacts
           sha256sum ail-* > SHA256SUMS
           cat SHA256SUMS
-      - name: Include installer
-        run: cp install.sh artifacts/install.sh
+      - name: Include installers
+        run: cp install.sh install.ps1 artifacts/
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd artifacts
-          gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes ail-* SHA256SUMS install.sh
+          gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes ail-* SHA256SUMS install.sh install.ps1

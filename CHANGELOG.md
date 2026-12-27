@@ -14,6 +14,13 @@
   the repo and attaches `install.sh` to GitHub Releases.
 - Verified: local install, simulated release archive + SHA256SUMS over `file://`, tampered `--sha256` rejection;
   `sh -n install.sh` clean.
+- Added `install.ps1` for Windows (Windows PowerShell 5.1+ / 7+): `-Local [BINARY]`, `-Binary`, `-Source`,
+  `-Version`, `-Prefix`/`-InstallDir`, `-Sha256`, `-ReleaseUrl`, `-NoPath`, `-Help`; downloads
+  `ail-vX.Y.Z-windows-x86_64.zip`, verifies `SHA256SUMS` using .NET `SHA256` (stock PS 5.1 in the test VM lacked
+  `Get-FileHash`), extracts with .NET `ZipFile` (also avoids missing `Expand-Archive`), installs atomically to
+  `%LOCALAPPDATA%\ail\bin\ail.exe`, verifies `ail.exe --version` and updates the user PATH (unless `-NoPath`).
+  Tested with real Windows PowerShell interop: `-Help`, `-Local`, simulated release zip+checksums via `file://`,
+  and tampered `-Sha256` rejection; release workflow now attaches both `install.sh` and `install.ps1`.
 
 ### Renamed command and file extension to `ail` / `.ail`
 - Dropped the legacy "2" suffix across user-facing naming: Cargo package/binary is `ail` (`ail --version` prints
