@@ -18,8 +18,10 @@
 #   img::gif_decode(bytes) -> image               (GIF87a/89a first frame; palette/LZW/transparency/interlace)
 #   img::gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]  (composited animation frames)
 #   img::gif_encode(im) -> bytes                  (exact palette when <=256 colors, else 3-3-2 palette)
-#   img::jpeg_decode(bytes) -> image              (baseline 8-bit gray / YCbCr JPEG; Huffman + IDCT, 4:4:4/4:2:0, restart markers)
+#   img::jpeg_decode(bytes) -> image              (baseline 8-bit gray / YCbCr JPEG; Huffman + IDCT, 4:4:4/4:2:2/4:2:0, restart markers)
 #   img::jpeg_encode(im) -> bytes                 (baseline 4:4:4 JPEG, standard Huffman tables, quant=1, quality ~lossless)
+#   img::jpeg_encode422(im) -> bytes              (baseline 4:2:2: Y 2x1, chroma 1x1, box-averaged chroma)
+#   img::jpeg_encode420(im) -> bytes              (baseline 4:2:0: Y 2x2, chroma 1x1, box-averaged chroma)
 #   img::image_encode(im, "png"|"bmp"|"ppm"|"gif"|"jpeg") -> bytes
 #   img::image_decode(bytes) -> image             (auto-detects PNG/BMP/GIF/JPEG/PPM magic)
 # Errors: fail(..., "image") -> E_IMAGE; bad arguments -> E_ARGS/E_TYPE.
@@ -634,7 +636,9 @@ image_encode = (im, format) => when format {
   f if f == "ppm" or f == "PPM" => ppm_encode(im),
   f if f == "gif" or f == "GIF" => gif_encode(im),
   f if f == "jpeg" or f == "JPEG" or f == "jpg" or f == "JPG" => jpeg_encode(im),
-  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/ppm/gif/jpeg)", "image")
+  f if f == "jpeg422" or f == "jpg422" => jpeg_encode422(im),
+  f if f == "jpeg420" or f == "jpg420" => jpeg_encode420(im),
+  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/ppm/gif/jpeg/jpeg422/jpeg420)", "image")
 }
 
 image_decode = data => (
@@ -1462,13 +1466,50 @@ _jpg_enc_buf_u16 = (buf, n) => (
 
 _jpg_enc_buf_list = (buf, xs) => fold(xs, buf, fn(bb, x) => (let _ = buf_push(bb, x) in bb))
 
-jpeg_encode = im => (
+_jpg_enc_yblock = (W, H, pix, x0, y0) => flat_map(range(64), fn(i) => (
+  let bx = i % 8 in
+  let by = floor(i / 8) in
+  let x = x0 + bx in
+  let y = y0 + by in
+  let xc = when x >= W { true => W - 1, false => x } in
+  let yc = when y >= H { true => H - 1, false => y } in
+  let o = (yc * W + xc) * 4 in
+  let r = pix[o] in
+  let g = pix[o + 1] in
+  let b = pix[o + 2] in
+  0.299 * r + 0.587 * g + 0.114 * b
+))
+
+_jpg_enc_cblock = (W, H, pix, x0, y0, hs, vs, is_cr) => flat_map(range(64), fn(i) => (
+  let cx = i % 8 in
+  let cy = floor(i / 8) in
+  let ss = map(range(hs * vs), fn(k) => (
+    let dx = k % hs in
+    let dy = floor(k / hs) in
+    let x = x0 + cx * hs + dx in
+    let y = y0 + cy * vs + dy in
+    let xc = when x >= W { true => W - 1, false => when x < 0 { true => 0, false => x } } in
+    let yc = when y >= H { true => H - 1, false => when y < 0 { true => 0, false => y } } in
+    let o = (yc * W + xc) * 4 in
+    [pix[o], pix[o + 1], pix[o + 2]]
+  )) in
+  let n = hs * vs in
+  let r = sum(map(ss, fn(c) => c[0])) / n in
+  let g = sum(map(ss, fn(c) => c[1])) / n in
+  let b = sum(map(ss, fn(c) => c[2])) / n in
+  when is_cr {
+    true => 0.5 * r - 0.418688 * g - 0.081312 * b + 128.0,
+    false => -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0
+  }
+))
+
+_jpeg_encode_mode = (im, hs, vs) => (
   let img = _img_check(im, "jpeg_encode") in
   let W = img["w"] in
   let H = img["h"] in
   let pix = img["pix"] in
-  let mcols = floor((W + 7) / 8) in
-  let mrows = floor((H + 7) / 8) in
+  let mcols = floor((W + 8 * hs - 1) / (8 * hs)) in
+  let mrows = floor((H + 8 * vs - 1) / (8 * vs)) in
   let cosmat = _img_jpg_cosmat() in
   let dc_counts = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0] in
   let dc_vals = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] in
@@ -1482,47 +1523,18 @@ jpeg_encode = im => (
   let _ = loop_while(0, fn(mi) => mi < mcols * mrows, fn(mi) => (
     let mx = mi % mcols in
     let my = floor(mi / mcols) in
-    let yvals = flat_map(range(64), fn(i) => (
-      let bx = i % 8 in
-      let by = floor(i / 8) in
-      let x = mx * 8 + bx in
-      let y = my * 8 + by in
-      let xc = when x >= W { true => W - 1, false => x } in
-      let yc = when y >= H { true => H - 1, false => y } in
-      let o = (yc * W + xc) * 4 in
-      let r = pix[o] in
-      let g = pix[o + 1] in
-      let b = pix[o + 2] in
-      0.299 * r + 0.587 * g + 0.114 * b
+    let xbase = mx * 8 * hs in
+    let ybase = my * 8 * vs in
+    let _ = fold(range(vs), nil, fn(_, by) => (
+      fold(range(hs), nil, fn(_, bx) => (
+        let yvals = _jpg_enc_yblock(W, H, pix, xbase + bx * 8, ybase + by * 8) in
+        let _ = _jpg_enc_block(scan, bst, preds, 0, yvals, cosmat, dc_map, ac_map) in
+        nil
+      ))
     )) in
-    let cbvals = flat_map(range(64), fn(i) => (
-      let bx = i % 8 in
-      let by = floor(i / 8) in
-      let x = mx * 8 + bx in
-      let y = my * 8 + by in
-      let xc = when x >= W { true => W - 1, false => x } in
-      let yc = when y >= H { true => H - 1, false => y } in
-      let o = (yc * W + xc) * 4 in
-      let r = pix[o] in
-      let g = pix[o + 1] in
-      let b = pix[o + 2] in
-      -0.168736 * r - 0.331264 * g + 0.5 * b + 128.0
-    )) in
-    let crvals = flat_map(range(64), fn(i) => (
-      let bx = i % 8 in
-      let by = floor(i / 8) in
-      let x = mx * 8 + bx in
-      let y = my * 8 + by in
-      let xc = when x >= W { true => W - 1, false => x } in
-      let yc = when y >= H { true => H - 1, false => y } in
-      let o = (yc * W + xc) * 4 in
-      let r = pix[o] in
-      let g = pix[o + 1] in
-      let b = pix[o + 2] in
-      0.5 * r - 0.418688 * g - 0.081312 * b + 128.0
-    )) in
-    let _ = _jpg_enc_block(scan, bst, preds, 0, yvals, cosmat, dc_map, ac_map) in
+    let cbvals = _jpg_enc_cblock(W, H, pix, xbase, ybase, hs, vs, false) in
     let _ = _jpg_enc_block(scan, bst, preds, 1, cbvals, cosmat, dc_map, ac_map) in
+    let crvals = _jpg_enc_cblock(W, H, pix, xbase, ybase, hs, vs, true) in
     let _ = _jpg_enc_block(scan, bst, preds, 2, crvals, cosmat, dc_map, ac_map) in
     mi + 1
   )) in
@@ -1545,7 +1557,7 @@ jpeg_encode = im => (
   let _ = _jpg_enc_buf_list(out, [255, 192]) in
   let _ = _jpg_enc_buf_u16(out, 17) in
   let _ = _jpg_enc_buf_list(out, [8, floor(H / 256) % 256, H % 256, floor(W / 256) % 256, W % 256, 3]) in
-  let _ = _jpg_enc_buf_list(out, [1, 17, 0, 2, 17, 0, 3, 17, 0]) in
+  let _ = _jpg_enc_buf_list(out, [1, hs * 16 + vs, 0, 2, 17, 0, 3, 17, 0]) in
   let _ = _jpg_enc_buf_list(out, [255, 218]) in
   let _ = _jpg_enc_buf_u16(out, 12) in
   let _ = _jpg_enc_buf_list(out, [3, 1, 0, 2, 0, 3, 0, 0, 63, 0]) in
@@ -1558,3 +1570,7 @@ jpeg_encode = im => (
   let _ = _jpg_enc_buf_list(out, [255, 217]) in
   buf_to_bytes(out)
 )
+
+jpeg_encode = im => _jpeg_encode_mode(im, 1, 1)
+jpeg_encode422 = im => _jpeg_encode_mode(im, 2, 1)
+jpeg_encode420 = im => _jpeg_encode_mode(im, 2, 2)

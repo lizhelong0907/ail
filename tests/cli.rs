@@ -7724,11 +7724,31 @@ pngv_ok = verify(
 )
 jpg_enc = img::image_encode(jpg_orig, "jpeg")
 jpg_rt = img::image_decode(jpg_enc)
+jpg422 = img::jpeg_encode422(jpg_orig)
+jpg420 = img::jpeg_encode420(jpg_orig)
+jpg422_rt = img::image_decode(jpg422)
+jpg420_rt = img::image_decode(jpg420)
+jpg_grad = {w: 32, h: 24, pix: flat_map(range(32 * 24), fn(i) => (
+  let x = i % 32 in
+  let y = floor(i / 32) in
+  [floor(x * 255 / 31), floor(y * 255 / 23), floor((x + y) * 255 / 54), 255]
+))}
+g444 = img::jpeg_encode(jpg_grad)
+g422 = img::jpeg_encode422(jpg_grad)
+g420 = img::jpeg_encode420(jpg_grad)
 jpg_enc_ok = verify(
   bytes_to_ints(bytes_slice(jpg_enc, 0, 3)) == [255, 216, 255]
   and jpg_rt["w"] == 16 and jpg_rt["h"] == 16 and img::image_diff(jpg_rt, jpg_orig) <= 3
   and img::image_diff(img::jpeg_decode(jpg_enc), jpg_rt) == 0
-  and bytes_to_ints(bytes_slice(img::image_encode(jpg_orig, "jpg"), 0, 2)) == [255, 216],
+  and bytes_to_ints(bytes_slice(img::image_encode(jpg_orig, "jpg"), 0, 2)) == [255, 216]
+  and jpg422_rt["w"] == 16 and jpg422_rt["h"] == 16 and img::image_diff(jpg422_rt, jpg_orig) <= 120
+  and jpg420_rt["w"] == 16 and jpg420_rt["h"] == 16 and img::image_diff(jpg420_rt, jpg_orig) <= 130
+  and len(g420) < len(g422) and len(g422) < len(g444)
+  and img::image_diff(img::jpeg_decode(g444), jpg_grad) <= 4
+  and img::image_diff(img::jpeg_decode(g422), jpg_grad) <= 8
+  and img::image_diff(img::jpeg_decode(g420), jpg_grad) <= 10
+  and bytes_to_ints(bytes_slice(img::image_encode(jpg_orig, "jpeg420"), 0, 2)) == [255, 216]
+  and bytes_to_ints(bytes_slice(img::image_encode(jpg_orig, "jpg422"), 0, 2)) == [255, 216],
   "jpeg encode"
 )
 bmp1 = img::image_decode(read_bytes("__B1__"))

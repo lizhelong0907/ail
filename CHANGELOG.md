@@ -2,6 +2,14 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### JPEG 4:2:2 and 4:2:0 baseline encoding
+- `std/image.ail2` JPEG encoder refactored into `_jpeg_encode_mode(im, hs, vs)`; `jpeg_encode` stays 4:4:4,
+  new `jpeg_encode422(im)` (Y 2x1, chroma 1x1) and `jpeg_encode420(im)` (Y 2x2, chroma 1x1) write correct
+  SOF0 sampling factors and MCU block order with box-averaged RGB→Cb/Cr chroma; `image_encode` accepts
+  `jpeg422`/`jpg422`/`jpeg420`/`jpg420`.
+- Verified with PIL and own decoder on 32x24 gradient (mean abs errors 0.63/0.80/0.92 for 444/422/420) and
+  existing image integration test extended with 4:2:2/4:2:0 roundtrip/dimension/size/aliases (interp + AOT).
+
 ### Rice-compressed FLAC encoder
 - `flac_encode` in `std/audio.ail2` now encodes compressed frames: per channel it tests fixed predictors
   (orders 0–4), computes Rice param from mean zigzag residual, estimates bits and selects the best order;
