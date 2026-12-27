@@ -1,5 +1,8 @@
 # AIL-2 standard library
 
+> For AI-oriented reading order, task recipes and common-error fixes see `docs/AI_MANUAL.md`; for the
+> compact paste-as-system-prompt cheat sheet see `docs/AI_PROMPT.md`.
+
 AIL-2 keeps the language small and puts practical tooling in structured builtins
 available in both the interpreter and AOT binaries (the runtime embeds
 `src/stdlib.rs`). Design rules:

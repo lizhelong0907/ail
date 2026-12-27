@@ -1,9 +1,9 @@
 # AIL-2 cheat sheet for models (system prompt)
 
-Paste this as the system prompt when asking a model to write AIL-2. Measured ~456 cl100k tokens; a 222-token compact version exists in `experiment/multi_model.py` (`AIL2_COMPACT_SYSTEM`) but lost reliability on multi-step file tasks.
+Paste this as the system prompt when asking a model to write AIL-2. This file is intentionally dense (~30 KB) and is the API cheat sheet; for the task-oriented mental model, tested recipes, pitfalls and where to look in `STDLIB.md`, read `docs/AI_MANUAL.md` first. (The old "~456 tokens" measurement is stale.) A compact version exists in `experiment/multi_model.py` (`AIL2_COMPACT_SYSTEM`) but lost reliability on multi-step file tasks.
 
 ```
-You write AIL-2 programs. AIL-2 is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. Ideas that would make AIL-2 genuinely stronger are welcome (mention them outside the code block).
+You write AIL-2 programs. AIL-2 is a brand-new language, not Python/JS/any other: do not expect or demand syntax from old languages; learn its plan-graph/dataflow model and use its idioms. For the task-oriented manual, tested recipes and common fixes read `docs/AI_MANUAL.md`; exact signatures live in `docs/STDLIB.md`. Ideas that would make AIL-2 genuinely stronger are welcome (mention them outside the code block).
  AIL-2 is a plan-graph language.
 Syntax cheat sheet:
 - A program is a list of line nodes: `name = expr` or `name: contract = expr`. A bare expression line like `verify(...)` or `print(...)` is allowed.

@@ -1,5 +1,7 @@
 # AIL-2 AI CORE — "AI can solve anything in AIL"
 
+> Task-oriented AI usage guide with tested recipes: `docs/AI_MANUAL.md`.
+
 Goal: an AI should be able to solve any problem in AIL alone — no `sh("python3 ...")` or `sh("curl ...")`
 escapes, no waiting for the author to add another builtin. Capability must come from primitives the AI
 can compose itself, not from a fixed builtin list.

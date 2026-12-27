@@ -17,6 +17,12 @@
   malformed crypto inputs (AES-GCM/CBC, ChaCha20/Poly1305, X25519, Ed25519, ECDSA P-256/P-521, RSA,
   hex/base64) plus a local TCP server sending malformed TLS records to `http_get` and asserts structured
   `E_*` errors / no panics; interp+AOT parity.
+- Added `docs/AI_MANUAL.md` (task-oriented AI manual): reading order/prompt recipe, plan-graph mental
+  model, syntax/loop/arity/ordering rules, error/debug workflow, 10 verified complete recipes (JSON/file,
+  HTTP server+retry, SQLite seq, multi-file modules, channel/task, FFI, WAV audio, GUI state/HTML/a11y,
+  tensor autograd, local HTTPS), core builtin/module API index by task, and the common failure table from
+  eval v4–v7; all recipes checked with `ail2 check` + `ail2 run`. Linked from `AI_PROMPT.md`, `README.md`,
+  `STDLIB.md`, `AI_CORE.md`; fixed the stale token-count note in `AI_PROMPT.md`.
 - Final documentation/gap checklist closeout: corrected stale entries (TLS 1.0/1.1 already done,
   DataFrame/autodiff/stdlib done, error registry 70 codes, builtin count 358), recorded Step 6 status
   and remaining external/deferred items in `/home/lizhe/ail2-gap-checklist.md` and `ail2-finish-plan.md`.

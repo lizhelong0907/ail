@@ -101,7 +101,8 @@ wrapper, it should not add `--target`/`-mwindows`/icon link args when you pass t
 
 ## Asking a model to write AIL-2
 
-Use `docs/AI_PROMPT.md` as the system prompt (syntax cheat sheet + builtin list).
+Start with `docs/AI_MANUAL.md` (task-oriented guide: mental model, workflow, tested recipes and common
+mistakes), then use `docs/AI_PROMPT.md` as the system prompt and `docs/STDLIB.md` for exact signatures.
 
 ## Builtins
 
