@@ -2,6 +2,17 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Progressive JPEG decoding
+- `std/image.ail2` now decodes progressive JPEG (SOF2): multi-scan marker loop, STREAMINFO-style frame/component
+  grids, interleaved/non-interleaved MCU block placement, DC first/refinement scans, AC first scans (EOB runs,
+  ZRL, spectral selection) and AC refinement scans (old/new coefficient correction bits, EOB run refinement),
+  restart interval handling, coefficient accumulation and final quantized IDCT assembly.
+- Verified against PIL on gray/RGB/4:2:2/4:2:0 progressive fixtures and non-MCU-multiple sizes; progressive and
+  baseline decodes of the same source are byte-identical (`image_diff == 0`). Existing 16x16 progressive
+  fixture now decodes (max diff 2 vs source) instead of returning `E_IMAGE`. Integration test extended with
+  four progressive/baseline fixture pairs (`tests/fixtures/jpeg_prog_*.jpg`, `jpeg_base_*.jpg`);
+  interp+AOT parity, full suite green.
+
 ### JPEG 4:2:2 and 4:2:0 baseline encoding
 - `std/image.ail2` JPEG encoder refactored into `_jpeg_encode_mode(im, hs, vs)`; `jpeg_encode` stays 4:4:4,
   new `jpeg_encode422(im)` (Y 2x1, chroma 1x1) and `jpeg_encode420(im)` (Y 2x2, chroma 1x1) write correct

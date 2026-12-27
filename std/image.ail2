@@ -18,7 +18,7 @@
 #   img::gif_decode(bytes) -> image               (GIF87a/89a first frame; palette/LZW/transparency/interlace)
 #   img::gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]  (composited animation frames)
 #   img::gif_encode(im) -> bytes                  (exact palette when <=256 colors, else 3-3-2 palette)
-#   img::jpeg_decode(bytes) -> image              (baseline 8-bit gray / YCbCr JPEG; Huffman + IDCT, 4:4:4/4:2:2/4:2:0, restart markers)
+#   img::jpeg_decode(bytes) -> image              (baseline + progressive 8-bit gray / YCbCr JPEG; Huffman + IDCT, 4:4:4/4:2:2/4:2:0, restart markers; progressive DC/AC first+refinement scans)
 #   img::jpeg_encode(im) -> bytes                 (baseline 4:4:4 JPEG, standard Huffman tables, quant=1, quality ~lossless)
 #   img::jpeg_encode422(im) -> bytes              (baseline 4:2:2: Y 2x1, chroma 1x1, box-averaged chroma)
 #   img::jpeg_encode420(im) -> bytes              (baseline 4:2:0: Y 2x2, chroma 1x1, box-averaged chroma)
@@ -1259,7 +1259,395 @@ _img_jpg_decode_scan = (bs, st) => (
   _img_jpg_assemble(W, H, comps, Hmax, Vmax)
 )
 
-jpeg_decode = data => (
+_img_jpg_sof2_probe = bs => (
+  let n = len(bs) in
+  let st = loop_while({off: 2, found: false, done: false}, fn(s) => not s["done"] and s["off"] + 1 < n, fn(s) => (
+    let off = s["off"] in
+    when bs[off] != 255 {
+      true => {off: off + 1, found: false, done: true},
+      false => (
+        let moff = loop_while(off + 1, fn(p) => p + 1 < n and bs[p] == 255, fn(p) => p + 1) in
+        let mt = bs[moff] in
+        let after = moff + 1 in
+        when mt {
+          217 => {off: after, found: false, done: true},
+          218 => {off: after, found: false, done: true},
+          192 => {off: after, found: false, done: true},
+          194 => {off: after, found: true, done: true},
+          x if x >= 208 and x <= 216 => {off: after, found: false, done: false},
+          _ => (
+            let seglen = when after + 1 < n { true => bs[after] * 256 + bs[after + 1], false => fail("jpeg_decode: truncated marker", "image") } in
+            {off: after + seglen, found: false, done: false}
+          )
+        }
+      )
+    }
+  )) in
+  st["found"]
+)
+
+_img_jpg_extract_scan = (bs, start) => (
+  let n = len(bs) in
+  let sc = loop_while({pos: start, bytes: vec_new(), stop: false}, fn(s) => s["pos"] < n and not s["stop"], fn(s) => (
+    let p = s["pos"] in
+    let b = bs[p] in
+    when b == 255 {
+      true => (
+        let nx = when p + 1 < n { true => bs[p + 1], false => 0 } in
+        when nx {
+          0 => (let _ = vec_push(s["bytes"], 255) in {pos: p + 2, bytes: s["bytes"], stop: false}),
+          x if x >= 208 and x <= 215 => {pos: p + 2, bytes: s["bytes"], stop: false},
+          _ => {pos: p, bytes: s["bytes"], stop: true}
+        }
+      ),
+      false => (let _ = vec_push(s["bytes"], b) in {pos: p + 1, bytes: s["bytes"], stop: false})
+    }
+  )) in
+  {bytes: sc["bytes"], next: sc["pos"]}
+)
+
+_img_jpg_prog_dc_first = (data, br, dcpred, ci, coefs, base, al, dc_map) => (
+  let s = _img_jpg_huff_dec(data, br, dc_map) in
+  let diff = when s == 0 { true => 0, false => _img_jpg_extend(_img_jpg_read_bits(data, br, s), s) * _img_pow2(al) } in
+  let pred = vec_get(dcpred, ci) + diff in
+  let _ = vec_set(dcpred, ci, pred) in
+  let _ = vec_set(coefs, base, pred) in
+  nil
+)
+
+_img_jpg_prog_dc_refine = (data, br, coefs, base, al) => (
+  let b = _img_jpg_bit(data, br) in
+  when b == 1 { true => (let _ = vec_set(coefs, base, vec_get(coefs, base) + _img_pow2(al)) in nil), false => nil }
+)
+
+_img_jpg_prog_ac_first = (data, br, eob, coefs, base, ss, se, al, ac_map) => (
+  when vec_get(eob, 0) > 0 {
+    true => (let _ = vec_set(eob, 0, vec_get(eob, 0) - 1) in nil),
+    false => (
+      let _ = loop_while(ss, fn(k) => k <= se, fn(k) => (
+        let sym = _img_jpg_huff_dec(data, br, ac_map) in
+        let r = floor(sym / 16) in
+        let sz = sym % 16 in
+        when sz == 0 {
+          true => when r == 15 {
+            true => k + 16,
+            false => (
+              let e = _img_pow2(r) + when r > 0 { true => _img_jpg_read_bits(data, br, r), false => 0 } in
+              let _ = vec_set(eob, 0, e - 1) in
+              stop(se + 1)
+            )
+          },
+          false => (
+            let k2 = k + r in
+            when k2 > se { true => fail("jpeg_decode: progressive AC index out of range", "image"), false => (
+              let v = _img_jpg_extend(_img_jpg_read_bits(data, br, sz), sz) * _img_pow2(al) in
+              let _ = vec_set(coefs, base + k2, v) in
+              k2 + 1
+            )}
+          )
+        }
+      )) in
+      nil
+    )
+  }
+)
+
+_img_jpg_prog_ac_refine = (data, br, eob, coefs, base, ss, se, al, ac_map) => (
+  let p1 = _img_pow2(al) in
+  let refine_one = k => (
+    let c = vec_get(coefs, base + k) in
+    when c != 0 {
+      true => (
+        let b = _img_jpg_bit(data, br) in
+        when b == 1 {
+          true => (let _ = vec_set(coefs, base + k, when c >= 0 { true => c + p1, false => c - p1 }) in nil),
+          false => nil
+        }
+      ),
+      false => nil
+    }
+  ) in
+  when vec_get(eob, 0) > 0 {
+    true => (
+      let _ = fold(range(se - ss + 1), nil, fn(_, i) => (let _ = refine_one(ss + i) in nil)) in
+      let _ = vec_set(eob, 0, vec_get(eob, 0) - 1) in
+      nil
+    ),
+    false => (
+      let _ = loop_while(ss, fn(k) => k <= se, fn(k) => (
+        let sym = _img_jpg_huff_dec(data, br, ac_map) in
+        let r = floor(sym / 16) in
+        let sz = sym % 16 in
+        when sz == 0 and r != 15 {
+          true => (
+            let e = _img_pow2(r) + when r > 0 { true => _img_jpg_read_bits(data, br, r), false => 0 } in
+            let _ = fold(range(se - k + 1), nil, fn(_, i) => (let _ = refine_one(k + i) in nil)) in
+            let _ = vec_set(eob, 0, e - 1) in
+            stop(se + 1)
+          ),
+          false => (
+            let _ = when sz != 0 and sz != 1 { true => fail("jpeg_decode: invalid progressive AC refinement symbol", "image"), _ => nil } in
+            let sval = when sz != 0 {
+              true => (let sign = _img_jpg_bit(data, br) in when sign == 1 { true => p1, false => -p1 }),
+              false => 0
+            } in
+            let inner = loop_while({k: k, r: r, stop: false}, fn(a) => not a["stop"] and a["k"] <= se, fn(a) => (
+              let kk = a["k"] in
+              let c = vec_get(coefs, base + kk) in
+              when c != 0 {
+                true => (let _ = refine_one(kk) in {k: kk + 1, r: a["r"], stop: false}),
+                false => (
+                  let nr = a["r"] - 1 in
+                  when nr < 0 {
+                    true => {k: kk, r: nr, stop: true},
+                    false => {k: kk + 1, r: nr, stop: false}
+                  }
+                )
+              }
+            )) in
+            let kk = inner["k"] in
+            when sval != 0 and kk > se { true => fail("jpeg_decode: progressive AC refinement index out of range", "image"), false => (
+              let _ = when sval != 0 { true => vec_set(coefs, base + kk, sval), _ => nil } in
+              kk + 1
+            )}
+          )
+        }
+      )) in
+      nil
+    )
+  }
+)
+
+_img_jpg_prog_scan = (data, comps0, hmax, vmax, mcu_cols, mcu_rows, dctabs, actabs, specs, ss, se, ah, al, dri) => (
+  let comps = vec_new() in
+  let _ = fold(range(len(comps0)), comps, fn(v, i) => (let _ = vec_push(v, comps0[i]) in v)) in
+  let entries = map(specs, fn(sp) => (
+    let ci = find_index(comps0, fn(c) => c["id"] == sp["id"]) in
+    when ci < 0 { true => fail("jpeg_decode: scan component not in frame", "image"), false => (
+      let dcm = dict_get(dctabs, str(sp["td"])) in
+      let acm = dict_get(actabs, str(sp["ta"])) in
+      let _ = when (ss == 0 and dcm == nil) or (ss > 0 and acm == nil) { true => fail("jpeg_decode: missing Huffman table", "image"), _ => nil } in
+      {ci: ci, comp: comps0[ci], dc: dcm, ac: acm}
+    )}
+  )) in
+  when ss > 0 and len(entries) != 1 { true => fail("jpeg_decode: progressive AC scan must have one component", "image"), false => (
+    let br = vec_from([0]) in
+    let dcpred = vec_new() in
+    let _ = fold(range(len(comps0)), dcpred, fn(v, _) => (let _ = vec_push(v, 0) in v)) in
+    let eob = vec_from([0]) in
+    let single = len(entries) == 1 in
+    let nblocks = when single { true => entries[0]["comp"]["bw"] * entries[0]["comp"]["bh"], false => mcu_cols * mcu_rows } in
+    let _ = loop_while(0, fn(mi) => mi < nblocks, fn(mi) => (
+      let _ = when dri > 0 and mi > 0 and mi % dri == 0 {
+        true => (
+          let _ = vec_set(br, 0, floor((vec_get(br, 0) + 7) / 8) * 8) in
+          let _ = fold(range(len(dcpred)), nil, fn(_, i) => (let _ = vec_set(dcpred, i, 0) in nil)) in
+          let _ = vec_set(eob, 0, 0) in
+          nil
+        ),
+        false => nil
+      } in
+      when single {
+        true => (
+          let e = entries[0] in
+          let comp = e["comp"] in
+          let bx = mi % comp["bw"] in
+          let by = floor(mi / comp["bw"]) in
+          let base = (by * comp["bwp"] + bx) * 64 in
+          let _ = when ss == 0 {
+            true => when ah == 0 {
+              true => _img_jpg_prog_dc_first(data, br, dcpred, e["ci"], comp["coefs"], base, al, e["dc"]),
+              false => _img_jpg_prog_dc_refine(data, br, comp["coefs"], base, al)
+            },
+            false => when ah == 0 {
+              true => _img_jpg_prog_ac_first(data, br, eob, comp["coefs"], base, ss, se, al, e["ac"]),
+              false => _img_jpg_prog_ac_refine(data, br, eob, comp["coefs"], base, ss, se, al, e["ac"])
+            }
+          } in
+          mi + 1
+        ),
+        false => (
+          let mx = mi % mcu_cols in
+          let my = floor(mi / mcu_cols) in
+          let _ = fold(entries, nil, fn(_, e) => (
+            let comp = e["comp"] in
+            let _ = fold(range(comp["v"]), nil, fn(_, by) => (
+              fold(range(comp["h"]), nil, fn(_, bx) => (
+                let px = mx * comp["h"] + bx in
+                let py = my * comp["v"] + by in
+                let base = (py * comp["bwp"] + px) * 64 in
+                let _ = when ss == 0 {
+                  true => when ah == 0 {
+                    true => _img_jpg_prog_dc_first(data, br, dcpred, e["ci"], comp["coefs"], base, al, e["dc"]),
+                    false => _img_jpg_prog_dc_refine(data, br, comp["coefs"], base, al)
+                  },
+                  false => when ah == 0 {
+                    true => _img_jpg_prog_ac_first(data, br, eob, comp["coefs"], base, ss, se, al, e["ac"]),
+                    false => _img_jpg_prog_ac_refine(data, br, eob, comp["coefs"], base, ss, se, al, e["ac"])
+                  }
+                } in
+                nil
+              ))
+            )) in
+            nil
+          )) in
+          mi + 1
+        )
+      }
+    )) in
+    vec_to_list(comps)
+  )}
+)
+
+_img_jpg_prog_finish = (W, H, comps, hmax, vmax, qt) => (
+  let cosmat = _img_jpg_cosmat() in
+  let comps2 = map(comps, fn(c) => (
+    let cw = c["cw"] in
+    let ch = c["ch"] in
+    let bwp = c["bwp"] in
+    let bhp = c["bhp"] in
+    let coefs = c["coefs"] in
+    let qtab = dict_get(qt, str(c["qt"])) in
+    when qtab == nil { true => fail("jpeg_decode: missing quant table", "image"), false => (
+      let plane = vec_new() in
+      let _ = fold(range(cw * ch), plane, fn(v, _) => (let _ = vec_push(v, 0) in v)) in
+      let _ = fold(range(bhp), nil, fn(_, by) => (
+        fold(range(bwp), nil, fn(_, bx) => (
+          let nat = vec_new() in
+          let _ = fold(range(64), nat, fn(v, _) => (let _ = vec_push(v, 0) in v)) in
+          let base = (by * bwp + bx) * 64 in
+          let _ = fold(range(64), nil, fn(_, k) => (
+            let cv = vec_get(coefs, base + k) in
+            let _ = vec_set(nat, _img_jpg_zig(k), cv * qtab[k]) in
+            nil
+          )) in
+          let _ = _img_jpg_idct_place(plane, cw, bx, by, nat, cosmat) in
+          nil
+        ))
+      )) in
+      merge(c, {plane: plane})
+    )}
+  )) in
+  _img_jpg_assemble(W, H, comps2, hmax, vmax)
+)
+
+_img_jpg_decode_prog = bs => (
+  let n = len(bs) in
+  let qt = dict_new() in
+  let dctabs = dict_new() in
+  let actabs = dict_new() in
+  let st = loop_while(
+    {off: 2, w: 0, h: 0, comps: [], dri: 0, hmax: 0, vmax: 0, mcu_cols: 0, mcu_rows: 0, done: false},
+    fn(s) => s["off"] + 1 < n and not s["done"],
+    fn(s) => (
+      let off = s["off"] in
+      let _ = when bs[off] != 255 { true => fail("jpeg_decode: expected marker at offset " + str(off), "image"), _ => nil } in
+      let moff = loop_while(off + 1, fn(p) => p + 1 < n and bs[p] == 255, fn(p) => p + 1) in
+      let mt = bs[moff] in
+      let after = moff + 1 in
+      let keep = {off: after, w: s["w"], h: s["h"], comps: s["comps"], dri: s["dri"], hmax: s["hmax"], vmax: s["vmax"], mcu_cols: s["mcu_cols"], mcu_rows: s["mcu_rows"], done: false} in
+      when mt {
+        216 => keep,
+        217 => merge(keep, {done: true}),
+        x if x >= 208 and x <= 215 => keep,
+        _ => when after + 1 < n {
+          false => fail("jpeg_decode: truncated marker", "image"),
+          true => (
+            let seglen = bs[after] * 256 + bs[after + 1] in
+            let p = after + 2 in
+            let seg_end = after + seglen in
+            when seglen < 2 or seg_end > n {
+              true => fail("jpeg_decode: bad segment length", "image"),
+              false => when mt {
+                219 => (
+                  let _ = loop_while(p, fn(o) => o < seg_end, fn(o) => (
+                    let pqqt = bs[o] in
+                    let pq = floor(pqqt / 16) in
+                    let tq = pqqt % 16 in
+                    when pq != 0 { true => fail("jpeg_decode: only 8-bit quant tables supported", "image"), false => (
+                      let _ = dict_set(qt, str(tq), slice(bs, o + 1, o + 65)) in
+                      o + 65
+                    )}
+                  )) in
+                  merge(keep, {off: seg_end})
+                ),
+                196 => (
+                  let _ = loop_while(p, fn(o) => o < seg_end, fn(o) => (
+                    let th = bs[o] in
+                    let cls = floor(th / 16) in
+                    let tid = th % 16 in
+                    let counts = slice(bs, o + 1, o + 17) in
+                    let total = sum(counts) in
+                    let vals = slice(bs, o + 17, o + 17 + total) in
+                    let map = _img_jpg_huff_map(counts, vals) in
+                    let _ = when cls == 0 { true => dict_set(dctabs, str(tid), map), false => dict_set(actabs, str(tid), map) } in
+                    o + 17 + total
+                  )) in
+                  merge(keep, {off: seg_end})
+                ),
+                194 => (
+                  let prec = bs[p] in
+                  let _ = when prec != 8 { true => fail("jpeg_decode: only 8-bit sample precision supported", "image"), _ => nil } in
+                  let H = bs[p + 1] * 256 + bs[p + 2] in
+                  let W = bs[p + 3] * 256 + bs[p + 4] in
+                  let nc = bs[p + 5] in
+                  let _ = when nc != 1 and nc != 3 { true => fail("jpeg_decode: only 1 or 3 components supported", "image"), _ => nil } in
+                  let comps0 = flat_map(range(nc), fn(i) => (
+                    let q = p + 6 + i * 3 in
+                    {id: bs[q], h: floor(bs[q + 1] / 16), v: bs[q + 1] % 16, qt: bs[q + 2]}
+                  )) in
+                  let okc = all(comps0, fn(c) => c["h"] >= 1 and c["h"] <= 4 and c["v"] >= 1 and c["v"] <= 4) in
+                  let _ = when not okc { true => fail("jpeg_decode: invalid component sampling factors", "image"), _ => nil } in
+                  let hmax = fold(comps0, 0, fn(m, c) => when c["h"] > m { true => c["h"], false => m }) in
+                  let vmax = fold(comps0, 0, fn(m, c) => when c["v"] > m { true => c["v"], false => m }) in
+                  let mcu_cols = floor((W + hmax * 8 - 1) / (hmax * 8)) in
+                  let mcu_rows = floor((H + vmax * 8 - 1) / (vmax * 8)) in
+                  let comps = map(comps0, fn(c) => (
+                    let bw = floor((W * c["h"] + hmax * 8 - 1) / (hmax * 8)) in
+                    let bh = floor((H * c["v"] + vmax * 8 - 1) / (vmax * 8)) in
+                    let bwp = mcu_cols * c["h"] in
+                    let bhp = mcu_rows * c["v"] in
+                    let coefs = vec_new() in
+                    let _ = fold(range(bwp * bhp * 64), coefs, fn(v, _) => (let _ = vec_push(v, 0) in v)) in
+                    merge(c, {bw: bw, bh: bh, bwp: bwp, bhp: bhp, cw: bwp * 8, ch: bhp * 8, coefs: coefs})
+                  )) in
+                  merge(keep, {off: seg_end, w: W, h: H, comps: comps, hmax: hmax, vmax: vmax, mcu_cols: mcu_cols, mcu_rows: mcu_rows})
+                ),
+                221 => merge(keep, {off: seg_end, dri: bs[p] * 256 + bs[p + 1]}),
+                218 => (
+                  let ns = bs[p] in
+                  let _ = when ns < 1 or p + 1 + ns * 2 + 3 > seg_end { true => fail("jpeg_decode: bad SOS header", "image"), _ => nil } in
+                  let ss = bs[p + 1 + ns * 2] in
+                  let se = bs[p + 2 + ns * 2] in
+                  let ahal = bs[p + 3 + ns * 2] in
+                  let ah = floor(ahal / 16) in
+                  let al = ahal % 16 in
+                  let _ = when ss > se or se > 63 or ah > 1 or (ss == 0 and se != 0) or (ah == 0 and al == 0) and ss == 0 and se == 0 and false {
+                    true => nil, _ => nil
+                  } in
+                  let specs = flat_map(range(ns), fn(i) => (
+                    let q = p + 1 + i * 2 in
+                    {id: bs[q], td: floor(bs[q + 1] / 16), ta: bs[q + 1] % 16}
+                  )) in
+                  let _ = when s["comps"] == [] { true => fail("jpeg_decode: scan before frame header", "image"), _ => nil } in
+                  let ext = _img_jpg_extract_scan(bs, seg_end) in
+                  let comps = _img_jpg_prog_scan(ext["bytes"], s["comps"], s["hmax"], s["vmax"], s["mcu_cols"], s["mcu_rows"], dctabs, actabs, specs, ss, se, ah, al, s["dri"]) in
+                  merge(keep, {off: ext["next"], comps: comps, done: false})
+                ),
+                _ => merge(keep, {off: seg_end})
+              }
+            }
+          )
+        }
+      }
+    )
+  ) in
+  when st["comps"] == [] { true => fail("jpeg_decode: progressive stream has no frame", "image"), false => (
+    _img_jpg_prog_finish(st["w"], st["h"], st["comps"], st["hmax"], st["vmax"], qt)
+  )}
+)
+
+_img_jpg_decode_baseline = data => (
   let bs = bytes_to_ints(data) in
   let n = len(bs) in
   when n < 4 or bs[0] != 255 or bs[1] != 216 {
@@ -1369,6 +1757,14 @@ jpeg_decode = data => (
         false => _img_jpg_decode_scan(bs, st)
       }
     )
+  }
+)
+
+jpeg_decode = data => (
+  let bs = bytes_to_ints(data) in
+  when len(bs) >= 2 and bs[0] == 255 and bs[1] == 216 and _img_jpg_sof2_probe(bs) {
+    true => _img_jpg_decode_prog(bs),
+    false => _img_jpg_decode_baseline(data)
   }
 )
 

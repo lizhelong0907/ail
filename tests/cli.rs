@@ -3627,7 +3627,7 @@ sd = when pc { _ => await(srv) }
 v6 = verify(contains(pc["out"], "ail ecdsa tls") and sd["served"] == 1, "openssl client verifies our ecdsa server + mtls")
 "#.replace("__CA__", &ca).replace("__SRVPEM__", &srvpem).replace("__SRVKEY__", &srvkey)
    .replace("__CLIPEM__", &clipem).replace("__CLIKEY__", &clikey).replace("__PEER__", &peer)
-   .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string());
+   .replace("__JPGP1__", &p1.to_string()).replace("__JPGP2__", &p2.to_string()).replace("__JPGP3__", &p3.to_string());
     let plan = dir.join("pure_tls.ail2");
     fs::write(&plan, src).unwrap();
     let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
@@ -3720,7 +3720,7 @@ mtrs = seq([
 ])
 v6 = verify(mtrs[1]["topic"] == "echo/t/1" and mtrs[1]["payload"] == "secure" and mtrs[2], "mqtt over TLS 1.3")
 "#.replace("__CA__", &ca)
-   .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
+   .replace("__JPGP1__", &p1.to_string()).replace("__JPGP2__", &p2.to_string()).replace("__JPGP3__", &p3.to_string())
    .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string()).replace("__P6__", &p6.to_string()).replace("__P7__", &p7.to_string());
     let plan = dir.join("proto.ail2");
     fs::write(&plan, src).unwrap();
@@ -3797,7 +3797,7 @@ ok = verify(
   d1["served"] == 6 and d2["served"] == 6,
   "http_serve policy: bearer token, auth lambda, rate limit")
 print("http-pol-ok", ok, c1[0]["status"], c1[3]["status"], c2[1]["status"], c2[2]["status"])
-"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string());
+"#.replace("__JPGP1__", &p1.to_string()).replace("__JPGP2__", &p2.to_string());
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "http policy interp stderr: {ierr}");
@@ -3952,7 +3952,7 @@ td = when tcall { _ => await(srv2) }
 tout = when tcall { _ => pb::pb_decode(tcall[0]["body"], [{f: 1, t: "string", name: "text"}]) }
 gr2 = when tout { _ => verify(tcall[0]["status"] == 0 and tout["text"] == "TLS GRPC" and td["served"] == 1 and td["tls"] == true, "grpc over TLS") }
 print("grpc-mod-ok", pb1 and pb2 and pb3 and gr1 and gr2)
-"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string())
+"#.replace("__JPGP1__", &p1.to_string()).replace("__JPGP2__", &p2.to_string())
    .replace("__CERT__", &srvpem).replace("__KEY__", &srvkey).replace("__CA__", &ca);
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
@@ -4087,7 +4087,7 @@ itr = seq([
 v5 = verify(itr[0]["exists"] == 3 and itr[1] and itr[2]["exists"] == 3 and itr[3] == [102] and itr[4], "imap starttls + implicit tls")
 print("proto2-ok", v1 and v2 and v3 and v4 and v5)
 "#.replace("__CA__", &ca)
-   .replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
+   .replace("__JPGP1__", &p1.to_string()).replace("__JPGP2__", &p2.to_string()).replace("__JPGP3__", &p3.to_string())
    .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string()).replace("__P6__", &p6.to_string()).replace("__P7__", &p7.to_string());
     let plan = dir.join("proto2.ail2");
     fs::write(&plan, src).unwrap();
@@ -4163,8 +4163,8 @@ r5 = seq([fn() => pg::pg_query(h5, "SELECT 1"), fn() => pg::pg_close(h5)])
 v5 = verify(r5[0]["rows"] == [["1"]] and r5[1], "postgres TLS + SCRAM")
 print("pg-ok", r1[0], r1[2], r1[3], r1[4], r5[0])
 "#.replace("__CA__", &ca)
-   .replace("__P1__", &p_scram.to_string()).replace("__P2__", &p_md5.to_string())
-   .replace("__P3__", &p_clear.to_string()).replace("__P4__", &p_trust.to_string()).replace("__P5__", &p_tls.to_string());
+   .replace("__JPGP1__", &p_scram.to_string()).replace("__JPGP2__", &p_md5.to_string())
+   .replace("__JPGP3__", &p_clear.to_string()).replace("__P4__", &p_trust.to_string()).replace("__P5__", &p_tls.to_string());
     let plan = write_plan(&dir, &src);
     let mut children: Vec<std::process::Child> = Vec::new();
     spawn_servers(&mut children);
@@ -4331,8 +4331,8 @@ rt = seq([fn() => my::mysql_query(ht, "SELECT 1 AS one, 'hi' AS two, NULL AS thr
 nofull = when rt { _ => attempt(fn() => my::mysql_connect({host: "127.0.0.1", port: __P5__, user: "u", password: "secret"}), e => e["code"]) }
 v2 = verify(bad == "E_MYSQL" and rc[0]["rows"] == [["1", "hi", nil]] and rsw[0]["rows"] == [["1", "hi", nil]] and rt[0]["rows"] == [["1", "hi", nil]] and nofull == "E_MYSQL", "mysql caching_sha2 / auth switch / caching_sha2 full auth over TLS")
 print("mysql-ok", v1, v2)
-"#.replace("__P1__", &p_nat.to_string()).replace("__P2__", &p_cache.to_string())
-   .replace("__P3__", &p_switch.to_string()).replace("__P4__", &p_full_tls.to_string())
+"#.replace("__JPGP1__", &p_nat.to_string()).replace("__JPGP2__", &p_cache.to_string())
+   .replace("__JPGP3__", &p_switch.to_string()).replace("__P4__", &p_full_tls.to_string())
    .replace("__P5__", &p_full_plain.to_string()).replace("__CA__", &ca);
     let plan = dir.join("mysql.ail2");
     fs::write(&plan, src).unwrap();
@@ -4416,8 +4416,8 @@ unauth = seq([
 ])
 print("m10:", a[0], a[1]["n"], a[2], bada["code"], contains(bada["msg"], "AuthenticationFailed"), unauth[0]["code"], contains(unauth[0]["msg"], "Unauthorized"))
 "#
-        .replace("__P1__", &p_plain.to_string())
-        .replace("__P2__", &p_auth.to_string());
+        .replace("__JPGP1__", &p_plain.to_string())
+        .replace("__JPGP2__", &p_auth.to_string());
     let plan = dir.join("mongo.ail2");
     fs::write(&plan, &src).unwrap();
     let spawn_servers = |children: &mut ChildGuard| {
@@ -4560,7 +4560,7 @@ v2 = verify(contains(bytes_to_text(r5[1]), "peer="), "TLS 1.2 ECDSA P-256 cert w
 bad = attempt(fn() => fetch(__P4__, "localhost", {ca_file: "__CERT__"}), e => e["code"])
 v3 = verify(bad == "E_TLS", "TLS 1.2 rejects an untrusted server certificate")
 print("tls12-ok", v1, v2, v3)
-"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string()).replace("__P3__", &p3.to_string())
+"#.replace("__JPGP1__", &p1.to_string()).replace("__JPGP2__", &p2.to_string()).replace("__JPGP3__", &p3.to_string())
    .replace("__P4__", &p4.to_string()).replace("__P5__", &p5.to_string())
    .replace("__CERT__", &rsa_cert).replace("__CA__", &ca).replace("__CLI__", &clipem).replace("__CLIKEY__", &clikey);
     let plan = dir.join("tls12.ail2");
@@ -4614,8 +4614,8 @@ r8 = fetch(__P8__, "localhost", {ca_file: "__PURE_CA__", cert_file: "__P384CLI__
 v3 = verify(bad1 == "E_TLS" && bad2 == "E_TLS", "Ed25519 and P-384 certificates reject a mismatched CA")
 v4 = verify(contains(bytes_to_text(r5[1]), "peer=ail2 ed25519 client") && contains(bytes_to_text(r6[1]), "peer=ail2 ed25519 client") && contains(bytes_to_text(r7[1]), "peer=ail2 p384 client") && contains(bytes_to_text(r8[1]), "peer=ail2 p384 client"), "Ed25519 and P-384 client certificates sign CertificateVerify on TLS 1.3 and 1.2 (mTLS)")
 print("ed384-ok", v1, v2, v3, v4)
-"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string())
-   .replace("__P3__", &p3.to_string()).replace("__P4__", &p4.to_string())
+"#.replace("__JPGP1__", &p1.to_string()).replace("__JPGP2__", &p2.to_string())
+   .replace("__JPGP3__", &p3.to_string()).replace("__P4__", &p4.to_string())
    .replace("__P5__", &p5.to_string()).replace("__P6__", &p6.to_string())
    .replace("__P7__", &p7.to_string()).replace("__P8__", &p8.to_string())
    .replace("__EDCA__", &fx("ed25519_ca.pem")).replace("__P384CA__", &fx("p384_ca.pem"))
@@ -5722,7 +5722,7 @@ r3 = seq([
 ])
 ok3 = verify(r3[0] == "E_WS" and r3[1]["messages"][0]["data"] == "c", "ws auth policy")
 print("wspol-ok", ok1, ok2, ok3)
-"#.replace("__P1__", &ports[0].to_string()).replace("__P2__", &ports[1].to_string()).replace("__P3__", &ports[2].to_string());
+"#.replace("__JPGP1__", &ports[0].to_string()).replace("__JPGP2__", &ports[1].to_string()).replace("__JPGP3__", &ports[2].to_string());
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "wspol interp stderr: {ierr}");
@@ -6174,7 +6174,7 @@ main = fn() => (
   let v4 = verify(er == "E_AMQP" and bad == "E_AMQP" and cl == true and ct == "ct1" and qos == true and bd == true and ba == true and bb == true and bt == true, "amqp errors") in
   {ok: v1 and v2 and v3 and v4})
 print("amqp-mod-ok", main())
-"#.replace("__P1__", &port.to_string()).replace("25701", &port.to_string());
+"#.replace("__JPGP1__", &port.to_string()).replace("25701", &port.to_string());
     let src = mk_src(p1);
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
@@ -7676,7 +7676,7 @@ jpg_g = img::image_decode(read_bytes("__JG__"))
 jpg_c = img::image_decode(read_bytes("__JC__"))
 jpg_420 = img::image_decode(read_bytes("__J420__"))
 jpg_r = img::image_decode(read_bytes("__JR__"))
-jpg_prog = attempt(fn() => img::image_decode(read_bytes("__JP__")), e => e["code"] + ":" + e["msg"])
+jpg_prog = img::image_decode(read_bytes("__JP__"))
 jpg_orig = {w: 16, h: 16, pix: flat_map(range(16), fn(y) => (
   flat_map(range(16), fn(x) => (
     when x < 8 {
@@ -7696,7 +7696,7 @@ jpg_ok = verify(
   and jpg_c["w"] == 16 and jpg_c["h"] == 16 and img::image_diff(jpg_c, jpg_orig) <= 2
   and img::image_diff(jpg_r, jpg_c) <= 1
   and jpg_420["w"] == 32 and jpg_420["h"] == 24 and jpg_420_mean < 10
-  and startswith(jpg_prog, "E_IMAGE:") and contains(jpg_prog, "progressive")
+  and jpg_prog["w"] == 16 and jpg_prog["h"] == 16 and abs(img::image_pixel(jpg_prog, 0, 0)[0] - 207) <= 2 and abs(img::image_pixel(jpg_prog, 15, 15)[2] - 46) <= 2
   and attempt(fn() => img::jpeg_decode(bytes_from_text("notjpeg")), e => e["code"]) == "E_IMAGE",
   "jpeg"
 )
@@ -7773,7 +7773,15 @@ bmp_ok = verify(
   and attempt(fn() => img::bmp_decode(bytes_from_text("BM")), e => e["code"]) == "E_IMAGE",
   "bmp variants"
 )
-print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, pngv_ok, bmp_ok, lin_ok, st_ok, ml_ok)
+prog_ok = verify(
+  img::image_diff(img::image_decode(read_bytes("__JPGP0__")), img::image_decode(read_bytes("__JPGB0__"))) == 0
+  and img::image_diff(img::image_decode(read_bytes("__JPGP1__")), img::image_decode(read_bytes("__JPGB1__"))) == 0
+  and img::image_diff(img::image_decode(read_bytes("__JPGP2__")), img::image_decode(read_bytes("__JPGB2__"))) == 0
+  and img::image_diff(img::image_decode(read_bytes("__JPGP3__")), img::image_decode(read_bytes("__JPGB3__"))) == 0
+  and img::image_decode(read_bytes("__JPGP0__"))["w"] == 27 and img::image_decode(read_bytes("__JPGP1__"))["h"] == 26,
+  "progressive jpeg"
+)
+print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, pngv_ok, bmp_ok, prog_ok, lin_ok, st_ok, ml_ok)
 "##;
     let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let src = src
@@ -7789,11 +7797,19 @@ print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, pngv_ok, bmp_ok, lin
         .replace("__BR8__", fixdir.join("bmp_rle8.bmp").to_str().unwrap())
         .replace("__BR4__", fixdir.join("bmp_rle4.bmp").to_str().unwrap())
         .replace("__BP8__", fixdir.join("bmp_pil8.bmp").to_str().unwrap())
-        .replace("__BP1__", fixdir.join("bmp_pil1.bmp").to_str().unwrap());
+        .replace("__BP1__", fixdir.join("bmp_pil1.bmp").to_str().unwrap())
+        .replace("__JPGP0__", fixdir.join("jpeg_prog_gray.jpg").to_str().unwrap())
+        .replace("__JPGP1__", fixdir.join("jpeg_prog_422.jpg").to_str().unwrap())
+        .replace("__JPGP2__", fixdir.join("jpeg_prog_420.jpg").to_str().unwrap())
+        .replace("__JPGP3__", fixdir.join("jpeg_prog_rgb33.jpg").to_str().unwrap())
+        .replace("__JPGB0__", fixdir.join("jpeg_base_gray.jpg").to_str().unwrap())
+        .replace("__JPGB1__", fixdir.join("jpeg_base_422.jpg").to_str().unwrap())
+        .replace("__JPGB2__", fixdir.join("jpeg_base_420.jpg").to_str().unwrap())
+        .replace("__JPGB3__", fixdir.join("jpeg_base_rgb33.jpg").to_str().unwrap());
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "dsml interp failed: {ierr}");
-    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 10, "dsml stdout: {iout}");
+    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 11, "dsml stdout: {iout}");
     let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "dsml AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();
@@ -8070,8 +8086,8 @@ v3 = verify(bad == "E_TLS", "P-521 certificate rejects a mismatched CA")
 extra = "__EXTRA__"
 v4 = when extra { "" => true, _ => when fetch(__P5__, "localhost", {ca_file: "__CA__", curve: "p521"}) { rr => verify(contains(bytes_to_text(rr[1]), "200 ok") or contains(bytes_to_text(rr[1]), "AIL"), "TLS 1.3 client curve p521 key share") } }
 print("p521-ok", v_ok, v_no, v_arg, v1, v2, v3, v4)
-"#.replace("__P1__", &p1.to_string()).replace("__P2__", &p2.to_string())
-   .replace("__P3__", &p3.to_string()).replace("__P4__", &p4.to_string())
+"#.replace("__JPGP1__", &p1.to_string()).replace("__JPGP2__", &p2.to_string())
+   .replace("__JPGP3__", &p3.to_string()).replace("__P4__", &p4.to_string())
    .replace("__CA__", &fx("p521_ca.pem")).replace("__PURECA__", &fx("pure_tls_ca.pem"))
    .replace("__CLI__", &fx("p521_cli.pem")).replace("__CLIKEY__", &fx("p521_cli.key"))
    .replace("__P5__", &p5.to_string()).replace("__EXTRA__", if have_openssl { "p521" } else { "" });
@@ -8165,8 +8181,8 @@ v = verify(
   and contains(bytes_to_text(r5[1]), "ECHO:ping"), "legacy TLS 1.0/1.1 RSA/ECDSA/mTLS client")
 print("legacy-client-ok", v)
 "##;
-    let src = client_tpl.replace("__P0__", &ports[0].to_string()).replace("__P1__", &ports[1].to_string())
-        .replace("__P2__", &ports[2].to_string()).replace("__P3__", &ports[3].to_string()).replace("__P4__", &ports[4].to_string())
+    let src = client_tpl.replace("__JPGP0__", &ports[0].to_string()).replace("__JPGP1__", &ports[1].to_string())
+        .replace("__JPGP2__", &ports[2].to_string()).replace("__JPGP3__", &ports[3].to_string()).replace("__P4__", &ports[4].to_string())
         .replace("__RSA_CERT__", &rsa_cert).replace("__CA__", &ca).replace("__CLI_CERT__", &cli_cert).replace("__CLI_KEY__", &cli_key);
     let plan = write_plan(&dir, &src);
     let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
