@@ -51,7 +51,7 @@ t = task(fn() => (
 ))
 ev = watch_next(wh, 1500)
 done = await(t)
-w = watch_close(wh)
+w = when ev {{ _ => watch_close(wh) }}
 print("WATCH_OK", json(ev), done, w)
 "##, d = slash(&dir));
     let plan = dir.join("watch.ail2");

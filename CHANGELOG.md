@@ -2,6 +2,21 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AI eval v6 v4-pro run
+- Ran `deepseek-v4-pro` on the four v6 module tasks: m1_dataframe and m2_autodiff passed first attempt;
+  m3_audio/m4_image failed with no report (each attempt hit the 8192 completion-token cap, 24576 tokens over
+  3 attempts). Recorded in `experiment/eval_v6_v4pro.json` / `.log` and `RESULTS_V6.md`.
+
+### BMP palette/RLE8 and PNG RGB/gray/palette encoders
+- `std/image.ail2`: `bmp_encode8(im)` (8-bit palette BI_RGB with exact first-seen palette, DWORD row padding,
+  bottom-up) and `bmp_encode_rle8(im)` (RLE8 run packets + EOL/EOB); both PIL-readable and decoded exactly by
+  `bmp_decode`; `image_encode` aliases `bmp8` / `bmp_rle8`.
+- PNG encoders: `png_encode_rgb(im)` (color type 2), `png_encode_gray(im)` (type 0 luminance),
+  `png_encode_palette(im)` (auto 1/2/4/8-bit based on color count), `png_encode_palette_bits(im, bits)`
+  (type 3, PLTE, tRNS when alpha varies, MSB-first packed rows); aliases `png_rgb`/`png_gray`/`png_palette`.
+- Image integration test extended with exact roundtrip assertions for BMP8/RLE8 and PNG palette bits/RGB/gray,
+  header checks, too-many-colors/invalid-bits `E_IMAGE` paths (interp + AOT); PIL interop verified.
+
 ### Portable runtime tests on Windows/macOS CI
 - Added `tests/portable.rs`: OS-agnostic CLI runtime tests (`ail2 check`/`ail2 run` with
   read/write_file, parse_json, upper/trim, sha256, b64_encode, sqlite_query; `AIL2_WATCH_POLL=1`

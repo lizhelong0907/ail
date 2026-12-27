@@ -12,7 +12,12 @@ programs only; no Python/shell escapes. Models: `deepseek-flash`, `kimi-k2.7-cod
 | `m3_audio` | `audio_tone` 440 Hz, `wav_encode16` + write `tone.wav`, decode, rms/peak/duration, reverse+trim | pass (1 attempt) | pass (1 attempt) |
 | `m4_image` | build 16×16 four-quadrant image, encode/write JPEG+GIF, decode, pixel diff | pass (3 attempts) | pass (2 attempts) |
 
-Totals: **8/8 passed**, first-attempt success 5/8 (deepseek-flash 2/4, kimi-k2.7-code 3/4). All four domain
+Extra run: `deepseek-v4-pro` on the same 4 tasks (script `--models deepseek-v4-pro --out eval_v6_v4pro.json`):
+`m1_dataframe` pass (1 attempt), `m2_autodiff` pass (1 attempt), `m3_audio` fail, `m4_image` fail — both failed
+with `report.json was not written` and each attempt hit the 8192 completion-token cap (24576 total tokens across
+3 attempts; likely reasoning-only/truncated output for this provider), recorded in `experiment/eval_v6_v4pro.json`.
+
+Totals (flash+kimi): **8/8 passed**, first-attempt success 5/8 (deepseek-flash 2/4, kimi-k2.7-code 3/4). All four domain
 modules are usable by models with the module summaries added to the system prompt; repairs converged quickly.
 
 ## Friction observed

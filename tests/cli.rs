@@ -7773,6 +7773,36 @@ bmp_ok = verify(
   and attempt(fn() => img::bmp_decode(bytes_from_text("BM")), e => e["code"]) == "E_IMAGE",
   "bmp variants"
 )
+bmp_im = {w: 5, h: 3, pix: [10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 200, 100, 50, 255, 200, 100, 50, 255, 240, 240, 240, 255, 10, 20, 30, 255, 10, 20, 30, 255, 200, 100, 50, 255, 200, 100, 50, 255, 10, 20, 30, 255, 200, 100, 50, 255, 240, 240, 240, 255, 10, 20, 30, 255, 200, 100, 50, 255]}
+bmp8_b = img::bmp_encode8(bmp_im)
+bmp8_r = img::bmp_encode_rle8(bmp_im)
+bmp8_ok = verify(
+  img::image_diff(img::image_decode(bmp8_b), bmp_im) == 0
+  and img::image_diff(img::image_decode(bmp8_r), bmp_im) == 0
+  and bytes_to_ints(bytes_slice(bmp8_b, 28, 32)) == [8, 0, 0, 0]
+  and bytes_to_ints(bytes_slice(bmp8_r, 28, 32)) == [8, 0, 1, 0]
+  and bytes_to_ints(bytes_slice(img::image_encode(bmp_im, "bmp8"), 0, 2)) == [66, 77]
+  and bytes_to_ints(bytes_slice(img::image_encode(bmp_im, "bmp_rle8"), 0, 2)) == [66, 77],
+  "bmp palette encode"
+)
+pngc2 = {w: 2, h: 1, pix: [10, 20, 30, 255, 200, 100, 50, 255]}
+pngc4 = {w: 4, h: 1, pix: [10, 20, 30, 255, 200, 100, 50, 255, 50, 180, 70, 128, 240, 240, 240, 255]}
+pngc4o = {w: 4, h: 1, pix: [10, 20, 30, 255, 200, 100, 50, 255, 50, 180, 70, 255, 240, 240, 240, 255]}
+png_g = {w: 4, h: 2, pix: [0, 0, 0, 255, 64, 64, 64, 255, 128, 128, 128, 255, 200, 200, 200, 255, 255, 255, 255, 255, 32, 32, 32, 255, 10, 10, 10, 255, 220, 220, 220, 255]}
+pngenc_ok = verify(
+  img::image_diff(img::image_decode(img::png_encode_palette_bits(pngc2, 1)), pngc2) == 0
+  and img::image_diff(img::image_decode(img::png_encode_palette_bits(pngc4, 2)), pngc4) == 0
+  and img::image_diff(img::image_decode(img::png_encode_palette_bits(pngc4, 4)), pngc4) == 0
+  and img::image_diff(img::image_decode(img::png_encode_palette(pngc4)), pngc4) == 0
+  and img::image_diff(img::image_decode(img::png_encode_rgb(pngc4o)), pngc4o) == 0
+  and img::image_diff(img::image_decode(img::png_encode_gray(png_g)), png_g) == 0
+  and attempt(fn() => img::png_encode_palette_bits(pngc4, 1), e => e["code"]) == "E_IMAGE"
+  and attempt(fn() => img::png_encode_palette_bits(pngc4, 3), e => e["code"]) == "E_IMAGE"
+  and bytes_to_ints(bytes_slice(img::image_encode(pngc4, "png_palette"), 0, 4)) == [137, 80, 78, 71]
+  and bytes_to_ints(bytes_slice(img::image_encode(pngc4o, "png_rgb"), 0, 4)) == [137, 80, 78, 71]
+  and bytes_to_ints(bytes_slice(img::image_encode(png_g, "png_gray"), 0, 4)) == [137, 80, 78, 71],
+  "png encoders"
+)
 wp_ok = verify(
   bytes_to_ints(bytes_slice(img::image_encode(jpg_orig, "webp"), 0, 4)) == [82, 73, 70, 70]
   and img::image_diff(img::image_decode(img::image_encode(jpg_orig, "webp")), jpg_orig) == 0
@@ -7790,7 +7820,7 @@ prog_ok = verify(
   and img::image_decode(read_bytes("__PJPG0__"))["w"] == 27 and img::image_decode(read_bytes("__PJPG1__"))["h"] == 26,
   "progressive jpeg"
 )
-print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, wp_ok, pngv_ok, bmp_ok, prog_ok, lin_ok, st_ok, ml_ok)
+print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, wp_ok, pngv_ok, bmp_ok, bmp8_ok, pngenc_ok, prog_ok, lin_ok, st_ok, ml_ok)
 "##;
     let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let src = src
@@ -7820,7 +7850,7 @@ print("dsml-ok", img_ok, pf_ok, gif_ok, jpg_ok, jpg_enc_ok, wp_ok, pngv_ok, bmp_
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "dsml interp failed: {ierr}");
-    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 12, "dsml stdout: {iout}");
+    assert!(iout.contains("dsml-oktrue") && iout.matches("true").count() >= 14, "dsml stdout: {iout}");
     let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "dsml AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();

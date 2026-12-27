@@ -12,8 +12,8 @@
 #   img::image_grayscale(im) -> image
 #   img::image_blend(a, b, alpha) -> image        alpha 0..1 blends a -> b
 #   img::image_diff(a, b) -> max |channel delta| (0 = identical)
-#   img::png_encode(im) -> bytes, png_decode(bytes) -> image   (1/2/4/8/16-bit gray/palette/RGB/RGBA, Adam7 interlace)
-#   img::bmp_encode(im) -> bytes, bmp_decode(bytes) -> image   (encode 24-bit; decode 1/4/8/16/24/32-bit BI_RGB + RLE8/RLE4 palette)
+#   img::png_encode(im) -> bytes (RGBA 8-bit), png_encode_gray / png_encode_rgb / png_encode_palette / png_encode_palette_bits(im, 1|2|4|8); png_decode(bytes) -> image (1/2/4/8/16-bit gray/palette/RGB/RGBA, Adam7 interlace)
+#   img::bmp_encode(im) -> bytes (24-bit), bmp_encode8(im) -> bytes (8-bit palette), bmp_encode_rle8(im) -> bytes (8-bit RLE8); bmp_decode(bytes) -> image (1/4/8/16/24/32-bit BI_RGB + RLE8/RLE4 palette)
 #   img::ppm_encode(im) -> bytes, ppm_decode(bytes) -> image   (P6 RGB binary)
 #   img::gif_decode(bytes) -> image               (GIF87a/89a first frame; palette/LZW/transparency/interlace)
 #   img::gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]  (composited animation frames)
@@ -215,7 +215,101 @@ ppm_decode = data => (
   )}
 )
 
-# ---------------- BMP (24-bit BGR, BI_RGB) ----------------
+# ---------------- BMP (24-bit BI_RGB + 8-bit palette/RLE8) ----------------
+
+_img_palette_build = im => (
+  let map = dict_new() in
+  let colors = vec_new() in
+  let idx = vec_new() in
+  let _ = fold(range(im["w"] * im["h"]), nil, fn(_, i) => (
+    let o = i * 4 in
+    let r = im["pix"][o] in
+    let g = im["pix"][o + 1] in
+    let b = im["pix"][o + 2] in
+    let k = str(r) + "," + str(g) + "," + str(b) in
+    let id = when dict_has(map, k) {
+      true => dict_get(map, k),
+      false => (
+        let n = vec_len(colors) in
+        when n >= 256 { true => fail("palette: more than 256 distinct RGB colors", "image"), false => (
+          let _ = dict_set(map, k, n) in
+          let _ = vec_push(colors, [r, g, b]) in
+          n
+        )}
+      )
+    } in
+    let _ = vec_push(idx, id) in
+    nil
+  )) in
+  {idx: vec_to_list(idx), colors: vec_to_list(colors)}
+)
+
+_img_bmp_pal_bytes = colors => flat_map(colors, fn(c) => [c[2], c[1], c[0], 0])
+
+bmp_encode8 = im => (
+  let img = _img_check(im, "bmp_encode8") in
+  when img["w"] < 1 or img["h"] < 1 { true => fail("bmp_encode8: image must be non-empty", "image"), false => (
+    let pal = _img_palette_build(img) in
+    let colors = pal["colors"] in
+    let idx = pal["idx"] in
+    let W = img["w"] in
+    let H = img["h"] in
+    let ncol = len(colors) in
+    let pad = (4 - (W % 4)) % 4 in
+    let row_len = W + pad in
+    let pix_bytes = flat_map(range(H), fn(r) => (
+      let y = H - 1 - r in
+      flat_map([slice(idx, y * W, (y + 1) * W), flat_map(range(pad), fn(_) => 0)], fn(x) => x)
+    )) in
+    let pal_bytes = _img_bmp_pal_bytes(colors) in
+    let off = 54 + 4 * ncol in
+    let row_data = bytes_from_ints(pix_bytes) in
+    let fsize = off + len(row_data) in
+    let file_hdr = bytes_concat(bytes_from_text("BM"), _img_u32le(fsize), _img_u32le(0), _img_u32le(off)) in
+    let dib = bytes_concat(_img_u32le(40), _img_i32le(W), _img_i32le(H), _img_u16le(1), _img_u16le(8), _img_u32le(0), _img_u32le(len(row_data)), _img_u32le(2835), _img_u32le(2835), _img_u32le(ncol), _img_u32le(ncol)) in
+    bytes_concat(file_hdr, dib, bytes_from_ints(pal_bytes), row_data)
+  )}
+)
+
+_img_rle8_row = (idx, base, W, buf) => (
+  let x = loop_while(0, fn(x) => x < W, fn(x) => (
+    let c = idx[base + x] in
+    let run = loop_while(1, fn(r) => x + r < W and r < 255 and idx[base + x + r] == c, fn(r) => r + 1) in
+    let _ = buf_push(buf, run) in
+    let _ = buf_push(buf, c) in
+    when x + run >= W { true => stop(W), false => x + run }
+  )) in
+  let _ = buf_push(buf, 0) in
+  let _ = buf_push(buf, 0) in
+  nil
+)
+
+bmp_encode_rle8 = im => (
+  let img = _img_check(im, "bmp_encode_rle8") in
+  when img["w"] < 1 or img["h"] < 1 { true => fail("bmp_encode_rle8: image must be non-empty", "image"), false => (
+    let pal = _img_palette_build(img) in
+    let colors = pal["colors"] in
+    let idx = pal["idx"] in
+    let W = img["w"] in
+    let H = img["h"] in
+    let ncol = len(colors) in
+    let data = buf_new(0) in
+    let _ = fold(range(H), nil, fn(_, r) => (
+      let y = H - 1 - r in
+      let _ = _img_rle8_row(idx, y * W, W, data) in
+      nil
+    )) in
+    let _ = buf_push(data, 0) in
+    let _ = buf_push(data, 1) in
+    let row_data = buf_to_bytes(data) in
+    let pal_bytes = _img_bmp_pal_bytes(colors) in
+    let off = 54 + 4 * ncol in
+    let fsize = off + len(row_data) in
+    let file_hdr = bytes_concat(bytes_from_text("BM"), _img_u32le(fsize), _img_u32le(0), _img_u32le(off)) in
+    let dib = bytes_concat(_img_u32le(40), _img_i32le(W), _img_i32le(H), _img_u16le(1), _img_u16le(8), _img_u32le(1), _img_u32le(len(row_data)), _img_u32le(2835), _img_u32le(2835), _img_u32le(ncol), _img_u32le(ncol)) in
+    bytes_concat(file_hdr, dib, bytes_from_ints(pal_bytes), row_data)
+  )}
+)
 
 bmp_encode = im => (
   let img = _img_check(im, "bmp_encode") in
@@ -411,6 +505,107 @@ png_encode = im => (
   let ihdr = bytes_concat(_img_u32be(W), _img_u32be(H), bytes_from_ints([8, 6, 0, 0, 0])) in
   let idat = zlib_compress_bytes(bytes_from_ints(raw)) in
   bytes_concat(bytes_from_ints([137, 80, 78, 71, 13, 10, 26, 10]), _img_png_chunk("IHDR", ihdr), _img_png_chunk("IDAT", idat), _img_png_chunk("IEND", bytes_from_ints([])))
+)
+
+_img_png_palette_build = im => (
+  let map = dict_new() in
+  let colors = vec_new() in
+  let idx = vec_new() in
+  let _ = fold(range(im["w"] * im["h"]), nil, fn(_, i) => (
+    let o = i * 4 in
+    let r = im["pix"][o] in
+    let g = im["pix"][o + 1] in
+    let b = im["pix"][o + 2] in
+    let a = im["pix"][o + 3] in
+    let k = str(r) + "," + str(g) + "," + str(b) + "," + str(a) in
+    let id = when dict_has(map, k) {
+      true => dict_get(map, k),
+      false => (
+        let n = vec_len(colors) in
+        when n >= 256 { true => fail("png_encode_palette: more than 256 distinct RGBA colors", "image"), false => (
+          let _ = dict_set(map, k, n) in
+          let _ = vec_push(colors, [r, g, b, a]) in
+          n
+        )}
+      )
+    } in
+    let _ = vec_push(idx, id) in
+    nil
+  )) in
+  {idx: vec_to_list(idx), colors: vec_to_list(colors)}
+)
+
+png_encode_gray = im => (
+  let img = _img_check(im, "png_encode_gray") in
+  let W = img["w"] in
+  let H = img["h"] in
+  let raw = flat_map(range(H), fn(r) => (
+    let row = flat_map(range(W), fn(x) => (
+      let o = (r * W + x) * 4 in
+      let y = round(0.299 * img["pix"][o] + 0.587 * img["pix"][o + 1] + 0.114 * img["pix"][o + 2]) in
+      [let q = int(y) in when q < 0 { true => 0, _ => when q > 255 { true => 255, _ => q } }]
+    )) in
+    flat_map([[0], row], fn(x) => x)
+  )) in
+  let ihdr = bytes_concat(_img_u32be(W), _img_u32be(H), bytes_from_ints([8, 0, 0, 0, 0])) in
+  let idat = zlib_compress_bytes(bytes_from_ints(raw)) in
+  bytes_concat(bytes_from_ints([137, 80, 78, 71, 13, 10, 26, 10]), _img_png_chunk("IHDR", ihdr), _img_png_chunk("IDAT", idat), _img_png_chunk("IEND", bytes_from_ints([])))
+)
+
+png_encode_rgb = im => (
+  let img = _img_check(im, "png_encode_rgb") in
+  let W = img["w"] in
+  let H = img["h"] in
+  let raw = flat_map(range(H), fn(r) => (
+    let row = flat_map(range(W), fn(x) => (
+      let o = (r * W + x) * 4 in
+      [img["pix"][o], img["pix"][o + 1], img["pix"][o + 2]]
+    )) in
+    flat_map([[0], row], fn(z) => z)
+  )) in
+  let ihdr = bytes_concat(_img_u32be(W), _img_u32be(H), bytes_from_ints([8, 2, 0, 0, 0])) in
+  let idat = zlib_compress_bytes(bytes_from_ints(raw)) in
+  bytes_concat(bytes_from_ints([137, 80, 78, 71, 13, 10, 26, 10]), _img_png_chunk("IHDR", ihdr), _img_png_chunk("IDAT", idat), _img_png_chunk("IEND", bytes_from_ints([])))
+)
+
+png_encode_palette_bits = (im, bits) => (
+  let img = _img_check(im, "png_encode_palette") in
+  when bits != 1 and bits != 2 and bits != 4 and bits != 8 { true => fail("png_encode_palette: bits must be 1, 2, 4 or 8", "image"), false => (
+    let pal = _img_png_palette_build(img) in
+    let colors = pal["colors"] in
+    let idx = pal["idx"] in
+    let W = img["w"] in
+    let H = img["h"] in
+    when len(colors) > _img_pow2(bits) { true => fail("png_encode_palette: too many colors for bit depth", "image"), false => (
+      let plte = bytes_from_ints(flat_map(colors, fn(c) => [c[0], c[1], c[2]])) in
+      let has_alpha = any(colors, fn(c) => c[3] != 255) in
+      let trns = when has_alpha { true => bytes_from_ints(map(colors, fn(c) => c[3])), _ => nil } in
+      let raw = flat_map(range(H), fn(r) => (
+        let bitlist = flat_map(range(W), fn(px) => map(range(bits), fn(j) => floor(idx[r * W + px] / _img_pow2(bits - 1 - j)) % 2)) in
+        let nbytes = floor((W * bits + 7) / 8) in
+        let row = map(range(nbytes), fn(byte_i) => (
+          let b = fold(range(8), 0, fn(acc, j) => (
+            let pos = byte_i * 8 + j in
+            let bit = when pos < len(bitlist) { true => bitlist[pos], false => 0 } in
+            acc * 2 + bit
+          )) in
+          b
+        )) in
+        flat_map([[0], row], fn(z) => z)
+      )) in
+      let ihdr = bytes_concat(_img_u32be(W), _img_u32be(H), bytes_from_ints([bits, 3, 0, 0, 0])) in
+      let idat = zlib_compress_bytes(bytes_from_ints(raw)) in
+      let body = when trns == nil { true => bytes_concat(_img_png_chunk("PLTE", plte), _img_png_chunk("IDAT", idat)), false => bytes_concat(_img_png_chunk("PLTE", plte), _img_png_chunk("tRNS", trns), _img_png_chunk("IDAT", idat)) } in
+      bytes_concat(bytes_from_ints([137, 80, 78, 71, 13, 10, 26, 10]), _img_png_chunk("IHDR", ihdr), body, _img_png_chunk("IEND", bytes_from_ints([])))
+    )}
+  )}
+)
+
+png_encode_palette = im => (
+  let img = _img_check(im, "png_encode_palette") in
+  let n = len(_img_png_palette_build(img)["colors"]) in
+  let bits = when n <= 2 { true => 1, false => when n <= 4 { true => 2, false => when n <= 16 { true => 4, false => 8 } } } in
+  png_encode_palette_bits(img, bits)
 )
 
 _img_paeth = (a, b, c) => (
@@ -711,7 +906,12 @@ image_encode = (im, format) => when format {
   f if f == "jpeg422" or f == "jpg422" => jpeg_encode422(im),
   f if f == "jpeg420" or f == "jpg420" => jpeg_encode420(im),
   f if f == "webp" or f == "WEBP" => webp_encode(im),
-  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/ppm/gif/jpeg/jpeg422/jpeg420/webp)", "image")
+  f if f == "png_rgb" or f == "PNG_RGB" => png_encode_rgb(im),
+  f if f == "png_gray" or f == "PNG_GRAY" => png_encode_gray(im),
+  f if f == "png_palette" or f == "PNG_PALETTE" => png_encode_palette(im),
+  f if f == "bmp8" or f == "BMP8" => bmp_encode8(im),
+  f if f == "bmp_rle8" or f == "BMP_RLE8" or f == "bmpRLE8" => bmp_encode_rle8(im),
+  _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/bmp8/bmp_rle8/ppm/gif/jpeg/jpeg422/jpeg420/webp)", "image")
 }
 
 image_decode = data => (

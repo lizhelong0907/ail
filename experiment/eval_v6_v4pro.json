@@ -1,0 +1,54 @@
+[
+  {
+    "model": "deepseek-v4-pro",
+    "task": "m1_dataframe",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 7493,
+    "prompt_tokens": 1993,
+    "source": "use \"std/dataframe\" as df\n\ncsv_text = read_file(\"sales.csv\")\nd0 = df::df_from_csv(csv_text)\nd1 = df::df_map_col(d0, \"amount\", fn(v) => int(v))\nfiltered = df::df_filter(d1, fn(r) => r[\"amount\"] > 50)\n\nby_dept_df = df::df_group_agg(filtered, [\"dept\"], [\n  {\"op\": \"count\", \"as\": \"n\"},\n  {\"col\": \"amount\", \"op\": \"sum\", \"as\": \"sum\"},\n  {\"col\": \"amount\", \"op\": \"mean\", \"as\": \"mean\"}\n])\n\nfiltered_records = df::df_to_records(filtered)\nn = len(filtered_records)\ntotal = fold(filtered_records, 0, fn(acc, r) => acc + r[\"amount\"])\n\nby_dept = fold(\n  df::df_to_records(by_dept_df),\n  {},\n  fn(acc, r) => put(acc, r[\"dept\"], {\"n\": r[\"n\"], \"sum\": r[\"sum\"], \"mean\": r[\"mean\"]})\n)\n\nreport = {\"n\": n, \"total\": total, \"by_dept\": by_dept}\n\nseq([\n  fn() => write_file(\"report.json\", json(report)),\n  fn() => print(\"DONE\"),\n  fn() => print(json(report))\n])",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "m2_autodiff",
+    "success": true,
+    "attempts": 1,
+    "first_success": true,
+    "completion_tokens": 5631,
+    "prompt_tokens": 2005,
+    "source": "use \"std/autodiff\" as ad\n\nw = ad::ad_var(\"w\")\nb = ad::ad_var(\"b\")\n\npoints = [[1, 3], [2, 5], [3, 7]]\n\nloss = fold(points, ad::ad_const(0), (acc, p) =>\n  ad::ad_add(acc,\n    ad::ad_pow(\n      ad::ad_sub(\n        ad::ad_add(ad::ad_mul(w, ad::ad_const(p[0])), b),\n        ad::ad_const(p[1])\n      ),\n      2\n    )\n  )\n)\n\nres = ad::ad_adam(loss, [\"w\", \"b\"], {w: 0, b: 0}, {lr: 0.05, steps: 600})\nw_fit = res[\"params\"][\"w\"]\nb_fit = res[\"params\"][\"b\"]\nloss_fit = res[\"value\"]\n\nreport = {w: w_fit, b: b_fit, loss: loss_fit}\nreport_json = json(report)\nwrite_file(\"report.json\", report_json)\nprint(\"DONE\")\nprint(report_json)",
+    "errors": []
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "m3_audio",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 24576,
+    "prompt_tokens": 6126,
+    "failure": "report.json was not written",
+    "errors": [
+      "report.json was not written",
+      "report.json was not written",
+      "report.json was not written"
+    ]
+  },
+  {
+    "model": "deepseek-v4-pro",
+    "task": "m4_image",
+    "success": false,
+    "attempts": 3,
+    "first_success": false,
+    "completion_tokens": 24576,
+    "prompt_tokens": 6099,
+    "failure": "report.json was not written",
+    "errors": [
+      "report.json was not written",
+      "report.json was not written",
+      "report.json was not written"
+    ]
+  }
+]
