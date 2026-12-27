@@ -7,6 +7,8 @@
 #   au::wav_encode16(audio) -> bytes           (16-bit PCM convenience)
 #   au::mp3_encode(audio) -> bytes             (MP3 via system libmp3lame; mono/stereo, adaptive bitrate)
 #   au::mp3_decode(bytes) -> audio             (MP3 via system libmpg123; S16 native output)
+#   au::opus_encode(audio) -> bytes            (Ogg Opus via system libopus; mono/stereo, 20ms frames)
+#   au::opus_decode(bytes) -> audio            (Ogg Opus via system libopus; Ogg pages parsed in pure AIL)
 #   au::audio_from_samples(rate, channels, samples) -> audio
 #   au::audio_silence(rate, channels, seconds) -> audio
 #   au::audio_duration(a) -> seconds (float), audio_frames(a) -> frame count
@@ -1101,4 +1103,233 @@ mp3_decode = bytes => (
       }
     )}
   )}
+)
+
+
+# ---------------- Ogg Opus via libopus (FFI) + pure-AIL Ogg mux/parse ----------------
+
+_au_p2 = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648]
+
+_au_b2 = [1, 256, 65536, 16777216, 4294967296, 1099511627776, 281474976710656, 72057594037927936]
+_au_u16le_i = n => [n % 256, floor(n / 256) % 256]
+_au_u32le_i = n => [n % 256, floor(n / 256) % 256, floor(n / 65536) % 256, floor(n / 16777216) % 256]
+_au_u64le_i = n => map(range(8), fn(i) => floor(n / _au_b2[i]) % 256)
+_au_u16le_b = n => bytes_from_ints(_au_u16le_i(n))
+_au_u32le_b = n => bytes_from_ints(_au_u32le_i(n))
+
+_au_xor32 = (a, b) => fold(range(32), 0, fn(acc, i) => (
+  let p = _au_p2[i] in
+  let ba = floor(a / p) % 2 in
+  let bb = floor(b / p) % 2 in
+  when ba != bb { true => acc + p, false => acc }
+))
+
+_au_ogg_crc_byte = (c, b) => (
+  let x = _au_xor32(c, b * 16777216) in
+  loop_while({v: x, i: 0}, fn(s) => s["i"] < 8, fn(s) => (
+    let v = s["v"] in
+    let top = floor(v / 2147483648) % 2 in
+    let sh = v * 2 - (when top == 1 { true => 4294967296, false => 0 }) in
+    {v: when top == 1 { true => _au_xor32(sh, 79764919), false => sh }, i: s["i"] + 1}
+  ))["v"]
+)
+
+_au_ogg_crc = bs => fold(bs, 0, fn(c, b) => _au_ogg_crc_byte(c, b))
+
+_au_ogg_lacing = n => (
+  let st = loop_while({r: n, out: vec_new()}, fn(s) => s["r"] >= 255, fn(s) => (
+    let _ = vec_push(s["out"], 255) in
+    {r: s["r"] - 255, out: s["out"]}
+  )) in
+  let _ = vec_push(st["out"], st["r"]) in
+  vec_to_list(st["out"])
+)
+
+_au_ogg_page = (pkt, gran, seq, bos, eos) => (
+  let pk = bytes_to_ints(pkt) in
+  let segs = _au_ogg_lacing(len(pk)) in
+  let ht = (when bos { true => 2, false => 0 }) + (when eos { true => 4, false => 0 }) in
+  let hdr = flat_map([[79, 103, 103, 83, 0, ht], _au_u64le_i(gran), [18, 52, 86, 120], _au_u32le_i(seq), [0, 0, 0, 0], [len(segs)], segs], fn(x) => x) in
+  let body = flat_map([hdr, pk], fn(x) => x) in
+  let c = _au_ogg_crc(body) in
+  let cb = _au_u32le_i(c) in
+  let fin = map(range(len(body)), fn(i) => when i >= 22 and i < 26 { true => cb[i - 22], false => body[i] }) in
+  bytes_from_ints(fin)
+)
+
+_au_rd_u64le = (bs, o) => fold(range(8), 0, fn(acc, i) => acc + bs[o + i] * _au_b2[i])
+_au_rd_u32le = (bs, o) => bs[o] + bs[o + 1] * 256 + bs[o + 2] * 65536 + bs[o + 3] * 16777216
+
+_au_opus_lib = fn() => (
+  let h = _au_try_libs(["libopus.so.0", "libopus.so", "libopus.0.dylib", "libopus.dylib", "opus.dll"]) in
+  when h == nil { true => fail("opus: libopus not found (install libopus)", "audio"), false => h }
+)
+
+_au_ogg_parse = bytes => (
+  let bs = bytes_to_ints(bytes) in
+  when len(bs) < 27 or bytes_to_text(bytes_slice(bytes, 0, 4)) != "OggS" {
+    true => fail("opus_decode: not an Ogg stream", "audio"),
+    false => (
+      let st = loop_while(
+        {off: 0, cur: vec_new(), packets: vec_new(), grans: vec_new()},
+        fn(s) => s["off"] + 27 <= len(bs),
+        fn(s) => (
+          let o = s["off"] in
+          when bytes_to_text(bytes_from_ints(slice(bs, o, o + 4))) != "OggS" {
+            true => fail("opus_decode: bad Ogg page", "audio"),
+            false => (
+              let nsegs = bs[o + 26] in
+              when o + 27 + nsegs > len(bs) {
+                true => fail("opus_decode: truncated Ogg header", "audio"),
+                false => (
+                  let body_off = o + 27 + nsegs in
+                  let body_len = fold(range(nsegs), 0, fn(acc, i) => acc + bs[o + 27 + i]) in
+                  when body_off + body_len > len(bs) {
+                    true => fail("opus_decode: truncated Ogg page", "audio"),
+                    false => (
+                      let is_neg1 = fold(range(8), true, fn(acc, i) => acc and bs[o + 6 + i] == 255) in
+                      let gran = when is_neg1 { true => -1, false => _au_rd_u64le(bs, o + 6) } in
+                      let before = vec_len(s["packets"]) in
+                      let r = loop_while(
+                        {i: 0, bo: body_off, cur: s["cur"]},
+                        fn(t) => t["i"] < nsegs,
+                        fn(t) => (
+                          let l = bs[o + 27 + t["i"]] in
+                          let _ = fold(range(l), nil, fn(_, k) => (let _ = vec_push(t["cur"], bs[t["bo"] + k]) in nil)) in
+                          when l < 255 {
+                            true => (
+                              let _ = vec_push(s["packets"], bytes_from_ints(vec_to_list(t["cur"]))) in
+                              let _ = vec_push(s["grans"], 0) in
+                              {i: t["i"] + 1, bo: t["bo"] + l, cur: vec_new()}
+                            ),
+                            false => {i: t["i"] + 1, bo: t["bo"] + l, cur: t["cur"]}
+                          }
+                        )
+                      ) in
+                      let after = vec_len(s["packets"]) in
+                      let _ = when after > before and gran >= 0 {
+                        true => vec_set(s["grans"], after - 1, gran),
+                        false => nil
+                      } in
+                      {off: body_off + body_len, cur: r["cur"], packets: s["packets"], grans: s["grans"]}
+                    )
+                  }
+                )
+              }
+            )
+          }
+        )
+      ) in
+      {packets: vec_to_list(st["packets"]), grans: vec_to_list(st["grans"])}
+    )
+  }
+)
+
+opus_encode = audio => (
+  let a = _audio_check(audio, "opus_encode") in
+  let ch = a["channels"] in
+  when ch != 1 and ch != 2 { true => fail("opus_encode: mono or stereo only", "audio"), false => (
+    let orig_rate = a["rate"] in
+    let src = when orig_rate != 48000 { true => audio_resample(a, 48000), false => a } in
+    let frames = floor(len(src["samples"]) / ch) in
+    when frames < 1 { true => fail("opus_encode: no audio frames", "audio"), false => (
+      let h = _au_opus_lib() in
+      let libc = ffi_open("") in
+      let errp = ffi_alloc("int") in
+      let enc = ffi_call(h, "opus_encoder_create", "ptr(int, int, int, ptr)", [48000, ch, 2049, errp]) in
+      when enc == nil or enc == 0 {
+        true => (let _ = ffi_free(errp) in fail("opus_encode: opus_encoder_create failed", "audio")),
+        false => (
+          let pcm = ffi_alloc(960 * ch * 4) in
+          let ob = ffi_alloc(4000) in
+          let packets = vec_new() in
+          let grans = vec_new() in
+          let _ = loop_while({off: 0}, fn(s) => s["off"] < frames, fn(s) => (
+            let off = s["off"] in
+            let real = when frames - off < 960 { true => frames - off, false => 960 } in
+            let _ = fold(range(960), nil, fn(_, j) => (
+              let _ = fold(range(ch), nil, fn(_, c) => (
+                let v = when j < real { true => src["samples"][(off + j) * ch + c], false => 0.0 } in
+                let _ = ffi_set(pcm + (j * ch + c) * 4, "float", v) in
+                nil
+              )) in
+              nil
+            )) in
+            let n = ffi_call(h, "opus_encode_float", "int(ptr, ptr, int, ptr, int)", [enc, pcm, 960, ob, 4000]) in
+            let _ = when n < 0 { true => fail("opus_encode: opus_encode_float failed (" + str(n) + ")", "audio"), false => nil } in
+            let b = buf_new(n) in
+            let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [b, ob, n]) in
+            let _ = vec_push(packets, buf_to_bytes(b)) in
+            let _ = vec_push(grans, when off + 960 < frames { true => off + 960, false => frames }) in
+            {off: off + 960}
+          )) in
+          let np = vec_len(packets) in
+          let head = bytes_concat(bytes_from_text("OpusHead"), bytes_from_ints([1, ch]), _au_u16le_b(0), _au_u32le_b(orig_rate), _au_u16le_b(0), bytes_from_ints([0])) in
+          let tags = bytes_concat(bytes_from_text("OpusTags"), _au_u32le_b(4), bytes_from_text("ail2"), _au_u32le_b(0)) in
+          let pages = map(range(np), fn(i) => _au_ogg_page(vec_get(packets, i), vec_get(grans, i), i + 2, false, i == np - 1)) in
+          let rest = fold(pages, bytes_from_ints([]), fn(acc, p) => bytes_concat(acc, p)) in
+          let out = bytes_concat(_au_ogg_page(head, 0, 0, true, false), _au_ogg_page(tags, 0, 1, false, false), rest) in
+          let _ = ffi_free(pcm) in
+          let _ = ffi_free(ob) in
+          let _ = ffi_free(errp) in
+          let _ = ffi_call(h, "opus_encoder_destroy", "void(ptr)", [enc]) in
+          out
+        )
+      }
+    )}
+  )}
+)
+
+opus_decode = bytes => (
+  let og = _au_ogg_parse(bytes) in
+  let pkts = og["packets"] in
+  let grans = og["grans"] in
+  when len(pkts) < 3 {
+    true => fail("opus_decode: missing Opus headers", "audio"),
+    false => (
+      when bytes_to_text(bytes_slice(pkts[0], 0, 8)) != "OpusHead" {
+        true => fail("opus_decode: missing OpusHead", "audio"),
+        false => (
+          let hd = bytes_to_ints(pkts[0]) in
+          let ch = hd[9] in
+          when ch < 1 or ch > 2 {
+            true => fail("opus_decode: unsupported channel count " + str(ch), "audio"),
+            false => (
+              let preskip = hd[10] + hd[11] * 256 in
+              let orig_rate = _au_rd_u32le(hd, 12) in
+              let h = _au_opus_lib() in
+              let errp = ffi_alloc("int") in
+              let dec = ffi_call(h, "opus_decoder_create", "ptr(int, int, ptr)", [48000, ch, errp]) in
+              when dec == nil or dec == 0 {
+                true => (let _ = ffi_free(errp) in fail("opus_decode: opus_decoder_create failed", "audio")),
+                false => (
+                  let pcm = ffi_alloc(5760 * ch * 4) in
+                  let samples = vec_new() in
+                  let audio_pkts = slice(pkts, 2, len(pkts)) in
+                  let _ = fold(range(len(audio_pkts)), nil, fn(_, i) => (
+                    let pkt = audio_pkts[i] in
+                    let pb = buf_from_bytes(pkt) in
+                    let n = ffi_call(h, "opus_decode_float", "int(ptr, buffer, int, ptr, int, int)", [dec, pb, len(pkt), pcm, 5760, 0]) in
+                    let _ = when n < 0 { true => fail("opus_decode: opus_decode_float failed (" + str(n) + ")", "audio"), false => nil } in
+                    let _ = fold(range(n * ch), nil, fn(_, j) => (let _ = vec_push(samples, ffi_get(pcm + j * 4, "float")) in nil)) in
+                    nil
+                  )) in
+                  let last_gran = when len(grans) > 2 { true => grans[len(grans) - 1], false => 0 } in
+                  let total = floor(vec_len(samples) / ch) in
+                  let start = when preskip <= total { true => preskip, false => total } in
+                  let tend = when last_gran > 0 and last_gran <= total { true => last_gran, false => total } in
+                  let valid = when tend > start { true => vec_slice(samples, start * ch, tend * ch), false => [] } in
+                  let _ = ffi_call(h, "opus_decoder_destroy", "void(ptr)", [dec]) in
+                  let _ = ffi_free(pcm) in
+                  let _ = ffi_free(errp) in
+                  let base = {rate: 48000, channels: ch, samples: valid} in
+                  when orig_rate > 0 and orig_rate != 48000 { true => audio_resample(base, orig_rate), false => base }
+                )
+              }
+            )
+          }
+        )
+      }
+    )
+  }
 )

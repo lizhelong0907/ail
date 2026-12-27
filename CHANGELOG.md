@@ -2,6 +2,15 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Lossy audio: Ogg Opus encode/decode (libopus FFI + pure-AIL Ogg)
+- `std/audio.ail2`: `opus_encode(audio) -> bytes` (resamples to 48 kHz, 20 ms 960-sample frames, mono/stereo,
+  libopus encoder, Ogg pages with CRC-32, OpusHead/OpusTags, per-page granule positions and end trimming) and
+  `opus_decode(bytes) -> audio` (pure-AIL Ogg page/packet parser with lacing and continued packets, OpusHead
+  pre-skip/original rate, libopus decoder, granule end trim, resample back to original rate).
+- Verified with `ffprobe`/`ffmpeg` (exact 0.2 s duration and 9600 samples for a 48 kHz tone) and decoding an
+  ffmpeg/libopus stereo fixture (`tests/fixtures/audio_opus.opus`, 24000 samples); integrated into
+  `wav_audio_module_works_in_interp_and_aot` (mono/stereo/external/E_AUDIO paths, interp + AOT parity).
+
 ### Lossy audio: MP3 encode/decode (libmp3lame + libmpg123 FFI)
 - `std/audio.ail2`: `mp3_encode(audio) -> bytes` (mono/stereo, quality 3, adaptive 32/64/128 kbps by rate,
   chunked 1152-frame encoding, LAME gapless info frame written at stream start so decoders trim delay/padding)

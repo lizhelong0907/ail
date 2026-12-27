@@ -8519,7 +8519,27 @@ mp3_ok = verify(
   and attempt(fn() => au::mp3_decode(bytes_from_ints([1, 2, 3])), e => e["code"]) == "E_AUDIO",
   "mp3 codec"
 )
-print("audio-ok", dec_ok, enc_ok, ops_ok, mp3_ok)
+opus_tone = au::audio_tone(48000, 440.0, 0.2, 0.5)
+opb = au::opus_encode(opus_tone)
+opd = au::opus_decode(opb)
+op_st_in = au::audio_from_samples(48000, 2, flat_map(range(19200), fn(i) => when i % 2 { 0 => sin(i * 0.05) * 0.5, _ => cos(i * 0.03) * 0.4 }))
+op_sb = au::opus_encode(op_st_in)
+op_sd = au::opus_decode(op_sb)
+op_ext = au::opus_decode(read_bytes("__OPUS__"))
+opus_ok = verify(
+  len(opb) > 500 and len(op_sb) > 500
+  and opd["rate"] == 48000 and opd["channels"] == 1 and len(opd["samples"]) == 9600
+  and abs(au::audio_rms(opd) - au::audio_rms(opus_tone)) < 0.05
+  and au::audio_peak(opd) > 0.3
+  and op_sd["rate"] == 48000 and op_sd["channels"] == 2 and len(op_sd["samples"]) == 19200
+  and abs(au::audio_rms(op_sd) - 0.32) < 0.05
+  and op_ext["rate"] == 48000 and op_ext["channels"] == 2 and len(op_ext["samples"]) == 24000
+  and au::audio_rms(op_ext) > 0.02
+  and attempt(fn() => au::opus_decode(bytes_from_ints([1, 2, 3])), e => e["code"]) == "E_AUDIO"
+  and attempt(fn() => au::opus_encode(au::audio_from_samples(48000, 3, [0.0])), e => e["code"]) == "E_AUDIO",
+  "opus codec"
+)
+print("audio-ok", dec_ok, enc_ok, ops_ok, mp3_ok, opus_ok)
 "##;
     let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let src = src
@@ -8527,11 +8547,12 @@ print("audio-ok", dec_ok, enc_ok, ops_ok, mp3_ok)
         .replace("__AST__", fixdir.join("audio_stereo16.wav").to_str().unwrap())
         .replace("__A8__", fixdir.join("audio_mono8.wav").to_str().unwrap())
         .replace("__A24__", fixdir.join("audio_mono24.wav").to_str().unwrap())
-        .replace("__AF__", fixdir.join("audio_f32.wav").to_str().unwrap());
+        .replace("__AF__", fixdir.join("audio_f32.wav").to_str().unwrap())
+        .replace("__OPUS__", fixdir.join("audio_opus.opus").to_str().unwrap());
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "audio interp failed: {ierr}");
-    assert!(iout.contains("audio-oktrue") && iout.matches("true").count() >= 4, "audio stdout: {iout}");
+    assert!(iout.contains("audio-oktrue") && iout.matches("true").count() >= 5, "audio stdout: {iout}");
     let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "audio AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();
