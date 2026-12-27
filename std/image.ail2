@@ -12,8 +12,8 @@
 #   img::image_grayscale(im) -> image
 #   img::image_blend(a, b, alpha) -> image        alpha 0..1 blends a -> b
 #   img::image_diff(a, b) -> max |channel delta| (0 = identical)
-#   img::png_encode(im) -> bytes (RGBA 8-bit), png_encode_gray / png_encode_rgb / png_encode_palette / png_encode_palette_bits(im, 1|2|4|8); png_decode(bytes) -> image (1/2/4/8/16-bit gray/palette/RGB/RGBA, Adam7 interlace)
-#   img::bmp_encode(im) -> bytes (24-bit), bmp_encode8(im) -> bytes (8-bit palette), bmp_encode_rle8(im) -> bytes (8-bit RLE8); bmp_decode(bytes) -> image (1/4/8/16/24/32-bit BI_RGB + RLE8/RLE4 palette)
+#   img::png_encode(im) -> bytes (RGBA 8-bit), png_encode_gray / png_encode_rgb / png_encode_palette / png_encode_palette_bits(im, 1|2|4|8), png_encode_rgba16(im); png_decode(bytes) -> image (1/2/4/8/16-bit gray/palette/RGB/RGBA, Adam7 interlace)
+#   img::bmp_encode(im) -> bytes (24-bit), bmp_encode8(im) -> bytes (8-bit palette), bmp_encode_rle8(im) -> bytes (8-bit RLE8), bmp_encode_rle4(im) -> bytes (4-bit RLE4, <=16 colors); bmp_decode(bytes) -> image (1/4/8/16/24/32-bit BI_RGB + RLE8/RLE4 palette)
 #   img::ppm_encode(im) -> bytes, ppm_decode(bytes) -> image   (P6 RGB binary)
 #   img::gif_decode(bytes) -> image               (GIF87a/89a first frame; palette/LZW/transparency/interlace)
 #   img::gif_decode_frames(bytes) -> [{image, delay_ms, disposal}]  (composited animation frames)
@@ -402,6 +402,53 @@ _img_bmp_rle = (bs, off, W, H, top_down, bpp, pal) => (
 
 _img_bmp_fail = fn() => fail("bmp_decode: truncated RLE stream", "image")
 
+bmp_encode_rle4 = im => (
+  let img = _img_check(im, "bmp_encode_rle4") in
+  when img["w"] < 1 or img["h"] < 1 { true => fail("bmp_encode_rle4: image must be non-empty", "image"), false => (
+    let pal = _img_palette_build(img) in
+    let colors = pal["colors"] in
+    let idx = pal["idx"] in
+    when len(colors) > 16 { true => fail("bmp_encode_rle4: more than 16 distinct colors", "image"), false => (
+      let W = img["w"] in
+      let H = img["h"] in
+      let data = buf_new(0) in
+      let _ = fold(range(H), nil, fn(_, r) => (
+        let y = H - 1 - r in
+        let base = y * W in
+        let _ = loop_while(0, fn(x) => x < W, fn(x) => (
+          let npx = when W - x > 510 { true => 510, false => W - x } in
+          let nby = floor((npx + 1) / 2) in
+          let _ = buf_push(data, 0) in
+          let _ = buf_push(data, nby) in
+          let _ = fold(range(nby), nil, fn(_, j) => (
+            let hi = idx[base + x + 2 * j] in
+            let lo = when 2 * j + 1 < npx { true => idx[base + x + 2 * j + 1], false => 0 } in
+            let _ = buf_push(data, hi * 16 + lo) in
+            nil
+          )) in
+          let _ = when nby % 2 == 1 { true => buf_push(data, 0), _ => nil } in
+          x + npx
+        )) in
+        let _ = buf_push(data, 0) in
+        let _ = buf_push(data, 0) in
+        nil
+      )) in
+      let _ = buf_push(data, 0) in
+      let _ = buf_push(data, 1) in
+      let row_data = buf_to_bytes(data) in
+      let ncol = 16 in
+      let pal_bytes = flat_map(range(16), fn(i) => (
+        when i < len(colors) { true => (let c = colors[i] in [c[2], c[1], c[0], 0]), false => [0, 0, 0, 0] }
+      )) in
+      let off = 54 + 64 in
+      let fsize = off + len(row_data) in
+      let file_hdr = bytes_concat(bytes_from_text("BM"), _img_u32le(fsize), _img_u32le(0), _img_u32le(off)) in
+      let dib = bytes_concat(_img_u32le(40), _img_i32le(W), _img_i32le(H), _img_u16le(1), _img_u16le(4), _img_u32le(2), _img_u32le(len(row_data)), _img_u32le(2835), _img_u32le(2835), _img_u32le(ncol), _img_u32le(ncol)) in
+      bytes_concat(file_hdr, dib, bytes_from_ints(pal_bytes), row_data)
+    )}
+  )}
+)
+
 bmp_decode = data => (
   let bs = bytes_to_ints(data) in
   when len(bs) < 54 or bs[0] != 66 or bs[1] != 77 { true => fail("bmp_decode: not a BMP", "image"), false => (
@@ -599,6 +646,22 @@ png_encode_palette_bits = (im, bits) => (
       bytes_concat(bytes_from_ints([137, 80, 78, 71, 13, 10, 26, 10]), _img_png_chunk("IHDR", ihdr), body, _img_png_chunk("IEND", bytes_from_ints([])))
     )}
   )}
+)
+
+png_encode_rgba16 = im => (
+  let img = _img_check(im, "png_encode_rgba16") in
+  let W = img["w"] in
+  let H = img["h"] in
+  let raw = flat_map(range(H), fn(r) => (
+    let row = flat_map(range(W), fn(x) => (
+      let o = (r * W + x) * 4 in
+      [img["pix"][o], img["pix"][o], img["pix"][o + 1], img["pix"][o + 1], img["pix"][o + 2], img["pix"][o + 2], img["pix"][o + 3], img["pix"][o + 3]]
+    )) in
+    flat_map([[0], row], fn(z) => z)
+  )) in
+  let ihdr = bytes_concat(_img_u32be(W), _img_u32be(H), bytes_from_ints([16, 6, 0, 0, 0])) in
+  let idat = zlib_compress_bytes(bytes_from_ints(raw)) in
+  bytes_concat(bytes_from_ints([137, 80, 78, 71, 13, 10, 26, 10]), _img_png_chunk("IHDR", ihdr), _img_png_chunk("IDAT", idat), _img_png_chunk("IEND", bytes_from_ints([])))
 )
 
 png_encode_palette = im => (
@@ -909,8 +972,10 @@ image_encode = (im, format) => when format {
   f if f == "png_rgb" or f == "PNG_RGB" => png_encode_rgb(im),
   f if f == "png_gray" or f == "PNG_GRAY" => png_encode_gray(im),
   f if f == "png_palette" or f == "PNG_PALETTE" => png_encode_palette(im),
+  f if f == "png_rgba16" or f == "PNG_RGBA16" => png_encode_rgba16(im),
   f if f == "bmp8" or f == "BMP8" => bmp_encode8(im),
   f if f == "bmp_rle8" or f == "BMP_RLE8" or f == "bmpRLE8" => bmp_encode_rle8(im),
+  f if f == "bmp_rle4" or f == "BMP_RLE4" or f == "bmpRLE4" => bmp_encode_rle4(im),
   _ => fail("image_encode: unknown format " + str(format) + " (use png/bmp/bmp8/bmp_rle8/ppm/gif/jpeg/jpeg422/jpeg420/webp)", "image")
 }
 

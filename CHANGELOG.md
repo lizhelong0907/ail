@@ -2,6 +2,12 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### BMP RLE4 and PNG RGBA16 encoders
+- `bmp_encode_rle4(im)` (4-bit palette RLE4 absolute rows, <=16 colors, 16-entry palette, EOL/EOB; PIL-readable
+  and exact via `bmp_decode`) and `png_encode_rgba16(im)` (color type 6, 16-bit big-endian channels, exact
+  roundtrip through `png_decode` high-byte downconversion); `image_encode` aliases `bmp_rle4` / `png_rgba16`.
+- Image integration test extended with exact pixel/header assertions; PIL interop verified.
+
 ### AI eval v6 v4-pro run
 - Ran `deepseek-v4-pro` on the four v6 module tasks: m1_dataframe and m2_autodiff passed first attempt;
   m3_audio/m4_image failed with no report (each attempt hit the 8192 completion-token cap, 24576 tokens over

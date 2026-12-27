@@ -7776,13 +7776,17 @@ bmp_ok = verify(
 bmp_im = {w: 5, h: 3, pix: [10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 200, 100, 50, 255, 200, 100, 50, 255, 240, 240, 240, 255, 10, 20, 30, 255, 10, 20, 30, 255, 200, 100, 50, 255, 200, 100, 50, 255, 10, 20, 30, 255, 200, 100, 50, 255, 240, 240, 240, 255, 10, 20, 30, 255, 200, 100, 50, 255]}
 bmp8_b = img::bmp_encode8(bmp_im)
 bmp8_r = img::bmp_encode_rle8(bmp_im)
+bmp4_r = img::bmp_encode_rle4(bmp_im)
 bmp8_ok = verify(
   img::image_diff(img::image_decode(bmp8_b), bmp_im) == 0
   and img::image_diff(img::image_decode(bmp8_r), bmp_im) == 0
+  and img::image_diff(img::image_decode(bmp4_r), bmp_im) == 0
   and bytes_to_ints(bytes_slice(bmp8_b, 28, 32)) == [8, 0, 0, 0]
   and bytes_to_ints(bytes_slice(bmp8_r, 28, 32)) == [8, 0, 1, 0]
+  and bytes_to_ints(bytes_slice(bmp4_r, 28, 32)) == [4, 0, 2, 0]
   and bytes_to_ints(bytes_slice(img::image_encode(bmp_im, "bmp8"), 0, 2)) == [66, 77]
-  and bytes_to_ints(bytes_slice(img::image_encode(bmp_im, "bmp_rle8"), 0, 2)) == [66, 77],
+  and bytes_to_ints(bytes_slice(img::image_encode(bmp_im, "bmp_rle8"), 0, 2)) == [66, 77]
+  and bytes_to_ints(bytes_slice(img::image_encode(bmp_im, "bmp_rle4"), 0, 2)) == [66, 77],
   "bmp palette encode"
 )
 pngc2 = {w: 2, h: 1, pix: [10, 20, 30, 255, 200, 100, 50, 255]}
@@ -7796,6 +7800,9 @@ pngenc_ok = verify(
   and img::image_diff(img::image_decode(img::png_encode_palette(pngc4)), pngc4) == 0
   and img::image_diff(img::image_decode(img::png_encode_rgb(pngc4o)), pngc4o) == 0
   and img::image_diff(img::image_decode(img::png_encode_gray(png_g)), png_g) == 0
+  and img::image_diff(img::image_decode(img::png_encode_rgba16(pngc4)), pngc4) == 0
+  and bytes_to_ints(bytes_slice(img::png_encode_rgba16(pngc4), 24, 26)) == [16, 6]
+  and bytes_to_ints(bytes_slice(img::image_encode(pngc4, "png_rgba16"), 0, 4)) == [137, 80, 78, 71]
   and attempt(fn() => img::png_encode_palette_bits(pngc4, 1), e => e["code"]) == "E_IMAGE"
   and attempt(fn() => img::png_encode_palette_bits(pngc4, 3), e => e["code"]) == "E_IMAGE"
   and bytes_to_ints(bytes_slice(img::image_encode(pngc4, "png_palette"), 0, 4)) == [137, 80, 78, 71]
