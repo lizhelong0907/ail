@@ -387,7 +387,8 @@ Pure-Rust codecs (work everywhere) plus Linux raw sockets for L2/L3 experiments:
   (checksum computed).
 - `icmp_packet_parse(bytes) -> {type, type_name, code, checksum, checksum_ok, id, seq, payload}`
   (`id`/`seq` for echo request/reply, else `nil`).
-- Raw sockets (Linux only, need root or `CAP_NET_RAW`; other platforms return `E_NOTIMPL`):
+- Raw sockets (Linux and macOS, need root or `CAP_NET_RAW`; Windows/other platforms return `E_NOTIMPL`;
+  macOS uses the BSD `sockaddr_in` layout with `sin_len`, Linux the 16-byte family/port/addr layout):
   - `raw_socket_open(opts?|protocol)` -> handle int. `opts = {protocol?: "icmp"|"tcp"|"udp"|"raw"|<0..255>, family?: "ipv4"}`.
     Without privileges returns `E_NET` with `permission denied (raw sockets need root or CAP_NET_RAW)`.
   - `raw_send_to(h, data, ip, port?) -> bytes sent` (sockaddr_in with `port` default 0).
@@ -845,8 +846,8 @@ reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
   (`net_set_nonblocking`/non-blocking I/O raise `E_NET` and `net_tls_accept`/`net_tls_connect`
   automatically switch a non-blocking handle back to blocking — run TLS connections on `task` workers,
   or keep the accept loop non-blocking and hand each connection to `task(fn() => ...)` after upgrading).
-  Poller builtins (level-triggered; Linux `epoll`, other Unix `poll(2)`, no allocation per event beyond
-  the returned records):
+  Poller builtins (level-triggered; Linux `epoll`, other Unix `poll(2)`, Windows `WSAPoll`, no
+  allocation per event beyond the returned records):
   - `poll_new() -> p`, `poll_close(p) -> bool`
   - `poll_add(p, socket, events?) -> p` — events `"in"` (default), `"out"`, `"inout"`, a list of those,
     or `{in: true, out: true}`; sockets are the same handles from `net_tcp_listen`/`net_accept`/
@@ -869,7 +870,8 @@ reported as zero bytes. IPv4 and IPv6 both work (host literals or hostnames).
   `net_local(h) -> {ip, port, family}` (works on listeners and UDP sockets after `bind`).
 - `net_udp_bind(host, port) -> h`, `net_udp_send(h, host, port, data, opts) -> n`,
   `net_udp_recv(h, {max: 65535, timeout_ms}) -> {data, ip, port} | nil` (nil on timeout).
-- Unix domain sockets (Unix only; `E_NET` elsewhere): `net_unix_listen(path) -> h`,
+- Unix domain sockets (Unix only; on Windows `E_NOTIMPL` because Rust std's Windows AF_UNIX API is
+  unstable — use TCP or named pipes): `net_unix_listen(path) -> h`,
   `net_unix_connect(path, opts) -> h`, accepted with the same `net_accept`.
 - TLS upgrade in place (pure Rust stack, see the HTTP section): `net_tls_connect(h, host, opts) -> h`
   upgrades a connected TCP handle (client side; opts `{verify_tls, ca_file, ca_path, cert_file, key_file,
@@ -1049,16 +1051,21 @@ r = await(t)
 ## System integration (`signal_*`, `watch_*`, `pid`)
 
 - `pid() -> int` (current process id), `pid_alive(pid) -> bool` (`kill(pid, 0)`; EPERM counts as alive).
-- `daemonize(opts?) -> {pid, forked, respawned, setsid, stdout, stderr, pid_file}` (Unix): detaches the
-  process. opts: `{pid_file?, chdir?, stdin?: "/dev/null", stdout?: "/dev/null", stderr?: stdout, fork?: true,
-  setsid?: true}` — `stdout`/`stderr` default to `/dev/null`, `fork: false` detaches in-process
-  (`setsid` + `chdir` + `dup2` stdio + pid file). With the default `fork: true` the runtime re-execs itself
-  as a detached child running the same plan with `AIL2_DAEMON_CHILD=1` (forking a threaded evaluator is
-  unsafe) and the parent exits 0 immediately; the child's `daemonize()` returns the PID without respawning.
-  Call it first and make later nodes depend on it (`d = daemonize(...); work = when d { info => ... }`) —
-  nodes evaluated before it also run once in the parent.
-- Signals (Unix; plain handles + builtins, no callbacks in signal context):
-  `signal_subscribe(names) -> handle` installs handlers for the given signals — names like `"int"`,
+- `daemonize(opts?) -> {pid, forked, respawned, setsid, stdout, stderr, pid_file}` (Unix and Windows):
+  detaches the process. opts: `{pid_file?, chdir?, stdin?: "/dev/null", stdout?: "/dev/null", stderr?: stdout,
+  fork?: true, setsid?: true}` — on Unix `stdout`/`stderr` default to `/dev/null`, `fork: false` detaches
+  in-process (`setsid` + `chdir` + `dup2` stdio + pid file). With the default `fork: true` the runtime
+  re-execs itself as a detached child running the same plan with `AIL2_DAEMON_CHILD=1` (forking a threaded
+  evaluator is unsafe) and the parent exits 0 immediately; the child's `daemonize()` returns the PID
+  without respawning. On Windows the defaults are `NUL`; `fork: true` re-execs with
+  `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` plus stdio redirection/chdir/pid_file and reports
+  `setsid: false` (no Unix session exists); `fork: false` has no in-process detach equivalent — it applies
+  `chdir` + `pid_file`, leaves stdio/current process attached, and returns
+  `{forked: false, respawned: false, setsid: false}`. Call it first and make later nodes depend on it
+  (`d = daemonize(...); work = when d { info => ... }`) — nodes evaluated before it also run once in the
+  parent.
+- Signals (Unix and Windows; plain handles + builtins, no callbacks in signal context):
+  `signal_subscribe(names) -> handle` installs handlers for the given signals — on Unix names like `"int"`,
   `"SIGTERM"`, `"hup"`, `"usr1"`, `"usr2"`, `"alrm"`, `"chld"`, `"pipe"`, `"winch"` or numbers 1..=64,
   a single name/number or a list (`SIGKILL`/`SIGSTOP` are rejected: they cannot be caught). Installed
   handlers use `SA_RESTART` and only increment per-signal counters, so the rest of the program keeps
@@ -1066,12 +1073,21 @@ r = await(t)
   `-1`/`nil`/omitted = forever) and consumes one pending signal, returning its canonical name
   (`SIGUSR1`, `SIGTERM`, ...); `nil` on timeout. `signal_send(sig, pid?) -> bool` sends a signal (default
   target: the current process) and raises `E_IO` if `kill` fails.
+  On Windows `SetConsoleCtrlHandler` maps `CTRL_C_EVENT` -> `"SIGINT"` and `CTRL_BREAK_EVENT` ->
+  `"SIGBREAK"` (numeric 21; accepted names `"int"`/`"ctrl_c"`/`"ctrl"` and `"break"`/`"ctrl_break"`);
+  other signals raise `E_NOTIMPL`. `signal_send` to self dispatches the console handler directly
+  (headless-safe); another pid uses `GenerateConsoleCtrlEvent(ctrl, pid)` (pid is a process-group id)
+  and raises `E_IO` on failure.
 - File watching: `watch_dir(path, {recursive: true}) -> handle` watches a directory. On Linux it uses
   inotify (`create`, `modify`, `close_write`, `attrib`, `delete`, `moved_from`, `moved_to`,
   `delete_self`, `move_self`; with `recursive: true` every existing subdirectory is watched and new
   subdirectories are added when a directory `create`/`moved_to` event is processed). On non-Linux
   platforms (and on Linux when `AIL2_WATCH_POLL=1` forces it) a portable 40 ms polling snapshot
-  watcher reports `create`/`modify`/`delete` for recursively scanned paths. `watch_next(handle,
+  watcher reports `create`/`modify`/`close_write`/`attrib`/`delete`/`moved_from`/`moved_to` for
+  recursively scanned paths: file identity comes from `dev`/`ino` on Unix and
+  `CreateFileW`/`GetFileInformationByHandle` volume serial + file index on Windows, so renames are
+  paired into `moved_from` (old path) and `moved_to` (new path); created/modified files include
+  `close_write`, and permission/readonly changes emit `attrib`. `watch_next(handle,
   timeout_ms?) -> {path, events: [...]} | nil` returns one event record per call (`path` is absolute,
   `events` is a list such as `["create"]` or `["modify", "close_write"]`), `nil` on timeout (`-1`/`nil`
   blocks); events already read from the kernel are queued so none are lost between calls.

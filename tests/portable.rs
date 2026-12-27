@@ -2,7 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-fn ail2() -> &'static str { env!("CARGO_BIN_EXE_ail2") }
+fn ail2() -> String {
+    std::env::var("AIL2_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ail2").to_string())
+}
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ail2-portable-{}-{}", std::process::id(), tag));
@@ -45,24 +47,153 @@ print("PORTABLE_OK", res["sum"], tbl[0]["answer"], res["hash"] == "01e782826ae51
 fn portable_polling_watch_fallback_works_on_this_os() {
     let dir = tmp_dir("watch");
     let src = format!(r##"wh = watch_dir("{d}", {{}})
-t = task(fn() => (
-  let _ = sleep_ms(60) in
-  write_file("{d}/watched.txt", "hi")
-))
-ev = watch_next(wh, 1500)
-done = await(t)
-w = when ev {{ _ => watch_close(wh) }}
-print("WATCH_OK", json(ev), done, w)
+hits = dict_new()
+t = when wh {{ _ => task(fn() => seq([
+  fn() => sleep_ms(150),
+  fn() => write_file("{d}/watched.txt", "hi"),
+  fn() => sleep_ms(300),
+  fn() => rename("{d}/watched.txt", "{d}/moved.txt"),
+  fn() => sleep_ms(300),
+  fn() => remove_file("{d}/moved.txt"),
+  fn() => sleep_ms(200)
+])) }}
+loopv = when t {{ _ => loop_while(0, fn(n) => n < 40, fn(n) => when watch_next(wh, 1500) {{
+  nil => stop(n),
+  ev => fold_while(ev["events"], n, fn(acc, e) => (let _ = dict_set(hits, ev["path"] + ":" + e, true) in acc + 1))
+}}) }}
+closed = when loopv {{ _ => watch_close(wh) }}
+mkeys = when closed {{ _ => keys(dict_to_map(hits)) }}
+has = suffix => any(mkeys, fn(k) => endswith(k, suffix))
+ok = verify(
+  closed == true and has("watched.txt:create") and has("watched.txt:close_write")
+  and has("watched.txt:moved_from") and has("moved.txt:moved_to") and has("moved.txt:delete"),
+  "portable polling watch close_write + rename events"
+)
+print("WATCH_OK", ok)
 "##, d = slash(&dir));
     let plan = dir.join("watch.ail2");
     fs::write(&plan, &src).unwrap();
     let out = Command::new(ail2()).env("AIL2_WATCH_POLL", "1").args(["run", plan.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success(), "watch stderr: {}", String::from_utf8_lossy(&out.stderr));
     let so = String::from_utf8_lossy(&out.stdout);
-    assert!(so.contains("WATCH_OK") && so.contains("watched.txt"), "watch stdout: {so}");
+    assert!(so.contains("WATCH_OKtrue"), "watch stdout: {so}");
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn portable_poller_tcp_ready_works_on_this_os() {
+    let dir = tmp_dir("poll");
+    let src = r##"l = net_tcp_listen("127.0.0.1", 0)
+lp = net_local(l)
+p = poll_new()
+reg = poll_add(p, l, ["in"])
+empty = when reg { _ => poll_wait(p, 0) }
+cli = when empty { _ => net_tcp_connect("127.0.0.1", lp["port"], {timeout_ms: 2000}) }
+ev = when cli { _ => poll_wait(p, 2000) }
+c = when ev { _ => net_accept(l, {timeout_ms: 2000}) }
+w = when c { _ => net_write(cli, "hi", {timeout_ms: 2000}) }
+reg2 = when w { _ => poll_add(p, c, ["in"]) }
+ev2 = when reg2 { _ => poll_wait(p, 2000) }
+rd = when ev2 { _ => net_read(c, 10, {timeout_ms: 2000}) }
+mod = when rd { _ => poll_mod(p, c, ["out"]) }
+ev3 = when mod { _ => poll_wait(p, 2000) }
+dl = when ev3 { _ => poll_del(p, c) }
+cl = when dl { _ => net_close(c) }
+cl2 = when cl { _ => net_close(cli) }
+cl3 = when cl2 { _ => net_close(l) }
+pc = when cl3 { _ => poll_close(p) }
+has_ev = (evs, h, name) => len(evs) == 1 and evs[0]["handle"] == h and any(evs[0]["events"], fn(x) => x == name)
+ok = verify(empty == [] and has_ev(ev, l, "in") and has_ev(ev2, c, "in") and has_ev(ev3, c, "out") and bytes_to_text(rd) == "hi" and dl == p and cl and cl2 and cl3 and pc, "poller ready in/out")
+print("POLL_OK", ok)
+"##;
+    let plan = dir.join("poll.ail2");
+    fs::write(&plan, &src).unwrap();
+    let out = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "poll stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(so.contains("POLL_OKtrue"), "poll stdout: {so}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[cfg(windows)]
+#[test]
+fn portable_windows_signals_and_notimpl_paths() {
+    let dir = tmp_dir("winsig");
+    let src = r##"h = signal_subscribe(["int", "break"])
+s1 = signal_send("int")
+n1 = when s1 { _ => signal_next(h, 1000) }
+s2 = when n1 { _ => signal_send("break") }
+n2 = when s2 { _ => signal_next(h, 1000) }
+bad = attempt(fn() => signal_subscribe("term"), e => e["code"])
+bad2 = attempt(fn() => signal_send("term"), e => e["code"])
+u1 = attempt(fn() => net_unix_listen("x.sock"), e => e["code"])
+u2 = attempt(fn() => net_unix_connect("x.sock"), e => e["code"])
+r1 = attempt(fn() => raw_socket_open("icmp"), e => e["code"])
+ok = verify(s1 == true and n1 == "SIGINT" and s2 == true and n2 == "SIGBREAK" and bad == "E_NOTIMPL" and bad2 == "E_NOTIMPL" and u1 == "E_NOTIMPL" and u2 == "E_NOTIMPL" and r1 == "E_NOTIMPL", "windows signal + E_NOTIMPL paths")
+print("WINSIG_OK", ok)
+"##;
+    let plan = dir.join("winsig.ail2");
+    fs::write(&plan, &src).unwrap();
+    let out = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "winsig stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let so = String::from_utf8_lossy(&out.stdout);
+    assert!(so.contains("WINSIG_OKtrue"), "winsig stdout: {so}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn portable_windows_daemonize_respawn_and_fork_false() {
+    use std::time::{Duration, Instant};
+    let dir = tmp_dir("windmn");
+    let marker = dir.join("marker.txt");
+    let pidf = dir.join("child.pid");
+    let outp = dir.join("child.out");
+    let errp = dir.join("child.err");
+    let src = format!(r##"d = daemonize({{pid_file: "{pidf}", stdout: "{outp}", stderr: "{errp}", fork: true}})
+w = when d {{ _ => write_file("{marker}", json(d) + "|" + str(pid())) }}
+print("DAEMON_CHILD", json(d))
+"##, pidf = slash(&pidf), outp = slash(&outp), errp = slash(&errp), marker = slash(&marker));
+    let plan = dir.join("daemon.ail2");
+    fs::write(&plan, &src).unwrap();
+    let out = Command::new(ail2()).args(["run", plan.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "daemonize parent stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(10) && !marker.exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "daemon child did not write marker (stderr: {})", fs::read_to_string(&errp).unwrap_or_default());
+    let m = fs::read_to_string(&marker).unwrap();
+    assert!(m.contains("\"forked\":true") && m.contains("\"respawned\":true") && m.contains("\"setsid\":false"), "marker: {m}");
+    let pid = fs::read_to_string(&pidf).unwrap().trim().to_string();
+    assert!(pid.parse::<u32>().is_ok(), "pid file: {pid}");
+    assert!(m.ends_with(&format!("|{pid}")), "marker pid vs pid_file: marker={m} pid={pid}");
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_secs(3) {
+        if fs::read_to_string(&outp).map(|x| x.contains("DAEMON_CHILD")).unwrap_or(false) { break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let child_out = fs::read_to_string(&outp).unwrap_or_default();
+    assert!(child_out.contains("DAEMON_CHILD"), "child stdout: {child_out}");
+
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let pidf2 = dir.join("nf.pid");
+    let src2 = format!(r##"d = daemonize({{fork: false, chdir: "{sub}", pid_file: "{pidf2}"}})
+w = when d {{ _ => write_file("rel.txt", "ok") }}
+v = when w {{ _ => verify(d["forked"] == false and d["respawned"] == false and d["setsid"] == false and d["pid"] == pid(), "fork:false semantics") }}
+print("NOFORK", v)
+"##, sub = slash(&sub), pidf2 = slash(&pidf2));
+    let plan2 = dir.join("nofork.ail2");
+    fs::write(&plan2, &src2).unwrap();
+    let out2 = Command::new(ail2()).args(["run", plan2.to_str().unwrap()]).output().unwrap();
+    assert!(out2.status.success(), "nofork stderr: {}", String::from_utf8_lossy(&out2.stderr));
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("NOFORKtrue"), "nofork stdout: {}", String::from_utf8_lossy(&out2.stdout));
+    assert_eq!(fs::read_to_string(sub.join("rel.txt")).unwrap(), "ok");
+    assert_eq!(fs::read_to_string(&pidf2).unwrap().trim().parse::<u32>().is_ok(), true);
+    let _ = fs::remove_dir_all(&dir);
+}
 
 #[cfg(windows)]
 mod win32_gui_test {

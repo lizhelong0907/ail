@@ -14607,7 +14607,25 @@ fn b_icmp_packet_parse(args: &[Value], node: &str) -> Result<Value, AilError> {
 #[repr(C)]
 struct RawSockAddrIn { sin_family: u16, sin_port: u16, sin_addr: u32, sin_zero: [u8; 8] }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct RawSockAddrIn { sin_len: u8, sin_family: u8, sin_port: u16, sin_addr: u32, sin_zero: [u8; 8] }
+
 #[cfg(target_os = "linux")]
+impl RawSockAddrIn {
+    fn new(port: u16, addr: u32) -> Self { RawSockAddrIn { sin_family: 2, sin_port: port.to_be(), sin_addr: addr, sin_zero: [0; 8] } }
+    fn port(&self) -> u16 { u16::from_be(self.sin_port) }
+    fn addr(&self) -> u32 { self.sin_addr }
+}
+
+#[cfg(target_os = "macos")]
+impl RawSockAddrIn {
+    fn new(port: u16, addr: u32) -> Self { RawSockAddrIn { sin_len: 16, sin_family: 2, sin_port: port.to_be(), sin_addr: addr, sin_zero: [0; 8] } }
+    fn port(&self) -> u16 { u16::from_be(self.sin_port) }
+    fn addr(&self) -> u32 { self.sin_addr }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 extern "C" {
     #[link_name = "socket"]
     fn raw_c_socket(domain: i32, ty: i32, protocol: i32) -> i32;
@@ -14619,16 +14637,16 @@ extern "C" {
     fn raw_c_close(fd: i32) -> i32;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct RawEntry { fd: i32 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn raw_table() -> &'static std::sync::Mutex<Vec<Option<std::sync::Arc<RawEntry>>>> {
     static T: std::sync::OnceLock<std::sync::Mutex<Vec<Option<std::sync::Arc<RawEntry>>>>> = std::sync::OnceLock::new();
     T.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn raw_entry(name: &str, args: &[Value], node: &str) -> Result<std::sync::Arc<RawEntry>, AilError> {
     let id = match args.first().and_then(|v| v.as_int()) { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", format!("{name}: handle must be an integer from raw_socket_open"), node)) };
     let t = raw_table().lock().unwrap_or_else(|e| e.into_inner());
@@ -14638,7 +14656,7 @@ fn raw_entry(name: &str, args: &[Value], node: &str) -> Result<std::sync::Arc<Ra
 fn b_raw_socket_open(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("raw_socket_open", args, 0, 1, node)?;
     sandbox_check_net("raw", 0, node)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let proto = match args.first() {
             None => 1u8,
@@ -14665,15 +14683,15 @@ fn b_raw_socket_open(args: &[Value], node: &str) -> Result<Value, AilError> {
         t.push(Some(std::sync::Arc::new(RawEntry { fd })));
         return Ok(Value::Int((t.len() - 1) as i64));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(err("E_NOTIMPL", "raw_socket_open is only supported on Linux", node))
+        Err(err("E_NOTIMPL", "raw_socket_open is only supported on Linux and macOS", node))
     }
 }
 
 fn b_raw_send_to(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("raw_send_to", args, 3, 4, node)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let e = raw_entry("raw_send_to", args, node)?;
         let data = pkt_data_bytes(args.get(1), "raw_send_to", node)?;
@@ -14681,20 +14699,20 @@ fn b_raw_send_to(args: &[Value], node: &str) -> Result<Value, AilError> {
         let port = match args.get(3) { None => 0i64, Some(v) if v.is_nil() => 0i64, Some(v) => v.as_int().ok_or_else(|| err("E_TYPE", "raw_send_to: port must be an integer", node))? };
         if !(0..=65535).contains(&port) { return Err(err("E_NET", "raw_send_to: port out of range", node)); }
         let octets = pkt_parse_ipv4(ip).map_err(|er| err("E_NET", format!("raw_send_to: {er}"), node))?;
-        let sa = RawSockAddrIn { sin_family: 2, sin_port: (port as u16).to_be(), sin_addr: u32::from_ne_bytes(octets), sin_zero: [0; 8] };
+        let sa = RawSockAddrIn::new(port as u16, u32::from_ne_bytes(octets));
         let n = unsafe { raw_c_sendto(e.fd, data.as_ptr(), data.len(), 0, &sa, std::mem::size_of::<RawSockAddrIn>() as u32) };
         if n < 0 { return Err(err("E_NET", format!("raw_send_to {ip}:{port}: {}", std::io::Error::last_os_error()), node)); }
         return Ok(Value::Int(n as i64));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(err("E_NOTIMPL", "raw_send_to is only supported on Linux", node))
+        Err(err("E_NOTIMPL", "raw_send_to is only supported on Linux and macOS", node))
     }
 }
 
 fn b_raw_recv_from(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("raw_recv_from", args, 1, 3, node)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let e = raw_entry("raw_recv_from", args, node)?;
         let max = args.get(1).and_then(|v| v.as_int()).unwrap_or(65535);
@@ -14719,7 +14737,7 @@ fn b_raw_recv_from(args: &[Value], node: &str) -> Result<Value, AilError> {
                     continue;
                 }
             }
-            let mut sa = RawSockAddrIn { sin_family: 2, sin_port: 0, sin_addr: 0, sin_zero: [0; 8] };
+            let mut sa = RawSockAddrIn::new(0, 0);
             let mut alen = std::mem::size_of::<RawSockAddrIn>() as u32;
             let n = unsafe { raw_c_recvfrom(e.fd, buf.as_mut_ptr(), buf.len(), 0, &mut sa, &mut alen) };
             if n < 0 {
@@ -14730,8 +14748,8 @@ fn b_raw_recv_from(args: &[Value], node: &str) -> Result<Value, AilError> {
                 }
                 return Err(err("E_NET", format!("raw_recv_from: {er}"), node));
             }
-            let ip = pkt_fmt_ipv4(&sa.sin_addr.to_ne_bytes());
-            let port = u16::from_be(sa.sin_port);
+            let ip = pkt_fmt_ipv4(&sa.addr().to_ne_bytes());
+            let port = sa.port();
             return Ok(map_of(vec![
                 ("data", Value::bytes(buf[..n as usize].to_vec())),
                 ("len", Value::Int(n as i64)),
@@ -14740,15 +14758,15 @@ fn b_raw_recv_from(args: &[Value], node: &str) -> Result<Value, AilError> {
             ]));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(err("E_NOTIMPL", "raw_recv_from is only supported on Linux", node))
+        Err(err("E_NOTIMPL", "raw_recv_from is only supported on Linux and macOS", node))
     }
 }
 
 fn b_raw_close(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("raw_close", args, 1, 1, node)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let id = match args[0].as_int() { Some(i) if i >= 0 => i as usize, _ => return Err(err("E_TYPE", "raw_close: handle must be an integer from raw_socket_open", node)) };
         let entry = {
@@ -14760,7 +14778,7 @@ fn b_raw_close(args: &[Value], node: &str) -> Result<Value, AilError> {
             None => Ok(Value::Bool(false)),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Ok(Value::Bool(false))
     }
@@ -17469,9 +17487,89 @@ fn b_daemonize(args: &[Value], node: &str) -> Result<Value, AilError> {
             return Err(err("E_TYPE", "daemonize: options must be a map", node));
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        return Err(err("E_NOTIMPL", "daemonize is only supported on unix", node));
+        use std::io::Write as _;
+        let opts_map = args.first().and_then(|v| v.as_map_ref());
+        let do_fork = opts_map.and_then(|m| m.get("fork")).and_then(|v| v.as_bool()).unwrap_or(true);
+        let chdir = opts_map.and_then(|m| m.get("chdir")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+        let pid_file = opts_map.and_then(|m| m.get("pid_file")).and_then(|v| v.as_str_ref()).map(|s| s.to_string());
+        let stdin_path = opts_map.and_then(|m| m.get("stdin")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| "NUL".to_string());
+        let stdout_path = opts_map.and_then(|m| m.get("stdout")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| "NUL".to_string());
+        let stderr_path = opts_map.and_then(|m| m.get("stderr")).and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_else(|| stdout_path.clone());
+        sandbox_check_exec("daemonize", node)?;
+        if let Some(f) = pid_file.as_deref() { sandbox_check_write(f, node)?; }
+        sandbox_check_write(&stdout_path, node)?;
+        sandbox_check_write(&stderr_path, node)?;
+        sandbox_check_read(&stdin_path, node)?;
+        if let Some(d) = chdir.as_deref() { sandbox_check_write(d, node)?; }
+        let open_out = |p: &str| -> Result<std::fs::File, AilError> {
+            std::fs::OpenOptions::new().create(true).append(true).open(p)
+                .map_err(|e| err("E_IO", format!("daemonize: open {p}: {e}"), node))
+        };
+        let out_f = open_out(&stdout_path)?;
+        let err_f = if stderr_path == stdout_path {
+            out_f.try_clone().map_err(|e| err("E_IO", format!("daemonize: {e}"), node))?
+        } else { open_out(&stderr_path)? };
+        let in_f = std::fs::File::open(&stdin_path).map_err(|e| err("E_IO", format!("daemonize: open {stdin_path}: {e}"), node))?;
+        let is_child = std::env::var("AIL2_DAEMON_CHILD").map(|v| v == "1").unwrap_or(false);
+        if do_fork && !is_child {
+            let exe = std::env::current_exe().map_err(|e| err("E_OS", format!("daemonize: current_exe: {e}"), node))?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(std::env::args_os().skip(1));
+            cmd.env("AIL2_DAEMON_CHILD", "1");
+            cmd.stdin(std::process::Stdio::from(in_f));
+            cmd.stdout(std::process::Stdio::from(out_f));
+            cmd.stderr(std::process::Stdio::from(err_f));
+            if let Some(dir) = &chdir { cmd.current_dir(dir); }
+            {
+                use std::os::windows::process::CommandExt;
+                // DETACHED_PROCESS (0x8) | CREATE_NEW_PROCESS_GROUP (0x200)
+                cmd.creation_flags(0x0000_0008 | 0x0000_0200);
+            }
+            let child = cmd.spawn().map_err(|e| err("E_OS", format!("daemonize: spawn: {e}"), node))?;
+            let cpid = child.id() as i64;
+            if let Some(pf) = &pid_file {
+                let mut f = std::fs::File::create(pf).map_err(|e| err("E_IO", format!("daemonize: pid_file {pf}: {e}"), node))?;
+                writeln!(f, "{cpid}").map_err(|e| err("E_IO", format!("daemonize: pid_file {pf}: {e}"), node))?;
+            }
+            std::process::exit(0);
+        }
+        if is_child {
+            let me = std::process::id();
+            return Ok(map_of(vec![
+                ("pid", Value::Int(me as i64)),
+                ("forked", Value::Bool(true)),
+                ("respawned", Value::Bool(true)),
+                ("setsid", Value::Bool(false)),
+                ("stdout", Value::str(stdout_path.as_str())),
+                ("stderr", Value::str(stderr_path.as_str())),
+                ("pid_file", match &pid_file { Some(p) => Value::str(p.as_str()), None => Value::Nil }),
+            ]));
+        }
+        // fork:false on Windows has no in-process setsid/fork equivalent: apply chdir + pid_file,
+        // keep stdio/current process attached, and report forked=false/respawned=false/setsid=false.
+        if let Some(dir) = &chdir {
+            std::env::set_current_dir(dir).map_err(|e| err("E_IO", format!("daemonize: chdir {dir}: {e}"), node))?;
+        }
+        let me = std::process::id();
+        if let Some(pf) = &pid_file {
+            let mut f = std::fs::File::create(pf).map_err(|e| err("E_IO", format!("daemonize: pid_file {pf}: {e}"), node))?;
+            writeln!(f, "{me}").map_err(|e| err("E_IO", format!("daemonize: pid_file {pf}: {e}"), node))?;
+        }
+        return Ok(map_of(vec![
+            ("pid", Value::Int(me as i64)),
+            ("forked", Value::Bool(false)),
+            ("respawned", Value::Bool(false)),
+            ("setsid", Value::Bool(false)),
+            ("stdout", Value::str(stdout_path.as_str())),
+            ("stderr", Value::str(stderr_path.as_str())),
+            ("pid_file", match &pid_file { Some(p) => Value::str(p.as_str()), None => Value::Nil }),
+        ]));
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        return Err(err("E_NOTIMPL", "daemonize is only supported on unix and windows", node));
     }
     #[cfg(unix)]
     {
@@ -20547,7 +20645,7 @@ fn b_net_connected(args: &[Value], node: &str) -> Result<Value, AilError> {
 const EV_IN: u32 = 1;
 const EV_OUT: u32 = 2;
 
-struct PollEntry { handle: usize, fd: i32, events: u32 }
+struct PollEntry { handle: usize, fd: usize, events: u32 }
 struct Poller {
     #[cfg(target_os = "linux")]
     epfd: i32,
@@ -20575,6 +20673,14 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct WinPollFd { fd: usize, events: i16, revents: i16 }
+#[cfg(windows)]
+extern "system" {
+    fn WSAPoll(fds: *mut WinPollFd, nfds: u32, timeout: i32) -> i32;
+}
+
 impl Poller {
     fn new() -> Result<Poller, String> {
         #[cfg(target_os = "linux")]
@@ -20588,14 +20694,15 @@ impl Poller {
             Ok(Poller { entries: Vec::new() })
         }
     }
-    fn add(&mut self, handle: usize, fd: i32, events: u32) -> Result<(), String> {
+    fn add(&mut self, handle: usize, fd: usize, events: u32) -> Result<(), String> {
         // A closed socket frees its fd number; drop any stale registration for the same fd first.
         if let Some(pos) = self.entries.iter().position(|e| e.fd == fd) { self.entries.remove(pos); }
         #[cfg(target_os = "linux")]
         {
-            let mut ev = EpollEvent { events: Self::epoll_mask(events) | 0x008 /*ERR*/ | 0x010 /*HUP*/ | 0x2000 /*RDHUP*/, data: fd as u32 as u64 };
-            let rc = unsafe { epoll_ctl(self.epfd, 1 /*ADD*/, fd, &mut ev) };
-            if rc < 0 { return Err(format!("epoll_ctl ADD fd {fd}: {}", std::io::Error::last_os_error())); }
+            let ifd = fd as i32;
+            let mut ev = EpollEvent { events: Self::epoll_mask(events) | 0x008 /*ERR*/ | 0x010 /*HUP*/ | 0x2000 /*RDHUP*/, data: ifd as u32 as u64 };
+            let rc = unsafe { epoll_ctl(self.epfd, 1 /*ADD*/, ifd, &mut ev) };
+            if rc < 0 { return Err(format!("epoll_ctl ADD fd {ifd}: {}", std::io::Error::last_os_error())); }
         }
         self.entries.push(PollEntry { handle, fd, events });
         Ok(())
@@ -20605,7 +20712,7 @@ impl Poller {
         e.events = events;
         #[cfg(target_os = "linux")]
         {
-            let fd = e.fd;
+            let fd = e.fd as i32;
             let mut ev = EpollEvent { events: Self::epoll_mask(events) | 0x008 | 0x010 | 0x2000, data: fd as u32 as u64 };
             let rc = unsafe { epoll_ctl(self.epfd, 3 /*MOD*/, fd, &mut ev) };
             if rc < 0 { return Err(format!("epoll_ctl MOD fd {fd}: {}", std::io::Error::last_os_error())); }
@@ -20618,7 +20725,7 @@ impl Poller {
         #[cfg(target_os = "linux")]
         {
             let mut ev = EpollEvent { events: 0, data: 0 };
-            unsafe { epoll_ctl(self.epfd, 2 /*DEL*/, e.fd, &mut ev); }
+            unsafe { epoll_ctl(self.epfd, 2 /*DEL*/, e.fd as i32, &mut ev); }
         }
         true
     }
@@ -20629,7 +20736,7 @@ impl Poller {
         if events & EV_OUT != 0 { m |= 0x004; }
         m
     }
-    fn collect(&self, fd: i32, raw: u32, out: &mut Vec<Value>) {
+    fn collect(&self, fd: usize, raw: u32, out: &mut Vec<Value>) {
         let Some(e) = self.entries.iter().find(|e| e.fd == fd) else { return; };
         let mut names: Vec<Value> = Vec::with_capacity(4);
         if raw & 0x001 != 0 { names.push(Value::str("in")); }
@@ -20715,6 +20822,30 @@ fn net_socket_fd(name: &str, args: &[Value], node: &str) -> Result<(usize, i32),
     Ok((id, fd))
 }
 
+#[cfg(windows)]
+fn net_socket_raw(name: &str, args: &[Value], node: &str) -> Result<(usize, usize), AilError> {
+    use std::os::windows::io::AsRawSocket;
+    let id = match args.get(1).and_then(|v| v.as_int()) {
+        Some(i) if i >= 0 => i as usize,
+        _ => return Err(err("E_TYPE", format!("{name}: socket handle must be an integer from net_*"), node)),
+    };
+    let t = net_table().lock().unwrap();
+    let Some(slot) = t.get(id).and_then(|e| e.as_ref()) else {
+        return Err(err("E_NET", format!("{name}: unknown net handle {id} (closed or already consumed)"), node));
+    };
+    let h = slot.h.clone();
+    drop(t);
+    let g = h.lock().map_err(|_| err("E_NET", format!("{name}: handle lock poisoned"), node))?;
+    let fd = match &*g {
+        NetHandle::Tcp(s) => s.as_raw_socket() as usize,
+        NetHandle::TcpListener(l) => l.as_raw_socket() as usize,
+        NetHandle::Udp(u) => u.as_raw_socket() as usize,
+        NetHandle::Tls(_) => return Err(err("E_NET", format!("{name}: TLS handles cannot be polled (TLS streams are blocking; run them on tasks)"), node)),
+        NetHandle::Closed => return Err(err("E_NET", format!("{name}: handle {id} is closed"), node)),
+    };
+    Ok((id, fd))
+}
+
 fn b_poll_new(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("poll_new", args, 0, 0, node)?;
     let p = Poller::new().map_err(|e| err("E_NET", format!("poll_new: {e}"), node))?;
@@ -20732,10 +20863,18 @@ fn b_poll_add(args: &[Value], node: &str) -> Result<Value, AilError> {
         let (hid, fd) = net_socket_fd("poll_add", args, node)?;
         let mut g = p.lock().map_err(|_| err("E_NET", "poll_add: poller lock poisoned", node))?;
         if g.entries.iter().any(|e| e.handle == hid) { return Err(err("E_NET", format!("poll_add: handle {hid} is already registered (use poll_mod to change events, poll_del to remove)"), node)); }
+        g.add(hid, fd as usize, events).map_err(|e| err("E_NET", format!("poll_add: {e}"), node))?;
+        Ok(args[0].clone())
+    }
+    #[cfg(windows)]
+    {
+        let (hid, fd) = net_socket_raw("poll_add", args, node)?;
+        let mut g = p.lock().map_err(|_| err("E_NET", "poll_add: poller lock poisoned", node))?;
+        if g.entries.iter().any(|e| e.handle == hid) { return Err(err("E_NET", format!("poll_add: handle {hid} is already registered (use poll_mod to change events, poll_del to remove)"), node)); }
         g.add(hid, fd, events).map_err(|e| err("E_NET", format!("poll_add: {e}"), node))?;
         Ok(args[0].clone())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (p, events);
         Err(err("E_NET", "poll_add: not supported on this platform", node))
@@ -20794,14 +20933,14 @@ fn b_poll_wait(args: &[Value], node: &str) -> Result<Value, AilError> {
             let ev = buf[i];
             let raw = ev.events;
             let fd = ev.data as i32;
-            g.collect(fd, raw, &mut out);
+            g.collect(fd as usize, raw, &mut out);
         }
         Ok(Value::list(out))
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let mut g = p.lock().map_err(|_| err("E_NET", "poll_wait: poller lock poisoned", node))?;
-        let mut fds: Vec<PollFd> = g.entries.iter().map(|e| PollFd { fd: e.fd, events: ((if e.events & EV_IN != 0 { 1 } else { 0 }) | (if e.events & EV_OUT != 0 { 4 } else { 0 })) as i16, revents: 0 }).collect();
+        let mut fds: Vec<PollFd> = g.entries.iter().map(|e| PollFd { fd: e.fd as i32, events: ((if e.events & EV_IN != 0 { 1 } else { 0 }) | (if e.events & EV_OUT != 0 { 4 } else { 0 })) as i16, revents: 0 }).collect();
         let n = unsafe { poll(fds.as_mut_ptr(), fds.len() as u64, timeout) };
         if n < 0 {
             let e = std::io::Error::last_os_error();
@@ -20817,12 +20956,47 @@ fn b_poll_wait(args: &[Value], node: &str) -> Result<Value, AilError> {
                 if pf.revents & 0x4 != 0 { raw |= 0x004; }
                 if pf.revents & 0x8 != 0 { raw |= 0x008; }
                 if pf.revents & 0x10 != 0 { raw |= 0x010; }
+                g.collect(pf.fd as usize, raw, &mut out);
+            }
+        }
+        Ok(Value::list(out))
+    }
+    #[cfg(windows)]
+    {
+        let mut g = p.lock().map_err(|_| err("E_NET", "poll_wait: poller lock poisoned", node))?;
+        if g.entries.is_empty() {
+            if timeout > 0 { std::thread::sleep(std::time::Duration::from_millis(timeout as u64)); }
+            return Ok(Value::list(Vec::new()));
+        }
+        let mut fds: Vec<WinPollFd> = g.entries.iter().map(|e| WinPollFd {
+            fd: e.fd,
+            events: ((if e.events & EV_IN != 0 { 0x0100 } else { 0 }) | (if e.events & EV_OUT != 0 { 0x0010 } else { 0 })) as i16,
+            revents: 0,
+        }).collect();
+        let n = loop {
+            let n = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, timeout) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(10004) { continue; } // WSAEINTR
+                return Err(err("E_NET", format!("poll_wait: WSAPoll: {e}"), node));
+            }
+            break n;
+        };
+        let mut out: Vec<Value> = Vec::new();
+        if n > 0 {
+            for pf in fds.iter() {
+                if pf.revents == 0 { continue; }
+                let mut raw = 0u32;
+                if pf.revents & 0x0300 != 0 { raw |= 0x001; } // POLLRDNORM / POLLRDBAND (POLLIN)
+                if pf.revents & 0x0010 != 0 { raw |= 0x004; } // POLLWRNORM
+                if pf.revents & 0x0001 != 0 { raw |= 0x008; } // POLLERR
+                if pf.revents & 0x0006 != 0 { raw |= 0x010; } // POLLHUP / POLLNVAL
                 g.collect(pf.fd, raw, &mut out);
             }
         }
         Ok(Value::list(out))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (p, timeout);
         Err(err("E_NET", "poll_wait: not supported on this platform", node))
@@ -20880,6 +21054,7 @@ extern "C" fn ail_signal_handler(sig: i32) {
     }
 }
 
+#[cfg(not(windows))]
 fn sig_number(v: &Value, fname: &str, node: &str) -> Result<i32, AilError> {
     if let Some(i) = v.as_int() {
         if !(1..=64).contains(&i) { return Err(err("E_ARGS", format!("{fname}: signal number {i} out of range 1..=64"), node)); }
@@ -20903,6 +21078,7 @@ fn sig_number(v: &Value, fname: &str, node: &str) -> Result<i32, AilError> {
     Ok(n)
 }
 
+#[cfg(not(windows))]
 fn sig_name(num: i32) -> String {
     let n = match num {
         1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 5 => "SIGTRAP", 6 => "SIGABRT",
@@ -20914,6 +21090,43 @@ fn sig_name(num: i32) -> String {
         other => return format!("SIG{other}"),
     };
     n.to_string()
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> i32;
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn ail_ctrl_handler(ctrl: u32) -> i32 {
+    match ctrl {
+        0 => { SIGNAL_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); 1 }
+        1 => { SIGNAL_COUNTS[21].fetch_add(1, std::sync::atomic::Ordering::Relaxed); 1 }
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+fn sig_number(v: &Value, fname: &str, node: &str) -> Result<i32, AilError> {
+    if let Some(i) = v.as_int() {
+        if i == 2 || i == 21 { return Ok(i as i32); }
+        return Err(err("E_NOTIMPL", format!("{fname}: signal {i} is not supported on Windows (only SIGINT=2 and SIGBREAK/CTRL=21)"), node));
+    }
+    let Some(s) = v.as_str_ref() else {
+        return Err(err("E_TYPE", format!("{fname}: signal must be a name like \"SIGINT\"/\"int\" or a number, got {}", v.type_name()), node));
+    };
+    let name = s.trim().trim_start_matches("SIG").trim_start_matches("sig").to_uppercase();
+    match name.as_str() {
+        "INT" | "CTRL_C" | "CTRLC" | "CTRL" => Ok(2),
+        "BREAK" | "CTRL_BREAK" | "CTRLBREAK" => Ok(21),
+        other => Err(err("E_NOTIMPL", format!("{fname}: signal {s:?} is not supported on Windows (only SIGINT/SIGBREAK/CTRL)"), node)),
+    }
+}
+
+#[cfg(windows)]
+fn sig_name(num: i32) -> String {
+    match num { 2 => "SIGINT".to_string(), 21 => "SIGBREAK".to_string(), other => format!("SIG{other}") }
 }
 
 fn b_pid(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -20989,8 +21202,25 @@ fn b_signal_subscribe(args: &[Value], node: &str) -> Result<Value, AilError> {
         t.push(Some(Arc::new(nums)));
         Ok(Value::Int((t.len() - 1) as i64))
     }
-    #[cfg(not(unix))]
-    { Err(err("E_IO", "signal_subscribe: not supported on this platform", node)) }
+    #[cfg(windows)]
+    {
+        static WIN_SIG_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+        let init = WIN_SIG_INIT.get_or_init(|| unsafe {
+            if SetConsoleCtrlHandler(Some(ail_ctrl_handler), 1) != 0 {
+                Ok(())
+            } else {
+                Err(format!("SetConsoleCtrlHandler failed: {}", std::io::Error::last_os_error()))
+            }
+        });
+        if let Err(e) = init {
+            return Err(err("E_OS", format!("signal_subscribe: {e}"), node));
+        }
+        let mut t = signal_table().lock().unwrap();
+        t.push(Some(Arc::new(nums)));
+        Ok(Value::Int((t.len() - 1) as i64))
+    }
+    #[cfg(not(any(unix, windows)))]
+    { Err(err("E_NOTIMPL", "signal_subscribe: not supported on this platform", node)) }
 }
 
 static SIGNAL_TABLE: OnceLock<std::sync::Mutex<Vec<Option<Arc<Vec<i32>>>>>> = OnceLock::new();
@@ -21061,10 +21291,32 @@ fn b_signal_send(args: &[Value], node: &str) -> Result<Value, AilError> {
         }
         Ok(Value::Bool(true))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let me = std::process::id() as i32;
+        let pid = match args.get(1) {
+            None => me,
+            Some(v) if v.is_nil() => me,
+            Some(v) => match v.as_int() {
+                Some(i) if i > 0 => i as i32,
+                _ => return Err(err("E_ARGS", "signal_send: pid must be a positive integer", node)),
+            },
+        };
+        let ctrl = if sig == 2 { 0u32 } else { 1u32 };
+        if pid == me {
+            unsafe { ail_ctrl_handler(ctrl); }
+            return Ok(Value::Bool(true));
+        }
+        let ok = unsafe { GenerateConsoleCtrlEvent(ctrl, pid as u32) };
+        if ok == 0 {
+            return Err(err("E_IO", format!("signal_send: GenerateConsoleCtrlEvent({}) failed: {}", sig_name(sig), std::io::Error::last_os_error()), node));
+        }
+        Ok(Value::Bool(true))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = sig;
-        Err(err("E_IO", "signal_send: not supported on this platform", node))
+        Err(err("E_NOTIMPL", "signal_send: not supported on this platform", node))
     }
 }
 
@@ -21138,10 +21390,19 @@ fn watch_add_watch(fd: i32, path: &str, recursive: bool, wd_paths: &mut HashMap<
 // AIL2_WATCH_POLL=1 forces it (tests on Linux). Handles are offset by POLL_WATCH_BASE.
 const POLL_WATCH_BASE: i64 = 1_000_000_000;
 
+#[derive(Clone)]
+struct PollMeta {
+    mtime: u64,
+    len: u64,
+    is_dir: bool,
+    mode: u32,
+    id: Option<(u64, u64)>,
+}
+
 struct PollWatchEntry {
     root: String,
     recursive: bool,
-    snapshot: HashMap<String, (u64, u64, bool)>,
+    snapshot: HashMap<String, PollMeta>,
     pending: std::collections::VecDeque<Value>,
     last_scan: Option<std::time::Instant>,
 }
@@ -21151,16 +21412,132 @@ fn poll_watch_table() -> &'static std::sync::Mutex<Vec<Option<Arc<std::sync::Mut
     POLL_WATCH_TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-fn poll_watch_scan(root: &str, recursive: bool, out: &mut HashMap<String, (u64, u64, bool)>) {
+#[cfg(all(unix, not(target_os = "macos")))]
+fn poll_platform_mode(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(target_os = "macos")]
+fn poll_platform_mode(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn poll_platform_mode(meta: &std::fs::Metadata) -> u32 {
+    if meta.permissions().readonly() { 0 } else { 1 }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn poll_file_id(_path: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(target_os = "macos")]
+fn poll_file_id(_path: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn poll_file_id(path: &std::path::Path, _meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation: [u32; 2],
+        ft_access: [u32; 2],
+        ft_write: [u32; 2],
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut core::ffi::c_void, disp: u32, flags: u32, template: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn GetFileInformationByHandle(h: *mut core::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
+        fn CloseHandle(h: *mut core::ffi::c_void) -> i32;
+    }
+    let mut w: Vec<u16> = path.as_os_str().encode_wide().collect();
+    w.push(0);
+    let h = unsafe { CreateFileW(w.as_ptr(), 0x80, 7, std::ptr::null_mut(), 3, 0x02000000, std::ptr::null_mut()) };
+    if h.is_null() || h as isize == -1 { return None; }
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+    unsafe { CloseHandle(h); }
+    if ok == 0 { return None; }
+    let idx = ((info.n_file_index_high as u64) << 32) | info.n_file_index_low as u64;
+    Some((info.dw_volume_serial_number as u64, idx))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn poll_file_meta(path: &std::path::Path, meta: &std::fs::Metadata) -> PollMeta { PollMeta { mtime: 0, len: meta.len(), is_dir: meta.is_dir(), mode: 0, id: None } }
+
+#[cfg(any(unix, windows))]
+fn poll_file_meta(path: &std::path::Path, meta: &std::fs::Metadata) -> PollMeta {
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    PollMeta { mtime, len: meta.len(), is_dir: meta.is_dir(), mode: poll_platform_mode(meta), id: poll_file_id(path, meta) }
+}
+
+fn poll_watch_scan(root: &str, recursive: bool, out: &mut HashMap<String, PollMeta>) {
     let Ok(rd) = std::fs::read_dir(root) else { return; };
     for entry in rd.flatten() {
         let Ok(meta) = entry.metadata() else { continue; };
         let is_dir = meta.is_dir();
         let p = entry.path().to_string_lossy().to_string();
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        out.insert(p.clone(), (mtime, meta.len(), is_dir));
+        out.insert(p.clone(), poll_file_meta(&entry.path(), &meta));
         if is_dir && recursive { poll_watch_scan(&p, recursive, out); }
     }
+}
+
+fn poll_watch_diff(old: &HashMap<String, PollMeta>, cur: &HashMap<String, PollMeta>) -> Vec<(String, Vec<Value>)> {
+    let mut events: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut removed: Vec<String> = old.keys().filter(|p| !cur.contains_key(*p)).cloned().collect();
+    let mut added: Vec<String> = cur.keys().filter(|p| !old.contains_key(*p)).cloned().collect();
+    removed.sort();
+    added.sort();
+    let mut paired_old: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut paired_new: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Pair file identities across old/new snapshots so renames surface as moved_from/moved_to.
+    for np in &added {
+        let Some(id) = cur[np].id else { continue; };
+        if let Some(op) = removed.iter().find(|op| !paired_old.contains(*op) && old[*op].id == Some(id)) {
+            paired_old.insert(op.clone());
+            paired_new.insert(np.clone());
+            events.push((op.clone(), vec![Value::str("moved_from")]));
+            events.push((np.clone(), vec![Value::str("moved_to")]));
+        }
+    }
+    for p in &removed {
+        if !paired_old.contains(p) { events.push((p.clone(), vec![Value::str("delete")])); }
+    }
+    for p in &added {
+        if paired_new.contains(p) { continue; }
+        let mut evs = vec![Value::str("create")];
+        if !cur[p].is_dir { evs.push(Value::str("close_write")); }
+        events.push((p.clone(), evs));
+    }
+    for (p, n) in cur.iter() {
+        let Some(o) = old.get(p) else { continue; };
+        if o.is_dir != n.is_dir {
+            events.push((p.clone(), vec![Value::str("delete"), Value::str("create")]));
+            continue;
+        }
+        let mut evs: Vec<Value> = Vec::new();
+        if o.mtime != n.mtime || o.len != n.len || o.id != n.id {
+            evs.push(Value::str("modify"));
+            if !n.is_dir { evs.push(Value::str("close_write")); }
+        }
+        if o.mode != n.mode { evs.push(Value::str("attrib")); }
+        if !evs.is_empty() { events.push((p.clone(), evs)); }
+    }
+    events.sort_by(|a, b| a.0.cmp(&b.0));
+    events
 }
 
 fn poll_watch_new(path: &str, recursive: bool, node: &str) -> Result<Value, AilError> {
@@ -21194,18 +21571,7 @@ fn poll_watch_next_impl(id: i64, timeout: i32, node: &str) -> Result<Value, AilE
             if due {
                 let mut cur = HashMap::new();
                 poll_watch_scan(&g.root, g.recursive, &mut cur);
-                let mut events: Vec<(String, Vec<Value>)> = Vec::new();
-                for (p, meta) in cur.iter() {
-                    match g.snapshot.get(p) {
-                        None => events.push((p.clone(), vec![Value::str("create")])),
-                        Some(old) if old.0 != meta.0 || old.1 != meta.1 => events.push((p.clone(), vec![Value::str("modify")])),
-                        _ => {}
-                    }
-                }
-                for p in g.snapshot.keys() {
-                    if !cur.contains_key(p) { events.push((p.clone(), vec![Value::str("delete")])); }
-                }
-                events.sort_by(|a, b| a.0.cmp(&b.0));
+                let events = poll_watch_diff(&g.snapshot, &cur);
                 for (p, evs) in events {
                     g.pending.push_back(Value::record(vec![
                         (Arc::new("path".to_string()), Value::str(p)),
@@ -21529,7 +21895,7 @@ fn b_net_unix_connect(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(net_push(NetHandle::Unix(s)))
 }
 #[cfg(not(unix))]
-fn b_net_unix_connect(_args: &[Value], node: &str) -> Result<Value, AilError> { Err(err("E_NET", "net_unix_connect: unix sockets are not supported on this platform", node)) }
+fn b_net_unix_connect(_args: &[Value], node: &str) -> Result<Value, AilError> { Err(err("E_NOTIMPL", "net_unix_connect: unix-domain sockets are not supported on this platform (Rust std AF_UNIX on Windows is unstable; use TCP)", node)) }
 
 #[cfg(unix)]
 fn b_net_unix_listen(args: &[Value], node: &str) -> Result<Value, AilError> {
@@ -21540,7 +21906,7 @@ fn b_net_unix_listen(args: &[Value], node: &str) -> Result<Value, AilError> {
     Ok(net_push(NetHandle::UnixListener(l)))
 }
 #[cfg(not(unix))]
-fn b_net_unix_listen(_args: &[Value], node: &str) -> Result<Value, AilError> { Err(err("E_NET", "net_unix_listen: unix sockets are not supported on this platform", node)) }
+fn b_net_unix_listen(_args: &[Value], node: &str) -> Result<Value, AilError> { Err(err("E_NOTIMPL", "net_unix_listen: unix-domain sockets are not supported on this platform (Rust std AF_UNIX on Windows is unstable; use TCP)", node)) }
 
 // ======================= pure-Rust TLS 1.3: cryptography =======================
 // Everything below is self-contained: SHA-256/384, HMAC, HKDF, X25519, a generic Montgomery

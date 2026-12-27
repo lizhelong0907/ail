@@ -5788,17 +5788,20 @@ work = when d {{ info => seq([
 "#, pidf.display(), logf.display(), logf.display(), work.display(), outf.display());
         let plan = dir.join(format!("{tag}.ail2"));
         fs::write(&plan, &src).unwrap();
-        let t0 = Instant::now();
+        let pms;
         if use_aot {
             let (bcode, bin, berr) = build_aot(&dir, &src, &[]);
             assert_eq!(bcode, 0, "daemonize {tag} build failed: {berr}");
+            let t0 = Instant::now();
             let st = Command::new(&bin).status().unwrap();
             assert_eq!(st.code(), Some(0), "daemonize {tag} aot parent exit");
+            pms = t0.elapsed().as_millis();
         } else {
+            let t0 = Instant::now();
             let (code, _, err) = run(&["run", plan.to_str().unwrap()]);
             assert_eq!(code, 0, "daemonize {tag} parent exit: {err}");
+            pms = t0.elapsed().as_millis();
         }
-        let pms = t0.elapsed().as_millis();
         assert!(pms < 4000, "daemonize {tag} parent should exit immediately, took {pms}ms");
         // pid file appears quickly
         let mut pid_s = String::new();
@@ -8253,8 +8256,16 @@ writer = task(fn() => seq([
   fn() => sleep_ms(200),
   fn() => write_file("__DIR__/a.txt", "one two"),
   fn() => sleep_ms(200),
+  fn() => write_file("__DIR__/b.txt", "bee"),
+  fn() => sleep_ms(200),
+  fn() => rename("__DIR__/b.txt", "__DIR__/b2.txt"),
+  fn() => sleep_ms(200),
+  fn() => exec("chmod", ["600", "__DIR__/a.txt"]),
+  fn() => sleep_ms(200),
   fn() => remove_file("__DIR__/a.txt"),
-  fn() => sleep_ms(100)
+  fn() => sleep_ms(150),
+  fn() => remove_file("__DIR__/b2.txt"),
+  fn() => sleep_ms(150)
 ]))
 loopv = when writer { _ => loop_while(0, fn(n) => n < 40, fn(n) => when watch_next(wh, 350) {
   nil => stop(n),
@@ -8264,7 +8275,16 @@ loopv = when writer { _ => loop_while(0, fn(n) => n < 40, fn(n) => when watch_ne
 }) }
 closed = when loopv { _ => watch_close(wh) }
 d = "__DIR__/a.txt"
-ok = verify(closed == true and dict_has(hits, d + ":create") and dict_has(hits, d + ":modify") and dict_has(hits, d + ":delete"), "polling watch create/modify/delete")
+b = "__DIR__/b.txt"
+b2 = "__DIR__/b2.txt"
+ok = verify(
+  closed == true
+  and dict_has(hits, d + ":create") and dict_has(hits, d + ":modify") and dict_has(hits, d + ":close_write")
+  and dict_has(hits, d + ":attrib") and dict_has(hits, d + ":delete")
+  and dict_has(hits, b + ":create") and dict_has(hits, b + ":close_write")
+  and dict_has(hits, b + ":moved_from") and dict_has(hits, b2 + ":moved_to"),
+  "polling watch create/modify/close_write/attrib/delete/moved_from/moved_to"
+)
 print("pollwatch-ok", ok)
 "#.replace("__DIR__", &w);
     let plan = write_plan(&dir, &src);
@@ -8275,7 +8295,7 @@ print("pollwatch-ok", ok)
     let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
     assert_eq!(bcode, 0, "pollwatch AOT build failed: {berr}");
     let o2 = Command::new(&aot_bin).env("AIL2_WATCH_POLL", "1").output().unwrap();
-    assert_eq!(o2.status.code(), Some(0), "pollwatch AOT stderr: {}", String::from_utf8_lossy(&o2.stderr));
+    assert_eq!(o2.status.code(), Some(0), "pollwatch AOT stderr: {}\nstdout: {}", String::from_utf8_lossy(&o2.stderr), String::from_utf8_lossy(&o2.stdout));
     assert_eq!(String::from_utf8_lossy(&o2.stdout), out1, "pollwatch interp/AOT parity");
 }
 

@@ -2,6 +2,32 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Platform portability: Windows signals/daemonize/poller, macOS raw sockets, portable watcher events
+- Windows signals: `SetConsoleCtrlHandler` maps `CTRL_C_EVENT`/`CTRL_BREAK_EVENT` to `SIGINT` (2) /
+  `SIGBREAK` (21); `signal_subscribe` accepts `int`/`ctrl`/`break`/`ctrl_break` (other signals raise
+  `E_NOTIMPL`), `signal_next` works from the shared counter table, and `signal_send` dispatches to self
+  directly or uses `GenerateConsoleCtrlEvent` for another process group. C compiled/ran real Windows tests
+  via WSL interoperability.
+- Windows `daemonize`: default `fork:true` re-execs `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` with
+  stdin/stdout/stderr redirection (default `NUL`), `chdir`, pid_file and `AIL2_DAEMON_CHILD=1`; reports
+  `setsid:false`; `fork:false` applies chdir/pid_file without detaching and returns
+  `forked:false, respawned:false, setsid:false`. Verified by `portable_windows_daemonize_respawn_and_fork_false`.
+- Windows poller: `WSAPoll` backend (POLLRDNORM/POLLWRNORM/POLLERR/POLLHUP/POLLNVAL mapped to the existing
+  in/out/err/hup events) with `RawSocket` handles; `portable_poller_tcp_ready_works_on_this_os` exercises
+  empty poll, listener readiness, read/write readiness, poll_mod/poll_del/close across Linux and Windows.
+- Unix-domain sockets on Windows now fail with clear `E_NOTIMPL` (Rust std Windows AF_UNIX is still
+  unstable). Raw sockets added for macOS with the BSD `sockaddr_in` (`sin_len` byte) layout; Windows
+  keeps `E_NOTIMPL`. `cargo check --target aarch64-apple-darwin` and `--target x86_64-pc-windows-gnu` pass.
+- Portable polling watcher now pairs renames by file identity (`dev`/`ino` on Unix,
+  `CreateFileW` + `GetFileInformationByHandle` volume serial + file index on Windows), emits
+  `moved_from`/`moved_to`, includes `close_write` for created/modified files, and `attrib` for
+  mode/readonly changes. Linux inotify path unchanged.
+- Tests: `portable_polling_watch_fallback_works` extended (interp+AOT) to assert
+  create/modify/close_write/attrib/delete/moved_from/moved_to; portable.rs adds watcher rename event
+  and cross-platform poller tests; Windows portable suite (7 tests) passes three consecutive runs via
+  WSL interop with `AIL2_TEST_BIN=Z:/.../ail2.exe` (poller, signals, daemonize, watcher, CLI, Win32 GUI,
+  browser). Remaining Windows/macOS full-suite validation is covered by CI cross-check / macOS runner.
+
 ### Multimedia: AAC audio and video module (`std/video.ail2`)
 - `std/audio`: added `aac_encode(audio, opts)` / `aac_decode(bytes)` via system `ffmpeg` (runtime-probed,
   no Cargo/build dependency): M4A (default, `movflags +faststart`) or ADTS (`mux:"adts"`), bitrate
