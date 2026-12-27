@@ -13,6 +13,9 @@
 #     gui_render(app) -> HTML fragment for `#app`
 #     gui_render_html(app) -> complete HTML document (CSS + JS event runtime)
 #     gui_render_text(app) -> plain-text snapshot (terminal/headless)
+#     gui_native_run(app, opts) -> opens a native X11 window via libX11 FFI, draws widgets with XFillRectangle/XDrawString,
+#       dispatches ButtonPress clicks to matching widget actions, Esc or DestroyNotify closes; opts {title?, width?, height?, timeout_ms?};
+#       returns the final app (state after events); requires DISPLAY or Xvfb; E_GUI if libX11/display unavailable.
 #     gui_serve(app, opts) -> starts an HTTP server (default 127.0.0.1:8080):
 #         GET  /         full HTML app
 #         GET  /state    HTML fragment
@@ -223,3 +226,229 @@ gui_serve = (app, opts) => (
   } in
   http_serve(port, handler, {host: get_or(opts, "host", "127.0.0.1"), max_requests: get_or(opts, "max_requests", 0), timeout_ms: get_or(opts, "timeout_ms", 30000)})
 )
+
+# ---------------- Native X11 window backend (FFI to libX11) ----------------
+_g_x11_lib = fn() => (
+  let names = ["libX11.so.6", "libX11.so", "libX11.dylib", "X11.dll"] in
+  let r = loop_while(0, fn(i) => i < len(names), fn(i) => (
+    let h = attempt(fn() => ffi_open(names[i]), e => nil) in
+    when h != nil { true => stop({handle: h}), false => i + 1 }
+  )) in
+  when type(r) == "map" and has(r, "handle") {
+    true => r["handle"],
+    false => fail("gui_native_run: libX11 not found (X11 backend requires libX11)", "gui")
+  }
+)
+
+_g_x11_rect = (ops, x, y, w, ht, color) => (
+  let _ = vec_push(ops, {kind: "rect", x: x, y: y, w: w, h: ht, color: color}) in nil
+)
+
+_g_x11_text = (ops, x, y, text, color) => (
+  let _ = vec_push(ops, {kind: "text", x: x, y: y, text: str(text), color: color}) in nil
+)
+
+_g_x11_walk = (node, x, y, width, ops, rects) => when node {
+  m: map => (
+    let ty = get_or(m, "type", "") in
+    when ty {
+      "window" => (
+        let kids = get_or(m, "children", []) in
+        fold(kids, y + 8, fn(yy, c) => _g_x11_walk(c, x, yy, width, ops, rects))
+      ),
+      "vbox" => (
+        let kids = get_or(m, "children", []) in
+        fold(kids, y, fn(yy, c) => _g_x11_walk(c, x, yy, width, ops, rects))
+      ),
+      "list" => (
+        let kids = get_or(m, "children", []) in
+        fold(kids, y, fn(yy, c) => _g_x11_walk(c, x, yy, width, ops, rects))
+      ),
+      "panel" => (
+        let _ = _g_x11_rect(ops, x, y, width, 28, 2434867) in
+        let _ = _g_x11_text(ops, x + 8, y + 19, get_or(m, "title", ""), 5213439) in
+        let kids = get_or(m, "children", []) in
+        fold(kids, y + 34, fn(yy, c) => _g_x11_walk(c, x + 10, yy, width - 20, ops, rects))
+      ),
+      "hbox" => (
+        let kids = get_or(m, "children", []) in
+        let n = when len(kids) < 1 { true => 1, _ => len(kids) } in
+        let cw = floor((width - 8 * (n - 1)) / n) in
+        let st = fold(range(n), [x, y], fn(a, i) => (
+          let yy2 = _g_x11_walk(kids[i], a[0], a[1], cw, ops, rects) in
+          [a[0] + cw + 8, when yy2 > a[1] { true => yy2, _ => a[1] }]
+        )) in
+        st[1]
+      ),
+      "heading" => (
+        let _ = _g_x11_text(ops, x, y + 17, get_or(m, "text", ""), 16777215) in
+        y + 30
+      ),
+      "label" => (
+        let _ = _g_x11_text(ops, x, y + 14, get_or(m, "text", ""), 14737632) in
+        y + 24
+      ),
+      "button" => (
+        let bw = 160 in
+        let bh = 28 in
+        let _ = _g_x11_rect(ops, x, y, bw, bh, 5213439) in
+        let _ = _g_x11_text(ops, x + 8, y + 19, get_or(m, "label", "Button"), 16777215) in
+        let _ = vec_push(rects, {x: x, y: y, w: bw, h: bh, action: str(get_or(m, "action", ""))}) in
+        y + bh + 8
+      ),
+      "input" => (
+        let _ = _g_x11_rect(ops, x, y, 200, 24, 1776674) in
+        let _ = _g_x11_text(ops, x + 6, y + 17, get_or(m, "value", ""), 14737632) in
+        y + 32
+      ),
+      "checkbox" => (
+        let checked = get_or(m, "checked", false) in
+        let _ = _g_x11_rect(ops, x, y, 16, 16, when checked { true => 5213439, _ => 2763322 }) in
+        let _ = when checked { true => _g_x11_text(ops, x + 4, y + 13, "x", 16777215), _ => nil } in
+        let _ = _g_x11_text(ops, x + 24, y + 13, get_or(m, "name", ""), 14737632) in
+        let _ = vec_push(rects, {x: x, y: y, w: 160, h: 18, action: str(get_or(m, "action", ""))}) in
+        y + 24
+      ),
+      "slider" => (
+        let _ = _g_x11_rect(ops, x, y + 4, 160, 8, 2763322) in
+        let _ = _g_x11_text(ops, x + 170, y + 14, str(get_or(m, "value", 0)), 14737632) in
+        y + 24
+      ),
+      "progress" => (
+        let v = get_or(m, "value", 0) in
+        let mx = get_or(m, "max", 100) in
+        let frac = when mx <= 0 { true => 0, _ => when v < 0 { true => 0, _ => when v > mx { true => 1, _ => v / mx } } } in
+        let _ = _g_x11_rect(ops, x, y, 180, 10, 2763322) in
+        let fw = floor(180 * frac) in
+        let _ = when fw > 0 { true => _g_x11_rect(ops, x, y, fw, 10, 8115199), _ => nil } in
+        y + 18
+      ),
+      "image" => (
+        let _ = _g_x11_text(ops, x, y + 14, "[image] " + str(get_or(m, "src", "")), 14737632) in
+        y + 24
+      ),
+      "canvas" => (
+        let _ = _g_x11_text(ops, x, y + 14, "[canvas " + str(get_or(m, "width", 200)) + "x" + str(get_or(m, "height", 100)) + "]", 14737632) in
+        y + 24
+      ),
+      "table" => (
+        let hs = get_or(m, "headers", []) in
+        let rs = get_or(m, "rows", []) in
+        let _ = fold(range(len(hs)), nil, fn(_, i) => (let _ = _g_x11_text(ops, x + i * 120, y + 14, hs[i], 16777215) in nil)) in
+        let yy = fold(rs, y + 24, fn(y2, r) => (
+          let _ = fold(range(len(r)), nil, fn(_, i) => (let _ = _g_x11_text(ops, x + i * 120, y2 + 14, str(r[i]), 14737632) in nil)) in
+          y2 + 20
+        )) in
+        yy
+      ),
+      "divider" => (
+        let _ = _g_x11_rect(ops, x, y + 3, width, 1, 3882575) in
+        y + 10
+      ),
+      "spacer" => y + 12,
+      "html" => (
+        let _ = _g_x11_text(ops, x, y + 14, "[html]", 14737632) in
+        y + 22
+      ),
+      _ => y
+    }
+  ),
+  _ => y
+}
+
+_g_x11_build = (app, width, height) => (
+  let ops = vec_new() in
+  let rects = vec_new() in
+  let _ = _g_x11_rect(ops, 0, 0, width, height, 1974054) in
+  let _ = _g_x11_rect(ops, 0, 0, width, 28, 3422022) in
+  let _ = _g_x11_text(ops, 12, 19, get_or(app, "title", "AIL-2 GUI"), 16777215) in
+  let tree = gui_tree(app) in
+  let ty = when tree { m: map => get_or(m, "type", ""), _ => "" } in
+  let _ = when ty == "window" {
+    true => fold(get_or(tree, "children", []), 42, fn(yy, c) => _g_x11_walk(c, 16, yy, width - 32, ops, rects)),
+    _ => _g_x11_walk(tree, 16, 42, width - 32, ops, rects)
+  } in
+  {ops: vec_to_list(ops), rects: vec_to_list(rects)}
+)
+
+_g_x11_draw = (lib, d, win, gc, app, width, height) => (
+  let built = _g_x11_build(app, width, height) in
+  let _ = fold(built["ops"], nil, fn(_, op) => (
+    let _ = ffi_call(lib, "XSetForeground", "int(ptr, ptr, ulong)", [d, gc, op["color"]]) in
+    when op["kind"] {
+      "rect" => (let _ = ffi_call(lib, "XFillRectangle", "int(ptr, ulong, ptr, int, int, uint, uint)", [d, win, gc, op["x"], op["y"], op["w"], op["h"]]) in nil),
+      _ => (let _ = ffi_call(lib, "XDrawString", "int(ptr, ulong, ptr, int, int, char*, int)", [d, win, gc, op["x"], op["y"], op["text"], len(bytes_from_text(op["text"]))]) in nil)
+    }
+  )) in
+  let _ = ffi_call(lib, "XFlush", "int(ptr)", [d]) in
+  built["rects"]
+)
+
+_g_x11_hit = (rects, px, py) => fold(rects, nil, fn(acc, r) => when acc == nil and px >= r["x"] and px < r["x"] + r["w"] and py >= r["y"] and py < r["y"] + r["h"] {
+  true => r["action"],
+  _ => acc
+})
+
+gui_native_run = (app, opts) => (
+  let _ = gui_state(app) in
+  let title = str(get_or(opts, "title", get_or(app, "title", "AIL-2 GUI"))) in
+  let width = int(get_or(opts, "width", 480)) in
+  let height = int(get_or(opts, "height", 360)) in
+  let timeout_ms = int(get_or(opts, "timeout_ms", 3000)) in
+  let lib = _g_x11_lib() in
+  let d = ffi_call(lib, "XOpenDisplay", "ptr(ptr)", [nil]) in
+  when d == nil or d == 0 {
+    true => fail("gui_native_run: cannot open X11 display (set DISPLAY or run under Xvfb)", "gui"),
+    false => (
+      let root = ffi_call(lib, "XDefaultRootWindow", "ulong(ptr)", [d]) in
+      let win = ffi_call(lib, "XCreateSimpleWindow", "ulong(ptr, ulong, int, int, uint, uint, uint, ulong, ulong)", [d, root, 40, 40, width, height, 1, 0, 1974054]) in
+      let _ = ffi_call(lib, "XStoreName", "int(ptr, ulong, char*)", [d, win, title]) in
+      let _ = ffi_call(lib, "XSelectInput", "int(ptr, ulong, long)", [d, win, 163845]) in
+      let _ = ffi_call(lib, "XMapWindow", "int(ptr, ulong)", [d, win]) in
+      let _ = ffi_call(lib, "XFlush", "int(ptr)", [d]) in
+      let _ = ffi_call(lib, "XSync", "int(ptr, int)", [d, 0]) in
+      let gc = ffi_call(lib, "XCreateGC", "ptr(ptr, ulong, ulong, ptr)", [d, win, 0, nil]) in
+      let ev = ffi_alloc(256) in
+      let r0 = _g_x11_draw(lib, d, win, gc, app, width, height) in
+      let final = loop_while(
+        {app: app, rects: r0, running: true, start: now_ms(), clicks: 0},
+        fn(s) => s["running"] and now_ms() - s["start"] < timeout_ms,
+        fn(s) => (
+          let pend = ffi_call(lib, "XPending", "int(ptr)", [d]) in
+          when pend > 0 {
+            true => (
+              let _ = ffi_call(lib, "XNextEvent", "int(ptr, ptr)", [d, ev]) in
+              let typ = ffi_get(ev, "int") in
+              when typ {
+                12 => (let r = _g_x11_draw(lib, d, win, gc, s["app"], width, height) in merge(s, {rects: r})),
+                17 => merge(s, {running: false}),
+                4 => (
+                  let px = ffi_get(ev + 64, "int") in
+                  let py = ffi_get(ev + 68, "int") in
+                  let act = _g_x11_hit(s["rects"], px, py) in
+                  when act == nil {
+                    true => s,
+                    false => (
+                      let app2 = gui_dispatch(s["app"], act, nil) in
+                      let r2 = _g_x11_draw(lib, d, win, gc, app2, width, height) in
+                      {app: app2, rects: r2, running: true, start: s["start"], clicks: s["clicks"] + 1}
+                    )
+                  }
+                ),
+                2 => (let kc = ffi_get(ev + 84, "int") in when kc == 9 { true => merge(s, {running: false}), _ => s }),
+                _ => s
+              }
+            ),
+            false => (let _ = sleep_ms(10) in s)
+          }
+        )
+      ) in
+      let _ = ffi_call(lib, "XFreeGC", "int(ptr, ptr)", [d, gc]) in
+      let _ = ffi_call(lib, "XDestroyWindow", "int(ptr, ulong)", [d, win]) in
+      let _ = ffi_call(lib, "XCloseDisplay", "int(ptr)", [d]) in
+      let _ = ffi_free(ev) in
+      final["app"]
+    )
+  }
+)
+

@@ -2,6 +2,18 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Native X11 window backend in `std/gui`
+- New `gui_native_run(app, opts)`: opens an X11 window via libX11 FFI (`XOpenDisplay`, `XCreateSimpleWindow`,
+  `XStoreName`, `XSelectInput`, `XMapWindow`, `XCreateGC`, `XFillRectangle`, `XDrawString`, `XPending`/
+  `XNextEvent` event loop, `XDestroyWindow`/`XCloseDisplay`), draws the widget tree with a deterministic
+  vertical/horizontal layout (heading/label/button/input/checkbox/slider/progress/table/divider/panel/hbox/
+  image/canvas/html), hit-tests ButtonPress against button/checkbox action rects and calls `gui_dispatch`,
+  closes on Esc/DestroyNotify or timeout, returns final app; opts `{title?, width?, height?, timeout_ms?}`;
+  `E_GUI` if libX11 or DISPLAY unavailable.
+- Verified under Xvfb with xdotool real clicks (button -> count=1, checkbox -> flag=true) for both interpreter
+  and AOT; new integration test `gui_x11_native_window_handles_clicks` (skips if xvfb-run/xdotool absent).
+  Wayland/Win32/Cocoa native backends remain future work.
+
 ### WebP decode/encode via system libwebp FFI
 - `std/image.ail2`: `webp_decode(bytes)` (`WebPDecodeRGBA`; lossy and lossless WebP, RGBA output),
   `webp_encode(im)` (`WebPEncodeLosslessRGBA`, lossless RGBA), library lookup across libwebp names with

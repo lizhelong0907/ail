@@ -8590,3 +8590,67 @@ print("flac-ok", ok, ok2)
     assert_eq!(ao.status.code(), Some(0), "flac AOT stderr: {}", String::from_utf8_lossy(&ao.stderr));
     assert_eq!(String::from_utf8_lossy(&ao.stdout), iout, "flac interp/AOT mismatch");
 }
+
+#[test]
+fn gui_x11_native_window_handles_clicks() {
+    let have = Command::new("sh").arg("-c").arg("command -v xvfb-run >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1").status().map(|s| s.success()).unwrap_or(false);
+    if !have { return; }
+    let dir = tmp_dir("guix11");
+    let out = dir.join("state.json");
+    let src = r##"use "std/gui" as gui
+app = gui::gui_app("AIL Native Test", {count: 0, flag: false}, fn(s) => gui::gui_window("AIL Native Test", [
+  gui::gui_heading("Counter", {}),
+  gui::gui_label("count = " + str(s["count"]), {}),
+  gui::gui_button("Increment", "inc", {}),
+  gui::gui_checkbox("flag", s["flag"], "toggle", {})
+], {}), fn(s, e) => when e["action"] {
+  "inc" => put(s, "count", s["count"] + 1),
+  "toggle" => put(s, "flag", true),
+  _ => s
+})
+final = gui::gui_native_run(app, {timeout_ms: 1500})
+st = gui::gui_state(final)
+wr = write_json("__OUT__", st)
+print("DONE", json(st))
+"##.replace("__OUT__", out.to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let script = r##"BIN="$1"; PLAN="$2"; OUT="$3"
+if [ -n "$PLAN" ]; then timeout 8 "$BIN" run "$PLAN" 2>&1 & else timeout 8 "$BIN" 2>&1 & fi
+pid=$!
+wid=""
+i=0
+while [ $i -lt 120 ]; do
+  wid=$(xdotool search --name "AIL Native Test" 2>/dev/null | head -1)
+  [ -n "$wid" ] && break
+  sleep 0.05
+  i=$((i+1))
+done
+if [ -z "$wid" ]; then
+  kill $pid 2>/dev/null
+  echo "NO_WINDOW"
+  exit 42
+fi
+sleep 0.25
+xdotool mousemove --window "$wid" 50 110 click 1
+sleep 0.15
+xdotool mousemove --window "$wid" 30 140 click 1
+sleep 0.1
+wait $pid
+"##;
+    let run_under_x = |bin: &str, plan_arg: &str| -> (Option<i32>, String) {
+        let o = Command::new("xvfb-run").arg("-a").arg("sh").arg("-c").arg(script).arg("sh")
+            .arg(bin).arg(plan_arg).arg(out.to_str().unwrap()).output().unwrap();
+        (o.status.code(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    let (code, text) = run_under_x(bin(), plan.to_str().unwrap());
+    assert_eq!(code, Some(0), "x11 interp xvfb-run failed: {text}");
+    let st = std::fs::read_to_string(&out).unwrap();
+    assert!(st.contains("\"count\":1") && st.contains("\"flag\":true"), "x11 interp state: {st} / {text}");
+    let _ = std::fs::remove_file(&out);
+    let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
+    assert_eq!(bc, 0, "x11 AOT build failed: {be}");
+    let (code2, text2) = run_under_x(aot_bin.to_str().unwrap(), "");
+    assert_eq!(code2, Some(0), "x11 AOT xvfb-run failed: {text2}");
+    let st2 = std::fs::read_to_string(&out).unwrap();
+    assert!(st2.contains("\"count\":1") && st2.contains("\"flag\":true"), "x11 AOT state: {st2} / {text2}");
+}
