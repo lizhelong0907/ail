@@ -9,6 +9,8 @@
 #   au::mp3_decode(bytes) -> audio             (MP3 via system libmpg123; S16 native output)
 #   au::opus_encode(audio) -> bytes            (Ogg Opus via system libopus; mono/stereo, 20ms frames)
 #   au::opus_decode(bytes) -> audio            (Ogg Opus via system libopus; Ogg pages parsed in pure AIL)
+#   au::vorbis_encode(audio) -> bytes          (Ogg Vorbis via system libsndfile virtual I/O)
+#   au::vorbis_decode(bytes) -> audio          (Ogg Vorbis via system libsndfile virtual I/O)
 #   au::audio_from_samples(rate, channels, samples) -> audio
 #   au::audio_silence(rate, channels, seconds) -> audio
 #   au::audio_duration(a) -> seconds (float), audio_frames(a) -> frame count
@@ -1332,4 +1334,186 @@ opus_decode = bytes => (
       }
     )
   }
+)
+
+
+# ---------------- Ogg Vorbis via libsndfile virtual I/O (FFI) ----------------
+
+_au_sf_lib = fn() => (
+  let h = _au_try_libs(["libsndfile.so.1", "libsndfile.so", "libsndfile.1.dylib", "libsndfile.dylib", "sndfile.dll"]) in
+  when h == nil { true => fail("vorbis: libsndfile not found (install libsndfile)", "audio"), false => h }
+)
+
+_au_sf_register = fn() => (
+  let _ = ffi_struct("SF_VIRTUAL_IO", "ptr get_filelen; ptr seek; ptr read; ptr write; ptr tell") in
+  let _ = ffi_struct("SF_INFO", "long frames; int samplerate; int channels; int format; int sections; int seekable") in
+  nil
+)
+
+_au_sf_callbacks = fn() => (
+  let cb_len = ffi_callback("long(void*)", fn(ud) => ffi_get(ud + 8, "long")) in
+  let cb_seek = ffi_callback("long(long, int, void*)", fn(off, whence, ud) => (
+    let pos = ffi_get(ud, "long") in
+    let len = ffi_get(ud + 8, "long") in
+    let np = when whence { 0 => off, 1 => pos + off, _ => len + off } in
+    let cl = when np < 0 { true => 0, false => np } in
+    let _ = ffi_set(ud, "long", cl) in
+    cl
+  )) in
+  let cb_read = ffi_callback("long(void*, long, void*)", fn(dst, count, ud) => (
+    let pos = ffi_get(ud, "long") in
+    let len = ffi_get(ud + 8, "long") in
+    let avail = when len - pos > 0 { true => len - pos, false => 0 } in
+    let n = when count < avail { true => count, false => avail } in
+    when n > 0 {
+      true => (
+        let libc = ffi_get(ud + 32, "long") in
+        let data = ffi_get(ud + 16, "long") in
+        let _ = ffi_call(libc, "memcpy", "ptr(ptr, ptr, ulong)", [dst, data + pos, n]) in
+        let _ = ffi_set(ud, "long", pos + n) in
+        n
+      ),
+      false => 0
+    }
+  )) in
+  let cb_write = ffi_callback("long(void*, long, void*)", fn(src, count, ud) => (
+    let pos = ffi_get(ud, "long") in
+    let len = ffi_get(ud + 8, "long") in
+    let cap = ffi_get(ud + 24, "long") in
+    when count <= 0 {
+      true => 0,
+      false => when pos + count > cap {
+        true => 0,
+        false => (
+          let libc = ffi_get(ud + 32, "long") in
+          let data = ffi_get(ud + 16, "long") in
+          let _ = ffi_call(libc, "memcpy", "ptr(ptr, ptr, ulong)", [data + pos, src, count]) in
+          let np = pos + count in
+          let _ = ffi_set(ud, "long", np) in
+          let _ = when np > len { true => ffi_set(ud + 8, "long", np), false => nil } in
+          count
+        )
+      }
+    }
+  )) in
+  let cb_tell = ffi_callback("long(void*)", fn(ud) => ffi_get(ud, "long")) in
+  { vio: {get_filelen: cb_len, seek: cb_seek, read: cb_read, write: cb_write, tell: cb_tell},
+    cbs: [cb_len, cb_seek, cb_read, cb_write, cb_tell] }
+)
+
+_au_sf_free_cbs = cbs => (let _ = fold(cbs, nil, fn(acc, cb) => (let _ = ffi_callback_free(cb) in nil)) in nil)
+
+_au_sf_state_set = (sp, len, data, cap, libc) => (
+  let _ = ffi_set(sp, "long", 0) in
+  let _ = ffi_set(sp + 8, "long", len) in
+  let _ = ffi_set(sp + 16, "long", data) in
+  let _ = ffi_set(sp + 24, "long", cap) in
+  let _ = ffi_set(sp + 32, "long", libc) in
+  nil
+)
+
+vorbis_encode = audio => (
+  let a = _audio_check(audio, "vorbis_encode") in
+  let ch = a["channels"] in
+  when ch != 1 and ch != 2 { true => fail("vorbis_encode: mono or stereo only", "audio"), false => (
+    let frames = floor(len(a["samples"]) / ch) in
+    when frames < 1 { true => fail("vorbis_encode: no audio frames", "audio"), false => (
+      let rate = a["rate"] in
+      let h = _au_sf_lib() in
+      let libc = ffi_open("") in
+      let _ = _au_sf_register() in
+      let cbs = _au_sf_callbacks() in
+      let raw = frames * ch * 4 in
+      let cap = raw * 2 + 65536 in
+      let data = ffi_alloc(cap) in
+      let sp = ffi_alloc(40) in
+      let _ = _au_sf_state_set(sp, 0, data, cap, libc) in
+      let info = ffi_alloc(32) in
+      let _ = ffi_set(info, "long", 0) in
+      let _ = ffi_set(info + 8, "int", rate) in
+      let _ = ffi_set(info + 12, "int", ch) in
+      let _ = ffi_set(info + 16, "int", 2097248) in
+      let _ = ffi_set(info + 20, "int", 0) in
+      let _ = ffi_set(info + 24, "int", 0) in
+      let sf = ffi_call(h, "sf_open_virtual", "ptr(SF_VIRTUAL_IO*, int, SF_INFO*, ptr)", [cbs["vio"], 32, info, sp]) in
+      when sf == nil or sf == 0 {
+        true => (
+          let _ = _au_sf_free_cbs(cbs["cbs"]) in
+          let _ = ffi_free(data) in
+          let _ = ffi_free(sp) in
+          let _ = ffi_free(info) in
+          fail("vorbis_encode: sf_open_virtual failed", "audio")
+        ),
+        false => (
+          let fbuf = ffi_alloc(frames * ch * 4) in
+          let _ = fold(range(frames * ch), nil, fn(_, i) => (
+            let _ = ffi_set(fbuf + i * 4, "float", a["samples"][i]) in
+            nil
+          )) in
+          let got = ffi_call(h, "sf_writef_float", "long(ptr, ptr, long)", [sf, fbuf, frames]) in
+          let _ = ffi_call(h, "sf_close", "int(ptr)", [sf]) in
+          let out_len = ffi_get(sp + 8, "long") in
+          let ob = buf_new(out_len) in
+          let _ = ffi_call(libc, "memcpy", "ptr(buffer, ptr, ulong)", [ob, data, out_len]) in
+          let out = buf_to_bytes(ob) in
+          let _ = ffi_free(fbuf) in
+          let _ = ffi_free(data) in
+          let _ = ffi_free(sp) in
+          let _ = ffi_free(info) in
+          let _ = _au_sf_free_cbs(cbs["cbs"]) in
+          when got != frames { true => fail("vorbis_encode: sf_writef_float failed", "audio"), false => out }
+        )
+      }
+    )}
+  )}
+)
+
+vorbis_decode = bytes => (
+  when len(bytes) < 4 { true => fail("vorbis_decode: empty data", "audio"), false => (
+    let h = _au_sf_lib() in
+    let libc = ffi_open("") in
+    let _ = _au_sf_register() in
+    let cbs = _au_sf_callbacks() in
+    let data = ffi_alloc(len(bytes)) in
+    let inb = buf_from_bytes(bytes) in
+    let _ = ffi_call(libc, "memcpy", "ptr(ptr, buffer, ulong)", [data, inb, len(bytes)]) in
+    let sp = ffi_alloc(40) in
+    let _ = _au_sf_state_set(sp, len(bytes), data, 0, libc) in
+    let info = ffi_alloc(32) in
+    let _ = ffi_set(info, "long", 0) in
+    let _ = ffi_set(info + 8, "int", 0) in
+    let _ = ffi_set(info + 12, "int", 0) in
+    let _ = ffi_set(info + 16, "int", 0) in
+    let _ = ffi_set(info + 20, "int", 0) in
+    let _ = ffi_set(info + 24, "int", 0) in
+    let sf = ffi_call(h, "sf_open_virtual", "ptr(SF_VIRTUAL_IO*, int, SF_INFO*, ptr)", [cbs["vio"], 16, info, sp]) in
+    when sf == nil or sf == 0 {
+      true => (
+        let _ = _au_sf_free_cbs(cbs["cbs"]) in
+        let _ = ffi_free(data) in
+        let _ = ffi_free(sp) in
+        let _ = ffi_free(info) in
+        fail("vorbis_decode: sf_open_virtual failed", "audio")
+      ),
+      false => (
+        let frames = ffi_get(info, "long") in
+        let rate = ffi_get(info + 8, "int") in
+        let ch = ffi_get(info + 12, "int") in
+        let nframe = when frames > 0 { true => frames, false => 0 } in
+        let fbuf = ffi_alloc(when nframe * ch > 0 { true => nframe * ch * 4, false => 4 }) in
+        let got = ffi_call(h, "sf_readf_float", "long(ptr, ptr, long)", [sf, fbuf, nframe]) in
+        let _ = ffi_call(h, "sf_close", "int(ptr)", [sf]) in
+        let samples = flat_map(range(got * ch), fn(i) => ffi_get(fbuf + i * 4, "float")) in
+        let _ = ffi_free(fbuf) in
+        let _ = ffi_free(data) in
+        let _ = ffi_free(sp) in
+        let _ = ffi_free(info) in
+        let _ = _au_sf_free_cbs(cbs["cbs"]) in
+        when got < 1 or ch < 1 or rate < 1 {
+          true => fail("vorbis_decode: no decoded audio", "audio"),
+          false => {rate: rate, channels: ch, samples: samples}
+        }
+      )
+    }
+  )}
 )

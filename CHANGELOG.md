@@ -2,6 +2,14 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Lossy audio: Ogg Vorbis encode/decode (libsndfile virtual I/O FFI)
+- `std/audio.ail2`: `vorbis_encode(audio) -> bytes` and `vorbis_decode(bytes) -> audio` via libsndfile's
+  `sf_open_virtual` with AIL FFI callbacks (get_filelen/seek/read/write/tell) and C-memory state; mono/stereo,
+  in-memory encode/decode without temp files, `E_AUDIO` on missing library/invalid data.
+- Verified with `ffprobe` (codec_name=vorbis, 0.2 s exact duration for 48 kHz mono/stereo) and an ffmpeg-generated
+  44.1 kHz stereo fixture (`tests/fixtures/audio_vorbis.ogg`, 22050 frames); integrated into
+  `wav_audio_module_works_in_interp_and_aot` (mono/stereo/external/E_AUDIO, interp + AOT parity).
+
 ### Lossy audio: Ogg Opus encode/decode (libopus FFI + pure-AIL Ogg)
 - `std/audio.ail2`: `opus_encode(audio) -> bytes` (resamples to 48 kHz, 20 ms 960-sample frames, mono/stereo,
   libopus encoder, Ogg pages with CRC-32, OpusHead/OpusTags, per-page granule positions and end trimming) and

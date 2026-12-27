@@ -8539,7 +8539,27 @@ opus_ok = verify(
   and attempt(fn() => au::opus_encode(au::audio_from_samples(48000, 3, [0.0])), e => e["code"]) == "E_AUDIO",
   "opus codec"
 )
-print("audio-ok", dec_ok, enc_ok, ops_ok, mp3_ok, opus_ok)
+vb_tone = au::audio_tone(48000, 440.0, 0.2, 0.5)
+vbb = au::vorbis_encode(vb_tone)
+vbd = au::vorbis_decode(vbb)
+vb_st_in = au::audio_from_samples(48000, 2, flat_map(range(19200), fn(i) => when i % 2 { 0 => sin(i * 0.05) * 0.5, _ => cos(i * 0.03) * 0.4 }))
+vb_sb = au::vorbis_encode(vb_st_in)
+vb_sd = au::vorbis_decode(vb_sb)
+vb_ext = au::vorbis_decode(read_bytes("__VORBIS__"))
+vorbis_ok = verify(
+  len(vbb) > 500 and len(vb_sb) > 500
+  and vbd["rate"] == 48000 and vbd["channels"] == 1 and len(vbd["samples"]) == 9600
+  and abs(au::audio_rms(vbd) - au::audio_rms(vb_tone)) < 0.05
+  and au::audio_peak(vbd) > 0.3
+  and vb_sd["rate"] == 48000 and vb_sd["channels"] == 2 and len(vb_sd["samples"]) == 19200
+  and abs(au::audio_rms(vb_sd) - 0.32) < 0.05
+  and vb_ext["rate"] == 44100 and vb_ext["channels"] == 2 and len(vb_ext["samples"]) == 22050
+  and au::audio_rms(vb_ext) > 0.05
+  and attempt(fn() => au::vorbis_decode(bytes_from_ints([1, 2, 3])), e => e["code"]) == "E_AUDIO"
+  and attempt(fn() => au::vorbis_encode(au::audio_from_samples(48000, 3, [0.0])), e => e["code"]) == "E_AUDIO",
+  "vorbis codec"
+)
+print("audio-ok", dec_ok, enc_ok, ops_ok, mp3_ok, opus_ok, vorbis_ok)
 "##;
     let fixdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let src = src
@@ -8548,11 +8568,12 @@ print("audio-ok", dec_ok, enc_ok, ops_ok, mp3_ok, opus_ok)
         .replace("__A8__", fixdir.join("audio_mono8.wav").to_str().unwrap())
         .replace("__A24__", fixdir.join("audio_mono24.wav").to_str().unwrap())
         .replace("__AF__", fixdir.join("audio_f32.wav").to_str().unwrap())
-        .replace("__OPUS__", fixdir.join("audio_opus.opus").to_str().unwrap());
+        .replace("__OPUS__", fixdir.join("audio_opus.opus").to_str().unwrap())
+        .replace("__VORBIS__", fixdir.join("audio_vorbis.ogg").to_str().unwrap());
     let plan = write_plan(&dir, &src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "audio interp failed: {ierr}");
-    assert!(iout.contains("audio-oktrue") && iout.matches("true").count() >= 5, "audio stdout: {iout}");
+    assert!(iout.contains("audio-oktrue") && iout.matches("true").count() >= 6, "audio stdout: {iout}");
     let (bc, aot_bin, be) = build_aot(&dir, &src, &[]);
     assert_eq!(bc, 0, "audio AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();
