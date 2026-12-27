@@ -787,7 +787,7 @@ fn recs_map_template(
     let mut field_codes = Vec::new();
     let mut key_strs = Vec::new();
     for (k, e) in fields {
-        field_codes.push(format!("({})?", expr_code(g, e, &inner, node)?));
+        field_codes.push(expr_code_try(g, e, &inner, node)?);
         key_strs.push(rust_str(k));
     }
     let ks = format!("__KREC_{}", g.counter);
@@ -940,6 +940,19 @@ let mut free = BTreeSet::new();
             ))
 }
 
+fn simplify_ok_value(code: String) -> String {
+    if let Some(rest) = code.strip_prefix("Ok(") {
+        if rest.ends_with(')') {
+            return format!("({})", &rest[..rest.len() - 1]);
+        }
+    }
+    format!("({code})?")
+}
+
+fn expr_code_try(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &str) -> Result<String, AilError> {
+    Ok(simplify_ok_value(expr_code(g, expr, scope, node)?))
+}
+
 fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &str) -> Result<String, AilError> {
     Ok(match expr {
         Expr::Nil => "Ok(Value::Nil)".into(),
@@ -961,12 +974,22 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
             }
         }
         Expr::List(xs) => {
-            let mut parts = Vec::new();
-            for x in xs { parts.push(format!("({})?", expr_code(g, x, scope, node)?)); }
-            if (1..=4).contains(&parts.len()) {
-                format!("Ok(Value::list{}({}))", parts.len(), parts.join(", "))
+            if xs.len() > 8 {
+                let v = g.fresh("xs");
+                let mut stmts = format!("let mut {v}: Vec<Value> = Vec::with_capacity({}); ", xs.len());
+                for x in xs {
+                    let item = expr_code_try(g, x, scope, node)?;
+                    stmts.push_str(&format!("{v}.push({item}); "));
+                }
+                format!("{{ {stmts}Ok(Value::list({v})) }}")
             } else {
-                format!("Ok(Value::list(vec![{}]))", parts.join(", "))
+                let mut parts = Vec::new();
+                for x in xs { parts.push(expr_code_try(g, x, scope, node)?); }
+                if (1..=4).contains(&parts.len()) {
+                    format!("Ok(Value::list{}({}))", parts.len(), parts.join(", "))
+                } else {
+                    format!("Ok(Value::list(vec![{}]))", parts.join(", "))
+                }
             }
         }
         Expr::Map(ps) => {
@@ -975,14 +998,21 @@ fn expr_code(g: &mut Gen, expr: &Expr, scope: &HashMap<String, String>, node: &s
             for (idx, (k, v)) in ps.iter().enumerate() {
                 let kn = format!("__AILK_{}_{}", g.counter, idx);
                 stats.push(format!("static {kn}: std::sync::OnceLock<std::sync::Arc<String>> = std::sync::OnceLock::new();"));
-                parts.push(format!("(eval::rt::key_get(&{kn}, {}), ({})?)", rust_str(k), expr_code(g, v, scope, node)?));
+                parts.push(format!("(eval::rt::key_get(&{kn}, {}), {})", rust_str(k), expr_code_try(g, v, scope, node)?));
             }
             g.counter += 1;
-            let call = match ps.len() {
-                1 | 2 | 3 | 4 => format!("Value::record{}({})", ps.len(), parts.join(", ")),
-                _ => format!("Value::record(vec![{}])", parts.join(", ")),
-            };
-            format!("{{ {} Ok({call}) }}", stats.join(" "))
+            if ps.len() > 8 {
+                let vm = g.fresh("mp");
+                let mut stmts = format!("let mut {vm} = Vec::with_capacity({}); ", ps.len());
+                for part in &parts { stmts.push_str(&format!("{vm}.push({part}); ")); }
+                format!("{{ {} {stmts} Ok(Value::record({vm})) }}", stats.join(" "))
+            } else {
+                let call = match ps.len() {
+                    1 | 2 | 3 | 4 => format!("Value::record{}({})", ps.len(), parts.join(", ")),
+                    _ => format!("Value::record(vec![{}])", parts.join(", ")),
+                };
+                format!("{{ {} Ok({call}) }}", stats.join(" "))
+            }
         }
         Expr::Index(a, b) => {
             let av = expr_code(g, a, scope, node)?;
@@ -1715,7 +1745,7 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                 }
             }
             let mut arg_parts = Vec::new();
-            for a in args { arg_parts.push(format!("({})?", expr_code(g, a, scope, node)?)); }
+            for a in args { arg_parts.push(expr_code_try(g, a, scope, node)?); }
             let args_vec = format!("vec![{}]", arg_parts.join(", "));
             if let Expr::Ident(name) = &**callee {
                 if !scope.contains_key(name) && is_builtin(name) {
@@ -1994,9 +2024,20 @@ fn node_expr_code(g: &mut Gen, node: &crate::ast::Node, scope: &HashMap<String, 
 fn topo_layers(plan: &Plan, groups: &HashMap<String, Vec<String>>) -> Result<Vec<Vec<usize>>, AilError> {
     let names: HashMap<&str, usize> = plan.nodes.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
     let mut deps: Vec<BTreeSet<usize>> = Vec::new();
-    for n in &plan.nodes {
+    let mut ffi_defs: Vec<usize> = Vec::new();
+    for (i, n) in plan.nodes.iter().enumerate() {
         let refs = node_dep_refs(n);
-        deps.push(refs.iter().filter_map(|r| names.get(r.as_str()).copied()).collect());
+        let mut d: BTreeSet<usize> = refs.iter().filter_map(|r| names.get(r.as_str()).copied()).collect();
+        // ffi_define_structs populates process-global struct layouts; later FFI struct users
+        // must observe it even though the dependency is not expressed in AIL dataflow.
+        let is_ffi_def = refs.contains("ffi_define_structs");
+        let uses_ffi_structs = ["ffi_alloc", "ffi_call", "ffi_set", "ffi_get", "ffi_free", "ffi_struct"]
+            .iter().any(|b| refs.contains(*b));
+        if uses_ffi_structs {
+            for &df in &ffi_defs { if df != i { d.insert(df); } }
+        }
+        if is_ffi_def { ffi_defs.push(i); }
+        deps.push(d);
     }
     // Units: a single node, or one mutually recursive lambda group (emitted together in a layer).
     let mut units: Vec<Vec<usize>> = Vec::new();
@@ -2075,7 +2116,7 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
     let layers = topo_layers(plan, &groups)?;
     let all_names: std::collections::HashSet<String> = plan.nodes.iter().map(|n| n.name.clone()).collect();
     let deps_for = |node: &crate::ast::Node| -> Vec<String> {
-        node_dep_refs(node).into_iter().filter(|r| all_names.contains(r)).collect()
+        node_dep_refs(node).into_iter().filter(|r| all_names.contains(r)).filter(|r| r != &node.name).collect()
     };
     let dep_map: HashMap<String, Vec<String>> = plan.nodes.iter().map(|n| (n.name.clone(), deps_for(n))).collect();
     let dep_closure = |name: &str| -> Vec<String> {
@@ -2094,41 +2135,85 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
     let trace_deps_lit = |ds: &[String]| -> String {
         rust_str(&ds.iter().map(|d| rust_str(d)).collect::<Vec<_>>().join(","))
     };
+    let free_refs = |node: &crate::ast::Node| -> BTreeSet<String> {
+        let mut free = BTreeSet::new();
+        let mut bound: Vec<String> = Vec::new();
+        collect_refs(&node.expr, &mut bound, &mut free);
+        free
+    };
     let mut g = Gen { counter: 0 };
     let mut top_scope: HashMap<String, String> = HashMap::new();
     top_scope.insert("__holes".into(), "holes".into());
     let mut node_vars: HashMap<String, String> = HashMap::new();
-
+    let mut fn_defs = String::new();
     let mut body_code = String::new();
+
+    let dep_params = |refs: &BTreeSet<String>, node_vars: &HashMap<String, String>| -> Vec<(String, String)> {
+        refs.iter().filter_map(|n| node_vars.get(n).map(|v| (n.clone(), v.clone()))).collect()
+    };
+    let param_list = |deps: &[(String, String)]| -> String {
+        deps.iter().map(|(_, v)| format!("{v}: Value")).collect::<Vec<_>>().join(", ")
+    };
+    let call_args = |deps: &[(String, String)]| -> String {
+        deps.iter().map(|(_, v)| format!(", {v}.clone()")).collect::<String>()
+    };
+    let trace_line = |indent: &str, name: &str, dlit: &str, ms: &str| -> String {
+        format!("{indent}__trace.push(format!(\"{{{{\\\"node\\\":\\\"{{}}\\\",\\\"deps\\\":[{{}}],\\\"ms\\\":{{}}}}}}\", {}, {}, {ms}));\n", rust_str(name), dlit)
+    };
+
     for (layer_idx, layer) in layers.iter().enumerate() {
+        let node_deps: Vec<Vec<(String, String)>> = layer.iter()
+            .map(|&idx| dep_params(&free_refs(&plan.nodes[idx]), &node_vars))
+            .collect();
+        let mut union = BTreeSet::new();
+        for ds in &node_deps {
+            for (n, _) in ds { union.insert(n.clone()); }
+        }
+        let layer_deps: Vec<(String, String)> = union.iter()
+            .filter_map(|n| node_vars.get(n).map(|v| (n.clone(), v.clone())))
+            .collect();
+        let layer_params = param_list(&layer_deps);
+        let layer_par = if layer_params.is_empty() { String::new() } else { format!(", {layer_params}") };
+        let layer_args = call_args(&layer_deps);
+
         if layer.len() == 1 {
             let idx = layer[0];
             let node = &plan.nodes[idx];
+            let deps = &node_deps[0];
             let mut scope = top_scope.clone();
-            for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
+            for (k, v) in deps { scope.insert(k.clone(), v.clone()); }
             let ec = node_expr_code(&mut g, node, &scope)?;
-            let var = format!("v_{idx}");
+            let params = param_list(deps);
+            let par_param = if params.is_empty() { String::new() } else { format!(", {params}") };
+            fn_defs.push_str(&format!(
+                "#[inline(never)]\nfn node_{idx}(holes: &Holes{par_param}) -> Result<Value, eval::AilError> {{\n    {ec}\n}}\n\n"
+            ));
+            let args = call_args(deps);
             let line = node.line;
             let nd = deps_for(node);
             let dcode = deps_vec_code(&dep_closure(&node.name));
             let dlit = trace_deps_lit(&nd);
-            body_code.push_str(&format!("    let __t_{idx} = std::time::Instant::now();\n"));
-            body_code.push_str(&format!("    let {var}: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n"));
+            let mut lb = String::new();
+            lb.push_str("    let __t = std::time::Instant::now();\n");
+            lb.push_str(&format!("    let __v: Value = node_{idx}(holes{args}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n"));
             if let Some(ct) = &node.contract {
-                body_code.push_str(&format!(
-                    "    eval::rt::check_contract(&{var}, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n",
+                lb.push_str(&format!(
+                    "    eval::rt::check_contract(&__v, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n",
                     type_code(ct), rust_str(&node.name)
                 ));
             }
-            body_code.push_str(&format!(
-                "    __trace.push(format!(\"{{{{\\\"node\\\":\\\"{{}}\\\",\\\"deps\\\":[{{}}],\\\"ms\\\":{{}}}}}}\", {}, {}, __t_{idx}.elapsed().as_millis()));\n",
-                rust_str(&node.name), dlit
+            lb.push_str(&trace_line("    ", &node.name, &dlit, "__t.elapsed().as_millis()"));
+            lb.push_str("    Ok(__v)\n");
+            fn_defs.push_str(&format!(
+                "#[inline(never)]\nfn layer_{layer_idx}(holes: &Holes{layer_par}, __trace: &mut Vec<String>) -> Result<Value, eval::AilError> {{\n{lb}}}\n\n"
             ));
-            node_vars.insert(node.name.clone(), var);
+            body_code.push_str(&format!(
+                "    let v_{idx}: Value = layer_{layer_idx}(&holes{layer_args}, &mut __trace)?;\n"
+            ));
+            node_vars.insert(node.name.clone(), format!("v_{idx}"));
         } else if groups.contains_key(&plan.nodes[layer[0]].name) {
-            // mutually recursive lambda group -> VM lambdas sharing a group cell (TCO + depth guard)
-            let mut scope = top_scope.clone();
-            for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
+            let mut globals_scope: HashMap<String, String> = HashMap::new();
+            for (k, v) in &layer_deps { globals_scope.insert(k.clone(), v.clone()); }
             let members_code: Vec<String> = layer.iter().map(|&idx| {
                 let node = &plan.nodes[idx];
                 let (params, ptypes, body) = match &node.expr {
@@ -2137,7 +2222,15 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
                 };
                 format!("({}.to_string(), vec![{}], {}, {})", rust_str(&node.name), params.iter().map(|p| format!("{}.to_string()", rust_str(p))).collect::<Vec<_>>().join(", "), ptypes_lit_code(ptypes), expr_lit_code(body))
             }).collect();
-            body_code.push_str(&format!("    let __grp = eval::rt::make_lambda_group(vec![{}], {})?;\n", members_code.join(", "), scope_globals_code(&scope)));
+            let params = param_list(&layer_deps);
+            let par_param = if params.is_empty() { String::new() } else { format!(", {params}") };
+            fn_defs.push_str(&format!(
+                "#[inline(never)]\nfn group_{layer_idx}(holes: &Holes{par_param}) -> Result<Vec<(String, Value)>, eval::AilError> {{\n    eval::rt::make_lambda_group(vec![{}], {})\n}}\n\n",
+                members_code.join(", "), scope_globals_code(&globals_scope)
+            ));
+            let mut lb = String::new();
+            lb.push_str(&format!("    let __grp = group_{layer_idx}(holes{layer_args})?;\n"));
+            let mut rets: Vec<String> = Vec::new();
             for &idx in layer {
                 let node = &plan.nodes[idx];
                 let var = format!("v_{idx}");
@@ -2145,33 +2238,51 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
                 let nd = deps_for(node);
                 let dcode = deps_vec_code(&dep_closure(&node.name));
                 let dlit = trace_deps_lit(&nd);
-                body_code.push_str(&format!("    let __t_{idx} = std::time::Instant::now();\n"));
-                body_code.push_str(&format!("    let {var}: Value = __grp.iter().find(|(n, _)| n == {}).map(|(_, v)| v.clone()).unwrap_or(Value::Nil);\n", rust_str(&node.name)));
+                lb.push_str(&format!("    let __t_{idx} = std::time::Instant::now();\n"));
+                lb.push_str(&format!("    let {var}: Value = __grp.iter().find(|(n, _)| n == {}).map(|(_, v)| v.clone()).unwrap_or(Value::Nil);\n", rust_str(&node.name)));
                 if let Some(ct) = &node.contract {
-                    body_code.push_str(&format!(
+                    lb.push_str(&format!(
                         "    eval::rt::check_contract(&{var}, &{}, {}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?;\n",
                         type_code(ct), rust_str(&node.name)
                     ));
                 }
-                body_code.push_str(&format!(
-                    "    __trace.push(format!(\"{{{{\\\"node\\\":\\\"{{}}\\\",\\\"deps\\\":[{{}}],\\\"ms\\\":{{}}}}}}\", {}, {}, __t_{idx}.elapsed().as_millis()));\n",
-                    rust_str(&node.name), dlit
-                ));
-                node_vars.insert(node.name.clone(), var);
+                lb.push_str(&trace_line("    ", &node.name, &dlit, &format!("__t_{idx}.elapsed().as_millis()")));
+                rets.push(var);
+            }
+            lb.push_str(&format!("    Ok(({}))\n", rets.join(", ")));
+            let tuple_ty = format!("({})", vec!["Value"; rets.len()].join(", "));
+            fn_defs.push_str(&format!(
+                "#[inline(never)]\nfn layer_{layer_idx}(holes: &Holes{layer_par}, __trace: &mut Vec<String>) -> Result<{tuple_ty}, eval::AilError> {{\n{lb}}}\n\n"
+            ));
+            body_code.push_str(&format!(
+                "    let ({}) = layer_{layer_idx}(&holes{layer_args}, &mut __trace)?;\n",
+                rets.join(", ")
+            ));
+            for &idx in layer {
+                node_vars.insert(plan.nodes[idx].name.clone(), format!("v_{idx}"));
             }
         } else {
             let vars: Vec<String> = layer.iter().map(|i| format!("__r_{i}")).collect();
             let tuple_ty = format!("({})", vec!["(Value, u128)"; vars.len()].join(", "));
-            body_code.push_str(&format!(
+            let out_ty = format!("({})", vec!["Value"; layer.len()].join(", "));
+            let mut lb = String::new();
+            lb.push_str(&format!(
                 "    let ({}) = std::thread::scope(|__scope_{layer_idx}| -> Result<{tuple_ty}, eval::AilError> {{\n",
                 vars.join(", ")
             ));
             let mut spawned = Vec::new();
-            for idx in layer {
-                let node = &plan.nodes[*idx];
+            for (pos, &idx) in layer.iter().enumerate() {
+                let node = &plan.nodes[idx];
+                let deps = &node_deps[pos];
                 let mut scope = top_scope.clone();
-                for (k, v) in &node_vars { scope.insert(k.clone(), v.clone()); }
+                for (k, v) in deps { scope.insert(k.clone(), v.clone()); }
                 let ec = node_expr_code(&mut g, node, &scope)?;
+                let params = param_list(deps);
+                let par_param = if params.is_empty() { String::new() } else { format!(", {params}") };
+                fn_defs.push_str(&format!(
+                    "#[inline(never)]\nfn node_{idx}(holes: &Holes{par_param}) -> Result<Value, eval::AilError> {{\n    {ec}\n}}\n\n"
+                ));
+                let args = call_args(deps);
                 let handle = format!("__h_{idx}");
                 let line = node.line;
                 let nd = deps_for(node);
@@ -2183,23 +2294,32 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
                     ),
                     None => String::new(),
                 };
-                body_code.push_str(&format!(
-                    "        let {handle} = __scope_{layer_idx}.spawn(|| -> Result<(Value, u128), eval::AilError> {{ let __t = std::time::Instant::now(); let __v: Value = ({ec}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?; {checks}Ok((__v, __t.elapsed().as_millis())) }});\n"
+                lb.push_str(&format!(
+                    "        let {handle} = __scope_{layer_idx}.spawn(|| -> Result<(Value, u128), eval::AilError> {{ let __t = std::time::Instant::now(); let __v: Value = node_{idx}(holes{args}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?; {checks}Ok((__v, __t.elapsed().as_millis())) }});\n"
                 ));
                 spawned.push(handle);
             }
             let joined = spawned.iter().map(|h| format!("{h}.join().unwrap()?")).collect::<Vec<_>>().join(", ");
-            body_code.push_str(&format!("        Ok(({joined}))\n    }})?;\n"));
-            for idx in layer {
-                let node = &plan.nodes[*idx];
+            lb.push_str(&format!("        Ok(({joined}))\n    }})?;\n"));
+            let mut outs: Vec<String> = Vec::new();
+            for &idx in layer {
+                let node = &plan.nodes[idx];
                 let nd = deps_for(node);
                 let dlit = trace_deps_lit(&nd);
-                body_code.push_str(&format!("    let v_{idx} = __r_{idx}.0;\n"));
-                body_code.push_str(&format!(
-                    "    __trace.push(format!(\"{{{{\\\"node\\\":\\\"{{}}\\\",\\\"deps\\\":[{{}}],\\\"ms\\\":{{}}}}}}\", {}, {}, __r_{idx}.1));\n",
-                    rust_str(&node.name), dlit
-                ));
-                node_vars.insert(node.name.clone(), format!("v_{idx}"));
+                lb.push_str(&format!("    let v_{idx} = __r_{idx}.0;\n"));
+                lb.push_str(&trace_line("    ", &node.name, &dlit, &format!("__r_{idx}.1")));
+                outs.push(format!("v_{idx}"));
+            }
+            lb.push_str(&format!("    Ok(({}))\n", outs.join(", ")));
+            fn_defs.push_str(&format!(
+                "#[inline(never)]\nfn layer_{layer_idx}(holes: &Holes{layer_par}, __trace: &mut Vec<String>) -> Result<{out_ty}, eval::AilError> {{\n{lb}}}\n\n"
+            ));
+            body_code.push_str(&format!(
+                "    let ({}) = layer_{layer_idx}(&holes{layer_args}, &mut __trace)?;\n",
+                outs.join(", ")
+            ));
+            for &idx in layer {
+                node_vars.insert(plan.nodes[idx].name.clone(), format!("v_{idx}"));
             }
         }
     }
@@ -2213,8 +2333,10 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
     let mut out = String::new();
     out.push_str("#![allow(dead_code, unused_variables, unused_mut, unused_imports, unused_parens, non_snake_case)]\n");
     out.push_str("extern crate ail2rt;\nuse ail2rt::{ast, eval, stdlib, value};\nuse ail2rt::value::Value;\n\n");
+    out.push_str("type Holes = std::sync::Arc<std::collections::HashMap<String, Value>>;\n\n");
+    out.push_str(&fn_defs);
     out.push_str(&format!(
-        "fn run() -> Result<(), eval::AilError> {{\n    let holes = {holes_init};\n    let mut __trace: Vec<String> = Vec::new();\n{body_code}    if let Ok(tp) = std::env::var(\"AIL2_TRACE\") {{\n        if let Ok(mut f) = std::fs::File::create(tp) {{\n            use std::io::Write;\n            for line in &__trace {{ let _ = writeln!(f, \"{{}}\", line); }}\n        }}\n    }}\n    Ok(())\n}}\n\n"
+        "fn run() -> Result<(), eval::AilError> {{\n    let holes: Holes = {holes_init};\n    let mut __trace: Vec<String> = Vec::new();\n{body_code}    if let Ok(tp) = std::env::var(\"AIL2_TRACE\") {{\n        if let Ok(mut f) = std::fs::File::create(tp) {{\n            use std::io::Write;\n            for line in &__trace {{ let _ = writeln!(f, \"{{}}\", line); }}\n        }}\n    }}\n    Ok(())\n}}\n\n"
     ));
     let sandbox_line = match sandbox_policy {
         Some(pol) => format!("    if let Err(e) = stdlib::sandbox_install_json({}, \"sandbox\") {{ eprintln!(\"{{}}\", e.to_json()); std::process::exit(e.exit_code()); }}\n", rust_str(pol)),

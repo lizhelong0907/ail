@@ -8838,3 +8838,30 @@ wait $pid
     let st2 = std::fs::read_to_string(&out).unwrap();
     assert!(st2.contains("\"count\":1") && st2.contains("\"flag\":true"), "x11 AOT state: {st2} / {text2}");
 }
+
+#[test]
+fn large_parallel_plan_codegen_split_matches_interp() {
+    let dir = tmp_dir("largesplit");
+    let mut src = String::from("seed = 3\n");
+    for i in 0..16 {
+        src.push_str(&format!("h{i} = fn(x) => (x * 3 + {i}) % 97\n"));
+    }
+    let calls: Vec<String> = (0..16).map(|i| format!("h{i}({})", i + 1)).collect();
+    src.push_str(&format!("vals = [{}]\n", calls.join(", ")));
+    let keys: Vec<String> = (0..12).map(|i| format!("k{i}: vals[{i}]")).collect();
+    src.push_str(&format!("mp = {{{}}}\n", keys.join(", ")));
+    src.push_str("total: number = fold(vals, 0, fn(a, v) => a + v) + mp[\"k0\"] + mp[\"k11\"]\n");
+    src.push_str("even = fn(n) => when n { 0 => true, _ => odd(n - 1) }\n");
+    src.push_str("odd = fn(n) => when n { 0 => false, _ => even(n - 1) }\n");
+    src.push_str("ok = verify(total > 0 && even(12) && odd(11) && mp[\"k5\"] == vals[5], \"large plan\")\n");
+    src.push_str("print(\"large-split\", total, mp[\"k5\"], even(10))\n");
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "large interp stderr: {ierr}");
+    assert!(iout.contains("large-split"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "large AOT build failed: {berr}");
+    let o = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "large AOT stderr: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), iout.trim(), "large interp/AOT parity");
+}

@@ -1867,8 +1867,19 @@ pub struct RunResult {
 
 fn node_deps(plan: &Plan, names: &HashSet<String>) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ffi_defs: Vec<String> = Vec::new();
     for n in &plan.nodes {
-        let deps: Vec<String> = node_dep_refs(n).into_iter().filter(|r| names.contains(r)).collect();
+        let refs = node_dep_refs(n);
+        let mut deps: Vec<String> = refs.iter().filter(|r| names.contains(*r)).cloned().collect();
+        let is_ffi_def = refs.contains("ffi_define_structs");
+        let uses_ffi_structs = ["ffi_alloc", "ffi_call", "ffi_set", "ffi_get", "ffi_free", "ffi_struct"]
+            .iter().any(|b| refs.contains(*b));
+        if uses_ffi_structs {
+            for df in &ffi_defs {
+                if df != &n.name && !deps.contains(df) { deps.push(df.clone()); }
+            }
+        }
+        if is_ffi_def { ffi_defs.push(n.name.clone()); }
         out.insert(n.name.clone(), deps);
     }
     out

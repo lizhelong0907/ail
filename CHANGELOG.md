@@ -2,6 +2,27 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### AOT codegen split into per-node/per-layer functions (compile speed)
+- `src/codegen.rs::generate` now emits one top-level `fn node_<i>(holes: &Holes, deps...) -> Result<Value,
+  AilError>` per plan node, one `fn layer_<i>(..., &mut __trace)` per topological layer (parallel layers
+  spawn closures that call `node_<i>`), and `fn group_<i>` for mutually recursive lambda groups. Dependency
+  values are passed explicitly (only the prior-node variables actually referenced; `Value` clones are
+  8-byte Arc/immediate). `run()` is now tiny. Trace entries, contracts, `with_line`/`with_deps`, error stack
+  and parallel-layer join/error behavior are unchanged.
+- Codegen simplification: `expr_code_try` elides the redundant `Ok(...)?` wrapper around pure subexpressions
+  in list/map/record-literal fields and call arguments; list/map literals with >8 elements are emitted as
+  sequential `Vec::push` statements instead of a single huge `vec![...]` expression (eliminates quadratic
+  LLVM unwind-cleanup/ThinLTO blow-up on large aggregate nodes).
+- Scheduler ordering fix (interpreter `node_deps` + AOT `topo_layers`): `ffi_define_structs` now precedes
+  later nodes that use `ffi_call`/`ffi_alloc`/`ffi_set`/`ffi_get`/`ffi_free`/`ffi_struct`, since the struct
+  layout registry is process-global state not represented in AIL dataflow (removes an interp/AOT race
+  exposed by the FFI header test under parallel test load).
+- Benchmark (`bench/compile_bench.py --helpers 120 --width 12 --runs 3`): warm AOT build 36.66 s → **14.31 s**
+  (-61.0%), cold 81.49 s → 44.60 s (-45.3%); generated Rust 1,186,999 B / 2 fn → 617,012 B / 141 fn; AOT
+  runtime unchanged within noise (15-run median 5.13 → 4.97 ms); output `725656` identical. Details in
+  `BENCH.md`; new integration test `large_parallel_plan_codegen_split_matches_interp` covers a 16-node
+  parallel layer, >8-element list/map literals, and a mutually recursive lambda pair.
+
 ### Headless browser HTML rendering and WebGL (`std/browser.ail2`)
 - New std module `std/browser.ail2` (registered in `src/main.rs` + `E_BROWSER` category in `src/stdlib.rs`):
   `browser_path(opts?)`, `browser_dom(html, opts?) -> {dom, text, title, result}` (loopback HTTP page +

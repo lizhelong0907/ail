@@ -22,8 +22,34 @@ Baseline (2026-12-27, WSL2 Linux, native x86_64, release `ail2`, median of 3 run
 Real-project reference: the 3,000+-line Win32 GUI `auto.ail2` (1.25 MB generated Rust, 178 spawn closures) took
 **47–68 s** warm / **76+ s** cold cross-compiling to Windows via `rustc --target x86_64-pc-windows-gnu`.
 The gap vs the small-program numbers in the table above is dominated by the monolithic `run()` function:
-LLVM cannot split/codegen it in parallel. Step 2 of the improvement plan splits per-node functions and this
-section will be re-measured with the exact same command.
+LLVM cannot split/codegen it in parallel.
+
+### After Step 2 — per-node/per-layer function split (same command, same machine)
+
+`ail2 build` now emits each expression node as a top-level `fn node_<i>(holes, deps...)`, each topological
+layer as `fn layer_<i>(..., &mut __trace)` (parallel layers spawn closures calling `node_<i>`), mutual-recursion
+groups as `group_<i>`. Redundant `Ok(...)?` wrappers around pure subexpressions are elided, and list/map
+literals with >8 elements are built by sequential `Vec::push` instead of one huge `vec![...]` expression
+(both avoid quadrature in LLVM's unwind-cleanup/ThinLTO work). The scheduler now also orders
+`ffi_define_structs` before later FFI struct users in both interpreter and AOT (it is process-global state
+that AIL dataflow does not model).
+
+Reproduce: `python3 bench/compile_bench.py --helpers 120 --width 12 --runs 3 --keep /tmp/bench_step2 --json /tmp/bench_step2/result.json`.
+
+| metric | before | after | change |
+|---|---|---|---|
+| AOT build, cold cache | 81.49 s | **44.60 s** | -45.3% |
+| AOT build, warm runtime rlib cache (median of 3) | 36.66 s | **14.31 s** | **-61.0%** |
+| generated Rust | 1,186,999 B / 823 lines / 242 spawns / 2 fn / max 23,581 | **617,012 B / 1,144 lines / 122 spawns / 141 fn / max 10,489** | — |
+| AOT binary size | 12,240,248 B | 12,081,160 B | -1.3% |
+| interpreter run | 17.1 ms | 18.4 ms | noise |
+| AOT run (bench tool, 3-run median) | 4.9 ms | 6.7 ms | noise; 15-run direct median old 5.13 ms vs new 4.97 ms |
+| Python equivalent run | 26.9 ms | 23.3 ms | noise |
+| output cross-check | `725656` | `725656` | identical |
+
+Warm AOT compile now scales linearly with plan size (measured with the same cached runtime rlib):
+helpers=20 → 2.4 s, 40 → 4.6 s, 80 → 9.2 s, 120 → 14.4 s (was 3.2 / 6.3 / 13.7 s before the split for
+20/40/80, i.e. the split removes the super-linear tail at 80+ helpers).
 
 All numbers: median of 5 runs unless noted; scripts in `bench/` and `experiment/`.
 
