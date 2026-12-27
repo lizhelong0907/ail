@@ -896,13 +896,21 @@ SQLite — no build-time dependency); mixed argument kinds, structs by value and
   (`Point`) or struct pointer (`Point*`), and a trailing `...` for variadic C functions (extra arguments
   are typed from their AIL value: int → `long`, number → `double`, string → `char*`, nil → pointer).
   Any number of arguments, any mix of integer/float/pointer/struct kinds.
-- **Structs**: `ffi_struct(name, fields) -> name` registers a C struct layout (C alignment rules; must be
-  registered before use in a signature). `fields` is a spec string `"double x; double y; int arr[3]"`, a
-  list of `[name, type]` pairs, or a map `{x: "double", y: "double"}` (types may carry `[N]` arrays;
-  nested struct names and `T*` pointers are allowed). In AIL a struct value is a map/record keyed by field
-  names: struct-by-value arguments take `{x: 3.0, y: 4.0}`, struct returns produce a record, `Struct*`
-  arguments accept either a pointer int (from `ffi_alloc` / C) or a map (marshalled into a temporary
-  struct for the call), array fields are lists.
+- **Structs/unions**: `ffi_struct(name, fields, is_union?) -> name` registers a C struct layout (third
+  argument `true` registers a union; default `false`; must be registered before use in a signature).
+  `fields` is a spec string `"double x; double y; int arr[3]; int flags : 3"`, a list of `[name, type]`
+  pairs, or a map `{x: "double", y: "double", flags: {type: "int", bits: 3}}` (types may carry `[N]`
+  arrays; nested struct names and `T*` pointers are allowed). Bitfields pack LSB-first following the
+  GNU/Clang SysV C ABI rules validated against a compiled C fixture (`sizeof`/`offsetof`/pass/return):
+  fields are packed at the current bit cursor and move to the next naturally aligned base-type unit only
+  when the field would cross that unit's boundary; zero-width `: 0` aligns to the base-type boundary;
+  signed bitfields sign-extend on decode. MSVC's bitfield allocation rules can differ; portable headers
+  should avoid relying on MSVC-specific packing. In AIL a struct/union value is a map/record keyed by
+  field names: struct-by-value arguments take `{x: 3.0, y: 4.0}`, struct returns produce a record,
+  `Struct*` arguments accept either a pointer int (from `ffi_alloc` / C) or a map (marshalled into a
+  temporary struct for the call), array fields are lists, union maps may set one member (decode exposes
+  all members at offset 0). Anonymous nested struct/union members are flattened/promoted to their
+  parent's field names (C11 anonymous-member rules), including nested and array fields.
 - **C memory**: `ffi_alloc(type_or_size, count?) -> ptr` (zeroed, 8-byte aligned; `type_or_size` is a
   registered struct name, a type name or a byte count), `ffi_free(ptr) -> bool`, `ffi_get(ptr, type) ->
   value`, `ffi_set(ptr, type, value) -> ptr`. Pointer arithmetic is plain integer arithmetic on `ptr`
@@ -914,11 +922,17 @@ SQLite — no build-time dependency); mixed argument kinds, structs by value and
   type (strings are kept alive). An error raised inside the callback cannot unwind through C: the C
   caller receives a zero return value and the error is stored on the callback —
   `ffi_callback_error(cb) -> nil | {code, msg, calls}` (takes and clears it). `ffi_callback_free(cb) ->
-  bool` releases the closure (and its interned strings). Variadic callbacks are not supported.
+  bool` releases the closure (and its interned strings). **Variadic callbacks** use an explicit typed
+  tail because libffi closures cannot discover unknown varargs: `ffi_callback("int(const char*, ...:int,int)", fn(tag, rest) => ...)`
+  builds a closure with the fixed prefix plus the declared vararg types; the AIL function receives the
+  fixed parameters followed by one list of decoded varargs (`rest == [7, 11]`). An untyped `...` in a
+  callback signature (or other unsupported combination) is rejected with `E_FFI`.
 - **C header parsing**: `ffi_parse_header(source_text) -> parsed` and `ffi_load_header(path) -> parsed`
   parse a C header into a map `{structs, typedefs, enums, constants, functions, warnings}`:
-  - `structs: {Name: {fields: [{name, ctype, array}]}}` (fields normalized to `ffi_call` type names;
-    bitfields are laid out as their declared base type, nested struct/union bodies are skipped with a warning);
+  - `structs: {Name: {fields: [{name, ctype, array, bits}], kind: "struct"|"union"}}` (fields
+    normalized to `ffi_call` type names; bitfield widths are preserved in `bits`; inline nested
+    struct/union bodies are parsed recursively, named inline types can be used as field types, and
+    anonymous members are promoted to the parent field list);
   - `typedefs: {Alias: ctype}` and `enums: {Name: {MEMBER: int}}`; `constants` merges enum members with
     numeric `#define NAME <const-expr>` macros (simple constant expressions with `+ - * / % << >> & | ^ ~ ()`);
   - `functions: {name: {ret, args: [{name?|nil, ctype}], variadic, sig}}` where `sig` can be passed straight

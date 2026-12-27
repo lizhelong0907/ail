@@ -302,7 +302,7 @@ pub fn builtin_arity(name: &str) -> Option<(usize, usize)> {
         "ffi_open" => (0, 1),
         "ffi_call" => (3, 4),
         "ffi_close" => (1, 1),
-        "ffi_struct" => (2, 2),
+        "ffi_struct" => (2, 3),
         "ffi_alloc" => (1, 2),
         "ffi_free" => (1, 1),
         "ffi_get" => (2, 2),

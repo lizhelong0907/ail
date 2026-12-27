@@ -2,6 +2,28 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### FFI completeness (nested structs/unions, bitfields, variadic callbacks)
+- `ffi_struct(name, fields, is_union?)` now accepts an optional `is_union` boolean (no new builtin;
+  total remains 358). Union layout overlays members at offset 0 with max size/alignment; map encoding
+  sets any member, decoding exposes all members; arrays of nested structs/unions and pass/return by
+  value work.
+- Nested struct/union support: header parser recursively parses inline/named/anonymous nested bodies
+  (`ffi_parse_header`), preserves `bits`, emits `kind` for structs/unions, and promotes C11 anonymous
+  members into the parent field list. `FfiStruct` registers nested types with full recursive layout;
+  `ffi_get`/`ffi_set`/`ffi_call`/callbacks marshal nested maps and arrays.
+- Bitfields: widths are preserved as `{type, bits}` / `"int flags : 3"`; layout follows the GNU/Clang
+  SysV packing rule (pack at current bit cursor, move to next naturally aligned base-type unit only
+  when crossing a unit boundary), including zero-width alignment and signed sign-extension. A compiled
+  C fixture asserts `sizeof`/`offsetof`, cross-unit 64-bit bitfields (`Bits64`), zero-width, signed
+  bitfields, nested arrays, anonymous member promotion, and interp/AOT parity.
+- Variadic callbacks: `ffi_callback("int(const char*, ...:int,int)", fn(tag, rest) => ...)` builds a
+  libffi closure with an explicit typed vararg tail; the AIL callback receives fixed args plus a list
+  of decoded vararg values. Untyped `...` is rejected with `E_FFI` (libffi closures cannot discover
+  unknown varargs). C fixture calls a real `int (*)(const char*, ...)` variadic callback; interp/AOT
+  parity covered.
+- New integration test `ffi_nested_structs_unions_and_bitfields_match_c_layout`; all existing FFI tests
+  remain green (`cargo test --release`: 152 passed + 1 timing flake `daemonize...` passes isolated).
+
 ### Release workflow and documentation closeout
 - Added `.github/workflows/release.yml`: pushing a `v*` tag builds release binaries on
   ubuntu-latest / windows-latest / macos-latest, packages `ail2-<tag>-<platform>.tar.gz` (`.zip` on

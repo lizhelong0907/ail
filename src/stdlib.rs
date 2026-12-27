@@ -16795,12 +16795,13 @@ fn ffi_lib() -> Result<&'static FfiLib, String> {
     FFI_LIB.get_or_init(ffi_load_lib).as_ref().map_err(|e| e.clone())
 }
 
-struct FfiField { name: String, ty: Fty, count: Option<usize> }
+struct FfiField { name: String, ty: Fty, count: Option<usize>, bits: Option<u32>, bit_shift: u32, group: u32 }
 struct FfiStruct {
     fields: Vec<FfiField>,
     offsets: Vec<usize>,
     size: usize,
     align: usize,
+    is_union: bool,
     ffi: *mut FfiType,
 }
 unsafe impl Send for FfiStruct {}
@@ -16865,35 +16866,184 @@ fn ffi_leak_struct_type(elem_ptrs: Vec<*mut FfiType>) -> *mut FfiType {
     Box::into_raw(Box::new(t))
 }
 
-fn ffi_register_struct(name: &str, fields: Vec<(String, Fty, Option<usize>)>) -> Result<Arc<FfiStruct>, String> {
+fn ffi_ty_is_int(ty: &Fty) -> bool {
+    matches!(ty, Fty::Int8 | Fty::UInt8 | Fty::Int16 | Fty::UInt16 | Fty::Int32 | Fty::UInt32 | Fty::Int64 | Fty::UInt64)
+}
+
+fn ffi_ty_is_signed(ty: &Fty) -> bool {
+    matches!(ty, Fty::Int8 | Fty::Int16 | Fty::Int32 | Fty::Int64)
+}
+
+fn ffi_type_for_field(ty: &Fty, count: Option<usize>, regs: &HashMap<String, Arc<FfiStruct>>) -> Result<*mut FfiType, String> {
+    let one = ffi_type_of(ty, regs)?;
+    Ok(match count {
+        Some(n) => ffi_leak_struct_type(vec![one; n]),
+        None => one,
+    })
+}
+
+fn ffi_register_struct(name: &str, fields: Vec<(String, Fty, Option<usize>, Option<u32>)>, is_union: bool) -> Result<Arc<FfiStruct>, String> {
     let regs: HashMap<String, Arc<FfiStruct>> = { let g = ffi_structs().lock().unwrap(); g.clone() };
-    let mut offsets = Vec::with_capacity(fields.len());
-    let mut cur = 0usize;
+    let mut fields_out: Vec<FfiField> = Vec::with_capacity(fields.len());
+    let mut offsets: Vec<usize> = Vec::with_capacity(fields.len());
+    let mut abi_specs: Vec<(usize, Fty, Option<usize>)> = Vec::new();
     let mut max_align = 1usize;
-    let mut elem_ptrs: Vec<*mut FfiType> = Vec::with_capacity(fields.len());
-    for (_, ty, count) in &fields {
-        let (es, ea) = ffi_ty_size_align(ty, &regs)?;
-        let (fs, fa) = match count {
-            Some(n) => (es * *n, ea),
-            None => (es, ea),
-        };
-        cur = ffi_round_up(cur, fa);
-        offsets.push(cur);
-        cur += fs;
-        max_align = max_align.max(fa);
-        match count {
-            Some(n) => {
-                let one = ffi_type_of(ty, &regs)?;
-                elem_ptrs.push(ffi_leak_struct_type(vec![one; *n]));
+    let mut size: usize;
+    let mut has_bitfields = false;
+    let mut has_float = false;
+    if is_union {
+        let mut max_size = 0usize;
+        let mut rep: Option<(usize, usize, Fty, Option<usize>)> = None; // (align, size, ty, count)
+        let mut anon_group = 1u32;
+        for (fname, ty, count, bits) in fields {
+            if fname.is_empty() && bits.is_none() {
+                let nested_name = match &ty { Fty::Struct(n) => n.clone(), _ => return Err("anonymous member must be a struct/union".into()) };
+                let nested = regs.get(&nested_name).ok_or_else(|| format!("unknown struct type {nested_name:?} (register it with ffi_struct)"))?;
+                let (es, ea) = ffi_ty_size_align(&ty, &regs)?;
+                max_align = max_align.max(ea);
+                max_size = max_size.max(es);
+                let g = anon_group; anon_group += 1;
+                for (j, nf) in nested.fields.iter().enumerate() {
+                    offsets.push(nested.offsets[j]);
+                    fields_out.push(FfiField {
+                        name: nf.name.clone(), ty: nf.ty.clone(), count: nf.count, bits: nf.bits,
+                        bit_shift: nf.bit_shift, group: if nested.is_union { g } else { nf.group },
+                    });
+                }
+                let cand = (ea, es, ty, None);
+                if rep.as_ref().map(|r| (ea, es) > (r.0, r.1)).unwrap_or(true) { rep = Some(cand); }
+                continue;
             }
-            None => elem_ptrs.push(ffi_type_of(ty, &regs)?),
+            if let Some(b) = bits {
+                if count.is_some() { return Err(format!("bitfield {fname:?} cannot be an array")); }
+                if b > 64 { return Err(format!("bitfield {fname:?} width {b} exceeds 64 bits")); }
+                if b > 0 && !ffi_ty_is_int(&ty) { return Err(format!("bitfield {fname:?} must have an integer type")); }
+                let (es, ea) = ffi_ty_size_align(&ty, &regs)?;
+                if es < 8 && b > (es * 8) as u32 { return Err(format!("bitfield {fname:?} width {b} exceeds its type size")); }
+                max_align = max_align.max(ea);
+                max_size = max_size.max(es);
+                offsets.push(0);
+                fields_out.push(FfiField { name: fname, ty: ty.clone(), count: None, bits: Some(b), bit_shift: 0, group: 0 });
+                let cand = (ea, es, ty, None);
+                if b > 0 && rep.as_ref().map(|r| (ea, es) > (r.0, r.1)).unwrap_or(true) { rep = Some(cand); }
+            } else {
+                let (es, ea) = ffi_ty_size_align(&ty, &regs)?;
+                let fs = es * count.unwrap_or(1);
+                max_align = max_align.max(ea);
+                max_size = max_size.max(fs);
+                offsets.push(0);
+                fields_out.push(FfiField { name: fname, ty: ty.clone(), count, bits: None, bit_shift: 0, group: 0 });
+                let cand = (ea, fs, ty.clone(), count);
+                if rep.as_ref().map(|r| (ea, fs) > (r.0, r.1)).unwrap_or(true) { rep = Some(cand); }
+            }
+        }
+        size = ffi_round_up(max_size, max_align);
+        if let Some((_ea, _fs, ty, count)) = rep {
+            abi_specs.push((0, ty, count));
+        }
+    } else {
+        let mut bit_cursor: usize = 0; // bits from struct start
+        let mut anon_group = 1u32;
+        for (fname, ty, count, bits) in fields {
+            if fname.is_empty() && bits.is_none() {
+                let nested_name = match &ty { Fty::Struct(n) => n.clone(), _ => return Err("anonymous member must be a struct/union".into()) };
+                let nested = regs.get(&nested_name).ok_or_else(|| format!("unknown struct type {nested_name:?} (register it with ffi_struct)"))?;
+                let (es, ea) = ffi_ty_size_align(&ty, &regs)?;
+                let byte = (bit_cursor + 7) / 8;
+                let aligned = ffi_round_up(byte, ea);
+                max_align = max_align.max(ea);
+                let g = anon_group; anon_group += 1;
+                for (j, nf) in nested.fields.iter().enumerate() {
+                    offsets.push(aligned + nested.offsets[j]);
+                    fields_out.push(FfiField {
+                        name: nf.name.clone(), ty: nf.ty.clone(), count: nf.count, bits: nf.bits,
+                        bit_shift: nf.bit_shift, group: if nested.is_union { g } else { nf.group },
+                    });
+                }
+                abi_specs.push((aligned, ty, None));
+                bit_cursor = (aligned + es) * 8;
+                continue;
+            }
+            if let Some(w) = bits {
+                if count.is_some() { return Err(format!("bitfield {fname:?} cannot be an array")); }
+                if w > 64 { return Err(format!("bitfield {fname:?} width {w} exceeds 64 bits")); }
+                if w > 0 && !ffi_ty_is_int(&ty) { return Err(format!("bitfield {fname:?} must have an integer type")); }
+                let (es, ea) = ffi_ty_size_align(&ty, &regs)?;
+                if es < 8 && w > (es * 8) as u32 { return Err(format!("bitfield {fname:?} width {w} exceeds its type size")); }
+                max_align = max_align.max(ea);
+                has_bitfields = true;
+                let boundary = es * 8;
+                if w == 0 {
+                    bit_cursor = ((bit_cursor + boundary - 1) / boundary) * boundary;
+                    offsets.push(bit_cursor / 8);
+                    fields_out.push(FfiField { name: fname, ty, count: None, bits: Some(0), bit_shift: 0, group: 0 });
+                    continue;
+                }
+                // GCC/Clang SysV rule: pack at the current bit cursor; only move to the next
+                // naturally aligned unit when the field would cross that unit's boundary.
+                if (bit_cursor / boundary) != ((bit_cursor + w as usize - 1) / boundary) {
+                    bit_cursor = ((bit_cursor + boundary - 1) / boundary) * boundary;
+                }
+                let byte_off = bit_cursor / 8;
+                let shift = (bit_cursor % 8) as u32;
+                offsets.push(byte_off);
+                fields_out.push(FfiField { name: fname, ty, count: None, bits: Some(w), bit_shift: shift, group: 0 });
+                bit_cursor += w as usize;
+            } else {
+                if matches!(ty, Fty::Float | Fty::Double) { has_float = true; }
+                let (es, ea) = ffi_ty_size_align(&ty, &regs)?;
+                let fs = es * count.unwrap_or(1);
+                let byte = (bit_cursor + 7) / 8;
+                let aligned = ffi_round_up(byte, ea);
+                max_align = max_align.max(ea);
+                offsets.push(aligned);
+                fields_out.push(FfiField { name: fname, ty: ty.clone(), count, bits: None, bit_shift: 0, group: 0 });
+                abi_specs.push((aligned, ty, count));
+                bit_cursor = (aligned + fs) * 8;
+            }
+        }
+        size = ffi_round_up((bit_cursor + 7) / 8, max_align);
+        if has_bitfields && !has_float {
+            // For integer-only bitfield structs every SysV eightbyte is INTEGER-classified; cover
+            // the whole layout with integer chunks so libffi's size/alignment match C exactly.
+            abi_specs.clear();
+            let usz = max_align.min(8).max(1);
+            let uty = match usz { 1 => Fty::UInt8, 2 => Fty::UInt16, 4 => Fty::UInt32, _ => Fty::UInt64 };
+            let mut off = 0usize;
+            while off + usz <= size {
+                abi_specs.push((off, uty.clone(), None));
+                off += usz;
+            }
+            if off < size {
+                abi_specs.push((off, Fty::UInt8, Some(size - off)));
+            }
         }
     }
-    let size = ffi_round_up(cur, max_align);
-    let ffi = ffi_leak_struct_type(elem_ptrs);
+    // Build a libffi struct type whose natural layout matches the C layout exactly:
+    // explicit u8-array padding bridges any gap (bitfield boundaries, zero-width alignment, unions).
+    abi_specs.sort_by_key(|(off, _, _)| *off);
+    let u8ty = ffi_type_of(&Fty::UInt8, &regs)?;
+    let mut elems: Vec<*mut FfiType> = Vec::new();
+    let mut abi_cur = 0usize;
+    for (off, ty, count) in abi_specs {
+        if off > abi_cur {
+            let gap = off - abi_cur;
+            elems.push(ffi_leak_struct_type(vec![u8ty; gap]));
+            abi_cur = off;
+        }
+        let (es, _) = ffi_ty_size_align(&ty, &regs)?;
+        let ptr = ffi_type_for_field(&ty, count, &regs)?;
+        elems.push(ptr);
+        let fs = es * count.unwrap_or(1);
+        if off + fs > abi_cur { abi_cur = off + fs; }
+    }
+    if abi_cur < size {
+        elems.push(ffi_leak_struct_type(vec![u8ty; size - abi_cur]));
+    }
+    let ffi = ffi_leak_struct_type(elems);
     let s = Arc::new(FfiStruct {
-        fields: fields.into_iter().map(|(name, ty, count)| FfiField { name, ty, count }).collect(),
-        offsets, size, align: max_align, ffi,
+        fields: fields_out,
+        offsets, size, align: max_align, is_union, ffi,
     });
     ffi_structs().lock().unwrap().insert(name.to_string(), s.clone());
     Ok(s)
@@ -16987,6 +17137,25 @@ fn put_bytes(buf: &mut [u8], off: usize, bytes: &[u8]) {
 
 fn get_bytes<'a>(buf: &'a [u8], off: usize, n: usize) -> &'a [u8] { &buf[off..off + n] }
 
+fn ffi_put_bits(buf: &mut [u8], byte_off: usize, shift: u32, width: u32, val: u64) {
+    for k in 0..width as usize {
+        let pos = byte_off * 8 + shift as usize + k;
+        let bi = pos / 8;
+        let mask = 1u8 << (pos % 8);
+        if ((val >> k) & 1) != 0 { buf[bi] |= mask; } else { buf[bi] &= !mask; }
+    }
+}
+
+fn ffi_get_bits(buf: &[u8], byte_off: usize, shift: u32, width: u32) -> u64 {
+    let mut out = 0u64;
+    for k in 0..width as usize {
+        let pos = byte_off * 8 + shift as usize + k;
+        let bi = pos / 8;
+        if (buf[bi] >> (pos % 8)) & 1 != 0 { out |= 1u64 << k; }
+    }
+    out
+}
+
 fn ffi_val_to_i64(v: &Value, fname: &str, ctx_name: &str, node: &str) -> Result<i64, AilError> {
     match v.as_int().or_else(|| v.as_num().map(|n| n as i64)) {
         Some(i) => Ok(i),
@@ -17044,9 +17213,19 @@ fn ffi_encode(ty: &Fty, v: &Value, buf: &mut [u8], off: usize, regs: &HashMap<St
                     // Map/record → temporary struct allocated for the duration of the call.
                     let mut block = vec![0u64; (s.size + 7) / 8].into_boxed_slice();
                     let bytes = unsafe { std::slice::from_raw_parts_mut(block.as_mut_ptr() as *mut u8, block.len() * 8) };
+                    let mut any = false;
                     for (i, f) in s.fields.iter().enumerate() {
-                        let fv = mp.get(&f.name).ok_or_else(|| err("E_ARGS", format!("{fname}: struct {name} missing field {:?}", f.name), node))?;
+                        if f.name.is_empty() { continue; }
+                        let fv = match mp.get(&f.name) {
+                            Some(v) => v,
+                            None if s.is_union || f.group > 0 => continue,
+                            None => return Err(err("E_ARGS", format!("{fname}: struct {name} missing field {:?}", f.name), node)),
+                        };
+                        any = true;
                         ffi_encode_field(f, fv, bytes, s.offsets[i], regs, ctx, fname, node)?;
+                    }
+                    if s.is_union && !any && !s.fields.is_empty() {
+                        return Err(err("E_ARGS", format!("{fname}: union {name} map must set at least one field"), node));
                     }
                     let ptr = block.as_ptr() as u64;
                     ctx.blocks.push(block);
@@ -17070,9 +17249,19 @@ fn ffi_encode(ty: &Fty, v: &Value, buf: &mut [u8], off: usize, regs: &HashMap<St
         Fty::Struct(name) => {
             let s = regs.get(name).ok_or_else(|| err("E_FFI", format!("{fname}: unknown struct type {name:?}"), node))?;
             let mp = v.as_map_ref().ok_or_else(|| err("E_TYPE", format!("{fname}: struct {name} value must be a map/record like {{x: 1, y: 2}}, got {}", v.type_name()), node))?;
+            let mut any = false;
             for (i, f) in s.fields.iter().enumerate() {
-                let fv = mp.get(&f.name).ok_or_else(|| err("E_ARGS", format!("{fname}: struct {name} missing field {:?} (fields: {})", f.name, s.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")), node))?;
+                if f.name.is_empty() { continue; }
+                let fv = match mp.get(&f.name) {
+                    Some(v) => v,
+                    None if s.is_union || f.group > 0 => continue,
+                    None => return Err(err("E_ARGS", format!("{fname}: struct {name} missing field {:?} (fields: {})", f.name, s.fields.iter().filter(|f| !f.name.is_empty()).map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")), node)),
+                };
+                any = true;
                 ffi_encode_field(f, fv, buf, off + s.offsets[i], regs, ctx, fname, node)?;
+            }
+            if s.is_union && !any && !s.fields.is_empty() {
+                return Err(err("E_ARGS", format!("{fname}: union {name} map must set at least one field"), node));
             }
         }
     }
@@ -17080,6 +17269,14 @@ fn ffi_encode(ty: &Fty, v: &Value, buf: &mut [u8], off: usize, regs: &HashMap<St
 }
 
 fn ffi_encode_field(f: &FfiField, fv: &Value, buf: &mut [u8], off: usize, regs: &HashMap<String, Arc<FfiStruct>>, ctx: &mut MarshalCtx, fname: &str, node: &str) -> Result<(), AilError> {
+    if let Some(w) = f.bits {
+        if w == 0 || f.name.is_empty() { return Ok(()); }
+        if f.count.is_some() { return Err(err("E_FFI", format!("{fname}: bitfield {:?} cannot be an array", f.name), node)); }
+        if !ffi_ty_is_int(&f.ty) { return Err(err("E_FFI", format!("{fname}: bitfield {:?} must have an integer type", f.name), node)); }
+        let raw = ffi_val_to_i64(fv, fname, &f.name, node)? as u64;
+        ffi_put_bits(buf, off, f.bit_shift, w, raw);
+        return Ok(());
+    }
     match f.count {
         None => ffi_encode(&f.ty, fv, buf, off, regs, ctx, fname, node),
         Some(n) => {
@@ -17120,13 +17317,23 @@ fn ffi_decode(ty: &Fty, buf: &[u8], off: usize, regs: &HashMap<String, Arc<FfiSt
             let s = regs.get(name).ok_or_else(|| AilError::new("E_FFI", format!("unknown struct type {name:?}")))?;
             let mut entries: Vec<(Arc<String>, Value)> = Vec::with_capacity(s.fields.len());
             for (i, f) in s.fields.iter().enumerate() {
-                let v = match f.count {
-                    None => ffi_decode(&f.ty, buf, off + s.offsets[i], regs)?,
-                    Some(n) => {
-                        let (es, _) = ffi_ty_size_align(&f.ty, regs).unwrap_or((8, 8));
-                        let mut items = Vec::with_capacity(n);
-                        for k in 0..n { items.push(ffi_decode(&f.ty, buf, off + s.offsets[i] + k * es, regs)?); }
-                        Value::list(items)
+                if f.name.is_empty() { continue; }
+                let v = if let Some(w) = f.bits {
+                    if w == 0 { continue; }
+                    let raw = ffi_get_bits(buf, off + s.offsets[i], f.bit_shift, w);
+                    let vv = if ffi_ty_is_signed(&f.ty) && w < 64 && (raw & (1u64 << (w - 1))) != 0 {
+                        raw | (!0u64 << w)
+                    } else { raw };
+                    Value::Int(vv as i64)
+                } else {
+                    match f.count {
+                        None => ffi_decode(&f.ty, buf, off + s.offsets[i], regs)?,
+                        Some(n) => {
+                            let (es, _) = ffi_ty_size_align(&f.ty, regs).unwrap_or((8, 8));
+                            let mut items = Vec::with_capacity(n);
+                            for k in 0..n { items.push(ffi_decode(&f.ty, buf, off + s.offsets[i] + k * es, regs)?); }
+                            Value::list(items)
+                        }
                     }
                 };
                 entries.push((Arc::new(f.name.clone()), v));
@@ -17147,8 +17354,15 @@ fn ffi_split_array_type(s: &str, node: &str) -> Result<(String, Option<usize>), 
     }
 }
 
-fn ffi_parse_field_spec(spec: &str, node: &str) -> Result<(String, Fty, Option<usize>), AilError> {
-    let s = spec.trim();
+fn ffi_parse_field_spec(spec: &str, node: &str) -> Result<(String, Fty, Option<usize>, Option<u32>), AilError> {
+    let (s, bits) = match spec.trim().find(':') {
+        Some(cp) => {
+            let we = spec[cp + 1..].trim();
+            let w: u32 = we.parse().map_err(|_| err("E_FFI", format!("ffi_struct: bad bitfield width in {spec:?}"), node))?;
+            (spec[..cp].trim(), Some(w))
+        }
+        None => (spec.trim(), None),
+    };
     let mut it = s.rsplitn(2, char::is_whitespace);
     let last = it.next().unwrap_or("").trim();
     let prefix = it.next().unwrap_or("").trim();
@@ -17167,11 +17381,13 @@ fn ffi_parse_field_spec(spec: &str, node: &str) -> Result<(String, Fty, Option<u
     }
     let ty = ffi_parse_ty(prefix, false, node)?;
     if ty == Fty::Void { return Err(err("E_FFI", format!("ffi_struct: field {fname:?} cannot be void"), node)); }
-    Ok((fname, ty, count))
+    if bits.is_some() && count.is_some() { return Err(err("E_FFI", format!("ffi_struct: bitfield {fname:?} cannot be an array"), node)); }
+    if bits.is_some() && !ffi_ty_is_int(&ty) { return Err(err("E_FFI", format!("ffi_struct: bitfield {fname:?} must have an integer type"), node)); }
+    Ok((fname, ty, count, bits))
 }
 
-fn ffi_fields_from_value(v: &Value, node: &str) -> Result<Vec<(String, Fty, Option<usize>)>, AilError> {
-    let mut out: Vec<(String, Fty, Option<usize>)> = Vec::new();
+fn ffi_fields_from_value(v: &Value, node: &str) -> Result<Vec<(String, Fty, Option<usize>, Option<u32>)>, AilError> {
+    let mut out: Vec<(String, Fty, Option<usize>, Option<u32>)> = Vec::new();
     if let Some(s) = v.as_str_ref() {
         for part in s.split(|c| c == ';' || c == '\n') {
             let p = part.trim();
@@ -17193,7 +17409,7 @@ fn ffi_fields_from_value(v: &Value, node: &str) -> Result<Vec<(String, Fty, Opti
                 let fname = items[0].as_str_ref().ok_or_else(|| err("E_TYPE", "ffi_struct: field name must be a string", node))?.to_string();
                 let tystr = items[1].as_str_ref().ok_or_else(|| err("E_TYPE", "ffi_struct: field type must be a string", node))?;
                 let (base, count) = ffi_split_array_type(tystr.as_ref(), node)?;
-                out.push((fname, ffi_parse_ty(&base, false, node)?, count));
+                out.push((fname, ffi_parse_ty(&base, false, node)?, count, None));
             } else {
                 return Err(err("E_TYPE", format!("ffi_struct: field entries must be strings or [name, type] pairs, got {}", item.type_name()), node));
             }
@@ -17202,9 +17418,17 @@ fn ffi_fields_from_value(v: &Value, node: &str) -> Result<Vec<(String, Fty, Opti
     }
     if let Some(mp) = v.as_map_ref() {
         for (k, val) in mp.iter() {
-            let tystr = val.as_str_ref().ok_or_else(|| err("E_TYPE", format!("ffi_struct: field type for {k:?} must be a string"), node))?;
-            let (base, count) = ffi_split_array_type(tystr.as_ref(), node)?;
-            out.push((k.to_string(), ffi_parse_ty(&base, false, node)?, count));
+            if let Some(tystr) = val.as_str_ref() {
+                let (base, count) = ffi_split_array_type(tystr.as_ref(), node)?;
+                out.push((k.to_string(), ffi_parse_ty(&base, false, node)?, count, None));
+            } else if let Some(fm) = val.as_map_ref() {
+                let tystr = fm.get("type").and_then(|x| x.as_str_ref()).ok_or_else(|| err("E_TYPE", format!("ffi_struct: field {k:?} map needs string `type`"), node))?;
+                let bits = fm.get("bits").and_then(|x| x.as_int()).map(|b| b as u32);
+                let (base, count) = ffi_split_array_type(tystr.as_ref(), node)?;
+                out.push((k.to_string(), ffi_parse_ty(&base, false, node)?, count, bits));
+            } else {
+                return Err(err("E_TYPE", format!("ffi_struct: field {k:?} must be a type string or {{type, bits?}} map"), node));
+            }
         }
         return Ok(out);
     }
@@ -17212,13 +17436,17 @@ fn ffi_fields_from_value(v: &Value, node: &str) -> Result<Vec<(String, Fty, Opti
 }
 
 fn b_ffi_struct(args: &[Value], node: &str) -> Result<Value, AilError> {
-    need("ffi_struct", args, 2, 2, node)?;
+    need("ffi_struct", args, 2, 3, node)?;
     let name = sarg("ffi_struct", args, 0, node)?.to_string();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(err("E_ARGS", format!("ffi_struct: bad struct name {name:?} (use letters, digits, underscore)"), node));
     }
+    let is_union = match args.get(2) {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| err("E_TYPE", "ffi_struct: optional 3rd argument `is_union` must be a bool", node))?,
+    };
     let fields = ffi_fields_from_value(&args[1], node)?;
-    ffi_register_struct(&name, fields).map_err(|e| err("E_FFI", format!("ffi_struct {name}: {e}"), node))?;
+    ffi_register_struct(&name, fields, is_union).map_err(|e| err("E_FFI", format!("ffi_struct {name}: {e}"), node))?;
     Ok(Value::str(name))
 }
 
@@ -17735,41 +17963,164 @@ fn ffi_norm_type(raw: &str, typedefs: &BTreeMap<String, String>, structs: &BTree
     cur
 }
 
-fn ffi_parse_struct_body(body: &str, warnings: &mut Vec<String>) -> Vec<(String, String, Option<String>)> {
-    let mut fields: Vec<(String, String, Option<String>)> = Vec::new();
+#[derive(Clone)]
+struct RawField { name: String, ctype: String, array: Option<String>, bits: Option<u32> }
+
+#[derive(Clone)]
+struct RawStructDef { name: String, fields: Vec<RawField>, is_union: bool }
+
+fn ffi_find_bit_colon(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut instr = false;
+    let mut esc = false;
+    for i in 0..b.len() {
+        let c = b[i];
+        if instr {
+            if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { instr = false; }
+            continue;
+        }
+        match c {
+            b'"' => instr = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0 => {
+                let prev_colon = i > 0 && b[i - 1] == b':';
+                let next_colon = i + 1 < b.len() && b[i + 1] == b':';
+                if !prev_colon && !next_colon { return Some(i); }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn ffi_parse_dims(d: &mut String) -> Vec<String> {
+    let mut dims: Vec<String> = Vec::new();
+    loop {
+        let t = d.trim_end();
+        if t.ends_with(']') {
+            if let Some(lb) = t.rfind('[') {
+                dims.insert(0, t[lb + 1..t.len() - 1].trim().to_string());
+                *d = t[..lb].trim_end().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    dims
+}
+
+fn ffi_eval_dims(dims: &[String], consts: &BTreeMap<String, i64>, warnings: &mut Vec<String>, fname: &str) -> Option<String> {
+    if dims.is_empty() { return None; }
+    let mut prod: Option<i64> = Some(1);
+    for dm in dims {
+        match ffi_eval_const(dm, consts) {
+            Some(v) if v >= 0 => prod = prod.map(|p| p * v),
+            _ => { prod = None; break; }
+        }
+    }
+    if prod.is_some() { Some(dims.join("][")) } else {
+        warnings.push(format!("unresolved array length `[{dims:?}]` on field `{fname}`; treated as pointer"));
+        Some(String::new())
+    }
+}
+
+fn ffi_parse_struct_body(body: &str, warnings: &mut Vec<String>, consts: &BTreeMap<String, i64>, raw_structs: &mut Vec<RawStructDef>, anon_n: &mut usize) -> Vec<RawField> {
+    let mut fields: Vec<RawField> = Vec::new();
     for stmt in ffi_split_top(body, ';') {
         let s = stmt.trim();
         if s.is_empty() { continue; }
         if s.contains('{') {
-            warnings.push(format!("skipped nested struct/union field `{}`", ffi_clean_ws(s)));
+            let Some(lb) = s.find('{') else { continue; };
+            let Some(rb) = s.rfind('}') else { continue; };
+            if rb <= lb {
+                warnings.push(format!("skipped malformed nested struct/union `{}`", ffi_clean_ws(s)));
+                continue;
+            }
+            let head = s[..lb].trim();
+            let nested_body = &s[lb + 1..rb];
+            let tail = s[rb + 1..].trim();
+            let is_union = head.split_whitespace().any(|w| w == "union");
+            let tag: Vec<&str> = head.split_whitespace().filter(|w| !matches!(*w, "typedef" | "struct" | "union")).collect();
+            let mut nested_name = tag.last().map(|x| x.to_string()).unwrap_or_default();
+            let had_tag = !nested_name.is_empty() && ffi_is_ident(&nested_name);
+            if !had_tag {
+                *anon_n += 1;
+                nested_name = format!("{}_{}", if is_union { "anon_union" } else { "anon_struct" }, *anon_n);
+            }
+            let nf = ffi_parse_struct_body(nested_body, warnings, consts, raw_structs, anon_n);
+            raw_structs.push(RawStructDef { name: nested_name.clone(), fields: nf, is_union });
+            if tail.is_empty() {
+                if had_tag {
+                    // type-only nested declaration, no member
+                    continue;
+                }
+                fields.push(RawField { name: String::new(), ctype: nested_name, array: None, bits: None });
+                continue;
+            }
+            for d in ffi_split_top(tail, ',') {
+                let mut d = d.trim().to_string();
+                if d.is_empty() { continue; }
+                let dims = ffi_parse_dims(&mut d);
+                let toks: Vec<&str> = d.split_whitespace().collect();
+                if toks.is_empty() { continue; }
+                let last_raw = *toks.last().unwrap();
+                let stars = last_raw.chars().take_while(|c| *c == '*').count();
+                let nm = &last_raw[stars..];
+                if !ffi_is_ident(nm) || FFI_TYPE_KEYWORDS.contains(&nm) {
+                    warnings.push(format!("skipped unrecognised nested field `{}`", ffi_clean_ws(s)));
+                    continue;
+                }
+                let ty_raw = format!("{}{}", nested_name, "*".repeat(stars));
+                let array = ffi_eval_dims(&dims, consts, warnings, nm);
+                let (ty_final, arr_final) = if array.as_deref() == Some("") {
+                    (format!("{ty_raw}*"), None)
+                } else { (ty_raw, array.clone()) };
+                fields.push(RawField { name: nm.to_string(), ctype: ty_final, array: arr_final, bits: None });
+            }
             continue;
         }
-        // drop bitfield width
-        let s = match s.find(':') { Some(i) => s[..i].trim(), None => s };
         let decls = ffi_split_top(s, ',');
         let mut base_ty = String::new();
         for (di, d) in decls.iter().enumerate() {
             let mut d = d.trim().to_string();
             if d.is_empty() { continue; }
-            // array dimensions
-            let mut dims: Vec<String> = Vec::new();
-            loop {
-                let t = d.trim_end();
-                if t.ends_with(']') {
-                    if let Some(lb) = t.rfind('[') {
-                        dims.insert(0, t[lb + 1..t.len() - 1].trim().to_string());
-                        d = t[..lb].trim_end().to_string();
-                        continue;
+            let mut bits_val: Option<u32> = None;
+            if let Some(cp) = ffi_find_bit_colon(&d) {
+                let we = d[cp + 1..].trim().to_string();
+                d = d[..cp].trim().to_string();
+                match ffi_eval_const(&we, consts) {
+                    Some(w) if w >= 0 && w <= 64 => bits_val = Some(w as u32),
+                    _ => {
+                        warnings.push(format!("unresolved bitfield width `{we}` in `{}`", ffi_clean_ws(s)));
+                        bits_val = Some(0);
                     }
                 }
-                break;
             }
+            let dims = ffi_parse_dims(&mut d);
             let toks: Vec<&str> = d.split_whitespace().collect();
-            if toks.is_empty() { continue; }
-            // last token may be `name`, `*name`, `**name`
+            if toks.is_empty() {
+                if bits_val.is_some() {
+                    if di == 0 { base_ty = d.trim().to_string(); }
+                    let ty_raw = if di == 0 { base_ty.clone() } else { base_ty.clone() };
+                    fields.push(RawField { name: String::new(), ctype: ty_raw, array: None, bits: bits_val });
+                } else {
+                    warnings.push(format!("skipped unrecognised struct field `{}`", ffi_clean_ws(s)));
+                }
+                continue;
+            }
             let last_raw = *toks.last().unwrap();
             let stars_here = last_raw.chars().take_while(|c| *c == '*').count();
             let maybe_name = &last_raw[stars_here..];
+            // type-only unnamed bitfield: e.g. `int : 3` or `unsigned : 0`
+            if toks.len() == 1 && bits_val.is_some() && (FFI_TYPE_KEYWORDS.contains(&maybe_name) || ffi_is_ident(maybe_name) && stars_here == 0) {
+                let tyname = d.trim().to_string();
+                if di == 0 { base_ty = tyname.clone(); }
+                let ty_raw = if di == 0 { tyname } else { base_ty.clone() };
+                fields.push(RawField { name: String::new(), ctype: ty_raw, array: None, bits: bits_val });
+                continue;
+            }
             let (fname, ty_prefix) = if toks.len() >= 2 && ffi_is_ident(maybe_name) && !FFI_TYPE_KEYWORDS.contains(&maybe_name) {
                 let prefix = toks[..toks.len() - 1].join(" ");
                 let base = if di == 0 { prefix.clone() } else { base_ty.clone() };
@@ -17779,33 +18130,20 @@ fn ffi_parse_struct_body(body: &str, warnings: &mut Vec<String>) -> Vec<(String,
                 let base = if di == 0 { String::new() } else { base_ty.clone() };
                 if di == 0 { base_ty = String::new(); }
                 (maybe_name.to_string(), format!("{}{}", base, "*".repeat(stars_here)))
+            } else if toks.len() == 1 && di > 0 && !base_ty.is_empty() && ffi_is_ident(maybe_name) && !FFI_TYPE_KEYWORDS.contains(&maybe_name) {
+                (maybe_name.to_string(), format!("{}{}", base_ty, "*".repeat(stars_here)))
             } else {
                 warnings.push(format!("skipped unrecognised struct field `{}`", ffi_clean_ws(s)));
                 continue;
             };
-            let array = if dims.is_empty() {
-                None
-            } else {
-                let mut prod: Option<i64> = Some(1);
-                for dm in &dims {
-                    match ffi_eval_const(dm, &BTreeMap::new()) {
-                        Some(v) if v >= 0 => prod = prod.map(|p| p * v),
-                        _ => { prod = None; break; }
-                    }
-                }
-                if prod.is_some() { Some(dims.join("][")) } else {
-                    warnings.push(format!("unresolved array length `[{dims:?}]` on field `{fname}`; treated as pointer"));
-                    Some(String::new()) // marker: unresolved
-                }
-            };
-            // marker for unresolved array: empty string -> caller turns type into pointer
-            let ty_raw = if array.as_deref() == Some("") {
-                format!("{}*", ty_prefix)
-            } else {
-                ty_prefix
-            };
-            let arr_val = match array { Some(ref a) if !a.is_empty() => Some(a.clone()), _ => None };
-            fields.push((fname, ty_raw, arr_val));
+            if bits_val.is_some() && !dims.is_empty() {
+                warnings.push(format!("bitfield `{fname}` cannot be an array; ignored `[]`"));
+            }
+            let array = ffi_eval_dims(&dims, consts, warnings, &fname);
+            let (ty_raw, arr_final) = if array.as_deref() == Some("") {
+                (format!("{ty_prefix}*"), None)
+            } else { (ty_prefix, array) };
+            fields.push(RawField { name: fname, ctype: ty_raw, array: arr_final, bits: bits_val });
         }
     }
     fields
@@ -17890,7 +18228,7 @@ fn ffi_parse_header_raw(src: &str, node: &str) -> Result<Value, AilError> {
     let (text, mut consts) = ffi_preprocess(src);
     let decls = ffi_split_decls(&text);
     let mut warnings: Vec<String> = Vec::new();
-    let mut raw_structs: Vec<(String, Vec<(String, String, Option<String>)>)> = Vec::new();
+    let mut raw_structs: Vec<RawStructDef> = Vec::new();
     let mut typedefs: BTreeMap<String, String> = BTreeMap::new();
     let mut enums: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
     let mut raw_fns: Vec<RawFn> = Vec::new();
@@ -17935,10 +18273,14 @@ fn ffi_parse_header_raw(src: &str, node: &str) -> Result<Value, AilError> {
                 if !tail.is_empty() && ffi_is_ident(tail) {
                     if sname.is_empty() { sname = tail.to_string(); } else { alias = tail.to_string(); }
                 }
-                if sname.is_empty() || !ffi_is_ident(&sname) { anon_n += 1; sname = format!("anon_struct_{anon_n}"); }
-                let fields = ffi_parse_struct_body(body, &mut warnings);
-                if !alias.is_empty() { typedefs.insert(alias, format!("struct {sname}")); }
-                raw_structs.push((sname, fields));
+                let is_union = head.split_whitespace().any(|w| w == "union");
+                if sname.is_empty() || !ffi_is_ident(&sname) {
+                    anon_n += 1;
+                    sname = format!("{}_{anon_n}", if is_union { "anon_union" } else { "anon_struct" });
+                }
+                let fields = ffi_parse_struct_body(body, &mut warnings, &consts, &mut raw_structs, &mut anon_n);
+                if !alias.is_empty() { typedefs.insert(alias, if is_union { format!("union {sname}") } else { format!("struct {sname}") }); }
+                raw_structs.push(RawStructDef { name: sname, fields, is_union });
                 continue;
             }
         }
@@ -17988,7 +18330,7 @@ fn ffi_parse_header_raw(src: &str, node: &str) -> Result<Value, AilError> {
         // ignore variables and other statements
     }
 
-    let struct_names: BTreeSet<String> = raw_structs.iter().map(|(n, _)| n.clone()).collect();
+    let struct_names: BTreeSet<String> = raw_structs.iter().map(|rs| rs.name.clone()).collect();
 
     // Normalize typedef targets first so aliases point at clean types.
     let mut norm_typedefs: BTreeMap<String, String> = BTreeMap::new();
@@ -17999,11 +18341,13 @@ fn ffi_parse_header_raw(src: &str, node: &str) -> Result<Value, AilError> {
     let ntd = |raw: &str, w: &mut Vec<String>| ffi_norm_type(raw, &norm_typedefs, &struct_names, w);
 
     let mut structs_out: BTreeMap<String, Value> = BTreeMap::new();
-    for (sname, fields) in &raw_structs {
+    for rs in &raw_structs {
+        let sname = &rs.name;
         let mut fvals: Vec<Value> = Vec::new();
-        for (fname, raw_ty, arr) in fields {
-            let cty = ntd(raw_ty, &mut warnings);
-            let array_val = match arr {
+        for rf in &rs.fields {
+            let fname = &rf.name;
+            let cty = ntd(&rf.ctype, &mut warnings);
+            let array_val = match &rf.array {
                 Some(dims) => {
                     let mut prod: Option<i64> = Some(1);
                     for dm in dims.split("][") {
@@ -18013,13 +18357,18 @@ fn ffi_parse_header_raw(src: &str, node: &str) -> Result<Value, AilError> {
                 }
                 None => Value::Nil,
             };
+            let bits_val = match rf.bits { Some(b) => Value::Int(b as i64), None => Value::Nil };
             fvals.push(map_of(vec![
                 ("name", Value::str(fname.as_str())),
                 ("ctype", Value::str(cty.as_str())),
                 ("array", array_val),
+                ("bits", bits_val),
             ]));
         }
-        structs_out.insert(sname.clone(), map_of(vec![("fields", Value::list(fvals))]));
+        structs_out.insert(sname.clone(), map_of(vec![
+            ("fields", Value::list(fvals)),
+            ("kind", Value::str(if rs.is_union { "union" } else { "struct" })),
+        ]));
     }
     let mut typedefs_out: BTreeMap<String, Value> = BTreeMap::new();
     for (k, v) in &norm_typedefs { typedefs_out.insert(k.clone(), Value::str(v.as_str())); }
@@ -18084,20 +18433,22 @@ fn b_ffi_define_structs(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("ffi_define_structs", args, 1, 2, node)?;
     let parsed = args[0].as_map_ref().ok_or_else(|| err("E_TYPE", "ffi_define_structs: argument must be a map from ffi_parse_header/ffi_load_header", node))?;
     let structs_m = parsed.get("structs").and_then(|v| v.as_map_ref()).ok_or_else(|| err("E_TYPE", "ffi_define_structs: parsed header has no `structs` map", node))?;
-    struct RawS { name: String, fields: Vec<(String, String, Option<usize>)> }
+    struct RawS { name: String, fields: Vec<(String, String, Option<usize>, Option<u32>)>, is_union: bool }
     let mut pending: Vec<RawS> = Vec::new();
     for (name, sv) in structs_m.iter() {
         let sm = sv.as_map_ref().ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: struct {name} entry must be a map"), node))?;
         let fvals = sm.get("fields").and_then(|v| v.as_list_ref()).ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: struct {name} missing fields list"), node))?;
-        let mut fields: Vec<(String, String, Option<usize>)> = Vec::new();
+        let is_union = sm.get("kind").and_then(|v| v.as_str_ref()).map(|k| k.to_string() == "union").unwrap_or(false);
+        let mut fields: Vec<(String, String, Option<usize>, Option<u32>)> = Vec::new();
         for fv in fvals.iter() {
             let fm = fv.as_map_ref().ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: struct {name} field must be a map"), node))?;
-            let fname = fm.get("name").and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: struct {name} field missing name"), node))?.to_string();
+            let fname = fm.get("name").and_then(|v| v.as_str_ref()).map(|s| s.to_string()).unwrap_or_default();
             let ctype = fm.get("ctype").and_then(|v| v.as_str_ref()).ok_or_else(|| err("E_TYPE", format!("ffi_define_structs: field {name}.{fname} missing ctype"), node))?.to_string();
             let arr = fm.get("array").and_then(|v| v.as_int()).filter(|n| *n >= 0).map(|n| n as usize);
-            fields.push((fname, ctype, arr));
+            let bits = fm.get("bits").and_then(|v| v.as_int()).filter(|n| *n >= 0).map(|n| n as u32);
+            fields.push((fname, ctype, arr, bits));
         }
-        pending.push(RawS { name: name.to_string(), fields });
+        pending.push(RawS { name: name.to_string(), fields, is_union });
     }
     let mut order: Vec<String> = Vec::new();
     let mut pending_names: BTreeSet<String> = pending.iter().map(|s| s.name.clone()).collect();
@@ -18108,11 +18459,11 @@ fn b_ffi_define_structs(args: &[Value], node: &str) -> Result<Value, AilError> {
         let mut progress = false;
         let mut next_pending: Vec<RawS> = Vec::new();
         for s in pending {
-            let mut fields_parsed: Vec<(String, Fty, Option<usize>)> = Vec::new();
+            let mut fields_parsed: Vec<(String, Fty, Option<usize>, Option<u32>)> = Vec::new();
             let mut ok = true;
-            for (fname, ctype, arr) in &s.fields {
+            for (fname, ctype, arr, bits) in &s.fields {
                 match ffi_parse_ty(ctype, false, node) {
-                    Ok(t) => fields_parsed.push((fname.clone(), t, *arr)),
+                    Ok(t) => fields_parsed.push((fname.clone(), t, *arr, *bits)),
                     Err(e) => {
                         let msg = e.msg.clone();
                         if msg.contains("unknown C type") || msg.contains("unknown pointer type") {
@@ -18125,7 +18476,7 @@ fn b_ffi_define_structs(args: &[Value], node: &str) -> Result<Value, AilError> {
                 }
             }
             if ok {
-                match ffi_register_struct(&s.name, fields_parsed) {
+                match ffi_register_struct(&s.name, fields_parsed, s.is_union) {
                     Ok(_) => {
                         pending_names.remove(&s.name);
                         order.push(s.name.clone());
@@ -18267,26 +18618,7 @@ fn b_ffi_call(args: &[Value], node: &str) -> Result<Value, AilError> {
     let _keep = (&ctx, &blocks);
     if ret == Fty::Void { return Ok(Value::Nil); }
     let ret_bytes = unsafe { std::slice::from_raw_parts(ret_buf.as_ptr() as *const u8, ret_buf.len() * 8) };
-    match &ret {
-        Fty::Struct(name) => {
-            let s = regs.get(name).ok_or_else(|| err("E_FFI", format!("ffi_call: unknown struct type {name:?}"), node))?;
-            let mut entries: Vec<(Arc<String>, Value)> = Vec::with_capacity(s.fields.len());
-            for (i, f) in s.fields.iter().enumerate() {
-                let v = match f.count {
-                    None => ffi_decode(&f.ty, ret_bytes, s.offsets[i], &regs)?,
-                    Some(k) => {
-                        let (es, _) = ffi_ty_size_align(&f.ty, &regs).map_err(|e| err("E_FFI", e, node))?;
-                        let mut items = Vec::with_capacity(k);
-                        for j in 0..k { items.push(ffi_decode(&f.ty, ret_bytes, s.offsets[i] + j * es, &regs)?); }
-                        Value::list(items)
-                    }
-                };
-                entries.push((Arc::new(f.name.clone()), v));
-            }
-            Ok(Value::record(entries))
-        }
-        _ => ffi_decode(&ret, ret_bytes, 0, &regs),
-    }
+    ffi_decode(&ret, ret_bytes, 0, &regs)
 }
 
 // ---- C memory helpers: ffi_alloc / ffi_free / ffi_get / ffi_set ----
@@ -18378,6 +18710,8 @@ struct CbEntry {
     func: Value,
     ret: Fty,
     args: Vec<Fty>,
+    fixed_len: usize,
+    variadic: bool,
     err: std::sync::Mutex<Option<(String, String)>>,
     cstrings: std::sync::Mutex<Vec<std::ffi::CString>>,
     blocks: std::sync::Mutex<Vec<Box<[u64]>>>,
@@ -18427,8 +18761,13 @@ unsafe extern "C" fn ffi_closure_trampoline(_cif: *mut FfiCif, ret: *mut core::f
             }
         }
     }
+    let call_vals: Vec<Value> = if entry.variadic {
+        let mut out: Vec<Value> = vals[..entry.fixed_len].to_vec();
+        out.push(Value::list(vals[entry.fixed_len..].to_vec()));
+        out
+    } else { vals };
     let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::eval::rt::apply_holes(&entry.func, &vals, "ffi_callback", &std::collections::HashMap::new())
+        crate::eval::rt::apply_holes(&entry.func, &call_vals, "ffi_callback", &std::collections::HashMap::new())
     }));
     match call {
         Ok(Ok(v)) => {
@@ -18451,6 +18790,48 @@ unsafe extern "C" fn ffi_closure_trampoline(_cif: *mut FfiCif, ret: *mut core::f
     }
 }
 
+fn ffi_parse_cb_sig(sig: &str, node: &str) -> Result<(Fty, Vec<Fty>, Vec<Fty>, bool), AilError> {
+    let s = sig.trim();
+    let lp = s.find('(').ok_or_else(|| err("E_FFI", format!("ffi_callback: bad signature {sig:?}; expected e.g. \"long(char*)\""), node))?;
+    let rp = s.rfind(')').ok_or_else(|| err("E_FFI", format!("ffi_callback: bad signature {sig:?}; missing ')'"), node))?;
+    if rp < lp || !s[rp + 1..].trim().is_empty() {
+        return Err(err("E_FFI", format!("ffi_callback: bad signature {sig:?}; expected e.g. \"long(char*)\""), node));
+    }
+    let inner = s[lp + 1..rp].trim();
+    if !inner.contains("...") {
+        let (ret, fixed, variadic) = ffi_parse_sig(sig, node)?;
+        return Ok((ret, fixed, Vec::new(), variadic));
+    }
+    let dots = inner.find("...").unwrap();
+    let before = inner[..dots].trim();
+    let after = inner[dots + 3..].trim();
+    let Some(typed_tail) = after.strip_prefix(':') else {
+        return Err(err("E_FFI", format!("ffi_callback: variadic callback signature {sig:?} needs explicit vararg types, e.g. \"int(char*, ...:int,int)\" (libffi closures cannot discover unknown varargs)"), node));
+    };
+    let ret = ffi_parse_ty(&s[..lp], true, node)?;
+    let mut fixed: Vec<Fty> = Vec::new();
+    let btrim = before.trim_end_matches(',').trim();
+    if !btrim.is_empty() && btrim != "void" {
+        for part in btrim.split(',') {
+            let p = part.trim();
+            if p.is_empty() { continue; }
+            fixed.push(ffi_parse_ty(p, false, node)?);
+        }
+    }
+    let mut var_tys: Vec<Fty> = Vec::new();
+    for part in typed_tail.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err(err("E_FFI", format!("ffi_callback: empty vararg type in signature {sig:?}"), node));
+        }
+        var_tys.push(ffi_parse_ty(p, false, node)?);
+    }
+    if var_tys.is_empty() {
+        return Err(err("E_FFI", format!("ffi_callback: signature {sig:?} must declare at least one vararg type after '...:'"), node));
+    }
+    Ok((ret, fixed, var_tys, true))
+}
+
 fn b_ffi_callback(args: &[Value], node: &str) -> Result<Value, AilError> {
     need("ffi_callback", args, 2, 2, node)?;
     let sig = sarg("ffi_callback", args, 0, node)?;
@@ -18458,8 +18839,10 @@ fn b_ffi_callback(args: &[Value], node: &str) -> Result<Value, AilError> {
     if func.as_lambda().is_none() && func.as_native().is_none() && func.as_builtin().is_none() {
         return Err(err("E_TYPE", format!("ffi_callback: argument 2 must be a function like (a, b) => ..., got {}", func.type_name()), node));
     }
-    let (ret, arg_tys, variadic) = ffi_parse_sig(sig, node)?;
-    if variadic { return Err(err("E_FFI", "ffi_callback: variadic callbacks are not supported", node)); }
+    let (ret, fixed_tys, var_tys, variadic) = ffi_parse_cb_sig(sig, node)?;
+    let fixed_len = fixed_tys.len();
+    let mut arg_tys = fixed_tys;
+    arg_tys.extend(var_tys);
     let lib = ffi_lib().map_err(|e| err("E_FFI", e, node))?;
     let (Some(alloc_addr), Some(prep_closure), Some(_free_addr)) = (lib.closure_alloc, lib.prep_closure_loc, lib.closure_free) else {
         return Err(err("E_FFI", "ffi_callback: this libffi build has no closure support", node));
@@ -18482,7 +18865,7 @@ fn b_ffi_callback(args: &[Value], node: &str) -> Result<Value, AilError> {
     let arg_types_raw = Box::into_raw(arg_types_box);
     let cif_ptr = Box::into_raw(cif);
     let entry = Arc::new(CbEntry {
-        func: func.clone(), ret, args: arg_tys,
+        func: func.clone(), ret, args: arg_tys, fixed_len, variadic,
         err: std::sync::Mutex::new(None), cstrings: std::sync::Mutex::new(Vec::new()), blocks: std::sync::Mutex::new(Vec::new()),
         closure: closure as usize, cif: cif_ptr as usize, arg_types: arg_types_raw as *mut *mut FfiType as usize,
         calls: std::sync::atomic::AtomicU64::new(0),

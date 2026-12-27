@@ -9046,3 +9046,117 @@ fn error_code_registry_covers_sources_and_matches_exit_codes() {
     assert_eq!(pc, 13, "parse exit: {pe}");
     assert!(pe.contains("E_PARSE") || pe.contains("E_UNBOUND"), "parse stderr: {pe}");
 }
+
+#[test]
+fn ffi_nested_structs_unions_and_bitfields_match_c_layout() {
+    let dir = tmp_dir("ffinested");
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hdr = manifest.join("tests/fixtures/ffi_nested.h");
+    let so = dir.join("libffinested.so");
+    let cc_ok = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-I", manifest.join("tests/fixtures").to_str().unwrap(),
+               "-o", so.to_str().unwrap(), manifest.join("tests/fixtures/ffi_nested.c").to_str().unwrap()])
+        .status().map(|s| s.success()).unwrap_or(false);
+    if !cc_ok { eprintln!("skipping ffi nested test: cc unavailable"); return; }
+    let src = r#"h = ffi_load_header("__HDR__")
+names = ffi_define_structs(h)
+warns = h["warnings"]
+nf = h["structs"]["Nested"]["fields"]
+bits_a = fold(nf, -1, fn(acc, f) => when f["name"] == "a" { true => f["bits"], _ => acc })
+lib = ffi_open("__SO__")
+r = seq([
+  fn() => ffi_call(lib, "nested_size", "long()", []),
+  fn() => ffi_call(lib, "inner_size", "long()", []),
+  fn() => ffi_call(lib, "union_size", "long()", []),
+  fn() => ffi_call(lib, "nested_off_in", "long()", []),
+  fn() => ffi_call(lib, "nested_off_u", "long()", []),
+  fn() => ffi_call(lib, "nested_off_arr", "long()", []),
+  fn() => ffi_call(lib, "nested_off_ch", "long()", []),
+  fn() => ffi_alloc("Nested"),
+  fn() => 0
+])
+ptr = r[7]
+fill = seq([
+  fn() => ffi_call(lib, "nested_fill", "void(Nested*)", [ptr]),
+  fn() => ffi_get(ptr, "Nested"),
+  fn() => ffi_call(lib, "nested_checksum", "int(Nested*)", [ptr]),
+  fn() => ffi_alloc("U"),
+  fn() => 0
+])
+uptr = fill[3]
+ug = seq([
+  fn() => ffi_set(uptr, "U", {f: 1.5}),
+  fn() => ffi_get(uptr, "U"),
+  fn() => ffi_call(lib, "u_get", "int(U)", [{i: 42}]),
+  fn() => ffi_call(lib, "u_make", "U(int)", [77]),
+  fn() => ffi_struct("MyU", "int i; float f", true),
+  fn() => ffi_alloc("MyU"),
+  fn() => 0
+])
+myu = ug[5]
+my = seq([
+  fn() => ffi_set(myu, "MyU", {i: -12345}),
+  fn() => ffi_get(myu, "MyU"),
+  fn() => 0
+])
+m = fill[1]
+rt = ffi_call(lib, "nested_roundtrip", "Nested(Nested)", [m])
+cb = ffi_callback("int(const char*, ...:int,int)", fn(tag, xs) => when tag == "vcb" { true => xs[0] * 10 + xs[1], _ => -1 })
+cbr = seq([
+  fn() => ffi_call(lib, "invoke_vcb", "int(ptr)", [cb]),
+  fn() => ffi_callback_free(cb),
+  fn() => attempt(fn() => ffi_callback("int(const char*, ...)", fn(tag, xs) => 0), e => e["code"]),
+  fn() => 0
+])
+badcb = cbr[2]
+verify(cbr[0] == 81 and cbr[1] == true, "variadic callback fixed+varargs: " + str(cbr[0]))
+verify(badcb == "E_FFI", "untyped variadic callback is E_FFI: " + str(badcb))
+verify(len(warns) == 0, "nested header should parse without warnings: " + json(warns))
+verify(len(names) == 7 and all(names, fn(n) => len(n) > 0), "defined names: " + json(names))
+verify(bits_a == 3, "bitfield width surfaced in header: " + str(bits_a))
+wp = ffi_alloc("WithAnon")
+wfill = seq([
+  fn() => ffi_call(lib, "with_anon_fill", "void(WithAnon*)", [wp]),
+  fn() => ffi_get(wp, "WithAnon"),
+  fn() => ffi_call(lib, "with_anon_size", "long()", []),
+  fn() => 0
+])
+wm = wfill[1]
+wrt = ffi_call(lib, "with_anon_round", "WithAnon(WithAnon)", [wm])
+verify(wm["head"] == 10 and wm["ai"] == 42 and wm["ax"] == 3 and wm["ay"] == 4 and wm["tail"] == 5, "anonymous members promoted: " + json(wm))
+verify(wfill[2] == 16, "WithAnon C size: " + str(wfill[2]))
+verify(wrt["head"] == 11 and wrt["ai"] == 43 and wrt["ax"] == 4 and wrt["ay"] == 5 and wrt["tail"] == 6, "anonymous members by value: " + json(wrt))
+bp = ffi_alloc("Bits64")
+bfill = seq([
+  fn() => ffi_call(lib, "bits64_fill", "void(Bits64*)", [bp]),
+  fn() => ffi_get(bp, "Bits64"),
+  fn() => ffi_call(lib, "bits64_size", "long()", [])
+])
+bm = bfill[1]
+brt = ffi_call(lib, "bits64_round", "Bits64(Bits64)", [bm])
+verify(bfill[2] == 16, "Bits64 C size: " + str(bfill[2]))
+verify(bm["a"] == 78187493530 and bm["b"] == -12345678901 and bm["s"] == -3 and bm["z"] == -11, "64-bit/cross-unit bitfields: " + json(bm))
+verify(brt["a"] == 78187493531 and brt["b"] == -12345678899 and brt["s"] == -2 and brt["z"] == -12, "64-bit bitfields by value: " + json(brt))
+verify(r[0] == 36 and r[1] == 8 and r[2] == 4, "sizes C layout: " + str(r))
+verify(r[3] == 0 and r[4] == 8 and r[5] == 12 and r[6] == 32, "offsets C layout: " + str(r))
+verify(m["in"] == {a: 11, b: 22} and m["u"]["i"] == 7, "nested struct/union decode: " + json(m["in"]))
+verify(m["arr"] == [{a: 1, b: 2}, {a: 3, b: 4}], "nested array of struct: " + json(m["arr"]))
+verify(m["a"] == 5 and m["b"] == -7 and m["c"] == 1 and m["d"] == -123 and m["tail"] == -9 and m["ch"] == 90, "bitfields decode: " + json(m))
+verify(fill[2] == -168, "C checksum after AIL decode: " + str(fill[2]))
+verify(abs(ug[1]["f"] - 1.5) < 0.000001, "union set/get float: " + json(ug[1]))
+verify(ug[2] == 42 and ug[3]["i"] == 77, "union by value pass/return: " + json(ug[3]))
+verify(my[1]["i"] == -12345, "ffi_struct union manual set/get: " + str(my[1]["i"]))
+verify(rt["in"] == {a: 12, b: 24} and rt["u"]["i"] == 10 and rt["arr"][1]["b"] == 8, "nested struct by value roundtrip: " + json(rt))
+verify(rt["a"] == 6 and rt["b"] == -8 and rt["c"] == 0 and rt["d"] == -122 and rt["tail"] == -10 and rt["ch"] == 91, "bitfields roundtrip: " + json(rt))
+print("ffinested-ok")
+"#.replace("__HDR__", hdr.to_str().unwrap()).replace("__SO__", so.to_str().unwrap());
+    let plan = write_plan(&dir, &src);
+    let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "ffinested interp stderr: {ierr}");
+    assert!(iout.contains("ffinested-ok"), "stdout: {iout}");
+    let (bcode, aot_bin, berr) = build_aot(&dir, &src, &[]);
+    assert_eq!(bcode, 0, "ffinested AOT build failed: {berr}");
+    let aout = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(aout.status.code(), Some(0), "ffinested AOT stderr: {}", String::from_utf8_lossy(&aout.stderr));
+    assert_eq!(String::from_utf8_lossy(&aout.stdout).trim(), iout.trim(), "ffinested interp/AOT parity");
+}
