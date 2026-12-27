@@ -8,7 +8,9 @@ available in both the interpreter and AOT binaries (the runtime embeds
   opaque objects) and fail with JSON errors and stable codes: `E_ARGS`,
   `E_REGEX`, `E_DATE`, `E_CSV`, `E_DB`, `E_HTTP`, `E_ZLIB`, `E_ZIP`, `E_TAR`,
   `E_TOML`, `E_YAML`, `E_INI`, `E_MATH`, `E_WS`, `E_ENCODING`, `E_USER`, `E_TLS`, plus
-  the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes.
+  the core `E_TYPE`/`E_IO`/`E_VERIFY`/... codes. The complete 70-code registry (code, exit
+  code, category, summary) lives in `src/errors.rs`, is embedded in the AOT runtime, and is
+  printed by `ail2 errors [--json] [CODE...]` (unknown filter -> `E_ARGS`).
 - **No hidden global state.** SQLite opens a connection per call or per batch;
   HTTP is a request -> response function; regex/date/CSV are pure.
 - **Parallel by default, explicit sequencing.** Nodes without a data dependency

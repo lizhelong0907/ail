@@ -8965,3 +8965,84 @@ fn aot_build_options_opt_level_emit_rs_and_windows_packaging() {
         eprintln!("skipping Windows cross-target packaging test: target/linker/windres unavailable");
     }
 }
+
+#[test]
+fn error_code_registry_covers_sources_and_matches_exit_codes() {
+    use std::collections::BTreeSet;
+    let (code, out, err) = run(&["errors", "--json"]);
+    assert_eq!(code, 0, "errors --json stderr: {err}");
+    let mut registered: BTreeSet<String> = BTreeSet::new();
+    let bytes = out.as_bytes();
+    let pat = b"\"code\":\"";
+    let mut i = 0;
+    while i + pat.len() <= bytes.len() {
+        if &bytes[i..i + pat.len()] == pat {
+            let start = i + pat.len();
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' { end += 1; }
+            registered.insert(String::from_utf8_lossy(&bytes[start..end]).to_string());
+            i = end;
+        } else { i += 1; }
+    }
+    assert!(registered.contains("E_VERIFY") && registered.contains("E_TYPE") && registered.len() >= 60, "registered: {} codes", registered.len());
+    assert!(out.contains("\"code\":\"E_VERIFY\",\"exit_code\":10,\"category\":\"core\""), "registry entry missing fields: {out}");
+    // Every E_* literal in src/*.rs (excluding the registry itself) and std/*.ail2 must be registered.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut scan_file = |path: &std::path::Path| -> bool {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let b = text.as_bytes();
+        let mut j = 0;
+        while j + 2 < b.len() {
+            let prev_word = j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_');
+            if !prev_word && j + 2 < b.len() && b[j] == b'E' && b[j + 1] == b'_' {
+                let mut k = j + 2;
+                while k < b.len() && (b[k].is_ascii_uppercase() || b[k].is_ascii_digit() || b[k] == b'_') { k += 1; }
+                let next_word = k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_');
+                let tok = &text[j..k];
+                if tok.len() > 2 && !next_word { found.insert(tok.to_string()); }
+                j = k;
+            } else { j += 1; }
+        }
+        true
+    };
+    for entry in fs::read_dir(root.join("src")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().map(|x| x == "rs").unwrap_or(false) && p.file_name().map(|n| n != "errors.rs").unwrap_or(false) {
+            scan_file(&p);
+        }
+    }
+    for entry in fs::read_dir(root.join("std")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().map(|x| x == "ail2").unwrap_or(false) { scan_file(&p); }
+    }
+    let missing: Vec<&String> = found.difference(&registered).collect();
+    assert!(missing.is_empty(), "unregistered E_* codes: {missing:?}");
+    // Human output and filtering.
+    let (c2, o2, _) = run(&["errors", "E_VERIFY"]);
+    assert_eq!(c2, 0);
+    assert!(o2.contains("E_VERIFY") && o2.contains(" 10 ") && o2.contains("verify()"), "human errors: {o2}");
+    let (c3, _, e3) = run(&["errors", "E_NOPE"]);
+    assert_ne!(c3, 0, "unknown filter should fail");
+    assert!(e3.contains("E_ARGS") && e3.contains("E_NOPE"), "unknown filter stderr: {e3}");
+    // Process exit codes match the registry (interp and AOT).
+    let dir = tmp_dir("errcodes");
+    let plan = write_plan(&dir, "a = 1\nb = verify(a == 2, \"bad\")\nprint(b)\n");
+    let (ic, _, ie) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(ic, 10, "interp verify exit: {ie}");
+    assert!(ie.contains("\"code\":\"E_VERIFY\""));
+    let (bc, aot_bin, be) = build_aot(&dir, "a = 1\nb = verify(a == 2, \"bad\")\nprint(b)\n", &[]);
+    assert_eq!(bc, 0, "AOT error plan build: {be}");
+    let ao = Command::new(&aot_bin).output().unwrap();
+    assert_eq!(ao.status.code(), Some(10), "AOT verify exit: {}", String::from_utf8_lossy(&ao.stderr));
+    assert_eq!(String::from_utf8_lossy(&ao.stderr), ie, "interp/AOT error JSON parity");
+    let static_plan = write_plan(&dir, "x: number = \"s\"\n");
+    let (sc, _, se) = run(&["run", static_plan.to_str().unwrap()]);
+    assert_eq!(sc, 15, "static contract exit: {se}");
+    assert!(se.contains("\"code\":\"E_STATIC\""));
+    let parse_plan = dir.join("parse_bad.ail2");
+    fs::write(&parse_plan, "a = (\n").unwrap();
+    let (pc, _, pe) = run(&["run", parse_plan.to_str().unwrap()]);
+    assert_eq!(pc, 13, "parse exit: {pe}");
+    assert!(pe.contains("E_PARSE") || pe.contains("E_UNBOUND"), "parse stderr: {pe}");
+}

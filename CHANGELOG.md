@@ -2,6 +2,20 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### Error-code registry (`src/errors.rs`, `ail2 errors`)
+- New `src/errors.rs` static registry `ErrorInfo { code, exit_code, category, summary }` covering all
+  70 `E_*` codes emitted by `src/*.rs` and `std/*.ail2` (categories: core/io/toolchain/sandbox/ffi/net/
+  crypto/data/protocol/math/media/ui/system). `AilError::exit_code()` now looks up this table (fallback
+  13; E_VERIFY/E_CONTRACT=10, E_STATIC/E_EFFECT=15, E_DEBUG=5 preserved). `codegen::runtime_source()`
+  embeds the module in the AOT runtime so interpreter and AOT exit codes match.
+- New CLI `ail2 errors [--json] [CODE...]`: aligned human table or JSON array of
+  `{code, exit_code, category, summary}`; exact-code filters, unknown filter is `E_ARGS`; exits 0.
+- New integration test `error_code_registry_covers_sources_and_matches_exit_codes` scans every
+  `E_*` literal in `src/*.rs` (except `errors.rs`) and `std/*.ail2`, asserts complete registration,
+  checks human/JSON output and unknown-filter E_ARGS, and verifies interp/AOT E_VERIFY exit 10 with
+  identical error JSON, E_STATIC exit 15 and parse exit 13.
+- Docs updated (TOOLING.md error-code section, STDLIB.md, AI_PROMPT.md, gap checklist item 19).
+
 ### AOT build packaging options (`--opt-level`, `--target`, `--gui`, `--icon`, `--emit-rs`)
 - `ail2 build` now accepts `--opt-level N` (0..3, default 3), `--fast` (=1), `--target TRIPLE`
   (cross-compiles both runtime rlib and program; rlib cache keyed by target), `--windows-subsystem`/`--gui`

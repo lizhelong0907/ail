@@ -32,6 +32,37 @@ Example:
 {"code":"E_VERIFY","node":"c","line":3,"deps":["a","b"],"msg":"verification failed: bad","stack":["inner @ c"],"data":null}
 ```
 
+## Error-code registry (`ail2 errors`)
+
+Every `E_*` code is registered once in `src/errors.rs` as
+`ErrorInfo { code, exit_code, category, summary }`. `AilError::exit_code()` looks the code up in that
+table (unknown/custom `fail` codes fall back to 13); `codegen::runtime_source()` embeds `errors.rs` into the
+AOT runtime so interpreter and AOT binaries map error codes to exit statuses identically.
+
+```
+ail2 errors                 # aligned table: CODE EXIT CATEGORY SUMMARY
+ail2 errors --json          # [{"code":"E_VERIFY","exit_code":10,"category":"core","summary":"..."},...]
+ail2 errors E_VERIFY E_IO   # filter exact codes (unknown code -> JSON E_ARGS, exit 13)
+```
+
+Exit-code classes (preserved from the interpreter and now table-driven):
+
+| exit | codes |
+|---|---|
+| 0 | success |
+| 5 | `E_DEBUG` |
+| 10 | `E_VERIFY`, `E_CONTRACT` |
+| 13 | parse / type / arity / args / IO / hole / cycle / runtime / protocol / custom codes (fallback) |
+| 15 | `E_STATIC`, `E_EFFECT` |
+
+Categories are `core`, `io`, `toolchain`, `sandbox`, `ffi`, `net`, `crypto`, `data`, `protocol`,
+`math`, `media`, `ui`, and `system`. The integration test
+`error_code_registry_covers_sources_and_matches_exit_codes` scans every `E_[A-Z0-9_]*` literal in
+`src/*.rs` (excluding `errors.rs`) and `std/*.ail2`, requires it to be registered, and checks that
+`E_VERIFY` exits 10 in both interpreter and AOT with byte-identical JSON stderr,
+`E_STATIC` exits 15, parse errors exit 13, and unknown filters are `E_ARGS`. Human and JSON output are
+documented here; `docs/STDLIB.md` and `docs/AI_PROMPT.md` point to `ail2 errors` as the single source.
+
 ## AOT build options (`ail2 build`)
 
 ```

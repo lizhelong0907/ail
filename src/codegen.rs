@@ -16,6 +16,7 @@ const RUNTIME_SANDBOX_OS: &str = include_str!("sandbox_os.rs");
 const RUNTIME_AESNI: &str = include_str!("aesni.rs");
 const RUNTIME_SHA256NI: &str = include_str!("sha256ni.rs");
 const RUNTIME_CHACHA: &str = include_str!("chacha.rs");
+const RUNTIME_ERRORS: &str = include_str!("errors.rs");
 
 
 fn rust_str(s: &str) -> String {
@@ -2106,6 +2107,7 @@ pub fn runtime_source() -> String {
     out.push_str(&format!("pub mod aesni {{\n{RUNTIME_AESNI}\n}}\n"));
     out.push_str(&format!("pub mod sha256ni {{\n{RUNTIME_SHA256NI}\n}}\n"));
     out.push_str(&format!("pub mod chacha {{\n{RUNTIME_CHACHA}\n}}\n"));
+    out.push_str(&format!("pub mod errors {{\n{RUNTIME_ERRORS}\n}}\n"));
     out
 }
 

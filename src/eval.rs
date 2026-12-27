@@ -39,12 +39,7 @@ impl AilError {
         self
     }
     pub fn exit_code(&self) -> i32 {
-        match self.code {
-            "E_VERIFY" | "E_CONTRACT" => 10,
-            "E_STATIC" | "E_EFFECT" => 15,
-            "E_DEBUG" => 5,
-            _ => 13,
-        }
+        crate::errors::exit_code(self.code)
     }
     pub fn to_json(&self) -> String {
         let node = match &self.node {

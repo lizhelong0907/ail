@@ -3,6 +3,7 @@ mod sha256ni;
 mod chacha;
 mod ast;
 mod codegen;
+mod errors;
 mod eval;
 mod sandbox_os;
 mod lexer;
@@ -36,6 +37,7 @@ fn usage() -> ! {
     eprintln!("  ail2 pack [out.zip] [dir]             package ail2.json + *.ail2 files as a zip (for a registry)");
     eprintln!("  ail2 lsp                              Language Server (stdio JSON-RPC: diagnostics/completion/hover/symbols)");
     eprintln!("  ail2 doc <file.ail2> [-o out.md]      generate a markdown reference (types, nodes, contracts, deps, source)");
+    eprintln!("  ail2 errors [--json] [CODE...]        print the error-code registry (code, exit code, category, summary)");
     eprintln!("  sandbox POLICY: JSON inline (e.g. '{{\"read\":[\"/tmp/app\"],\"net\":[\"api.example.com:443\"]}}'), @file, file path, or `strict` (deny all); AIL2_SANDBOX env is also honored");
     eprintln!("  ail2 --version");
     exit(2);
@@ -1229,6 +1231,38 @@ fn main() {
                 if let Err(e) = std::fs::write(&file, &formatted) { fail(&AilError::new("E_IO", format!("write {file}: {e}"))); }
             } else {
                 print!("{formatted}");
+            }
+            exit(0);
+        }
+        "errors" => {
+            let mut json_out = false;
+            let mut filters: Vec<String> = Vec::new();
+            for a in &args[2..] {
+                if a == "--json" { json_out = true; }
+                else if a == "-h" || a == "--help" { usage(); }
+                else if a.starts_with('-') { fail(&AilError::new("E_ARGS", format!("unknown option for errors: {a}"))); }
+                else { filters.push(a.clone()); }
+            }
+            for f in &filters {
+                if errors::lookup(f).is_none() {
+                    fail(&AilError::new("E_ARGS", format!("unknown error code: {f}")));
+                }
+            }
+            let rows: Vec<&errors::ErrorInfo> = if filters.is_empty() {
+                errors::ALL.iter().collect()
+            } else {
+                filters.iter().filter_map(|f| errors::lookup(f)).collect()
+            };
+            if json_out {
+                let parts: Vec<String> = rows.iter().map(|e| format!(
+                    "{{\"code\":{},\"exit_code\":{},\"category\":{},\"summary\":{}}}",
+                    value::json_quote(e.code), e.exit_code, value::json_quote(e.category), value::json_quote(e.summary)
+                )).collect();
+                println!("[{}]", parts.join(","));
+            } else {
+                for e in rows {
+                    println!("{:<14} {:<3} {:<10} {}", e.code, e.exit_code, e.category, e.summary);
+                }
             }
             exit(0);
         }
