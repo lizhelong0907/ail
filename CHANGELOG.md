@@ -2,6 +2,13 @@
 
 ## 0.1.0 — AIL-2 prototype
 
+### GUI accessibility tree
+- New `gui_accessibility(app)` in `std/gui.ail2`: flat pre-order list of accessibility nodes
+  `{role, name, ...}` for window/group/list/heading/statictext/button/textbox/checkbox/slider/
+  progressbar/img/table/separator/presentation/document, including action, checked, value/min/max,
+  disabled, image alt/src, canvas dimensions/shape count, table headers/rows. Existing GUI test extended
+  with role/name/action/state assertions (interp + AOT parity).
+
 ### Native X11 window backend in `std/gui`
 - New `gui_native_run(app, opts)`: opens an X11 window via libX11 FFI (`XOpenDisplay`, `XCreateSimpleWindow`,
   `XStoreName`, `XSelectInput`, `XMapWindow`, `XCreateGC`, `XFillRectangle`, `XDrawString`, `XPending`/

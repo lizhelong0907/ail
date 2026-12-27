@@ -7901,12 +7901,27 @@ ok = verify(
   and attempt(fn() => gui::gui_state({}), e => e["code"]) == "E_GUI"
   and attempt(fn() => gui::gui_app("x", {}, view, nil), e => e["code"]) == "E_GUI",
   "gui headless")
-print("gui-ok", ok)
+ax = gui::gui_accessibility(a5)
+ax_ok = verify(
+  len(ax) > 8 and ax[0]["role"] == "window" and ax[0]["name"] == "Demo"
+  and any(ax, fn(n) => n["role"] == "heading" and n["name"] == "Counter")
+  and any(ax, fn(n) => n["role"] == "button" and n["name"] == "+1" and n["action"] == "inc")
+  and any(ax, fn(n) => n["role"] == "button" and n["name"] == "-1" and n["disabled"] == false)
+  and any(ax, fn(n) => n["role"] == "textbox" and n["name"] == "name" and n["value"] == "<script>alert(1)</script>")
+  and any(ax, fn(n) => n["role"] == "checkbox" and n["checked"] == true and n["action"] == "toggle")
+  and any(ax, fn(n) => n["role"] == "slider" and n["value"] == 7 and n["min"] == 0 and n["max"] == 10)
+  and any(ax, fn(n) => n["role"] == "progressbar" and n["value"] == 2 and n["max"] == 10)
+  and any(ax, fn(n) => n["role"] == "table" and n["rows"] == 2 and n["headers"] == 2)
+  and any(ax, fn(n) => n["role"] == "img" and n["shape" + "s"] == 4)
+  and any(ax, fn(n) => n["role"] == "img" and n["name"] == "pic"),
+  "gui accessibility"
+)
+print("gui-ok", ok, ax_ok)
 "##;
     let plan = write_plan(&dir, src);
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "gui interp failed: {ierr}");
-    assert!(iout.contains("gui-oktrue"), "gui interp stdout: {iout} {ierr}");
+    assert!(iout.contains("gui-oktruetrue"), "gui interp stdout: {iout} {ierr}");
     let (bc, aot_bin, be) = build_aot(&dir, src, &[]);
     assert_eq!(bc, 0, "gui AOT build failed: {be}");
     let ao = Command::new(&aot_bin).output().unwrap();

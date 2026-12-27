@@ -13,6 +13,7 @@
 #     gui_render(app) -> HTML fragment for `#app`
 #     gui_render_html(app) -> complete HTML document (CSS + JS event runtime)
 #     gui_render_text(app) -> plain-text snapshot (terminal/headless)
+#     gui_accessibility(app) -> flat list of {role, name, value?, action?, checked?, ...} accessibility nodes
 #     gui_native_run(app, opts) -> opens a native X11 window via libX11 FFI, draws widgets with XFillRectangle/XDrawString,
 #       dispatches ButtonPress clicks to matching widget actions, Esc or DestroyNotify closes; opts {title?, width?, height?, timeout_ms?};
 #       returns the final app (state after events); requires DISPLAY or Xvfb; E_GUI if libX11/display unavailable.
@@ -197,6 +198,45 @@ _g_js = "async function guiSend(action,payload){try{const r=await fetch('/event'
 gui_render_html = app => (
   let title = get_or(app, "title", "AIL-2 GUI") in
   "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + _g_esc(title) + "</title><style>" + _g_css + "</style></head><body><div id=\"app\">" + gui_render(app) + "</div><script>" + _g_js + "</script></body></html>"
+)
+
+# ---- accessibility tree ----
+_g_a11y_node = (node, acc) => when node {
+  m: map => (
+    let ty = get_or(m, "type", "") in
+    let rec = when ty {
+      "window" => {role: "window", name: str(get_or(m, "title", ""))},
+      "panel" => {role: "group", name: str(get_or(m, "title", ""))},
+      "vbox" => {role: "group", name: ""},
+      "hbox" => {role: "group", name: ""},
+      "list" => {role: "list", name: ""},
+      "heading" => {role: "heading", name: str(get_or(m, "text", "")), level: 3},
+      "label" => {role: "statictext", name: str(get_or(m, "text", ""))},
+      "button" => {role: "button", name: str(get_or(m, "label", "Button")), action: str(get_or(m, "action", "")), disabled: get_or(m, "disabled", false)},
+      "input" => {role: "textbox", name: str(get_or(m, "name", "")), value: str(get_or(m, "value", "")), action: str(get_or(m, "action", ""))},
+      "checkbox" => {role: "checkbox", name: str(get_or(m, "text", get_or(m, "name", ""))), checked: get_or(m, "checked", false), action: str(get_or(m, "action", ""))},
+      "slider" => {role: "slider", name: str(get_or(m, "name", "")), value: get_or(m, "value", 0), min: get_or(m, "min", 0), max: get_or(m, "max", 100), action: str(get_or(m, "action", ""))},
+      "progress" => {role: "progressbar", name: "", value: get_or(m, "value", 0), max: get_or(m, "max", 100)},
+      "image" => {role: "img", name: str(get_or(m, "alt", get_or(m, "src", ""))), src: str(get_or(m, "src", ""))},
+      "canvas" => {role: "img", name: "canvas " + str(get_or(m, "width", 200)) + "x" + str(get_or(m, "height", 100)), width: get_or(m, "width", 200), height: get_or(m, "height", 100), shapes: len(get_or(m, "shapes", []))},
+      "table" => {role: "table", name: "table", headers: len(get_or(m, "headers", [])), rows: len(get_or(m, "rows", []))},
+      "divider" => {role: "separator", name: ""},
+      "spacer" => {role: "presentation", name: ""},
+      "html" => {role: "document", name: "html"},
+      _ => {role: ty, name: ""}
+    } in
+    let _ = vec_push(acc, rec) in
+    let _ = fold(get_or(m, "children", []), nil, fn(_, c) => (let _ = _g_a11y_node(c, acc) in nil)) in
+    nil
+  ),
+  _ => nil
+}
+
+gui_accessibility = app => (
+  let _ = gui_state(app) in
+  let acc = vec_new() in
+  let _ = _g_a11y_node(gui_tree(app), acc) in
+  vec_to_list(acc)
 )
 
 # ---- HTTP server ----
