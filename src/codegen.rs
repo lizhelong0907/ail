@@ -1,7 +1,7 @@
 //! AOT code generator: compiles an AIL plan into standalone Rust source that
 //! embeds the runtime (ast/value/eval) and evaluates nodes as native Rust code.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::ast::{Expr, Pattern, Plan, TypeExpr};
@@ -1576,7 +1576,7 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                         if let Expr::Lambda { params, ptypes, body } = &args[1] {
                             if params.len() == 1 && ptypes.iter().all(|t| t.is_none()) {
                                 let mut inner = scope.clone();
-                                let item = g.fresh("item");
+                                let _item = g.fresh("item");
                                 let param = g.fresh("p");
                                 inner.insert(params[0].clone(), param.clone());
                                 let bodyc = expr_code(g, body, &inner, node)?;
@@ -1689,7 +1689,7 @@ match __lw_fast { Some(__lw_fv) => Ok(__lw_fv), None => __LGENERIC__ } }"#;
                                     let item = g.fresh("item");
                                     inner.insert(params[0].clone(), acc.clone());
                                     inner.insert(params[1].clone(), item.clone());
-                                    let generic_body = expr_code(g, body, &inner, node)?;
+                                    let _generic_body = expr_code(g, body, &inner, node)?;
                                     let lambda_expr = args[2].clone();
                                     let lambda_code = expr_code(g, &lambda_expr, scope, node)?;
                                     let (rcode, rfallback) = if rargs.len() == 2 {
@@ -2298,7 +2298,7 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
                 let args = call_args(deps);
                 let handle = format!("__h_{idx}");
                 let line = node.line;
-                let nd = deps_for(node);
+                let _nd = deps_for(node);
                 let dcode = deps_vec_code(&dep_closure(&node.name));
                 let checks = match &node.contract {
                     Some(ct) => format!(

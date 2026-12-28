@@ -34,11 +34,6 @@ mod imp {
         0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
     ];
 
-    #[inline(always)]
-    unsafe fn kw(k: &[u32; 64], i: usize) -> __m128i {
-        _mm_loadu_si128(k.as_ptr().add(i) as *const __m128i)
-    }
-
     /// Process `nblocks` 64-byte blocks at `data` into `state` (big-endian SHA-256 state words).
     /// Register layout (verified against manual rounds): X = lanes [F,E,B,A], Y = lanes [H,G,D,C];
     /// `rnds2(Y, X, [W+K r, W+K r+1])` returns the next X in the same reversed layout and the next
@@ -126,4 +121,5 @@ mod imp {
     pub fn sha256(_data: &[u8]) -> Option<[u8; 32]> { None }
 }
 
+#[allow(unused_imports)] // `available` is asserted by unit tests
 pub use imp::{available, sha256};

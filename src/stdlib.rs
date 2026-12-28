@@ -912,7 +912,7 @@ pub fn parse_cli_tokens(tokens: &[String], spec: Option<&Value>, node: &str) -> 
             }
         } else { return Err(err("E_ARGS", "cli: spec must be a map", node)); }
     }
-    let mut set_flag = |key: &str, raw: Option<&str>, flags: &mut BTreeMap<String, Value>| -> Result<(), AilError> {
+    let set_flag = |key: &str, raw: Option<&str>, flags: &mut BTreeMap<String, Value>| -> Result<(), AilError> {
         if let Some(ft) = flag_types {
             let ty = match ft.get(key).and_then(|v| v.as_str_ref()) {
                 Some(t) => t,
@@ -4673,7 +4673,7 @@ fn tls_opts_from(m: Option<&crate::value::MapData>) -> TlsOptions {
     TlsOptions { verify, ca_file: get("ca_file"), ca_path: get("ca_path"), cert_file: get("cert_file"), key_file: get("key_file"), offer_p521 }
 }
 
-struct TlsStream {
+pub struct TlsStream {
     tcp: std::net::TcpStream,
     conn: TlsConn,
     timeout: std::time::Duration,
@@ -5479,7 +5479,7 @@ fn ws_send_reply<W: std::io::Write + ?Sized>(w: &mut W, reply: &Value, deflate: 
     Err(format!("invalid handler reply type {}", reply.type_name()))
 }
 
-fn ws_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, max_messages: i64, counter: Arc<std::sync::atomic::AtomicI64>, tls_ctx: Option<Arc<TlsServerCtx>>, allow_deflate: bool, allowed_subprotocols: Vec<String>, policy: Option<Arc<HttpPolicy>>) {
+fn ws_serve_conn(raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, max_messages: i64, counter: Arc<std::sync::atomic::AtomicI64>, tls_ctx: Option<Arc<TlsServerCtx>>, allow_deflate: bool, allowed_subprotocols: Vec<String>, policy: Option<Arc<HttpPolicy>>) {
     use std::io::Write;
     use std::sync::atomic::Ordering;
     // Windows accept() from a nonblocking listener can leave the accepted socket nonblocking.
@@ -5749,7 +5749,6 @@ fn http_host_header(host: &str, port: u16, scheme: &str) -> String {
 }
 
 fn http_io_read<R: std::io::Read + ?Sized>(stream: &mut R, buf: &mut Vec<u8>, what: &str, cap: usize) -> Result<usize, String> {
-    use std::io::Read;
     let mut tmp = [0u8; 8192];
     match stream.read(&mut tmp) {
         Ok(n) => {
@@ -6105,7 +6104,6 @@ fn hpack_encode_headers(headers: &[(String, String)]) -> Vec<u8> {
 }
 
 fn h2_write_frame<W: std::io::Write + ?Sized>(w: &mut W, typ: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Result<(), String> {
-    use std::io::Write;
     if payload.len() > 0xffffff { return Err("HTTP/2 frame too large".into()); }
     let mut hdr = [0u8; 9];
     let len = payload.len();
@@ -6254,7 +6252,6 @@ fn h2_request_headers(host: &str, port: u16, path: &str, scheme: &str, method: &
 }
 
 fn h2_client_request<S: std::io::Read + std::io::Write + ?Sized>(stream: &mut S, host: &str, port: u16, path: &str, scheme: &str, method: &str, headers: &[(String, String)], body: Option<&[u8]>, _timeout_s: i64) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
-    use std::io::Write;
     let cap = 128 * 1024 * 1024;
     stream.write_all(H2_PREFACE).map_err(|e| format!("HTTP/2 write preface: {e}"))?;
     h2_write_frame(stream, H2_SETTINGS, 0, 0, &[])?;
@@ -6409,19 +6406,12 @@ fn h2_client_request<S: std::io::Read + std::io::Write + ?Sized>(stream: &mut S,
             }
             H2_SETTINGS => {
                 if f.flags & H2_ACK == 0 {
-                    let old = peer.initial_window;
                     h2_apply_settings(&mut peer, &f.payload)?;
-                    send_window += peer.initial_window - old;
                     h2_write_frame(stream, H2_SETTINGS, H2_ACK, 0, &[])?;
                 }
             }
             H2_PING => { if f.flags & H2_ACK == 0 { h2_write_frame(stream, H2_PING, H2_ACK, 0, &f.payload)?; } }
-            H2_WINDOW_UPDATE => {
-                if f.payload.len() >= 4 {
-                    let inc = (u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]) & 0x7fff_ffff) as i64;
-                    if f.stream_id == 0 { conn_window += inc; } else if f.stream_id == 1 { send_window += inc; }
-                }
-            }
+            H2_WINDOW_UPDATE => { /* response phase: request body already sent, no further flow-control accounting */ }
             H2_RST_STREAM => {
                 if f.stream_id == 1 {
                     let code = if f.payload.len() >= 4 { u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]) } else { 0 };
@@ -6590,7 +6580,6 @@ fn http2_serve_stream<S: std::io::Read + std::io::Write + ?Sized>(
     timeout_ms: i64, counter: &std::sync::atomic::AtomicI64, max_requests: i64, tls_on: bool,
     remote: &str, client_ip: &str, policy: Option<&HttpPolicy>,
 ) -> Result<(), String> {
-    use std::io::Write;
     use std::sync::atomic::Ordering;
     let _ = timeout_ms;
     let mut preface = [0u8; 24];
@@ -6783,30 +6772,30 @@ fn http_no_proxy(no: &str, host: &str, port: u16) -> bool {
 }
 
 fn http_proxy_for(explicit_present: bool, explicit: Option<&Value>, scheme: &str, host: &str, port: u16, node: &str) -> Result<Option<HttpProxy>, AilError> {
-    let mut pstr: Option<String> = None;
-    if explicit_present {
+    let pstr: Option<String> = if explicit_present {
         match explicit {
             None => return Ok(None),
             Some(v) if v.is_nil() => return Ok(None),
             Some(v) if v.as_bool() == Some(false) => return Ok(None),
             Some(v) if v.as_str_ref() == Some("") => return Ok(None),
             Some(v) => {
-                if let Some(s) = v.as_str_ref() { pstr = Some(s.to_string()); }
+                if let Some(s) = v.as_str_ref() { Some(s.to_string()) }
                 else { return Err(err("E_HTTP", "proxy: must be a URL string or false", node)); }
             }
         }
     } else {
         let no = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
         if http_no_proxy(&no, host, port) { return Ok(None); }
-        if scheme.eq_ignore_ascii_case("https") {
-            pstr = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")).ok().filter(|s| !s.trim().is_empty());
+        let mut p = if scheme.eq_ignore_ascii_case("https") {
+            std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")).ok().filter(|s| !s.trim().is_empty())
         } else {
-            pstr = std::env::var("HTTP_PROXY").or_else(|_| std::env::var("http_proxy")).ok().filter(|s| !s.trim().is_empty());
+            std::env::var("HTTP_PROXY").or_else(|_| std::env::var("http_proxy")).ok().filter(|s| !s.trim().is_empty())
+        };
+        if p.is_none() {
+            p = std::env::var("ALL_PROXY").or_else(|_| std::env::var("all_proxy")).ok().filter(|s| !s.trim().is_empty());
         }
-        if pstr.is_none() {
-            pstr = std::env::var("ALL_PROXY").or_else(|_| std::env::var("all_proxy")).ok().filter(|s| !s.trim().is_empty());
-        }
-    }
+        p
+    };
     match pstr {
         None => Ok(None),
         Some(s) => parse_http_proxy(&s).map(Some).map_err(|e| err("E_HTTP", format!("proxy `{s}`: {e}"), node)),
@@ -10174,8 +10163,8 @@ fn parse_yaml_all(src: &str) -> Result<Vec<Value>, String> {
     let mut chunks: Vec<Vec<String>> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
     let mut cur_marker = false;
-    let mut pushed = false;
-    let mut flush = |chunks: &mut Vec<Vec<String>>, cur: &mut Vec<String>, cur_marker: &mut bool, force: bool| {
+    let pushed = false;
+    let flush = |chunks: &mut Vec<Vec<String>>, cur: &mut Vec<String>, cur_marker: &mut bool, force: bool| {
         let has = yaml_chunk_has_content(cur);
         if has || (force && *cur_marker) || (*cur_marker && !cur.is_empty()) {
             chunks.push(std::mem::take(cur));
@@ -15551,7 +15540,7 @@ fn selector_parse_steps(alt: &str) -> Vec<(bool, String)> {
         if c == ']' { if bracket > 0 { bracket -= 1; } cur.push(c); continue; }
         if bracket == 0 {
             if c == '>' {
-                if !cur.is_empty() { steps.push((pending_child, std::mem::take(&mut cur))); pending_child = false; }
+                if !cur.is_empty() { steps.push((pending_child, std::mem::take(&mut cur))); }
                 pending_child = true;
                 continue;
             }
@@ -15742,7 +15731,6 @@ struct HttpConn {
 }
 
 fn http_server_read<R: std::io::Read + ?Sized>(stream: &mut R, buf: &mut Vec<u8>, what: &str, cap: usize, start: std::time::Instant, timeout_ms: i64) -> Result<usize, String> {
-    use std::io::Read;
     let mut tmp = [0u8; 8192];
     loop {
         match stream.read(&mut tmp) {
@@ -15751,7 +15739,6 @@ fn http_server_read<R: std::io::Read + ?Sized>(stream: &mut R, buf: &mut Vec<u8>
                 buf.extend_from_slice(&tmp[..n]);
                 return Ok(n);
             }
-            Ok(_) => unreachable!(),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
                 if start.elapsed().as_millis() >= timeout_ms.max(1) as u128 {
                     return Err(format!("{what}: timed out"));
@@ -15894,7 +15881,7 @@ fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut status: u16 = 200;
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut has_ct = false;
-    let mut body_bytes: Vec<u8>;
+    let body_bytes: Vec<u8>;
     if let Some(m) = res.as_map_ref() {
         if let Some(s) = m.get("status").and_then(|v| v.as_int().or_else(|| v.as_num().map(|n| n as i64))) {
             if s >= 100 && s <= 999 { status = s as u16; }
@@ -15944,7 +15931,7 @@ fn http_build_response(res: &Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
 }
 
 fn http_write_file_response<W: std::io::Write + ?Sized>(stream: &mut W, status: u16, headers: &[(String, String)], path: &str, keep_alive: bool) -> std::io::Result<u64> {
-    use std::io::{Read, Write};
+    use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let mut head = format!("HTTP/1.1 {status} {}\r\n", http_reason(status));
@@ -15969,7 +15956,6 @@ fn http_write_file_response<W: std::io::Write + ?Sized>(stream: &mut W, status: 
 }
 
 fn http_write_response<W: std::io::Write + ?Sized>(stream: &mut W, status: u16, headers: &[(String, String)], body: &[u8], keep_alive: bool) -> std::io::Result<()> {
-    use std::io::Write;
     let mut head = format!("HTTP/1.1 {status} {}\r\n", http_reason(status));
     for (k, v) in headers {
         let lk = k.to_ascii_lowercase();
@@ -16116,7 +16102,7 @@ fn http_req_with_remote(req: Value, remote: &str, client_ip: &str) -> Value {
     Value::map(m)
 }
 
-fn http_serve_conn(mut raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, counter: Arc<std::sync::atomic::AtomicI64>, max_requests: i64, tls_ctx: Option<Arc<TlsServerCtx>>, policy: Option<Arc<HttpPolicy>>) {
+fn http_serve_conn(raw_stream: std::net::TcpStream, handler: Value, node: String, holes: Arc<HashMap<String, Value>>, timeout_ms: i64, counter: Arc<std::sync::atomic::AtomicI64>, max_requests: i64, tls_ctx: Option<Arc<TlsServerCtx>>, policy: Option<Arc<HttpPolicy>>) {
     use std::sync::atomic::Ordering;
     // Windows accept() from a nonblocking listener can leave the accepted socket nonblocking.
     let _ = raw_stream.set_nonblocking(false);
@@ -16917,7 +16903,7 @@ fn ffi_register_struct(name: &str, fields: Vec<(String, Fty, Option<usize>, Opti
     let mut offsets: Vec<usize> = Vec::with_capacity(fields.len());
     let mut abi_specs: Vec<(usize, Fty, Option<usize>)> = Vec::new();
     let mut max_align = 1usize;
-    let mut size: usize;
+    let size: usize;
     let mut has_bitfields = false;
     let mut has_float = false;
     if is_union {
@@ -21203,7 +21189,7 @@ fn b_signal_subscribe(args: &[Value], node: &str) -> Result<Value, AilError> {
     #[cfg(unix)]
     {
         for n in &nums {
-            let act = AilSigAction { handler: ail_signal_handler as usize, mask: [0u64; 16], flags: SA_RESTART, _pad: 0, restorer: 0 };
+            let act = AilSigAction { handler: ail_signal_handler as *const () as usize, mask: [0u64; 16], flags: SA_RESTART, _pad: 0, restorer: 0 };
             let rc = unsafe { sigaction(*n, &act, std::ptr::null_mut()) };
             if rc != 0 {
                 return Err(err("E_IO", format!("signal_subscribe: sigaction({}) failed: {}", sig_name(*n), std::io::Error::last_os_error()), node));
@@ -23231,7 +23217,6 @@ fn rsa_verify_pss_digest(n: &[u32], e: &[u32], h: TlsHash, mhash: &[u8], sig: &[
     let mut db: Vec<u8> = masked_db.iter().zip(db_mask.iter()).map(|(a, b)| a ^ b).collect();
     if top_bits > 0 { db[0] &= 0xffu8 >> top_bits; }
     let ps_len = db_len - salt_len - 1;
-    if ps_len < 0 { return Err("rsa-pss: salt too long".into()); }
     if db[..ps_len].iter().any(|&b| b != 0) { return Err("rsa-pss: bad padding".into()); }
     if db[ps_len] != 0x01 { return Err("rsa-pss: bad separator".into()); }
     let salt = &db[ps_len + 1..];

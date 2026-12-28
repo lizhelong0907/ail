@@ -390,7 +390,7 @@ fn dns_resolve_mx_srv_txt_records_and_tcp_fallback() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fake = manifest.join("tests/fixtures/dns_fake.py");
     let port: u16 = alloc_ports(1)[0];
-    let mut spawn_srv = || Command::new("python3").args([fake.to_str().unwrap(), &port.to_string()])
+    let spawn_srv = || Command::new("python3").args([fake.to_str().unwrap(), &port.to_string()])
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     let mut c1 = spawn_srv();
     let mut ok = false;
@@ -1008,7 +1008,7 @@ fn aot_build_handles_holes_and_error_exit_codes() {
     assert!(err.contains("E_STATIC"), "stderr: {err}");
 }
 
-fn build_aot_file(dir: &Path, plan: &Path, out: &Path, extra: &[&str]) -> (i32, String, String) {
+fn build_aot_file(_dir: &Path, plan: &Path, out: &Path, extra: &[&str]) -> (i32, String, String) {
     let mut args: Vec<String> = vec!["build".into(), plan.to_str().unwrap().into(), "-o".into(), out.to_str().unwrap().into()];
     for e in extra { args.push(e.to_string()); }
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -1876,7 +1876,7 @@ v = verify(server["served"] == 5, "raw server served")
     use std::io::{Read, Write};
     use std::net::TcpStream;
     let spawn_raw_server = || Command::new(bin()).args(["run", raw_plan_path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
-    let mut srv = spawn_raw_server();
+    let srv = spawn_raw_server();
     let mut ready = false;
     for _ in 0..150 {
         if TcpStream::connect(("127.0.0.1", port2)).is_ok() { ready = true; break; }
@@ -3587,7 +3587,7 @@ _rm2 = when v5 { _ => remove_file(sock) }
 print("net ok", _rm2, len(ips), str(dport > 0), str(ddone), str(udone))
 "#.replace("{SOCK}", &dir.join("u.sock").display().to_string());
     let plan = write_plan(&dir, &src);
-    let (code, iout, ierr) = run(&["check", plan.to_str().unwrap()]);
+    let (code, _iout, ierr) = run(&["check", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "net check stderr: {ierr}");
     let (code, iout, ierr) = run(&["run", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "net interp stderr: {ierr}");
@@ -6585,7 +6585,7 @@ print(json([shared_state_get(p, "n"), shared_state_get(p, "tx")]))
     // Cross-process wait: child waits for a key the parent sets
     let wait_path = dir.join("wait.ail");
     fs::write(&wait_path, format!("p = {:?}\nr = shared_state_wait(p, \"go\", fn(v) => v == \"yes\", 3000)\nprint(json(r))\n", db_s)).unwrap();
-    let mut child = Command::new(bin()).args(["run", wait_path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let child = Command::new(bin()).args(["run", wait_path.to_str().unwrap()]).stdout(std::process::Stdio::piped()).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(150));
     let set_path = write_plan(&dir, &format!("p = {:?}\nprint(shared_state_set(p, \"go\", \"yes\")[\"created\"])\n", db_s));
     let (sc, so, se) = run(&["run", set_path.to_str().unwrap()]);
@@ -6694,7 +6694,7 @@ fn tcp_serve_framework_errors_workers_and_aot_parity() {
         wait_listen_proc(port);
         if let Some((st, se)) = srv.exited_early() { panic!("server on {port} exited early {st:?}: {se}"); }
     };
-    let roundtrip = |port: u16, req: &'static [u8]| -> Vec<u8> {
+    let _roundtrip = |port: u16, req: &'static [u8]| -> Vec<u8> {
         let mut st = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         st.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
         st.write_all(req).unwrap();
@@ -7194,7 +7194,7 @@ fn property_random_program_equivalence_interp_vs_aot() {
         if op == "%" { format!("({a} % (1 + abs({b})))") } else { format!("({a} {op} {b})") }
     }
     let mut src = String::new();
-    let mut results: Vec<String> = Vec::new();
+    let _results: Vec<String> = Vec::new();
     let mut vars: Vec<String> = Vec::new();
     for i in 0..30 {
         let e = rand_int_expr(&mut rng, 4);
@@ -7477,7 +7477,7 @@ fn function_and_interface_contracts_static_and_runtime_errors() {
         ("pick = (b) => when b { true => fn(x, y) => x, false => fn(x) => x }\nf: fn(number) => number = pick(true)\n", "wrong fn node arity"),
         ("type I = interface{f: fn() => number}\npick = (b) => when b { true => {f: 5}, false => {f: fn() => 1} }\nx: I = pick(true)\n", "non-fn field"),
     ];
-    for (i, (src, label)) in runtime_cases.iter().enumerate() {
+    for (_i, (src, label)) in runtime_cases.iter().enumerate() {
         let plan = write_plan(&dir, src);
         let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
         assert_eq!(code, 10, "iface runtime {label} interp exit: out={out} err={err}");
@@ -8314,7 +8314,7 @@ r = (let s = seq([fn() => print("ready"), fn() => gui::gui_serve(app, {port: __P
 "##.replace("__PORT__", &port.to_string());
     let srv_plan = dir.join("gui_srv.ail");
     fs::write(&srv_plan, srv_src).unwrap();
-    let mut child = Command::new(bin()).args(["run", srv_plan.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let child = Command::new(bin()).args(["run", srv_plan.to_str().unwrap()]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let get_req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let r1 = raw_http(port, get_req, true);
     assert!(r1.contains("<!doctype html>") && r1.contains("data-action=\"inc\""), "GET / response: {r1}");
@@ -8382,7 +8382,7 @@ fn p521_certificates_curves_and_builtin_verify() {
     let fx = |n: &str| manifest.join("tests/fixtures").join(n).to_str().unwrap().to_string();
     let have_openssl = Command::new("openssl").arg("version").output().map(|o| o.status.success()).unwrap_or(false);
     let pp = alloc_ports(7);
-    let (p1, p2, p3, p4, p5, p6, p7) = (pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6]);
+    let (p1, p2, p3, p4, p5, p6, _p7) = (pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6]);
     let mut children = ChildGuard::new();
     // P-521 ECDSA certificate servers: TLS 1.3 and TLS 1.2, plain and mTLS.
     children.spawn_py(vec![fx("pure_tls_peer.py"), "server".into(), p1.to_string(), fx("p521_srv.pem"), fx("p521_srv.key")]);
@@ -10035,7 +10035,7 @@ write_json("__OUT__", gui::gui_state(final))
 "##.replace("__PORT__", &nport.to_string()).replace("__OUT__", nout.to_str().unwrap());
         let nplan = dir.join("native_bridge.ail");
         fs::write(&nplan, nsrc).unwrap();
-        let mut child = Command::new("xvfb-run").arg("-a").arg(bin()).args(["run", nplan.to_str().unwrap()])
+        let child = Command::new("xvfb-run").arg("-a").arg(bin()).args(["run", nplan.to_str().unwrap()])
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let m = new_http_req(nport, "GET /manifest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", true);
         assert!(m.contains("\"inc\""), "native manifest: {m}");

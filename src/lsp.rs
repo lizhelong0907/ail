@@ -3,7 +3,7 @@
 //! (parser + load_plan + eval::static_check) are reused from the compiler front-end.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use crate::ast::{Expr, Node, Plan, TypeExpr};
@@ -494,7 +494,7 @@ pub fn run_doc(args: &[String]) -> i32 {
             None => { println!("{text}"); 0 }
         };
     }
-    let lines: Vec<&str> = src.lines().collect();
+    let _lines: Vec<&str> = src.lines().collect();
     let node_names: BTreeSet<String> = plan.nodes.iter().map(|n| n.name.clone()).collect();
     let mut md = String::new();
     md.push_str(&format!("# {}\n\n", Path::new(&file).file_name().and_then(|s| s.to_str()).unwrap_or(&file)));

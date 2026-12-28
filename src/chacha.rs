@@ -206,15 +206,6 @@ mod poly_avx2 {
         _mm_cvtsi128_si64(s) as u64
     }
 
-    macro_rules! m5 {
-        ($v:expr) => { _mm256_add_epi64($v, _mm256_slli_epi64::<2>($v)) };
-    }
-    macro_rules! add5 {
-        ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr) => {
-            _mm256_add_epi64(_mm256_add_epi64($a, $b), _mm256_add_epi64(_mm256_add_epi64($c, $d), $e))
-        };
-    }
-
     #[target_feature(enable = "avx2")]
     unsafe fn inner(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
         let p1 = key_r26(key);
@@ -431,11 +422,10 @@ pub fn chacha20_xor(key: &[u8], nonce: &[u8], counter: u32, data: &[u8]) -> Opti
     let k = key_words(key)?;
     let n = nonce_words(nonce)?;
     let mut out = vec![0u8; data.len()];
-    let mut off = 0usize;
     #[cfg(target_arch = "x86_64")]
-    {
-        off = avx2::run(&k, &n, counter, data, &mut out);
-    }
+    let off = avx2::run(&k, &n, counter, data, &mut out);
+    #[cfg(not(target_arch = "x86_64"))]
+    let off = 0usize;
     if off < data.len() {
         scalar_xor(&k, &n, counter.wrapping_add((off / 64) as u32), &data[off..], &mut out[off..]);
     }
@@ -526,7 +516,7 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             {
                 if len >= 64 {
-                    let direct = unsafe { poly_avx2::run(&key, &data[..len]).unwrap() };
+                    let direct = poly_avx2::run(&key, &data[..len]).unwrap();
                     assert_eq!(direct, want, "poly1305 avx2 direct mismatch at len {len}");
                 }
             }

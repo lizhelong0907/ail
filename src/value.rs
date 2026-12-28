@@ -228,15 +228,7 @@ impl StrsData {
         &self.data[s..e]
     }
     #[inline]
-    pub fn get_string(&self, i: usize) -> String { self.get_str(i).to_string() }
-    #[inline]
     pub fn iter(&self) -> StrsIter<'_> { StrsIter { data: &self.data, offsets: &self.offsets, i: 0 } }
-    pub fn to_arc_strings(&self) -> Vec<Arc<String>> {
-        self.iter().map(|s| Arc::new(s.to_string())).collect()
-    }
-    pub fn to_strings(&self) -> Vec<String> {
-        self.iter().map(|s| s.to_string()).collect()
-    }
 }
 
 pub struct StrsIter<'a> {
@@ -388,11 +380,11 @@ impl Drop for Value {
     }
 }
 
-#[allow(non_snake_case)]
+#[allow(non_snake_case, non_upper_case_globals)]
 impl Value {
-    pub const Nil: Value = Value(((T_NIL as u64) << 48));
+    pub const Nil: Value = Value((T_NIL as u64) << 48);
     #[inline(always)]
-    pub fn Bool(b: bool) -> Value { Value(((if b { T_TRUE } else { T_FALSE } as u64) << 48)) }
+    pub fn Bool(b: bool) -> Value { Value((if b { T_TRUE } else { T_FALSE } as u64) << 48) }
     #[inline(always)]
     pub fn Int(i: i64) -> Value {
         if i >= -(1i64 << 47) && i < (1i64 << 47) {
@@ -414,17 +406,21 @@ impl Value {
     pub fn Matrix(m: Arc<MatrixData>) -> Value { from_arc(T_MATRIX, m) }
     pub fn Map(m: Arc<MapData>) -> Value { from_arc(T_MAP, m) }
     pub fn Lambda(l: Arc<Lambda>) -> Value { from_arc(T_LAMBDA, l) }
+    #[allow(dead_code)]
     pub fn Native(n: Arc<NativeFn>) -> Value { from_arc(T_NATIVE, n) }
     pub fn Builtin(s: Arc<String>) -> Value { from_arc(T_BUILTIN, s) }
 
     pub fn str(s: impl IntoAilStr) -> Value { Value::Str(Arc::new(s.into_ail_str())) }
     pub fn builtin(name: impl Into<String>) -> Value { Value::Builtin(Arc::new(name.into())) }
+    #[allow(dead_code)]
     pub fn native<F>(f: F) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
         Value::Native(Arc::new(NativeFn(Arc::new(f), None, None)))
     }
+    #[allow(dead_code)]
     pub fn native_named<F>(f: F, name: &str) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
         Value::Native(Arc::new(NativeFn(Arc::new(f), Some(Arc::from(name)), None)))
     }
+    #[allow(dead_code)]
     pub fn native_lambda<F>(f: F, name: &str, arity: usize) -> Value where F: Fn(&[Value]) -> Result<Value, AilError> + Send + Sync + 'static {
         Value::Native(Arc::new(NativeFn(Arc::new(f), Some(Arc::from(name)), Some(arity))))
     }
@@ -453,6 +449,7 @@ impl Value {
         Value::small_list(4, items)
     }
     pub fn ints(xs: Vec<i64>) -> Value { Value::Ints(Arc::new(xs)) }
+    #[allow(dead_code)]
     pub fn strs(xs: Vec<Arc<String>>) -> Value {
         Value::strs_from_str_iter(xs.iter().map(|s| s.as_str()))
     }
@@ -654,6 +651,7 @@ impl Value {
         } else { None }
     }
     #[inline(always)]
+    #[allow(dead_code)]
     pub fn is_buf(&self) -> bool { self.as_buf_ref().is_some() }
     #[inline(always)]
     pub fn as_matrix(&self) -> Option<Arc<MatrixData>> {

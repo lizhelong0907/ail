@@ -6,7 +6,7 @@
 //! run it through the normal interpreter (same contracts/errors as `ail run`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
 
 use crate::ast::{Expr, Node, Plan, TypeExpr};
