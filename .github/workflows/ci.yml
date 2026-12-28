@@ -25,8 +25,8 @@ jobs:
       - name: Install optional media libraries for tests
         if: ${{ !contains(github.event.head_commit.message || '', '[quick]') }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg libmp3lame0 libopus0 libvorbis0a libvorbisenc2 libwebp7
+          sudo timeout 180 apt-get update
+          sudo timeout 300 apt-get install -y --no-install-recommends ffmpeg libmp3lame0 libopus0 libvorbis0a libvorbisenc2 libwebp7
       - name: Unit tests
         run: cargo test --release --bin ail -- --test-threads=4
       - name: Integration tests (CLI)
