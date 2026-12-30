@@ -58,15 +58,15 @@ jobs:
         run: |
           $tc = 'stable-x86_64-pc-windows-gnu'
           $sysroot = (& rustc "+$tc" --print sysroot).Trim()
-          $hostline = (& rustc "+$tc" -vV | Select-String '^host:').ToString()
-          $host = $hostline.Substring($hostline.IndexOf(':') + 1).Trim()
+          $thostline = (& rustc "+$tc" -vV | Select-String '^host:').ToString()
+          $thost = $thostline.Substring($thostline.IndexOf(':') + 1).Trim()
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target/release/${{ matrix.binary }}" dist/
           New-Item -ItemType Directory -Force dist\toolchain\bin, dist\toolchain\lib\rustlib | Out-Null
           Copy-Item "$sysroot\bin\rustc.exe" dist\toolchain\bin\
           Get-ChildItem "$sysroot\lib" -Filter '*rustc_driver*' | Copy-Item -Destination dist\toolchain\lib\
           Get-ChildItem "$sysroot\lib" -Filter '*LLVM*' | Copy-Item -Destination dist\toolchain\lib\
-          Copy-Item -Recurse "$sysroot\lib\rustlib\$host" dist\toolchain\lib\rustlib\
+          Copy-Item -Recurse "$sysroot\lib\rustlib\$thost" dist\toolchain\lib\rustlib\
           if (Test-Path "$sysroot\lib\rustlib\etc") { Copy-Item -Recurse "$sysroot\lib\rustlib\etc" dist\toolchain\lib\rustlib\ }
           if (Test-Path "$sysroot\lib\self-contained") { Copy-Item -Recurse "$sysroot\lib\self-contained" dist\toolchain\lib\ }
           "toolchain bytes: $((Get-ChildItem dist\toolchain -Recurse -File | Measure-Object -Property Length -Sum).Sum)"
