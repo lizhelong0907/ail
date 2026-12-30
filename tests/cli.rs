@@ -10161,3 +10161,24 @@ verify(d == fold(map(xs, s => len(s)), 0, (acc, n) => acc + n), "fold column equ
     let o = Command::new(&binp).output().unwrap();
     assert_eq!(o.status.code(), Some(0), "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn wide_parallel_layer_is_not_capped_by_cpu_count() {
+    // A layer's independent nodes run concurrently even when there are more nodes than cores
+    // (e.g. server + client pairs, or wide sleep layers). The shared worker pool must grow to
+    // the batch size instead of parking jobs behind a core-sized worker count.
+    let dir = tmp_dir("widepar");
+    let n = 16usize;
+    let mut src = String::new();
+    for i in 0..n { src.push_str(&format!("s{i} = sleep_ms(200)\n")); }
+    let sum: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+    src.push_str(&format!("done = gather([{}])\nverify(len(done) == {}, \"wide\")\n",
+        sum.iter().map(|s| format!("fn() => {s}")).collect::<Vec<_>>().join(", "), n));
+    let plan = dir.join("wide.ail");
+    fs::write(&plan, src).unwrap();
+    let t0 = Instant::now();
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    let ms = t0.elapsed().as_millis();
+    assert_eq!(code, 0, "wide layer failed: {out} {err}");
+    assert!(ms < 2000, "16 independent sleep_ms(200) nodes must run together, took {ms}ms");
+}

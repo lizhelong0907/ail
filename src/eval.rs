@@ -17,8 +17,17 @@ pub mod par {
 
     type Job = Box<dyn FnOnce() + Send + 'static>;
 
+    /// Upper bound on pooled threads. A single parallel batch wider than this (or any batch
+    /// submitted from inside a pool worker) runs on fresh scoped threads instead.
+    const MAX_WORKERS: usize = 64;
+
+    struct PoolState {
+        q: VecDeque<Job>,
+        workers: usize,
+    }
+
     struct Pool {
-        q: Mutex<VecDeque<Job>>,
+        st: Mutex<PoolState>,
         cv: Condvar,
     }
 
@@ -28,38 +37,47 @@ pub mod par {
         static IN_WORKER: Cell<bool> = const { Cell::new(false) };
     }
 
+    fn spawn_worker(p: &Arc<Pool>, idx: usize) {
+        let p2 = Arc::clone(p);
+        let _ = std::thread::Builder::new().name(format!("ail-worker-{idx}")).spawn(move || {
+            IN_WORKER.with(|c| c.set(true));
+            loop {
+                let job = {
+                    let mut st = p2.st.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(j) = st.q.pop_front() { break j; }
+                        st = p2.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                job();
+            }
+        });
+    }
+
     fn pool() -> &'static Arc<Pool> {
         POOL.get_or_init(|| {
-            let p = Arc::new(Pool { q: Mutex::new(VecDeque::new()), cv: Condvar::new() });
-            let n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).clamp(1, 64);
-            for i in 0..n {
-                let p2 = Arc::clone(&p);
-                let _ = std::thread::Builder::new().name(format!("ail-worker-{i}")).spawn(move || {
-                    IN_WORKER.with(|c| c.set(true));
-                    loop {
-                        let job = {
-                            let mut q = p2.q.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if let Some(j) = q.pop_front() { break j; }
-                                q = p2.cv.wait(q).unwrap_or_else(|e| e.into_inner());
-                            }
-                        };
-                        job();
-                    }
-                });
+            let p = Arc::new(Pool { st: Mutex::new(PoolState { q: VecDeque::new(), workers: 0 }), cv: Condvar::new() });
+            let base = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).clamp(1, MAX_WORKERS);
+            {
+                let mut st = p.st.lock().unwrap_or_else(|e| e.into_inner());
+                st.workers = base;
             }
+            for i in 0..base { spawn_worker(&p, i); }
             p
         })
     }
 
     /// Run every closure concurrently, reusing the process-wide worker pool; results keep the
-    /// input order and a panicking job becomes `None`. Calls made from inside a pool worker (for
-    /// example a node body calling `gather(...)`) and single-job calls use fresh scoped threads
-    /// instead, so nested parallelism can never deadlock the pool.
+    /// input order and a panicking job becomes `None`. The pool grows so that every submitted
+    /// job can start immediately — a layer's independent nodes may block waiting on each other
+    /// (server + client pairs), so the worker count must never cap the layer's concurrency.
+    /// Calls made from inside a pool worker (for example a node body calling `gather(...)`) and
+    /// batches wider than `MAX_WORKERS` use fresh scoped threads, so nested parallelism can
+    /// never deadlock the pool.
     pub fn run<T: Send + 'static>(jobs: Vec<Box<dyn FnOnce() -> T + Send + 'static>>) -> Vec<Option<T>> {
         let n = jobs.len();
         if n == 0 { return Vec::new(); }
-        if n == 1 || IN_WORKER.with(|c| c.get()) {
+        if n == 1 || n > MAX_WORKERS || IN_WORKER.with(|c| c.get()) {
             return std::thread::scope(|s| {
                 let hs: Vec<_> = jobs.into_iter()
                     .map(|j| s.spawn(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)).ok()))
@@ -69,6 +87,7 @@ pub mod par {
         }
         let p = pool();
         let mut rxs = Vec::with_capacity(n);
+        let mut spawn_list: Vec<usize> = Vec::new();
         for j in jobs {
             let (tx, rx) = mpsc::sync_channel::<T>(1);
             let job: Job = Box::new(move || {
@@ -77,12 +96,20 @@ pub mod par {
                 }
             });
             {
-                let mut q = p.q.lock().unwrap_or_else(|e| e.into_inner());
-                q.push_back(job);
+                let mut st = p.st.lock().unwrap_or_else(|e| e.into_inner());
+                st.q.push_back(job);
+                // make sure enough workers exist to pick every queued job up concurrently
+                let want = st.q.len().min(MAX_WORKERS);
+                while st.workers < want {
+                    let idx = st.workers;
+                    st.workers += 1;
+                    spawn_list.push(idx);
+                }
+                p.cv.notify_all();
             }
-            p.cv.notify_one();
             rxs.push(rx);
         }
+        for idx in spawn_list { spawn_worker(p, idx); }
         rxs.into_iter().map(|rx| rx.recv().ok()).collect()
     }
 }

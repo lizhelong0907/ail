@@ -18,8 +18,10 @@
 
 ### Runtime performance
 - Shared process-wide worker pool (`eval::par`, std-only) for parallel plan layers and `gather` in
-  both interpreter and generated AOT code; nested parallelism falls back to scoped threads so the
-  pool cannot deadlock. A panicking worker becomes `E_RUNTIME` instead of a process panic.
+  both interpreter and generated AOT code; the pool grows to the submitted batch size so a layer's
+  concurrency is never capped by the core count (a layer's independent nodes may block on each
+  other), nested parallelism falls back to scoped threads so the pool cannot deadlock, and a
+  panicking worker becomes `E_RUNTIME` instead of a process panic.
 - `map(list, x => {fields})` builds one flat `Recs` table; `fold` over `Recs` folds a numeric
   column directly. `xs = map(range(0,1000000), i => str(i)); rows = map(xs, s => {v: s, n: len(s)});
   fold(rows, 0, (acc, r) => acc + r["n"])`: interpreter 0.44 s → 0.24 s, AOT 0.26 s → 0.24 s.
