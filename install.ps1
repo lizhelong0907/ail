@@ -111,6 +111,7 @@ $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('ail-install-' + [Guid]::NewGuid().
 New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
 try {
     $Src = ''
+    $ToolchainSrc = ''
     if ($Local -or $Source -or $Binary) {
         if ($Binary) {
             $Src = $Binary
@@ -209,6 +210,19 @@ try {
         } catch { throw "cannot extract $asset ($($_.Exception.Message))" }
         $Src = Join-Path $Extract 'ail.exe'
         if (-not (Test-Path -LiteralPath $Src -PathType Leaf)) { throw "$asset did not contain ail.exe" }
+        $ToolchainSrc = Join-Path $Extract 'toolchain'
+    }
+
+    # Bundled Rust toolchain (release archives): install next to bin so `ail build` works
+    # without a Rust toolchain on PATH (found at <install_dir>/../toolchain).
+    if ($ToolchainSrc -and (Test-Path -LiteralPath $ToolchainSrc -PathType Container)) {
+        $ToolchainDest = Join-Path (Split-Path $InstallDir -Parent) 'toolchain'
+        $ToolchainTmp = $ToolchainDest + '.tmp.' + $PID
+        Remove-Item -Recurse -Force -LiteralPath $ToolchainTmp -ErrorAction SilentlyContinue
+        Copy-Item -Recurse -Force -LiteralPath $ToolchainSrc -Destination $ToolchainTmp
+        Remove-Item -Recurse -Force -LiteralPath $ToolchainDest -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $ToolchainTmp -Destination $ToolchainDest
+        Write-Host "installed toolchain: $ToolchainDest (ail build no longer needs a Rust install)"
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null

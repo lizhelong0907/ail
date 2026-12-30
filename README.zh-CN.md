@@ -32,12 +32,12 @@ AIL **不是**要替代 Python/Rust/Go，而是补一个空位：**可验证、�
 Linux/macOS 一键安装：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lizhelong0907/ail/master/install.sh | sh -s -- --version 0.1.0
+curl -fsSL https://raw.githubusercontent.com/lizhelong0907/ail/master/install.sh | sh -s -- --version 0.1.1
 ail --version
 ```
 
 Windows PowerShell 下载 [install.ps1](https://raw.githubusercontent.com/lizhelong0907/ail/master/install.ps1) 后运行：
-`powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.0`
+`powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.1`
 
 或者从源码构建（只需要 Rust 工具链，零 Cargo 依赖）：
 

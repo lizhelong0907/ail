@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — 2026-12-30
 
 ### Tooling
 - `ail fmt` now preserves source comments (full-line comments stay above their statement, trailing
@@ -15,6 +15,13 @@
 ### AOT / build
 - `ail build` probes `rustc` (or `$AIL_RUSTC`) before writing anything and fails with an `E_AOT`
   message naming the install hint (rustup.rs), `AIL_RUSTC`, and the `--emit-rs` escape hatch.
+- Release archives now bundle a minimal Rust toolchain (`toolchain/bin/rustc`, driver + LLVM libs,
+  host `rustlib` with std and the self-contained linker), so `ail build` works on a machine with no
+  Rust installation. Discovery order: `$AIL_RUSTC`, `<exe_dir>/toolchain/bin/rustc`,
+  `<exe_dir>/../lib/ail/toolchain/bin/rustc` (Unix installer), `<exe_dir>/../toolchain/bin/rustc.exe`
+  (Windows installer), `rustc` on PATH. `install.sh` / `install.ps1` install the bundled toolchain;
+  the release workflow verifies a rustc-free `ail build` on Linux, macOS and Windows (Windows bundles
+  the `x86_64-pc-windows-gnu` toolchain, which ships its own linker).
 
 ### Runtime performance
 - Shared process-wide worker pool (`eval::par`, std-only) for parallel plan layers and `gather` in

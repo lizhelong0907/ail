@@ -87,6 +87,13 @@ ail build app.ail -o app [--holes holes.json] [--sandbox POLICY]
   are `E_AOT`, bad files/non-Windows targets are `E_ARGS`; temporary files are removed after the build.
 - `--emit-rs FILE` writes the generated Rust source to `FILE` before compiling (debugging and benchmark
   statistics). Errors are JSON, exit code 13 (`E_ARGS`/`E_IO`/`E_AOT`).
+- Compiler discovery: `$AIL_RUSTC` if set, otherwise a bundled minimal Rust toolchain (shipped in
+  release archives) at `<exe_dir>/toolchain/bin/rustc[.exe]`, `<exe_dir>/../lib/ail/toolchain/bin/rustc`
+  (Unix installer) or `<exe_dir>/../toolchain/bin/rustc.exe` (Windows installer), otherwise `rustc` on
+  PATH. The bundled toolchain is `rustc` + matching std/LLVM/rust-lld (~535 MB unpacked, ~180 MB
+  compressed); release installs therefore run `ail build` without any Rust installation. Linking uses the
+  platform C linker (`cc`) on Linux/macOS and the GNU toolchain's bundled linker on Windows. No compiler
+  found → `E_AOT` naming `rustup.rs`, `AIL_RUSTC` and `--emit-rs`.
 
 Windows one-step cross build (verified on WSL2; PE `Subsystem=2`, `.rsrc` present):
 

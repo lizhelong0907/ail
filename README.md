@@ -44,13 +44,14 @@ automatically usable by both people and agents**.
 Linux / macOS release install (one binary, core has no runtime dependencies):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/lizhelong0907/ail/master/install.sh | sh -s -- --version 0.1.0
+curl -fsSL https://raw.githubusercontent.com/lizhelong0907/ail/master/install.sh | sh -s -- --version 0.1.1
 ail --version
 ```
 
 Windows PowerShell: download [install.ps1](https://raw.githubusercontent.com/lizhelong0907/ail/master/install.ps1) and run
-`powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.0`
-(installs `%LOCALAPPDATA%\ail\bin\ail.exe` and updates user PATH).
+`powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version 0.1.1`
+(installs `%LOCALAPPDATA%\ail\bin\ail.exe` plus a bundled minimal Rust toolchain under
+`%LOCALAPPDATA%\ail\toolchain`, and updates user PATH; `ail build` then needs no Rust install).
 
 Or build from source (Rust toolchain only; zero Cargo dependencies):
 
@@ -73,7 +74,8 @@ ail run examples/dual_use.ail -- --json stats '{"text":"one two\nthree"}'
 ail run examples/dual_use.ail -- --describe
 ail run examples/dual_use.ail -- --mcp
 
-# AOT: standalone native binary (rustc needed only at build time)
+# AOT: standalone native binary (release installs bundle a minimal Rust toolchain, so this works
+# without installing Rust; a source build uses the local toolchain)
 ail build examples/dual_use.ail -o textkit
 ./textkit --json slug '{"text":"Hello AIL"}'
 ```

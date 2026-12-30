@@ -172,9 +172,21 @@ else
   tar -xzf "$TMP/$ASSET" -C "$TMP/extract" || die "cannot extract $ASSET"
   BIN_SRC="$TMP/extract/ail"
   [ -f "$BIN_SRC" ] || die "$ASSET did not contain an ail binary"
+  TOOLCHAIN_SRC="$TMP/extract/toolchain"
 fi
 
 mkdir -p "$INSTALL_DIR" || die "cannot create $INSTALL_DIR"
+# Bundled Rust toolchain (release archives only): install under <prefix>/lib/ail/toolchain so
+# `ail build` works without a Rust toolchain on PATH; found from <install_dir>/../lib/ail/toolchain.
+if [ -n "${TOOLCHAIN_SRC:-}" ] && [ -d "$TOOLCHAIN_SRC" ]; then
+  TOOLCHAIN_DIR="$(dirname "$INSTALL_DIR")/lib/ail/toolchain"
+  mkdir -p "$(dirname "$TOOLCHAIN_DIR")" || die "cannot create $(dirname "$TOOLCHAIN_DIR")"
+  rm -rf "$TOOLCHAIN_DIR.tmp.$$"
+  cp -R "$TOOLCHAIN_SRC" "$TOOLCHAIN_DIR.tmp.$$" || die "cannot copy bundled toolchain"
+  rm -rf "$TOOLCHAIN_DIR"
+  mv "$TOOLCHAIN_DIR.tmp.$$" "$TOOLCHAIN_DIR" || die "cannot install bundled toolchain"
+  echo "installed toolchain: $TOOLCHAIN_DIR (ail build no longer needs a Rust install)"
+fi
 DEST="$INSTALL_DIR/ail"
 TMP_DEST="$INSTALL_DIR/.ail.install.$$"
 cp "$BIN_SRC" "$TMP_DEST" || die "cannot write $TMP_DEST"

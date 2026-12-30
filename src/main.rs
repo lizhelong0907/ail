@@ -483,6 +483,21 @@ fn fail(err: &AilError) -> ! {
     exit(err.exit_code());
 }
 
+/// A Rust toolchain shipped with the release: `<exe_dir>/toolchain/bin/rustc(.exe)` (archive
+/// layout) or `<exe_dir>/../lib/ail/toolchain/bin/rustc(.exe)` (installed layout). When found,
+/// `ail build` uses it instead of a `rustc` on PATH so end users do not install Rust.
+fn bundled_rustc() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let bin = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+    let candidates = [
+        dir.join("toolchain").join("bin").join(bin),
+        dir.join("..").join("lib").join("ail").join("toolchain").join("bin").join(bin),
+        dir.join("..").join("toolchain").join("bin").join(bin),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { usage(); }
@@ -736,7 +751,13 @@ fn main() {
                     fail(&AilError::new("E_IO", format!("cannot write --emit-rs {ep}: {e}")));
                 }
             }
-            let rustc = std::env::var("AIL_RUSTC").unwrap_or_else(|_| "rustc".to_string());
+            let rustc = match std::env::var("AIL_RUSTC") {
+                Ok(v) if !v.is_empty() => v,
+                _ => match bundled_rustc() {
+                    Some(p) => p.to_string_lossy().to_string(),
+                    None => "rustc".to_string(),
+                },
+            };
             match Command::new(&rustc).arg("--version").output() {
                 Ok(o) if o.status.success() => {}
                 probe => {
@@ -745,7 +766,8 @@ fn main() {
                         Ok(o) => format!("`{rustc} --version` exited with {}", o.status),
                     };
                     fail(&AilError::new("E_AOT", format!(
-                        "AOT build needs a Rust compiler on PATH ({why}). Install one from https://rustup.rs (or set AIL_RUSTC to an existing rustc), then retry. To only inspect the generated Rust without compiling: ail build <file> --emit-rs out.rs -o out"
+                        "AOT build needs a Rust compiler: no bundled toolchain found next to {} and `{rustc}` failed ({why}). Install Rust from https://rustup.rs (or set AIL_RUSTC to an existing rustc), then retry. To only inspect the generated Rust without compiling: ail build <file> --emit-rs out.rs -o out",
+                        std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "ail".to_string())
                     )));
                 }
             }
