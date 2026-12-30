@@ -9,244 +9,103 @@
 # Limit: IANA zone names ("America/New_York") are NOT handled here (no tzdata in AIL) — the builtin
 # date_format/date_parts/date_from_parts (`tz` field) still support them. Errors: `fail(..., "date")` → E_DATE.
 
-dt_idiv = (a, b) => int(floor(a / b))
-dt_emod = (a, b) => a - dt_idiv(a, b) * b
-dt_is_leap = y => (dt_emod(y, 4) == 0 and dt_emod(y, 100) != 0) or dt_emod(y, 400) == 0
+dt_idiv = (a, b) => (int(floor(a / b)))
+dt_emod = (a, b) => (a - dt_idiv(a, b) * b)
+dt_is_leap = y => (dt_emod(y, 4) == 0 && dt_emod(y, 100) != 0 || dt_emod(y, 400) == 0)
 
-dt_days_from_civil = (y0, m, d) => let y = when m <= 2 { true => y0 - 1, _ => y0 } in let era = dt_idiv(when y >= 0 { true => y, _ => y - 399 }, 400) in let yoe = y - era * 400 in let mp = when m > 2 { true => m - 3, _ => m + 9 } in let doy = dt_idiv(153 * mp + 2, 5) + d - 1 in let doe = yoe * 365 + dt_idiv(yoe, 4) - dt_idiv(yoe, 100) + doy in era * 146097 + doe - 719468
+dt_days_from_civil = (y0, m, d) => (let y = when m <= 2 { true => y0 - 1, _ => y0 } in (let era = dt_idiv(when y >= 0 { true => y, _ => y - 399 }, 400) in (let yoe = y - era * 400 in (let mp = when m > 2 { true => m - 3, _ => m + 9 } in (let doy = dt_idiv(153 * mp + 2, 5) + d - 1 in (let doe = yoe * 365 + dt_idiv(yoe, 4) - dt_idiv(yoe, 100) + doy in era * 146097 + doe - 719468))))))
 
-dt_civil_from_days = z0 => let z = z0 + 719468 in let era = dt_idiv(when z >= 0 { true => z, _ => z - 146096 }, 146097) in let doe = z - era * 146097 in let yoe = dt_idiv(doe - dt_idiv(doe, 1460) + dt_idiv(doe, 36524) - dt_idiv(doe, 146096), 365) in let y = yoe + era * 400 in let doy = doe - (365 * yoe + dt_idiv(yoe, 4) - dt_idiv(yoe, 100)) in let mp = dt_idiv(5 * doy + 2, 153) in let d = doy - dt_idiv(153 * mp + 2, 5) + 1 in let m = mp + when mp < 10 { true => 3, _ => -9 } in [y + when m <= 2 { true => 1, _ => 0 }, m, d]
+dt_civil_from_days = z0 => (let z = z0 + 719468 in (let era = dt_idiv(when z >= 0 { true => z, _ => z - 146096 }, 146097) in (let doe = z - era * 146097 in (let yoe = dt_idiv(doe - dt_idiv(doe, 1460) + dt_idiv(doe, 36524) - dt_idiv(doe, 146096), 365) in (let y = yoe + era * 400 in (let doy = doe - (365 * yoe + dt_idiv(yoe, 4) - dt_idiv(yoe, 100)) in (let mp = dt_idiv(5 * doy + 2, 153) in (let d = doy - dt_idiv(153 * mp + 2, 5) + 1 in (let m = mp + (when mp < 10 { true => 3, _ => -9 }) in [y + (when m <= 2 { true => 1, _ => 0 }), m, d])))))))))
 
 dt_days_in_month = (y, m) => when m { 1 => 31, 2 => when dt_is_leap(y) { true => 29, _ => 28 }, 3 => 31, 4 => 30, 5 => 31, 6 => 30, 7 => 31, 8 => 31, 9 => 30, 10 => 31, 11 => 30, 12 => 31, _ => 0 }
 
-dt_comps = ms_shifted => let days = dt_idiv(ms_shifted, 86400000) in let rem = ms_shifted - days * 86400000 in let c = dt_civil_from_days(days) in let hour = dt_idiv(rem, 3600000) in let rest1 = rem - hour * 3600000 in let mi = dt_idiv(rest1, 60000) in let rest2 = rest1 - mi * 60000 in let sec = dt_idiv(rest2, 1000) in let milli = rest2 - sec * 1000 in let wd = dt_emod(days + 4, 7) in let doy = days - dt_days_from_civil(c[0], 1, 1) + 1 in {y: c[0], mo: c[1], d: c[2], h: hour, mi: mi, s: sec, ms: milli, wd: wd, doy: doy}
+dt_comps = ms_shifted => (let days = dt_idiv(ms_shifted, 86400000) in (let rem = ms_shifted - days * 86400000 in (let c = dt_civil_from_days(days) in (let hour = dt_idiv(rem, 3600000) in (let rest1 = rem - hour * 3600000 in (let mi = dt_idiv(rest1, 60000) in (let rest2 = rest1 - mi * 60000 in (let sec = dt_idiv(rest2, 1000) in (let milli = rest2 - sec * 1000 in (let wd = dt_emod(days + 4, 7) in (let doy = days - dt_days_from_civil(c[0], 1, 1) + 1 in {y: c[0], mo: c[1], d: c[2], h: hour, mi: mi, s: sec, ms: milli, wd: wd, doy: doy})))))))))))
 
 dt_pad2 = n => when n < 10 { true => "0" + str(n), _ => str(n) }
 dt_pad3 = n => when n < 10 { true => "00" + str(n), _ => when n < 100 { true => "0" + str(n), _ => str(n) } }
 dt_pad4 = n => when n < 10 { true => "000" + str(n), _ => when n < 100 { true => "00" + str(n), _ => when n < 1000 { true => "0" + str(n), _ => str(n) } } }
 
-dt_words = s => filter(split(replace(replace(replace(s, "\t", " "), "\n", " "), "\r", " "), " "), w => w != "")
+dt_words = s => (filter(split(replace(replace(replace(s, "\t", " "), "\n", " "), "\r", " "), " "), w => (w != "")))
 
-dt_find_byte = (bs, b) => let n = len(bs) in let k = loop_while(0, fn(i) => i < n and bs[i] != b, fn(i) => i + 1) in when k < n { true => k, _ => nil }
+dt_find_byte = (bs, b) => (let n = len(bs) in (let k = loop_while(0, i => (i < n && bs[i] != b), i => (i + 1)) in when k < n { true => k, _ => nil }))
 
-dt_last_sign = s => let bs = bytes_from_text(s) in let k = loop_while(len(bs) - 1, fn(i) => i >= 0 and not (bs[i] == 43 or bs[i] == 45), fn(i) => i - 1) in when k >= 0 { true => k, _ => nil }
+dt_last_sign = s => (let bs = bytes_from_text(s) in (let k = loop_while(len(bs) - 1, i => (i >= 0 && !(bs[i] == 43 || bs[i] == 45)), i => (i - 1)) in when k >= 0 { true => k, _ => nil }))
 
-dt_lead_int = s => let bs = bytes_from_text(s) in let n = len(bs) in let k = loop_while(0, fn(i) => i < n and (bs[i] >= 48 and bs[i] <= 57 or (i == 0 and bs[i] == 45)), fn(i) => i + 1) in when k > 0 { true => bytes_to_text(bytes_slice(bs, 0, k)), _ => "" }
+dt_lead_int = s => (let bs = bytes_from_text(s) in (let n = len(bs) in (let k = loop_while(0, i => (i < n && (bs[i] >= 48 && bs[i] <= 57 || i == 0 && bs[i] == 45)), i => (i + 1)) in when k > 0 { true => bytes_to_text(bytes_slice(bs, 0, k)), _ => "" })))
 
-dt_parse_int = (msgtxt, txt) => when attempt(fn() => int(txt), e => nil) { v => when v { nil => fail("date_parse: " + msgtxt, "date"), _ => v } }
+dt_parse_int = (msgtxt, txt) => when attempt(fn() => (int(txt)), e => (nil)) { v => when v { nil => fail("date_parse: " + msgtxt, "date"), _ => v } }
 
-dt_mk_ms = (y, mo, d, h, mi, s, milli, off_min) => (dt_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s - off_min * 60) * 1000 + milli
+dt_mk_ms = (y, mo, d, h, mi, s, milli, off_min) => ((dt_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s - off_min * 60) * 1000 + milli)
 
 # ---------------- ISO 8601 ----------------
 
-dt_parse_iso = s => let t = trim(s) in let bs = bytes_from_text(t) in let n = len(bs) in when n < 10 {
-  true => fail("date_parse: expected ISO date YYYY-MM-DD..., got " + s, "date"),
-  _ => when bs[4] == 45 and bs[7] == 45 {
-    false => fail("date_parse: expected YYYY-MM-DD, got " + s, "date"),
-    _ => let y = dt_parse_int("invalid year", bytes_to_text(bytes_slice(bs, 0, 4))) in let mo = dt_parse_int("invalid month", bytes_to_text(bytes_slice(bs, 5, 7))) in let d = dt_parse_int("invalid day", bytes_to_text(bytes_slice(bs, 8, 10))) in when mo < 1 or mo > 12 {
-      true => fail("date_parse: month out of range: " + str(mo), "date"),
-      _ => when d < 1 or d > dt_days_in_month(y, mo) {
-        true => fail("date_parse: day out of range: " + str(d), "date"),
-        _ => when n == 10 {
-          true => dt_mk_ms(y, mo, d, 0, 0, 0, 0, 0),
-          _ => when bs[10] == 84 or bs[10] == 32 {
-            false => fail("date_parse: expected T between date and time in " + s, "date"),
-            _ => dt_parse_time(y, mo, d, bytes_to_text(bytes_slice(bs, 11, n)), s)
-          }
-        }
-      }
-    }
-  }
-}
+dt_parse_iso = s => (let t = trim(s) in (let bs = bytes_from_text(t) in (let n = len(bs) in when n < 10 { true => fail("date_parse: expected ISO date YYYY-MM-DD..., got " + s, "date"), _ => when bs[4] == 45 && bs[7] == 45 { false => fail("date_parse: expected YYYY-MM-DD, got " + s, "date"), _ => (let y = dt_parse_int("invalid year", bytes_to_text(bytes_slice(bs, 0, 4))) in (let mo = dt_parse_int("invalid month", bytes_to_text(bytes_slice(bs, 5, 7))) in (let d = dt_parse_int("invalid day", bytes_to_text(bytes_slice(bs, 8, 10))) in when mo < 1 || mo > 12 { true => fail("date_parse: month out of range: " + str(mo), "date"), _ => when d < 1 || d > dt_days_in_month(y, mo) { true => fail("date_parse: day out of range: " + str(d), "date"), _ => when n == 10 { true => dt_mk_ms(y, mo, d, 0, 0, 0, 0, 0), _ => when bs[10] == 84 || bs[10] == 32 { false => fail("date_parse: expected T between date and time in " + s, "date"), _ => dt_parse_time(y, mo, d, bytes_to_text(bytes_slice(bs, 11, n)), s) } } } }))) } })))
 
-dt_parse_time = (y, mo, d, rest, orig) => let rbs = bytes_from_text(rest) in let rlen = len(rbs) in let is_z = rlen > 0 and rbs[rlen - 1] == 90 in when is_z {
-  true => dt_parse_clock(y, mo, d, bytes_to_text(bytes_slice(rbs, 0, rlen - 1)), 0, orig),
-  _ => when dt_last_sign(rest) {
-    nil => dt_parse_clock(y, mo, d, rest, 0, orig),
-    k => dt_parse_clock(y, mo, d, bytes_to_text(bytes_slice(rbs, 0, k)), dt_offset_min(bytes_to_text(bytes_slice(rbs, k, rlen)), orig), orig)
-  }
-}
+dt_parse_time = (y, mo, d, rest, orig) => (let rbs = bytes_from_text(rest) in (let rlen = len(rbs) in (let is_z = rlen > 0 && rbs[rlen - 1] == 90 in when is_z { true => dt_parse_clock(y, mo, d, bytes_to_text(bytes_slice(rbs, 0, rlen - 1)), 0, orig), _ => when dt_last_sign(rest) { nil => dt_parse_clock(y, mo, d, rest, 0, orig), k => dt_parse_clock(y, mo, d, bytes_to_text(bytes_slice(rbs, 0, k)), dt_offset_min(bytes_to_text(bytes_slice(rbs, k, rlen)), orig), orig) } })))
 
-dt_offset_min = (off, orig) => let bs = bytes_from_text(off) in let n = len(bs) in when n >= 2 and (bs[0] == 43 or bs[0] == 45) {
-  false => fail("date_parse: invalid timezone offset " + off, "date"),
-  _ => let sign = when bs[0] == 45 { true => -1, _ => 1 } in let op = bytes_to_text(bytes_slice(bs, 1, n)) in let colon = dt_find_byte(bytes_from_text(op), 58) in when colon {
-    nil => when len(op) == 4 {
-      true => dt_mk_offset(sign, bytes_to_text(bytes_slice(bytes_from_text(op), 0, 2)), bytes_to_text(bytes_slice(bytes_from_text(op), 2, 4)), off, orig),
-      _ => fail("date_parse: invalid timezone offset " + off, "date")
-    },
-    k => let ob = bytes_from_text(op) in when len(op) == 5 and k == 2 {
-      true => dt_mk_offset(sign, bytes_to_text(bytes_slice(ob, 0, 2)), bytes_to_text(bytes_slice(ob, 3, 5)), off, orig),
-      _ => fail("date_parse: invalid timezone offset " + off, "date")
-    }
-  }
-}
+dt_offset_min = (off, orig) => (let bs = bytes_from_text(off) in (let n = len(bs) in when n >= 2 && (bs[0] == 43 || bs[0] == 45) { false => fail("date_parse: invalid timezone offset " + off, "date"), _ => (let sign = when bs[0] == 45 { true => -1, _ => 1 } in (let op = bytes_to_text(bytes_slice(bs, 1, n)) in (let colon = dt_find_byte(bytes_from_text(op), 58) in when colon { nil => when len(op) == 4 { true => dt_mk_offset(sign, bytes_to_text(bytes_slice(bytes_from_text(op), 0, 2)), bytes_to_text(bytes_slice(bytes_from_text(op), 2, 4)), off, orig), _ => fail("date_parse: invalid timezone offset " + off, "date") }, k => (let ob = bytes_from_text(op) in when len(op) == 5 && k == 2 { true => dt_mk_offset(sign, bytes_to_text(bytes_slice(ob, 0, 2)), bytes_to_text(bytes_slice(ob, 3, 5)), off, orig), _ => fail("date_parse: invalid timezone offset " + off, "date") }) }))) }))
 
-dt_mk_offset = (sign, hh, mm, off, orig) => let oh = dt_parse_int("invalid timezone hour", hh) in let om = dt_parse_int("invalid timezone minute", mm) in when oh > 23 or om > 59 { true => fail("date_parse: timezone offset out of range", "date"), _ => sign * (oh * 60 + om) }
+dt_mk_offset = (sign, hh, mm, off, orig) => (let oh = dt_parse_int("invalid timezone hour", hh) in (let om = dt_parse_int("invalid timezone minute", mm) in when oh > 23 || om > 59 { true => fail("date_parse: timezone offset out of range", "date"), _ => sign * (oh * 60 + om) }))
 
-dt_parse_clock = (y, mo, d, tp0, off_min, orig) => let tpbs = bytes_from_text(tp0) in let tn = len(tpbs) in let dot = dt_find_byte(tpbs, 46) in let tp = when dot { nil => tp0, k => bytes_to_text(bytes_slice(tpbs, 0, k)) } in let milli = when dot {
-  nil => 0,
-  k => let f3b = bytes_from_text(bytes_to_text(bytes_slice(tpbs, k + 1, k + 4)) + "000") in dt_parse_int("invalid milliseconds", bytes_to_text(bytes_slice(f3b, 0, 3)))
-} in let pieces = split(tp, ":") in when len(pieces) == 2 or len(pieces) == 3 {
-  false => fail("date_parse: invalid time " + tp0, "date"),
-  _ => let hour = dt_parse_int("invalid hour", pieces[0]) in let mi = dt_parse_int("invalid minute", pieces[1]) in let sec = when len(pieces) == 3 { true => dt_parse_int("invalid second", pieces[2]), _ => 0 } in when hour < 0 or hour > 23 or mi < 0 or mi > 59 or sec < 0 or sec > 59 {
-    true => fail("date_parse: time out of range", "date"),
-    _ => dt_mk_ms(y, mo, d, hour, mi, sec, milli, off_min)
-  }
-}
+dt_parse_clock = (y, mo, d, tp0, off_min, orig) => (let tpbs = bytes_from_text(tp0) in (let tn = len(tpbs) in (let dot = dt_find_byte(tpbs, 46) in (let tp = when dot { nil => tp0, k => bytes_to_text(bytes_slice(tpbs, 0, k)) } in (let milli = when dot { nil => 0, k => (let f3b = bytes_from_text(bytes_to_text(bytes_slice(tpbs, k + 1, k + 4)) + "000") in dt_parse_int("invalid milliseconds", bytes_to_text(bytes_slice(f3b, 0, 3)))) } in (let pieces = split(tp, ":") in when len(pieces) == 2 || len(pieces) == 3 { false => fail("date_parse: invalid time " + tp0, "date"), _ => (let hour = dt_parse_int("invalid hour", pieces[0]) in (let mi = dt_parse_int("invalid minute", pieces[1]) in (let sec = when len(pieces) == 3 { true => dt_parse_int("invalid second", pieces[2]), _ => 0 } in when hour < 0 || hour > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 { true => fail("date_parse: time out of range", "date"), _ => dt_mk_ms(y, mo, d, hour, mi, sec, milli, off_min) }))) }))))))
 
 # ---------------- RFC 2822 ----------------
 
 dt_months3 = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 
-dt_parse_rfc = s => let t = trim(s) in let comma = dt_find_byte(bytes_from_text(t), 44) in let t2 = when comma { nil => t, k => trim(bytes_to_text(bytes_slice(bytes_from_text(t), k + 1, len(bytes_from_text(t))))) } in let ps = dt_words(t2) in when len(ps) < 4 {
-  true => fail("date_parse: not an RFC 2822 date: " + s, "date"),
-  _ => dt_rfc_fields(ps, s)
-}
+dt_parse_rfc = s => (let t = trim(s) in (let comma = dt_find_byte(bytes_from_text(t), 44) in (let t2 = when comma { nil => t, k => trim(bytes_to_text(bytes_slice(bytes_from_text(t), k + 1, len(bytes_from_text(t))))) } in (let ps = dt_words(t2) in when len(ps) < 4 { true => fail("date_parse: not an RFC 2822 date: " + s, "date"), _ => dt_rfc_fields(ps, s) }))))
 
-dt_rfc_fields = (ps, orig) => let dv = dt_parse_int("invalid RFC2822 day", dt_lead_int(ps[0])) in let mo = dt_month_from_name(ps[1]) in let y0 = dt_parse_int("invalid RFC2822 year", ps[2]) in let y = when y0 < 100 { true => when y0 >= 70 { true => 1900 + y0, _ => 2000 + y0 }, _ => y0 } in dt_rfc_time(ps, dv, mo, y, orig)
+dt_rfc_fields = (ps, orig) => (let dv = dt_parse_int("invalid RFC2822 day", dt_lead_int(ps[0])) in (let mo = dt_month_from_name(ps[1]) in (let y0 = dt_parse_int("invalid RFC2822 year", ps[2]) in (let y = when y0 < 100 { true => when y0 >= 70 { true => 1900 + y0, _ => 2000 + y0 }, _ => y0 } in dt_rfc_time(ps, dv, mo, y, orig)))))
 
-dt_month_from_name = w => let lw = lower(w) in dt_month_find(lw, dt_head3(lw), 0)
+dt_month_from_name = w => (let lw = lower(w) in dt_month_find(lw, dt_head3(lw), 0))
 
-dt_month_find = (lw, w3, i) => when i >= 12 {
-  true => fail("date_parse: invalid RFC2822 month " + lw, "date"),
-  _ => when dt_months3[i] == w3 { true => i + 1, _ => dt_month_find(lw, w3, i + 1) }
-}
+dt_month_find = (lw, w3, i) => when i >= 12 { true => fail("date_parse: invalid RFC2822 month " + lw, "date"), _ => when dt_months3[i] == w3 { true => i + 1, _ => dt_month_find(lw, w3, i + 1) } }
 
-dt_rfc_time = (ps, d, mo, y, orig) => let tp = split(ps[3], ":") in when len(tp) == 2 or len(tp) == 3 {
-  false => fail("date_parse: invalid RFC2822 time " + ps[3], "date"),
-  _ => let hour = dt_parse_int("invalid RFC2822 hour", tp[0]) in let mi = dt_parse_int("invalid RFC2822 minute", tp[1]) in let secs = when len(tp) == 3 { true => tp[2], _ => "0" } in let sdot = dt_find_byte(bytes_from_text(secs), 46) in let sec = when sdot { nil => dt_parse_int("invalid RFC2822 second", secs), k => dt_parse_int("invalid RFC2822 second", bytes_to_text(bytes_slice(bytes_from_text(secs), 0, k))) } in let milli = when sdot {
-    nil => 0,
-    k => let f3 = bytes_to_text(bytes_slice(bytes_from_text(secs), k + 1, len(bytes_from_text(secs)))) in dt_parse_int("invalid RFC2822 fraction", bytes_to_text(bytes_slice(bytes_from_text(f3 + "000"), 0, 3)))
-  } in when mo < 1 or mo > 12 or d < 1 or d > dt_days_in_month(y, mo) {
-    true => fail("date_parse: RFC2822 date out of range", "date"),
-    _ => when hour < 0 or hour > 23 or mi < 0 or mi > 59 or sec < 0 or sec > 59 {
-      true => fail("date_parse: RFC2822 time out of range", "date"),
-      _ => dt_mk_ms(y, mo, d, hour, mi, sec, milli, dt_rfc_zone(ps))
-    }
-  }
-}
+dt_rfc_time = (ps, d, mo, y, orig) => (let tp = split(ps[3], ":") in when len(tp) == 2 || len(tp) == 3 { false => fail("date_parse: invalid RFC2822 time " + ps[3], "date"), _ => (let hour = dt_parse_int("invalid RFC2822 hour", tp[0]) in (let mi = dt_parse_int("invalid RFC2822 minute", tp[1]) in (let secs = when len(tp) == 3 { true => tp[2], _ => "0" } in (let sdot = dt_find_byte(bytes_from_text(secs), 46) in (let sec = when sdot { nil => dt_parse_int("invalid RFC2822 second", secs), k => dt_parse_int("invalid RFC2822 second", bytes_to_text(bytes_slice(bytes_from_text(secs), 0, k))) } in (let milli = when sdot { nil => 0, k => (let f3 = bytes_to_text(bytes_slice(bytes_from_text(secs), k + 1, len(bytes_from_text(secs)))) in dt_parse_int("invalid RFC2822 fraction", bytes_to_text(bytes_slice(bytes_from_text(f3 + "000"), 0, 3)))) } in when mo < 1 || mo > 12 || d < 1 || d > dt_days_in_month(y, mo) { true => fail("date_parse: RFC2822 date out of range", "date"), _ => when hour < 0 || hour > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 { true => fail("date_parse: RFC2822 time out of range", "date"), _ => dt_mk_ms(y, mo, d, hour, mi, sec, milli, dt_rfc_zone(ps)) } })))))) })
 
-dt_rfc_zone = ps => when len(ps) >= 5 {
-  true => let up = upper(ps[4]) in when up {
-    "GMT" => 0, "UTC" => 0, "UT" => 0, "Z" => 0,
-    z => let bs = bytes_from_text(z) in when len(bs) == 5 and (bs[0] == 43 or bs[0] == 45) {
-      true => dt_off_text(bs, bytes_to_text(bytes_slice(bs, 1, 3)), bytes_to_text(bytes_slice(bs, 3, 5))),
-      _ => when len(bs) == 6 and bs[3] == 58 {
-        true => dt_off_text(bs, bytes_to_text(bytes_slice(bs, 1, 3)), bytes_to_text(bytes_slice(bs, 4, 6))),
-        _ => fail("date_parse: unsupported RFC2822 zone " + z, "date")
-      }
-    }
-  },
-  _ => 0
-}
+dt_rfc_zone = ps => when len(ps) >= 5 { true => (let up = upper(ps[4]) in when up { "GMT" => 0, "UTC" => 0, "UT" => 0, "Z" => 0, z => (let bs = bytes_from_text(z) in when len(bs) == 5 && (bs[0] == 43 || bs[0] == 45) { true => dt_off_text(bs, bytes_to_text(bytes_slice(bs, 1, 3)), bytes_to_text(bytes_slice(bs, 3, 5))), _ => when len(bs) == 6 && bs[3] == 58 { true => dt_off_text(bs, bytes_to_text(bytes_slice(bs, 1, 3)), bytes_to_text(bytes_slice(bs, 4, 6))), _ => fail("date_parse: unsupported RFC2822 zone " + z, "date") } }) }), _ => 0 }
 
-dt_off_text = (bs, hh, mm) => let sign = when bs[0] == 45 { true => -1, _ => 1 } in let oh = dt_parse_int("invalid RFC2822 offset", hh) in let om = dt_parse_int("invalid RFC2822 offset", mm) in when oh > 23 or om > 59 { true => fail("date_parse: RFC2822 offset out of range", "date"), _ => sign * (oh * 60 + om) }
+dt_off_text = (bs, hh, mm) => (let sign = when bs[0] == 45 { true => -1, _ => 1 } in (let oh = dt_parse_int("invalid RFC2822 offset", hh) in (let om = dt_parse_int("invalid RFC2822 offset", mm) in when oh > 23 || om > 59 { true => fail("date_parse: RFC2822 offset out of range", "date"), _ => sign * (oh * 60 + om) })))
 
-date_parse = s => when attempt(fn() => dt_parse_iso(s), e => nil) { v => when v { nil => dt_parse_rfc(s), _ => v } }
+date_parse = s => when attempt(fn() => (dt_parse_iso(s)), e => (nil)) { v => when v { nil => dt_parse_rfc(s), _ => v } }
 
 # ---------------- parts / from_parts / arithmetic ----------------
 
-date_parts = ms => date_parts_tz(ms, 0)
+date_parts = ms => (date_parts_tz(ms, 0))
 
-date_parts_tz = (ms, offset_min) => let c = dt_comps(ms + offset_min * 60000) in {year: c["y"], month: c["mo"], day: c["d"], hour: c["h"], minute: c["mi"], second: c["s"], ms: c["ms"], weekday: when c["wd"] == 0 { true => 7, _ => c["wd"] }, yearday: c["doy"], epoch_ms: ms, tz_offset_min: offset_min}
+date_parts_tz = (ms, offset_min) => (let c = dt_comps(ms + offset_min * 60000) in {year: c["y"], month: c["mo"], day: c["d"], hour: c["h"], minute: c["mi"], second: c["s"], ms: c["ms"], weekday: when c["wd"] == 0 { true => 7, _ => c["wd"] }, yearday: c["doy"], epoch_ms: ms, tz_offset_min: offset_min})
 
-dt_req_int = (m, k) => when has(m, k) {
-  true => when type(get(m, k)) { "number" => int(get(m, k)), _ => fail("date_from_parts: missing integer field " + k, "date") },
-  _ => fail("date_from_parts: missing integer field " + k, "date")
-}
+dt_req_int = (m, k) => when has(m, k) { true => when type(get(m, k)) { "number" => int(get(m, k)), _ => fail("date_from_parts: missing integer field " + k, "date") }, _ => fail("date_from_parts: missing integer field " + k, "date") }
 
 dt_opt_int = (m, k, d) => when has(m, k) { true => int(get(m, k)), _ => d }
 
-date_from_parts = m => when type(m) {
-  "map" => dt_from_parts_map(m),
-  _ => fail("date_from_parts: expects a map {year,month,day,...}", "type")
-}
+date_from_parts = m => when type(m) { "map" => dt_from_parts_map(m), _ => fail("date_from_parts: expects a map {year,month,day,...}", "type") }
 
-dt_tz_string = t => when t {
-  "UTC" => 0, "Z" => 0, "GMT" => 0, "UT" => 0,
-  s => when startswith(s, "UTC+") or startswith(s, "UTC-") { true => dt_tz_off_text(s), _ => fail("date_from_parts: IANA zone names need the builtin date_from_parts (std/date takes tz_offset_min)", "date") }
-}
+dt_tz_string = t => when t { "UTC" => 0, "Z" => 0, "GMT" => 0, "UT" => 0, s => when startswith(s, "UTC+") || startswith(s, "UTC-") { true => dt_tz_off_text(s), _ => fail("date_from_parts: IANA zone names need the builtin date_from_parts (std/date takes tz_offset_min)", "date") } }
 
-dt_tz_off_text = s => let sign = when startswith(s, "UTC-") { true => -1, _ => 1 } in let rest = bytes_to_text(bytes_slice(bytes_from_text(s), 4, len(bytes_from_text(s)))) in let colon = dt_find_byte(bytes_from_text(rest), 58) in when colon {
-  nil => sign * dt_parse_int("invalid tz offset", rest) * 60,
-  k => sign * (dt_parse_int("invalid tz offset", bytes_to_text(bytes_slice(bytes_from_text(rest), 0, k))) * 60 + dt_parse_int("invalid tz offset", bytes_to_text(bytes_slice(bytes_from_text(rest), k + 1, len(bytes_from_text(rest))))))
-}
+dt_tz_off_text = s => (let sign = when startswith(s, "UTC-") { true => -1, _ => 1 } in (let rest = bytes_to_text(bytes_slice(bytes_from_text(s), 4, len(bytes_from_text(s)))) in (let colon = dt_find_byte(bytes_from_text(rest), 58) in when colon { nil => sign * dt_parse_int("invalid tz offset", rest) * 60, k => sign * (dt_parse_int("invalid tz offset", bytes_to_text(bytes_slice(bytes_from_text(rest), 0, k))) * 60 + dt_parse_int("invalid tz offset", bytes_to_text(bytes_slice(bytes_from_text(rest), k + 1, len(bytes_from_text(rest)))))) })))
 
-dt_from_parts_map = m => when has(m, "tz") {
-  true => when type(get(m, "tz")) { "string" => dt_from_parts_go_off(m, dt_tz_string(get(m, "tz"))), _ => fail("date_from_parts: `tz` must be an IANA zone name string", "date") },
-  _ => dt_from_parts_go(m)
-}
+dt_from_parts_map = m => when has(m, "tz") { true => when type(get(m, "tz")) { "string" => dt_from_parts_go_off(m, dt_tz_string(get(m, "tz"))), _ => fail("date_from_parts: `tz` must be an IANA zone name string", "date") }, _ => dt_from_parts_go(m) }
 
-dt_from_parts_go_off = (m, off) => dt_from_parts_go(put(m, "tz_offset_min", off))
+dt_from_parts_go_off = (m, off) => (dt_from_parts_go(put(m, "tz_offset_min", off)))
 
-dt_from_parts_go = m => let y = dt_req_int(m, "year") in let mo = dt_req_int(m, "month") in let d = dt_req_int(m, "day") in let hour = dt_opt_int(m, "hour", 0) in let mi = dt_opt_int(m, "minute", 0) in let sec = dt_opt_int(m, "second", 0) in let milli = dt_opt_int(m, "ms", 0) in let off_min = dt_opt_int(m, "tz_offset_min", 0) in when off_min < -1440 or off_min > 1440 {
-  true => fail("date_from_parts: tz_offset_min out of range", "date"),
-  _ => when mo < 1 or mo > 12 or d < 1 or d > dt_days_in_month(y, mo) {
-    true => fail("date_from_parts: month/day out of range", "date"),
-    _ => when hour < 0 or hour > 23 or mi < 0 or mi > 59 or sec < 0 or sec > 59 {
-      true => fail("date_from_parts: time out of range", "date"),
-      _ => dt_mk_ms(y, mo, d, hour, mi, sec, milli, off_min)
-    }
-  }
-}
+dt_from_parts_go = m => (let y = dt_req_int(m, "year") in (let mo = dt_req_int(m, "month") in (let d = dt_req_int(m, "day") in (let hour = dt_opt_int(m, "hour", 0) in (let mi = dt_opt_int(m, "minute", 0) in (let sec = dt_opt_int(m, "second", 0) in (let milli = dt_opt_int(m, "ms", 0) in (let off_min = dt_opt_int(m, "tz_offset_min", 0) in when off_min < -1440 || off_min > 1440 { true => fail("date_from_parts: tz_offset_min out of range", "date"), _ => when mo < 1 || mo > 12 || d < 1 || d > dt_days_in_month(y, mo) { true => fail("date_from_parts: month/day out of range", "date"), _ => when hour < 0 || hour > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 { true => fail("date_from_parts: time out of range", "date"), _ => dt_mk_ms(y, mo, d, hour, mi, sec, milli, off_min) } } }))))))))
 
 dt_unit_ms = unit => when unit { "ms" => 1, "s" => 1000, "m" => 60000, "h" => 3600000, "d" => 86400000, "w" => 604800000, other => fail("unknown time unit " + other + " (use ms, s, m, h, d, w)", "date") }
 
-date_add = (ms, amount, unit) => ms + amount * dt_unit_ms(unit)
+date_add = (ms, amount, unit) => (ms + amount * dt_unit_ms(unit))
 
-date_diff = (a, b, unit) => int((b - a) / dt_unit_ms(unit))
+date_diff = (a, b, unit) => (int((b - a) / dt_unit_ms(unit)))
 
 # ---------------- formatting ----------------
 
 dt_months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 dt_weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
-dt_head3 = s => bytes_to_text(bytes_slice(bytes_from_text(s), 0, 3))
+dt_head3 = s => (bytes_to_text(bytes_slice(bytes_from_text(s), 0, 3)))
 
-date_format = ms => date_format_tz(ms, "%Y-%m-%dT%H:%M:%S%.3fZ", 0)
+date_format = ms => (date_format_tz(ms, "%Y-%m-%dT%H:%M:%S%.3fZ", 0))
 
-date_format_fmt = (ms, fmt) => date_format_tz(ms, fmt, 0)
+date_format_fmt = (ms, fmt) => (date_format_tz(ms, fmt, 0))
 
-date_format_tz = (ms, fmt, offset_min) => let c = dt_comps(ms + offset_min * 60000) in let fb = bytes_from_text(fmt) in let n = len(fb) in let y = c["y"] in let mo = c["mo"] in let d = c["d"] in let hour = c["h"] in let mi = c["mi"] in let sec = c["s"] in let milli = c["ms"] in let wd = c["wd"] in let doy = c["doy"] in let sign = when offset_min < 0 { true => "-", _ => "+" } in let aoff = when offset_min < 0 { true => 0 - offset_min, _ => offset_min } in when loop_while(["", 0], fn(st) => st[1] < n, fn(st) => when st {
-  [out, i] => when fb[i] == 37 and i + 1 < n {
-    true => when fb[i + 1] {
-      89 => [out + dt_pad4(y), i + 2],
-      121 => [out + dt_pad2(dt_emod(y, 100)), i + 2],
-      67 => [out + dt_pad2(dt_idiv(y, 100)), i + 2],
-      109 => [out + dt_pad2(mo), i + 2],
-      100 => [out + dt_pad2(d), i + 2],
-      72 => [out + dt_pad2(hour), i + 2],
-      77 => [out + dt_pad2(mi), i + 2],
-      83 => [out + dt_pad2(sec), i + 2],
-      102 => [out + dt_pad3(milli), i + 2],
-      115 => [out + str(dt_idiv(ms, 1000)), i + 2],
-      106 => [out + dt_pad3(doy), i + 2],
-      117 => [out + str(when wd == 0 { true => 7, _ => wd }), i + 2],
-      119 => [out + str(wd), i + 2],
-      101 => [out + when d < 10 { true => " " + str(d), _ => str(d) }, i + 2],
-      98 => [out + dt_head3(dt_months[mo - 1]), i + 2],
-      66 => [out + dt_months[mo - 1], i + 2],
-      97 => [out + dt_head3(dt_weekdays[wd]), i + 2],
-      65 => [out + dt_weekdays[wd], i + 2],
-      73 => [out + dt_pad2(when hour % 12 == 0 { true => 12, _ => hour % 12 }), i + 2],
-      112 => [out + when hour < 12 { true => "AM", _ => "PM" }, i + 2],
-      70 => [out + dt_pad4(y) + "-" + dt_pad2(mo) + "-" + dt_pad2(d), i + 2],
-      84 => [out + dt_pad2(hour) + ":" + dt_pad2(mi) + ":" + dt_pad2(sec), i + 2],
-      82 => [out + dt_pad2(hour) + ":" + dt_pad2(mi), i + 2],
-      110 => [out + "\n", i + 2],
-      116 => [out + "\t", i + 2],
-      122 => [out + sign + dt_pad2(dt_idiv(aoff, 60)) + dt_pad2(aoff % 60), i + 2],
-      58 => when i + 2 < n and fb[i + 2] == 122 {
-        true => [out + sign + dt_pad2(dt_idiv(aoff, 60)) + ":" + dt_pad2(aoff % 60), i + 3],
-        _ => [out + ":", i + 2]
-      },
-      46 => when i + 3 < n and fb[i + 2] == 51 and fb[i + 3] == 102 {
-        true => [out + "." + dt_pad3(milli), i + 4],
-        _ => [out + ".", i + 2]
-      },
-      37 => [out + "%", i + 2],
-      c => [out + "%" + bytes_to_text(bytes_from_ints([c])), i + 2]
-    },
-    _ => [out + bytes_to_text(bytes_from_ints([fb[i]])), i + 1]
-  }
-}) { [out, i] => out }
+date_format_tz = (ms, fmt, offset_min) => (let c = dt_comps(ms + offset_min * 60000) in (let fb = bytes_from_text(fmt) in (let n = len(fb) in (let y = c["y"] in (let mo = c["mo"] in (let d = c["d"] in (let hour = c["h"] in (let mi = c["mi"] in (let sec = c["s"] in (let milli = c["ms"] in (let wd = c["wd"] in (let doy = c["doy"] in (let sign = when offset_min < 0 { true => "-", _ => "+" } in (let aoff = when offset_min < 0 { true => 0 - offset_min, _ => offset_min } in when loop_while(["", 0], st => (st[1] < n), st => when st { [out, i] => when fb[i] == 37 && i + 1 < n { true => when fb[i + 1] { 89 => [out + dt_pad4(y), i + 2], 121 => [out + dt_pad2(dt_emod(y, 100)), i + 2], 67 => [out + dt_pad2(dt_idiv(y, 100)), i + 2], 109 => [out + dt_pad2(mo), i + 2], 100 => [out + dt_pad2(d), i + 2], 72 => [out + dt_pad2(hour), i + 2], 77 => [out + dt_pad2(mi), i + 2], 83 => [out + dt_pad2(sec), i + 2], 102 => [out + dt_pad3(milli), i + 2], 115 => [out + str(dt_idiv(ms, 1000)), i + 2], 106 => [out + dt_pad3(doy), i + 2], 117 => [out + str(when wd == 0 { true => 7, _ => wd }), i + 2], 119 => [out + str(wd), i + 2], 101 => [out + (when d < 10 { true => " " + str(d), _ => str(d) }), i + 2], 98 => [out + dt_head3(dt_months[mo - 1]), i + 2], 66 => [out + dt_months[mo - 1], i + 2], 97 => [out + dt_head3(dt_weekdays[wd]), i + 2], 65 => [out + dt_weekdays[wd], i + 2], 73 => [out + dt_pad2(when hour % 12 == 0 { true => 12, _ => hour % 12 }), i + 2], 112 => [out + (when hour < 12 { true => "AM", _ => "PM" }), i + 2], 70 => [out + dt_pad4(y) + "-" + dt_pad2(mo) + "-" + dt_pad2(d), i + 2], 84 => [out + dt_pad2(hour) + ":" + dt_pad2(mi) + ":" + dt_pad2(sec), i + 2], 82 => [out + dt_pad2(hour) + ":" + dt_pad2(mi), i + 2], 110 => [out + "\n", i + 2], 116 => [out + "\t", i + 2], 122 => [out + sign + dt_pad2(dt_idiv(aoff, 60)) + dt_pad2(aoff % 60), i + 2], 58 => when i + 2 < n && fb[i + 2] == 122 { true => [out + sign + dt_pad2(dt_idiv(aoff, 60)) + ":" + dt_pad2(aoff % 60), i + 3], _ => [out + ":", i + 2] }, 46 => when i + 3 < n && fb[i + 2] == 51 && fb[i + 3] == 102 { true => [out + "." + dt_pad3(milli), i + 4], _ => [out + ".", i + 2] }, 37 => [out + "%", i + 2], c => [out + "%" + bytes_to_text(bytes_from_ints([c])), i + 2] }, _ => [out + bytes_to_text(bytes_from_ints([fb[i]])), i + 1] } }) { [out, i] => out }))))))))))))))

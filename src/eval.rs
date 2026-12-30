@@ -6,6 +6,87 @@ use std::time::Instant;
 use crate::ast::{Expr, Node, Pattern, Plan, TypeExpr};
 use crate::value::{json_quote, parse_json, Op, Proto, Value, SMALL_LIST_CAP};
 
+
+// ---------------------------------------------------------------------------
+// Process-wide worker pool for parallel layers / `gather`
+// ---------------------------------------------------------------------------
+pub mod par {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    struct Pool {
+        q: Mutex<VecDeque<Job>>,
+        cv: Condvar,
+    }
+
+    static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+
+    thread_local! {
+        static IN_WORKER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn pool() -> &'static Arc<Pool> {
+        POOL.get_or_init(|| {
+            let p = Arc::new(Pool { q: Mutex::new(VecDeque::new()), cv: Condvar::new() });
+            let n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).clamp(1, 64);
+            for i in 0..n {
+                let p2 = Arc::clone(&p);
+                let _ = std::thread::Builder::new().name(format!("ail-worker-{i}")).spawn(move || {
+                    IN_WORKER.with(|c| c.set(true));
+                    loop {
+                        let job = {
+                            let mut q = p2.q.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(j) = q.pop_front() { break j; }
+                                q = p2.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        job();
+                    }
+                });
+            }
+            p
+        })
+    }
+
+    /// Run every closure concurrently, reusing the process-wide worker pool; results keep the
+    /// input order and a panicking job becomes `None`. Calls made from inside a pool worker (for
+    /// example a node body calling `gather(...)`) and single-job calls use fresh scoped threads
+    /// instead, so nested parallelism can never deadlock the pool.
+    pub fn run<T: Send + 'static>(jobs: Vec<Box<dyn FnOnce() -> T + Send + 'static>>) -> Vec<Option<T>> {
+        let n = jobs.len();
+        if n == 0 { return Vec::new(); }
+        if n == 1 || IN_WORKER.with(|c| c.get()) {
+            return std::thread::scope(|s| {
+                let hs: Vec<_> = jobs.into_iter()
+                    .map(|j| s.spawn(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)).ok()))
+                    .collect();
+                hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+            });
+        }
+        let p = pool();
+        let mut rxs = Vec::with_capacity(n);
+        for j in jobs {
+            let (tx, rx) = mpsc::sync_channel::<T>(1);
+            let job: Job = Box::new(move || {
+                if let Ok(v) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j)) {
+                    let _ = tx.send(v);
+                }
+            });
+            {
+                let mut q = p.q.lock().unwrap_or_else(|e| e.into_inner());
+                q.push_back(job);
+            }
+            p.cv.notify_one();
+            rxs.push(rx);
+        }
+        rxs.into_iter().map(|rx| rx.recv().ok()).collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AilError {
     pub code: &'static str,
@@ -1075,6 +1156,132 @@ fn check_expr_static(e: &Expr, node: &str, line: usize, fn_arity: &BTreeMap<Stri
         Expr::Hole { must: Some(m), .. } => check_expr_static(m, node, line, fn_arity, contracts, bound, errors),
         _ => {}
     }
+}
+
+/// Advisory lint warning (never an error): unused lambda parameters, unused `let` bindings and
+/// unused `when` pattern binds. Emitted by `ail check` in a separate `warnings` array.
+#[derive(Debug, Clone)]
+pub struct LintWarning {
+    pub code: &'static str,
+    pub node: String,
+    pub line: usize,
+    pub msg: String,
+}
+
+impl LintWarning {
+    pub fn to_json(&self) -> String {
+        format!("{{\"code\":\"{}\",\"node\":{},\"line\":{},\"msg\":{}}}",
+            self.code, crate::value::json_quote(&self.node), self.line, crate::value::json_quote(&self.msg))
+    }
+}
+
+/// Free identifiers of `e` that are not in `bound`.
+fn free_idents(e: &Expr, bound: &mut Vec<String>, out: &mut HashSet<String>) {
+    match e {
+        Expr::Ident(n) => { if !bound.iter().any(|b| b == n) { out.insert(n.clone()); } }
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Num(_) | Expr::Str(_) => {}
+        Expr::List(xs) => for x in xs { free_idents(x, bound, out); },
+        Expr::Map(ps) => for (_, v) in ps { free_idents(v, bound, out); },
+        Expr::Call(f, args) => { free_idents(f, bound, out); for a in args { free_idents(a, bound, out); } }
+        Expr::Index(a, b) => { free_idents(a, bound, out); free_idents(b, bound, out); }
+        Expr::Unary(_, x) => free_idents(x, bound, out),
+        Expr::Binary(_, a, b) => { free_idents(a, bound, out); free_idents(b, bound, out); }
+        Expr::Lambda { params, body, .. } => {
+            let n = bound.len();
+            bound.extend(params.iter().cloned());
+            free_idents(body, bound, out);
+            bound.truncate(n);
+        }
+        Expr::Hole { must: Some(m), .. } => free_idents(m, bound, out),
+        Expr::Hole { .. } => {}
+        Expr::When { subject, arms } => {
+            free_idents(subject, bound, out);
+            for a in arms {
+                let n = bound.len();
+                pattern_bind_names(&a.pattern, bound);
+                if let Some(g) = &a.guard { free_idents(g, bound, out); }
+                free_idents(&a.body, bound, out);
+                bound.truncate(n);
+            }
+        }
+        Expr::Let(name, val, body) => {
+            free_idents(val, bound, out);
+            let n = bound.len();
+            bound.push(name.clone());
+            free_idents(body, bound, out);
+            bound.truncate(n);
+        }
+    }
+}
+
+fn free_of(e: &Expr, bound: &[String]) -> HashSet<String> {
+    let mut b = bound.to_vec();
+    let mut out = HashSet::new();
+    free_idents(e, &mut b, &mut out);
+    out
+}
+
+fn lint_expr(e: &Expr, node: &str, line: usize, bound: &[String], out: &mut Vec<LintWarning>) {
+    match e {
+        Expr::Lambda { params, body, .. } => {
+            let mut b: Vec<String> = bound.to_vec();
+            b.extend(params.iter().cloned());
+            for (i, p) in params.iter().enumerate() {
+                if p.starts_with('_') { continue; }
+                // a parameter is used when it occurs free in the body once every *other*
+                // parameter is bound (it is its own binding, so it must stay free to count)
+                let mut other: Vec<String> = bound.to_vec();
+                other.extend(params.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, q)| q.clone()));
+                if !free_of(body, &other).contains(p) {
+                    out.push(LintWarning { code: "W_UNUSED", node: node.to_string(), line, msg: format!("unused lambda parameter `{p}`") });
+                }
+            }
+            lint_expr(body, node, line, &b, out);
+        }
+        Expr::Let(name, val, body) => {
+            lint_expr(val, node, line, bound, out);
+            if !name.starts_with('_') && !free_of(body, bound).contains(name) {
+                out.push(LintWarning { code: "W_UNUSED", node: node.to_string(), line, msg: format!("unused let binding `{name}`") });
+            }
+            let mut b: Vec<String> = bound.to_vec();
+            b.push(name.clone());
+            lint_expr(body, node, line, &b, out);
+        }
+        Expr::When { subject, arms } => {
+            lint_expr(subject, node, line, bound, out);
+            for a in arms {
+                let mut b: Vec<String> = bound.to_vec();
+                pattern_bind_names(&a.pattern, &mut b);
+                let binds = b[bound.len()..].to_vec();
+                let mut used = HashSet::new();
+                if let Some(g) = &a.guard { used.extend(free_of(g, bound)); }
+                used.extend(free_of(&a.body, bound));
+                for name in &binds {
+                    if !name.starts_with('_') && !used.contains(name) {
+                        out.push(LintWarning { code: "W_UNUSED", node: node.to_string(), line, msg: format!("unused `when` binding `{name}`") });
+                    }
+                }
+                if let Some(g) = &a.guard { lint_expr(g, node, line, &b, out); }
+                lint_expr(&a.body, node, line, &b, out);
+            }
+        }
+        Expr::List(xs) => for x in xs { lint_expr(x, node, line, bound, out); },
+        Expr::Map(ps) => for (_, v) in ps { lint_expr(v, node, line, bound, out); },
+        Expr::Call(f, args) => { lint_expr(f, node, line, bound, out); for a in args { lint_expr(a, node, line, bound, out); } }
+        Expr::Index(a, b) => { lint_expr(a, node, line, bound, out); lint_expr(b, node, line, bound, out); }
+        Expr::Unary(_, x) => lint_expr(x, node, line, bound, out),
+        Expr::Binary(_, a, b) => { lint_expr(a, node, line, bound, out); lint_expr(b, node, line, bound, out); }
+        Expr::Hole { must: Some(m), .. } => lint_expr(m, node, line, bound, out),
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Num(_) | Expr::Str(_) | Expr::Ident(_) | Expr::Hole { .. } => {}
+    }
+}
+
+pub fn lint_plan(plan: &Plan) -> Vec<LintWarning> {
+    let mut out = Vec::new();
+    for n in &plan.nodes {
+        lint_expr(&n.expr, &n.name, n.line, &[], &mut out);
+    }
+    out
 }
 
 pub fn static_check(plan: &Plan) -> Vec<AilError> {
@@ -2531,7 +2738,7 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
     let effective_plan = optimize_plan(plan);
     let plan = &effective_plan;
 
-    let by_name: HashMap<String, Node> = plan.nodes.iter().map(|n| (n.name.clone(), n.clone())).collect();
+    let by_name: Arc<HashMap<String, Node>> = Arc::new(plan.nodes.iter().map(|n| (n.name.clone(), n.clone())).collect());
     let names: HashSet<String> = by_name.keys().cloned().collect();
     let deps = node_deps(plan, &names);
     let holes = Arc::new(opts.holes.clone());
@@ -2582,48 +2789,49 @@ pub fn run_plan(plan: &Plan, opts: &RunOptions) -> Result<RunResult, AilError> {
         }
         let base = Arc::new(values.clone());
         type Rows = Vec<(String, Value, u128, Option<bool>)>;
-        let by_name_ref = &by_name;
-        let results: Vec<Result<Rows, (String, AilError)>> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for ukey in &layer {
-                let nodes: Vec<Node> = unit_members[ukey].iter().map(|m| by_name[m].clone()).collect();
-                let base = Arc::clone(&base);
-                let holes = Arc::clone(&holes);
-                handles.push(scope.spawn(move || -> Result<Rows, (String, AilError)> {
-                    let t0 = Instant::now();
-                    let first = nodes[0].name.clone();
-                    let raw: Vec<(String, Value)> = if nodes.len() == 1 {
-                        let node = &nodes[0];
-                        match eval_expr_top(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line)) {
-                            Ok(v) => vec![(node.name.clone(), v)],
-                            Err(e) => return Err((first, e)),
-                        }
-                    } else {
-                        match eval_lambda_group(&nodes, &base, &holes) {
-                            Ok(vs) => vs,
-                            Err(e) => return Err((first, e)),
-                        }
-                    };
-                    let ms = t0.elapsed().as_millis();
-                    let mut rows: Rows = Vec::new();
-                    for (name, v) in raw {
-                        let node = &by_name_ref[&name];
-                        let contract_ok = if let Some(c) = &node.contract {
-                            if !c.matches(&v) {
-                                return Err((name.clone(), AilError::new(
-                                    "E_CONTRACT",
-                                    format!("node `{}` violates contract {} (got {})", node.name, c.show(), v.display()),
-                                ).with_node(&name).with_line(node.line)));
-                            }
-                            Some(true)
-                        } else { None };
-                        rows.push((name, v, ms, contract_ok));
+        let mut jobs: Vec<Box<dyn FnOnce() -> Result<Rows, (String, AilError)> + Send + 'static>> = Vec::with_capacity(layer.len());
+        for ukey in &layer {
+            let nodes: Vec<Node> = unit_members[ukey].iter().map(|m| by_name[m].clone()).collect();
+            let base = Arc::clone(&base);
+            let holes = Arc::clone(&holes);
+            let by_name = Arc::clone(&by_name);
+            jobs.push(Box::new(move || -> Result<Rows, (String, AilError)> {
+                let t0 = Instant::now();
+                let first = nodes[0].name.clone();
+                let raw: Vec<(String, Value)> = if nodes.len() == 1 {
+                    let node = &nodes[0];
+                    match eval_expr_top(&node.expr, &base, &[], &node.name, &holes).map_err(|e| e.with_line(node.line)) {
+                        Ok(v) => vec![(node.name.clone(), v)],
+                        Err(e) => return Err((first, e)),
                     }
-                    Ok(rows)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
-        });
+                } else {
+                    match eval_lambda_group(&nodes, &base, &holes) {
+                        Ok(vs) => vs,
+                        Err(e) => return Err((first, e)),
+                    }
+                };
+                let ms = t0.elapsed().as_millis();
+                let mut rows: Rows = Vec::new();
+                for (name, v) in raw {
+                    let node = &by_name[&name];
+                    let contract_ok = if let Some(c) = &node.contract {
+                        if !c.matches(&v) {
+                            return Err((name.clone(), AilError::new(
+                                "E_CONTRACT",
+                                format!("node `{}` violates contract {} (got {})", node.name, c.show(), v.display()),
+                            ).with_node(&name).with_line(node.line)));
+                        }
+                        Some(true)
+                    } else { None };
+                    rows.push((name, v, ms, contract_ok));
+                }
+                Ok(rows)
+            }));
+        }
+        let results: Vec<Result<Rows, (String, AilError)>> = par::run(jobs).into_iter()
+            .enumerate()
+            .map(|(i, r)| r.unwrap_or_else(|| Err((layer.get(i).cloned().unwrap_or_default(), AilError::new("E_RUNTIME", "parallel layer worker panicked")))))
+            .collect();
         for r in results {
             match r {
                 Ok(rows) => {
@@ -4968,6 +5176,47 @@ fn try_recs_builtin(name: &str, args: &[Value], node: &str) -> Option<Result<Val
         "str" => { if args.len() == 1 { Some(Ok(Value::str(args[0].display()))) } else { None } }
         "type" => { if args.len() == 1 { Some(Ok(Value::str("list"))) } else { None } }
         "print" => { if args.len() == 1 { println!("{}", args[0].display()); Some(Ok(Value::Nil)) } else { None } }
+        "fold" => {
+            if args.len() != 3 { return None; }
+            let f = args[2].as_lambda()?;
+            if f.params.len() != 2 || !f.locals.is_empty() { return None; }
+            let (acc_p, row_p) = (f.params[0].as_str(), f.params[1].as_str());
+            let field_of = |e: &Expr| -> Option<String> {
+                match e {
+                    Expr::Index(b, i) => match (&**b, &**i) {
+                        (Expr::Ident(n), Expr::Str(k)) if n == row_p => Some(k.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let (op, field) = match &f.body {
+                Expr::Binary(op, a, b) => {
+                    let a_acc = matches!(&**a, Expr::Ident(n) if n == acc_p);
+                    let b_acc = matches!(&**b, Expr::Ident(n) if n == acc_p);
+                    if a_acc { (op.as_str(), field_of(b)?) }
+                    else if b_acc && (op == "+" || op == "*") { (op.as_str(), field_of(a)?) }
+                    else { return None; }
+                }
+                _ => return None,
+            };
+            let col = r.keys.iter().position(|k| k.as_str() == field)?;
+            let ncols = r.ncols;
+            let mut acc: i128 = match args[1].as_int() { Some(v) => v as i128, None => return None };
+            for i in 0..r.nrows() {
+                let v = match r.flat[i * ncols + col].as_int() { Some(v) => v as i128, None => return None };
+                acc = match op {
+                    "+" => acc + v,
+                    "-" => acc - v,
+                    "*" => acc * v,
+                    "/" => { if v == 0 { return None; } if acc % v != 0 { return None; } acc / v }
+                    "%" => { if v == 0 { return None; } acc % v }
+                    _ => return None,
+                };
+                if acc < i64::MIN as i128 || acc > i64::MAX as i128 { return None; }
+            }
+            Some(Ok(Value::Int(acc as i64)))
+        }
         _ => None,
     }
 }
@@ -6881,21 +7130,26 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
             if policy != "fail" && policy != "collect" {
                 return Err(err("E_TYPE", format!("gather: unknown on_error policy `{policy}` (use \"fail\" or \"collect\")"), node));
             }
-            let results: Vec<Result<Value, AilError>> = std::thread::scope(|s| {
-                let handles: Vec<_> = thunks.iter().map(|t| {
-                    let t = t.clone();
-                    s.spawn(move || {
-    let __v = &t;
-    '__m: {
-        if let Some(l) = __v.as_lambda() { if l.params.is_empty() { break '__m call_value(&t, &[], node, holes); } }
-        if let Some(_) = __v.as_lambda() { break '__m Err(err("E_TYPE", "gather: each item must be a zero-arg function like fn() => expr", node)); }
-        if let Some(_) = __v.as_native() { break '__m call_value(&t, &[], node, holes); }
-        { let other = __v; break '__m Ok(other.clone()); }
-    }
-})
-                }).collect();
-                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(err("E_RUNTIME", "gather worker panicked", node)))).collect()
-            });
+            let node_owned = node.to_string();
+            let holes_owned = std::sync::Arc::new(holes.clone());
+            let mut gjobs: Vec<Box<dyn FnOnce() -> Result<Value, AilError> + Send + 'static>> = Vec::with_capacity(thunks.len());
+            for t in thunks.iter() {
+                let t = t.clone();
+                let node_owned = node_owned.clone();
+                let holes_owned = std::sync::Arc::clone(&holes_owned);
+                gjobs.push(Box::new(move || {
+                    let node = node_owned.as_str();
+                    let holes: &HashMap<String, Value> = &holes_owned;
+                    let __v = &t;
+                    if let Some(l) = __v.as_lambda() { if l.params.is_empty() { return call_value(&t, &[], node, holes); } }
+                    if let Some(_) = __v.as_lambda() { return Err(err("E_TYPE", "gather: each item must be a zero-arg function like fn() => expr", node)); }
+                    if let Some(_) = __v.as_native() { return call_value(&t, &[], node, holes); }
+                    Ok(__v.clone())
+                }));
+            }
+            let results: Vec<Result<Value, AilError>> = par::run(gjobs).into_iter()
+                .map(|r| r.unwrap_or_else(|| Err(err("E_RUNTIME", "gather worker panicked", node))))
+                .collect();
             if policy == "collect" {
                 let mut out = Vec::with_capacity(results.len());
                 for r in results {
@@ -7144,6 +7398,43 @@ fn call_builtin(name: &str, mut args: Vec<Value>, node: &str, holes: &HashMap<St
                 if l.params.len() == 1 && l.locals.is_empty() {
                     if let Some(ne) = parse_num_expr(&l.body, &l.params) {
                         if let Some(out) = try_fast_map_num(&xs, &ne) { return Ok(Value::list(out)); }
+                    }
+                    // `map(xs, x => {k: expr, ...})` with a literal record body: compile each field
+                    // once and build one flat Recs table (sorted keys, row-major values) instead of
+                    // one boxed map per element.
+                    if let Expr::Map(pairs) = &l.body {
+                        if !pairs.is_empty() {
+                            let mut sorted: Vec<&(Arc<String>, Expr)> = pairs.iter().collect();
+                            sorted.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                            let dup = sorted.windows(2).any(|w| w[0].0 == w[1].0);
+                            if !dup {
+                                let mut fprotos: Vec<Arc<Proto>> = Vec::with_capacity(sorted.len());
+                                let mut ok = true;
+                                for (_, e) in &sorted {
+                                    match compile_lambda(&l.params, &[], e, &l.globals, None, &[]) {
+                                        Some(p) => fprotos.push(Arc::new(p)),
+                                        None => { ok = false; break; }
+                                    }
+                                }
+                                if ok {
+                                    let keys: Vec<Arc<String>> = sorted.iter().map(|(k, _)| k.clone()).collect();
+                                    let ncols = keys.len();
+                                    let mut flat: Vec<Value> = Vec::with_capacity(xs.len().saturating_mul(ncols));
+                                    let mut stack: Vec<Value> = Vec::with_capacity(16);
+                                    let mut failure: Option<AilError> = None;
+                                    'rows: for x in xs.iter() {
+                                        for fp in &fprotos {
+                                            match run_proto_stack(fp, &l, std::slice::from_ref(x), &mut stack, node, holes) {
+                                                Ok(v) => flat.push(v),
+                                                Err(e) => { failure = Some(e); break 'rows; }
+                                            }
+                                        }
+                                    }
+                                    if let Some(e) = failure { return Err(e); }
+                                    return Ok(Value::recs(keys, flat));
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(proto) = &l.proto {

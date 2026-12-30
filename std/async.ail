@@ -7,33 +7,8 @@
 # (loop_while / fold_while / sleep_ms / recv / send / await) with E_CANCELLED.
 # `select` polls with recv(ch, {timeout_ms: 0}) every 1 ms (no busy spin).
 
-after = (ms, f) => task(fn() => when sleep_ms(ms) { _ => f() })
+after = (ms, f) => (task(fn() => when sleep_ms(ms) { _ => f() }))
 
-timeout = (ms, f) => let ch = channel(1) in let t = task(fn() => when attempt(fn() => f(), e => {__err__: e}) {
-  r => when send(ch, r) { _ => close(ch) }
-}) in when recv(ch, {timeout_ms: ms}) {
-  {value: {__err__: e}} => {ok: false, error: e},
-  {value: v} => {ok: true, value: v},
-  {timeout: true} => when cancel(t) { _ => {ok: false, timeout: true} },
-  nil => {ok: false, closed: true}
-}
+timeout = (ms, f) => (let ch = channel(1) in (let t = task(fn() => when attempt(fn() => (f()), e => ({__err__: e})) { r => when send(ch, r) { _ => close(ch) } }) in when recv(ch, {timeout_ms: ms}) { {value: {__err__: e}} => {ok: false, error: e}, {value: v} => {ok: true, value: v}, {timeout: true} => when cancel(t) { _ => {ok: false, timeout: true} }, nil => {ok: false, closed: true} }))
 
-select = (chs, tmo) => let deadline = now_ms() + tmo in when loop_while(nil, fn(_) => true, fn(st) => when fold_while(range(len(chs)), [nil, 0], fn(acc, i) => when acc[0] {
-  nil => when recv(chs[i], {timeout_ms: 0}) {
-    {value: v} => stop([{index: i, value: v}, acc[1]]),
-    {timeout: true} => continue([nil, acc[1]]),
-    nil => continue([nil, acc[1] + 1])
-  },
-  _ => stop(acc)
-}) {
-  res => when res[0] {
-    nil => when res[1] >= len(chs) {
-      true => stop(nil),
-      _ => when now_ms() >= deadline {
-        true => stop({timeout: true}),
-        _ => when sleep_ms(1) { _ => continue(st) }
-      }
-    },
-    hit => stop(hit)
-  }
-}) { out => out }
+select = (chs, tmo) => (let deadline = now_ms() + tmo in when loop_while(nil, _ => (true), st => when fold_while(range(len(chs)), [nil, 0], (acc, i) => when acc[0] { nil => when recv(chs[i], {timeout_ms: 0}) { {value: v} => stop([{index: i, value: v}, acc[1]]), {timeout: true} => continue([nil, acc[1]]), nil => continue([nil, acc[1] + 1]) }, _ => stop(acc) }) { res => when res[0] { nil => when res[1] >= len(chs) { true => stop(nil), _ => when now_ms() >= deadline { true => stop({timeout: true}), _ => when sleep_ms(1) { _ => continue(st) } } }, hit => stop(hit) } }) { out => out })

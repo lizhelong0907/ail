@@ -9,216 +9,99 @@
 #       mysql_clear_password (send over TLS), AuthSwitchRequest handled.
 # Errors: server ERR packet -> fail(..., "mysql") = E_MYSQL (message carries errno + SQLSTATE).
 
-my_u16le = n => bytes_from_ints([n % 256, floor(n / 256) % 256])
-my_u24le = n => bytes_from_ints([n % 256, floor(n / 256) % 256, floor(n / 65536) % 256])
-my_u32le = n => bytes_from_ints([n % 256, floor(n / 256) % 256, floor(n / 65536) % 256, floor(n / 16777216) % 256])
-my_u16le_at = (b, off) => let x = bytes_to_ints(bytes_slice(b, off, off + 2)) in x[0] + x[1] * 256
-my_u24le_at = (b, off) => let x = bytes_to_ints(bytes_slice(b, off, off + 3)) in x[0] + x[1] * 256 + x[2] * 65536
-my_u32le_at = (b, off) => let x = bytes_to_ints(bytes_slice(b, off, off + 4)) in x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216
-my_i64_at = (b, off) => let x = bytes_to_ints(bytes_slice(b, off, off + 8)) in let lo = x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216 in let hi = x[4] + x[5] * 256 + x[6] * 65536 + x[7] * 16777216 in let his = when hi >= 2147483648 { true => hi - 4294967296, _ => hi } in his * 4294967296 + lo
-my_u64le_at = (b, off) => let x = bytes_to_ints(bytes_slice(b, off, off + 8)) in x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216 + x[4] * 4294967296 + x[5] * 1099511627776 + x[6] * 281474976710656 + x[7] * 72057594037927936
+my_u16le = n => (bytes_from_ints([n % 256, floor(n / 256) % 256]))
+my_u24le = n => (bytes_from_ints([n % 256, floor(n / 256) % 256, floor(n / 65536) % 256]))
+my_u32le = n => (bytes_from_ints([n % 256, floor(n / 256) % 256, floor(n / 65536) % 256, floor(n / 16777216) % 256]))
+my_u16le_at = (b, off) => (let x = bytes_to_ints(bytes_slice(b, off, off + 2)) in x[0] + x[1] * 256)
+my_u24le_at = (b, off) => (let x = bytes_to_ints(bytes_slice(b, off, off + 3)) in x[0] + x[1] * 256 + x[2] * 65536)
+my_u32le_at = (b, off) => (let x = bytes_to_ints(bytes_slice(b, off, off + 4)) in x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216)
+my_i64_at = (b, off) => (let x = bytes_to_ints(bytes_slice(b, off, off + 8)) in (let lo = x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216 in (let hi = x[4] + x[5] * 256 + x[6] * 65536 + x[7] * 16777216 in (let his = when hi >= 2147483648 { true => hi - 4294967296, _ => hi } in his * 4294967296 + lo))))
+my_u64le_at = (b, off) => (let x = bytes_to_ints(bytes_slice(b, off, off + 8)) in x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216 + x[4] * 4294967296 + x[5] * 1099511627776 + x[6] * 281474976710656 + x[7] * 72057594037927936)
 
-my_bcat = xs => fold(xs, bytes_from_ints([]), fn(acc, b) => bytes_concat(acc, b))
+my_bcat = xs => (fold(xs, bytes_from_ints([]), (acc, b) => (bytes_concat(acc, b))))
 
-my_lenenc_int = n => when n < 251 {
-  true => bytes_from_ints([n]),
-  _ => when n < 65536 {
-    true => bytes_concat(bytes_from_ints([252]), my_u16le(n)),
-    _ => when n < 16777216 {
-      true => bytes_concat(bytes_from_ints([253]), my_u24le(n)),
-      _ => bytes_concat(bytes_from_ints([254]), bytes_concat(my_u32le(n % 4294967296), my_u32le(floor(n / 4294967296))))
-    }
-  }
-}
+my_lenenc_int = n => when n < 251 { true => bytes_from_ints([n]), _ => when n < 65536 { true => bytes_concat(bytes_from_ints([252]), my_u16le(n)), _ => when n < 16777216 { true => bytes_concat(bytes_from_ints([253]), my_u24le(n)), _ => bytes_concat(bytes_from_ints([254]), bytes_concat(my_u32le(n % 4294967296), my_u32le(floor(n / 4294967296)))) } } }
 
-my_lenenc_str = b => bytes_concat(my_lenenc_int(len(b)), b)
+my_lenenc_str = b => (bytes_concat(my_lenenc_int(len(b)), b))
 
-my_lenenc_read = (b, off) => when bytes_to_ints(bytes_slice(b, off, off + 1)) {
-  [f] => when f {
-    251 => {n: nil, next: off + 1},
-    252 => {n: my_u16le_at(b, off + 1), next: off + 3},
-    253 => {n: my_u24le_at(b, off + 1), next: off + 4},
-    254 => {n: my_u64le_at(b, off + 1), next: off + 9},
-    f2 => when f2 > 250 { true => fail("mysql: bad length-encoded integer prefix " + str(f2), "mysql"), _ => {n: f2, next: off + 1} }
-  }
-}
+my_lenenc_read = (b, off) => when bytes_to_ints(bytes_slice(b, off, off + 1)) { [f] => when f { 251 => {n: nil, next: off + 1}, 252 => {n: my_u16le_at(b, off + 1), next: off + 3}, 253 => {n: my_u24le_at(b, off + 1), next: off + 4}, 254 => {n: my_u64le_at(b, off + 1), next: off + 9}, f2 => when f2 > 250 { true => fail("mysql: bad length-encoded integer prefix " + str(f2), "mysql"), _ => {n: f2, next: off + 1} } } }
 
-my_lstr = (b, off) => let r = my_lenenc_read(b, off) in when r["n"] {
-  nil => {s: nil, next: r["next"]},
-  n => {s: bytes_slice(b, r["next"], r["next"] + n), next: r["next"] + n}
-}
+my_lstr = (b, off) => (let r = my_lenenc_read(b, off) in when r["n"] { nil => {s: nil, next: r["next"]}, n => {s: bytes_slice(b, r["next"], r["next"] + n), next: r["next"] + n} })
 
-my_cstr = (b, off) => let xs = bytes_to_ints(bytes_slice(b, off, len(b))) in let idx = find_index(xs, fn(x) => x == 0) in let n = when idx < 0 { true => len(xs), _ => idx } in {s: bytes_to_text(bytes_slice(b, off, off + n)), next: off + n + 1}
+my_cstr = (b, off) => (let xs = bytes_to_ints(bytes_slice(b, off, len(b))) in (let idx = find_index(xs, x => (x == 0)) in (let n = when idx < 0 { true => len(xs), _ => idx } in {s: bytes_to_text(bytes_slice(b, off, off + n)), next: off + n + 1})))
 
-my_zstr = s => bytes_concat(bytes_from_text(s), bytes_from_ints([0]))
-my_zeros = n => bytes_from_ints(map(range(n), fn(k) => 0))
+my_zstr = s => (bytes_concat(bytes_from_text(s), bytes_from_ints([0])))
+my_zeros = n => (bytes_from_ints(map(range(n), k => (0))))
 
-my_read_packet = (h, tmo) => when net_read_exact(h, 4, {timeout_ms: tmo}) {
-  hdr => let xs = bytes_to_ints(hdr) in let n = xs[0] + xs[1] * 256 + xs[2] * 65536 in let body = when n > 0 { true => net_read_exact(h, n, {timeout_ms: tmo}), _ => bytes_from_ints([]) } in {seq: xs[3], payload: body}
-}
+my_read_packet = (h, tmo) => when net_read_exact(h, 4, {timeout_ms: tmo}) { hdr => (let xs = bytes_to_ints(hdr) in (let n = xs[0] + xs[1] * 256 + xs[2] * 65536 in (let body = when n > 0 { true => net_read_exact(h, n, {timeout_ms: tmo}), _ => bytes_from_ints([]) } in {seq: xs[3], payload: body}))) }
 
-my_write_packet = (h, seq, payload, tmo) => let head = bytes_concat(my_u24le(len(payload)), bytes_from_ints([seq])) in when net_write(h, bytes_concat(head, payload), {timeout_ms: tmo}) { _ => seq + 1 }
+my_write_packet = (h, seq, payload, tmo) => (let head = bytes_concat(my_u24le(len(payload)), bytes_from_ints([seq])) in when net_write(h, bytes_concat(head, payload), {timeout_ms: tmo}) { _ => seq + 1 })
 
-my_err = p => let code = my_u16le_at(p, 1) in let marker = when bytes_to_ints(bytes_slice(p, 3, 4)) { [35] => true, _ => false } in let ss = when marker { true => " SQLSTATE " + bytes_to_text(bytes_slice(p, 4, 9)), _ => "" } in let msg = when marker { true => bytes_to_text_lossy(bytes_slice(p, 9, len(p))), _ => bytes_to_text_lossy(bytes_slice(p, 3, len(p))) } in fail("mysql: " + msg + " (errno " + str(code) + ss + ")", "mysql")
+my_err = p => (let code = my_u16le_at(p, 1) in (let marker = when bytes_to_ints(bytes_slice(p, 3, 4)) { [35] => true, _ => false } in (let ss = when marker { true => " SQLSTATE " + bytes_to_text(bytes_slice(p, 4, 9)), _ => "" } in (let msg = when marker { true => bytes_to_text_lossy(bytes_slice(p, 9, len(p))), _ => bytes_to_text_lossy(bytes_slice(p, 3, len(p))) } in fail("mysql: " + msg + " (errno " + str(code) + ss + ")", "mysql")))))
 
 my_bits = [1, 2, 4, 8, 16, 32, 64, 128]
 
-my_xor_byte = (a, b) => fold(range(8), 0, fn(acc, k) => let p = floor(pow(2, k)) in let ba = floor(a / p) % 2 in let bb = floor(b / p) % 2 in when ba == bb { true => acc, _ => acc + p })
-my_xor_bytes = (a, b) => bytes_from_ints(map(range(my_min(len(a), len(b))), fn(k) => my_xor_byte(bytes_to_ints(a)[k], bytes_to_ints(b)[k])))
+my_xor_byte = (a, b) => (fold(range(8), 0, (acc, k) => (let p = floor(pow(2, k)) in (let ba = floor(a / p) % 2 in (let bb = floor(b / p) % 2 in when ba == bb { true => acc, _ => acc + p })))))
+my_xor_bytes = (a, b) => (bytes_from_ints(map(range(my_min(len(a), len(b))), k => (my_xor_byte(bytes_to_ints(a)[k], bytes_to_ints(b)[k])))))
 my_min = (a, b) => when a < b { true => a, _ => b }
 
 # ---- auth ----
-my_auth_resp = (plugin, pw, nonce) => when plugin {
-  "mysql_native_password" => when pw == "" { true => bytes_from_ints([]), _ => let s1 = hex_decode_bytes(sha1(pw)) in let s2 = hex_decode_bytes(sha1(s1)) in my_xor_bytes(s1, hex_decode_bytes(sha1(bytes_concat(nonce, s2)))) },
-  "caching_sha2_password" => when pw == "" { true => bytes_from_ints([]), _ => let p1 = hex_decode_bytes(sha256(pw)) in let p2 = hex_decode_bytes(sha256(p1)) in my_xor_bytes(p1, hex_decode_bytes(sha256(bytes_concat(p2, nonce)))) },
-  "mysql_clear_password" => bytes_concat(bytes_from_text(pw), bytes_from_ints([0])),
-  other => fail("mysql: unsupported auth plugin " + other, "mysql")
-}
+my_auth_resp = (plugin, pw, nonce) => when plugin { "mysql_native_password" => when pw == "" { true => bytes_from_ints([]), _ => (let s1 = hex_decode_bytes(sha1(pw)) in (let s2 = hex_decode_bytes(sha1(s1)) in my_xor_bytes(s1, hex_decode_bytes(sha1(bytes_concat(nonce, s2)))))) }, "caching_sha2_password" => when pw == "" { true => bytes_from_ints([]), _ => (let p1 = hex_decode_bytes(sha256(pw)) in (let p2 = hex_decode_bytes(sha256(p1)) in my_xor_bytes(p1, hex_decode_bytes(sha256(bytes_concat(p2, nonce)))))) }, "mysql_clear_password" => bytes_concat(bytes_from_text(pw), bytes_from_ints([0])), other => fail("mysql: unsupported auth plugin " + other, "mysql") }
 
-my_trim_nul = b => let xs = bytes_to_ints(b) in let idx = find_index(xs, fn(x) => x == 0) in when idx < 0 { true => b, _ => bytes_slice(b, 0, idx) }
+my_trim_nul = b => (let xs = bytes_to_ints(b) in (let idx = find_index(xs, x => (x == 0)) in when idx < 0 { true => b, _ => bytes_slice(b, 0, idx) }))
 
-my_parse_handshake = p => when bytes_to_ints(bytes_slice(p, 0, 1)) {
-  [255] => my_err(p),
-  [10] => let sv = my_cstr(p, 1) in let o1 = sv["next"] + 4 in let auth1 = bytes_slice(p, o1, o1 + 8) in let cap_lo = my_u16le_at(p, o1 + 9) in let o2 = o1 + 11 in let cap_hi = my_u16le_at(p, o2 + 3) in let auth_len = bytes_to_ints(bytes_slice(p, o2 + 5, o2 + 6))[0] in let o3 = o2 + 16 in let alen2 = when auth_len > 8 { true => auth_len - 8, _ => 13 } in let alen2 = when alen2 < 13 { true => 13, _ => alen2 } in let auth2 = bytes_slice(p, o3, o3 + alen2) in let nonce = bytes_concat(auth1, my_trim_nul(auth2)) in let pl = my_cstr(p, o3 + alen2) in let plugin = when len(pl["s"]) > 0 { true => pl["s"], _ => "mysql_native_password" } in {nonce: nonce, plugin: plugin, caps: cap_lo + cap_hi * 65536},
-  [v] => fail("mysql: unsupported handshake protocol " + str(v), "mysql")
-}
+my_parse_handshake = p => when bytes_to_ints(bytes_slice(p, 0, 1)) { [255] => my_err(p), [10] => (let sv = my_cstr(p, 1) in (let o1 = sv["next"] + 4 in (let auth1 = bytes_slice(p, o1, o1 + 8) in (let cap_lo = my_u16le_at(p, o1 + 9) in (let o2 = o1 + 11 in (let cap_hi = my_u16le_at(p, o2 + 3) in (let auth_len = bytes_to_ints(bytes_slice(p, o2 + 5, o2 + 6))[0] in (let o3 = o2 + 16 in (let alen2 = when auth_len > 8 { true => auth_len - 8, _ => 13 } in (let alen2 = when alen2 < 13 { true => 13, _ => alen2 } in (let auth2 = bytes_slice(p, o3, o3 + alen2) in (let nonce = bytes_concat(auth1, my_trim_nul(auth2)) in (let pl = my_cstr(p, o3 + alen2) in (let plugin = when len(pl["s"]) > 0 { true => pl["s"], _ => "mysql_native_password" } in {nonce: nonce, plugin: plugin, caps: cap_lo + cap_hi * 65536})))))))))))))), [v] => fail("mysql: unsupported handshake protocol " + str(v), "mysql") }
 
-my_caps = (db, tls) => 958981 + (when db == "" { true => 0, _ => 8 }) + (when tls { true => 2048, _ => 0 })
+my_caps = (db, tls) => (958981 + (when db == "" { true => 0, _ => 8 }) + (when tls { true => 2048, _ => 0 }))
 
-my_ssl_request = caps => bytes_concat(bytes_concat(my_u32le(caps), my_u32le(16777216)), bytes_concat(bytes_from_ints([45]), my_zeros(23)))
+my_ssl_request = caps => (bytes_concat(bytes_concat(my_u32le(caps), my_u32le(16777216)), bytes_concat(bytes_from_ints([45]), my_zeros(23))))
 
-my_handshake_response = (caps, user, auth, db, plugin) => let base = bytes_concat(bytes_concat(my_u32le(caps), my_u32le(16777216)), bytes_concat(bytes_from_ints([45]), my_zeros(23))) in let wu = bytes_concat(base, bytes_concat(my_zstr(user), bytes_concat(bytes_from_ints([len(auth)]), auth))) in let wd = when db == "" { true => wu, _ => bytes_concat(wu, my_zstr(db)) } in bytes_concat(wd, my_zstr(plugin))
+my_handshake_response = (caps, user, auth, db, plugin) => (let base = bytes_concat(bytes_concat(my_u32le(caps), my_u32le(16777216)), bytes_concat(bytes_from_ints([45]), my_zeros(23))) in (let wu = bytes_concat(base, bytes_concat(my_zstr(user), bytes_concat(bytes_from_ints([len(auth)]), auth))) in (let wd = when db == "" { true => wu, _ => bytes_concat(wu, my_zstr(db)) } in bytes_concat(wd, my_zstr(plugin)))))
 
-my_auth_loop = (h, cfg, plugin, nonce, tls) => let tmo = get_or(cfg, "timeout_ms", 10000) in when my_read_packet(h, tmo) {
-  p => when bytes_to_ints(bytes_slice(p["payload"], 0, 1)) {
-    [0] => true,
-    [255] => my_err(p["payload"]),
-    [254] => let rest = bytes_slice(p["payload"], 1, len(p["payload"])) in let pl = my_cstr(rest, 0) in let np = pl["s"] in let nnonce = my_trim_nul(bytes_slice(rest, pl["next"], len(rest))) in let resp = my_auth_resp(np, get_or(cfg, "password", ""), nnonce) in when my_write_packet(h, p["seq"] + 1, resp, tmo) { _ => my_auth_loop(h, cfg, np, nnonce, tls) },
-    [1] => when bytes_to_ints(bytes_slice(p["payload"], 1, 2)) {
-      [3] => my_auth_loop(h, cfg, plugin, nonce, tls),
-      [4] => when tls {
-        true => when my_write_packet(h, p["seq"] + 1, my_zstr(get_or(cfg, "password", "")), tmo) { _ => my_auth_loop(h, cfg, plugin, nonce, tls) },
-        _ => fail("mysql: caching_sha2_password full authentication requires tls: true", "mysql")
-      },
-      [other] => fail("mysql: unexpected auth continuation " + str(other), "mysql")
-    },
-    [other] => fail("mysql: unexpected packet " + str(other) + " during auth", "mysql")
-  }
-}
+my_auth_loop = (h, cfg, plugin, nonce, tls) => (let tmo = get_or(cfg, "timeout_ms", 10000) in when my_read_packet(h, tmo) { p => when bytes_to_ints(bytes_slice(p["payload"], 0, 1)) { [0] => true, [255] => my_err(p["payload"]), [254] => (let rest = bytes_slice(p["payload"], 1, len(p["payload"])) in (let pl = my_cstr(rest, 0) in (let np = pl["s"] in (let nnonce = my_trim_nul(bytes_slice(rest, pl["next"], len(rest))) in (let resp = my_auth_resp(np, get_or(cfg, "password", ""), nnonce) in when my_write_packet(h, p["seq"] + 1, resp, tmo) { _ => my_auth_loop(h, cfg, np, nnonce, tls) }))))), [1] => when bytes_to_ints(bytes_slice(p["payload"], 1, 2)) { [3] => my_auth_loop(h, cfg, plugin, nonce, tls), [4] => when tls { true => when my_write_packet(h, p["seq"] + 1, my_zstr(get_or(cfg, "password", "")), tmo) { _ => my_auth_loop(h, cfg, plugin, nonce, tls) }, _ => fail("mysql: caching_sha2_password full authentication requires tls: true", "mysql") }, [other] => fail("mysql: unexpected auth continuation " + str(other), "mysql") }, [other] => fail("mysql: unexpected packet " + str(other) + " during auth", "mysql") } })
 
-mysql_connect = cfg => let host = cfg["host"] in let port = get_or(cfg, "port", 3306) in let tmo = get_or(cfg, "timeout_ms", 10000) in let user = cfg["user"] in let pw = get_or(cfg, "password", "") in let db = get_or(cfg, "database", "") in let tls = get_or(cfg, "tls", false) in let h0 = net_tcp_connect(host, port, {timeout_ms: tmo}) in let hs = my_read_packet(h0, tmo) in let info = my_parse_handshake(hs["payload"]) in let caps = my_caps(db, tls) in let start = when tls {
-  true => let s2 = my_write_packet(h0, hs["seq"] + 1, my_ssl_request(caps), tmo) in {h: net_tls_connect(h0, host, cfg), seq: s2},
-  _ => {h: h0, seq: hs["seq"] + 1}
-} in let resp = my_auth_resp(info["plugin"], pw, info["nonce"]) in let msg = my_handshake_response(caps, user, resp, db, info["plugin"]) in when my_write_packet(start["h"], start["seq"], msg, tmo) {
-  _ => when my_auth_loop(start["h"], cfg, info["plugin"], info["nonce"], tls) { _ => start["h"] }
-}
+mysql_connect = cfg => (let host = cfg["host"] in (let port = get_or(cfg, "port", 3306) in (let tmo = get_or(cfg, "timeout_ms", 10000) in (let user = cfg["user"] in (let pw = get_or(cfg, "password", "") in (let db = get_or(cfg, "database", "") in (let tls = get_or(cfg, "tls", false) in (let h0 = net_tcp_connect(host, port, {timeout_ms: tmo}) in (let hs = my_read_packet(h0, tmo) in (let info = my_parse_handshake(hs["payload"]) in (let caps = my_caps(db, tls) in (let start = when tls { true => (let s2 = my_write_packet(h0, hs["seq"] + 1, my_ssl_request(caps), tmo) in {h: net_tls_connect(h0, host, cfg), seq: s2}), _ => {h: h0, seq: hs["seq"] + 1} } in (let resp = my_auth_resp(info["plugin"], pw, info["nonce"]) in (let msg = my_handshake_response(caps, user, resp, db, info["plugin"]) in when my_write_packet(start["h"], start["seq"], msg, tmo) { _ => when my_auth_loop(start["h"], cfg, info["plugin"], info["nonce"], tls) { _ => start["h"] } }))))))))))))))
 
 # ---- result sets ----
-my_parse_ok = pl => let a = my_lenenc_read(pl, 1) in let b = my_lenenc_read(pl, a["next"]) in {columns: [], rows: [], affected: when a["n"] { nil => 0, n => n }, insert_id: when b["n"] { nil => 0, n => n }}
+my_parse_ok = pl => (let a = my_lenenc_read(pl, 1) in (let b = my_lenenc_read(pl, a["next"]) in {columns: [], rows: [], affected: when a["n"] { nil => 0, n => n }, insert_id: when b["n"] { nil => 0, n => n }}))
 
-my_parse_col = pl => let a = my_lstr(pl, 0) in let b = my_lstr(pl, a["next"]) in let c = my_lstr(pl, b["next"]) in let d = my_lstr(pl, c["next"]) in let e = my_lstr(pl, d["next"]) in let f = my_lstr(pl, e["next"]) in let o = f["next"] in let t = bytes_to_ints(bytes_slice(pl, o + 7, o + 8))[0] in let flags = my_u16le_at(pl, o + 8) in {name: bytes_to_text_lossy(e["s"]), type: t, unsigned: floor(flags / 32) % 2 == 1}
+my_parse_col = pl => (let a = my_lstr(pl, 0) in (let b = my_lstr(pl, a["next"]) in (let c = my_lstr(pl, b["next"]) in (let d = my_lstr(pl, c["next"]) in (let e = my_lstr(pl, d["next"]) in (let f = my_lstr(pl, e["next"]) in (let o = f["next"] in (let t = bytes_to_ints(bytes_slice(pl, o + 7, o + 8))[0] in (let flags = my_u16le_at(pl, o + 8) in {name: bytes_to_text_lossy(e["s"]), type: t, unsigned: floor(flags / 32) % 2 == 1})))))))))
 
-my_read_cols = (h, tmo, n) => when loop_while([0, []], fn(s) => s[0] < n, fn(s) => let p = my_read_packet(h, tmo) in [s[0] + 1, flat_map([s[1], [my_parse_col(p["payload"])]], fn(v) => v)]) { s => s[1] }
+my_read_cols = (h, tmo, n) => when loop_while([0, []], s => (s[0] < n), s => (let p = my_read_packet(h, tmo) in [s[0] + 1, flat_map([s[1], [my_parse_col(p["payload"])]], v => (v))])) { s => s[1] }
 
-my_text_row = (pl, ncols) => when loop_while([0, 0, []], fn(s) => s[0] < ncols, fn(s) => let r = my_lstr(pl, s[1]) in when r["s"] {
-  nil => [s[0] + 1, r["next"], flat_map([s[2], [nil]], fn(v) => v)],
-  b => [s[0] + 1, r["next"], flat_map([s[2], [bytes_to_text_lossy(b)]], fn(v) => v)]
-}) { s => s[2] }
+my_text_row = (pl, ncols) => when loop_while([0, 0, []], s => (s[0] < ncols), s => (let r = my_lstr(pl, s[1]) in when r["s"] { nil => [s[0] + 1, r["next"], flat_map([s[2], [nil]], v => (v))], b => [s[0] + 1, r["next"], flat_map([s[2], [bytes_to_text_lossy(b)]], v => (v))] })) { s => s[2] }
 
 my_pad2 = n => when n < 10 { true => "0" + str(n), _ => str(n) }
-my_pad4 = n => let s = str(n) in when len(s) < 4 { true => join("", map(range(4 - len(s)), fn(k) => "0")) + s, _ => s }
-my_pad6 = n => let s = str(n) in when len(s) < 6 { true => join("", map(range(6 - len(s)), fn(k) => "0")) + s, _ => s }
+my_pad4 = n => (let s = str(n) in when len(s) < 4 { true => join("", map(range(4 - len(s)), k => ("0"))) + s, _ => s })
+my_pad6 = n => (let s = str(n) in when len(s) < 6 { true => join("", map(range(6 - len(s)), k => ("0"))) + s, _ => s })
 
-my_f32_at = (b, off) => let x = bytes_to_ints(bytes_slice(b, off, off + 4)) in let u = x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216 in let sign = when u >= 2147483648 { true => -1, _ => 1 } in let u2 = when u >= 2147483648 { true => u - 2147483648, _ => u } in let exp = floor(u2 / 8388608) in let mant = u2 % 8388608 in when exp == 0 {
-  true => sign * (mant / 8388608) * pow(2, -126),
-  _ => when exp == 255 { true => fail("mysql: FLOAT NaN/Inf columns are not supported", "mysql"), _ => sign * (1 + mant / 8388608) * pow(2, exp - 127) }
-}
+my_f32_at = (b, off) => (let x = bytes_to_ints(bytes_slice(b, off, off + 4)) in (let u = x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216 in (let sign = when u >= 2147483648 { true => -1, _ => 1 } in (let u2 = when u >= 2147483648 { true => u - 2147483648, _ => u } in (let exp = floor(u2 / 8388608) in (let mant = u2 % 8388608 in when exp == 0 { true => sign * (mant / 8388608) * pow(2, -126), _ => when exp == 255 { true => fail("mysql: FLOAT NaN/Inf columns are not supported", "mysql"), _ => sign * (1 + mant / 8388608) * pow(2, exp - 127) } }))))))
 
-my_f64_at = (b, off) => let x = bytes_to_ints(bytes_slice(b, off, off + 8)) in let lo = x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216 in let hi = x[4] + x[5] * 256 + x[6] * 65536 + x[7] * 16777216 in let sign = when hi >= 2147483648 { true => -1, _ => 1 } in let u2 = when hi >= 2147483648 { true => hi - 2147483648, _ => hi } in let exp = floor(u2 / 1048576) in let mant_hi = u2 % 1048576 in let mant = mant_hi * 4294967296 + lo in when exp == 0 {
-  true => sign * (mant / 4503599627370496) * pow(2, -1022),
-  _ => when exp == 2047 { true => fail("mysql: DOUBLE NaN/Inf columns are not supported", "mysql"), _ => sign * (1 + mant / 4503599627370496) * pow(2, exp - 1023) }
-}
+my_f64_at = (b, off) => (let x = bytes_to_ints(bytes_slice(b, off, off + 8)) in (let lo = x[0] + x[1] * 256 + x[2] * 65536 + x[3] * 16777216 in (let hi = x[4] + x[5] * 256 + x[6] * 65536 + x[7] * 16777216 in (let sign = when hi >= 2147483648 { true => -1, _ => 1 } in (let u2 = when hi >= 2147483648 { true => hi - 2147483648, _ => hi } in (let exp = floor(u2 / 1048576) in (let mant_hi = u2 % 1048576 in (let mant = mant_hi * 4294967296 + lo in when exp == 0 { true => sign * (mant / 4503599627370496) * pow(2, -1022), _ => when exp == 2047 { true => fail("mysql: DOUBLE NaN/Inf columns are not supported", "mysql"), _ => sign * (1 + mant / 4503599627370496) * pow(2, exp - 1023) } }))))))))
 
-my_date_str = (pl, off) => my_pad4(my_u16le_at(pl, off)) + "-" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 2, off + 3))[0]) + "-" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 3, off + 4))[0])
+my_date_str = (pl, off) => (my_pad4(my_u16le_at(pl, off)) + "-" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 2, off + 3))[0]) + "-" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 3, off + 4))[0]))
 
-my_dt_str = (pl, off) => let l = bytes_to_ints(bytes_slice(pl, off, off + 1))[0] in when l {
-  0 => {v: "0000-00-00 00:00:00", next: off + 1},
-  4 => {v: my_date_str(pl, off + 1) + " 00:00:00", next: off + 5},
-  7 => {v: my_date_str(pl, off + 1) + " " + my_pad2(bytes_to_ints(bytes_slice(pl, off + 5, off + 6))[0]) + ":" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 6, off + 7))[0]) + ":" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 7, off + 8))[0]), next: off + 8},
-  11 => {v: my_date_str(pl, off + 1) + " " + my_pad2(bytes_to_ints(bytes_slice(pl, off + 5, off + 6))[0]) + ":" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 6, off + 7))[0]) + ":" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 7, off + 8))[0]) + "." + my_pad6(my_u32le_at(pl, off + 8)), next: off + 12},
-  other => fail("mysql: bad DATETIME length " + str(other), "mysql")
-}
+my_dt_str = (pl, off) => (let l = bytes_to_ints(bytes_slice(pl, off, off + 1))[0] in when l { 0 => {v: "0000-00-00 00:00:00", next: off + 1}, 4 => {v: my_date_str(pl, off + 1) + " 00:00:00", next: off + 5}, 7 => {v: my_date_str(pl, off + 1) + " " + my_pad2(bytes_to_ints(bytes_slice(pl, off + 5, off + 6))[0]) + ":" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 6, off + 7))[0]) + ":" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 7, off + 8))[0]), next: off + 8}, 11 => {v: my_date_str(pl, off + 1) + " " + my_pad2(bytes_to_ints(bytes_slice(pl, off + 5, off + 6))[0]) + ":" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 6, off + 7))[0]) + ":" + my_pad2(bytes_to_ints(bytes_slice(pl, off + 7, off + 8))[0]) + "." + my_pad6(my_u32le_at(pl, off + 8)), next: off + 12}, other => fail("mysql: bad DATETIME length " + str(other), "mysql") })
 
-my_time_str = (pl, off) => let l = bytes_to_ints(bytes_slice(pl, off, off + 1))[0] in when l {
-  0 => {v: "00:00:00", next: off + 1},
-  8 => {v: my_time_fmt(pl, off) + "", next: off + 9},
-  12 => {v: my_time_fmt(pl, off) + "." + my_pad6(my_u32le_at(pl, off + 9)), next: off + 13},
-  other => fail("mysql: bad TIME length " + str(other), "mysql")
-}
+my_time_str = (pl, off) => (let l = bytes_to_ints(bytes_slice(pl, off, off + 1))[0] in when l { 0 => {v: "00:00:00", next: off + 1}, 8 => {v: my_time_fmt(pl, off) + "", next: off + 9}, 12 => {v: my_time_fmt(pl, off) + "." + my_pad6(my_u32le_at(pl, off + 9)), next: off + 13}, other => fail("mysql: bad TIME length " + str(other), "mysql") })
 
-my_time_fmt = (pl, off) => let neg = bytes_to_ints(bytes_slice(pl, off + 1, off + 2))[0] == 1 in let days = my_u32le_at(pl, off + 2) in let h = bytes_to_ints(bytes_slice(pl, off + 6, off + 7))[0] + days * 24 in let m = bytes_to_ints(bytes_slice(pl, off + 7, off + 8))[0] in let s = bytes_to_ints(bytes_slice(pl, off + 8, off + 9))[0] in (when neg { true => "-", _ => "" }) + my_pad2(h) + ":" + my_pad2(m) + ":" + my_pad2(s)
+my_time_fmt = (pl, off) => (let neg = bytes_to_ints(bytes_slice(pl, off + 1, off + 2))[0] == 1 in (let days = my_u32le_at(pl, off + 2) in (let h = bytes_to_ints(bytes_slice(pl, off + 6, off + 7))[0] + days * 24 in (let m = bytes_to_ints(bytes_slice(pl, off + 7, off + 8))[0] in (let s = bytes_to_ints(bytes_slice(pl, off + 8, off + 9))[0] in (when neg { true => "-", _ => "" }) + my_pad2(h) + ":" + my_pad2(m) + ":" + my_pad2(s))))))
 
-my_bin_val = (pl, off, col) => when col["type"] {
-  1 => let v = bytes_to_ints(bytes_slice(pl, off, off + 1))[0] in {v: when col["unsigned"] { true => v, _ => when v >= 128 { true => v - 256, _ => v } }, next: off + 1},
-  2 => let v = my_u16le_at(pl, off) in {v: when col["unsigned"] { true => v, _ => when v >= 32768 { true => v - 65536, _ => v } }, next: off + 2},
-  13 => {v: my_u16le_at(pl, off), next: off + 2},
-  3 => let v = my_u32le_at(pl, off) in {v: when col["unsigned"] { true => v, _ => when v >= 2147483648 { true => v - 4294967296, _ => v } }, next: off + 4},
-  9 => let v = my_u32le_at(pl, off) in {v: when col["unsigned"] { true => v, _ => when v >= 2147483648 { true => v - 4294967296, _ => v } }, next: off + 4},
-  8 => {v: when col["unsigned"] { true => my_u64le_at(pl, off), _ => my_i64_at(pl, off) }, next: off + 8},
-  4 => {v: my_f32_at(pl, off), next: off + 4},
-  5 => {v: my_f64_at(pl, off), next: off + 8},
-  6 => {v: nil, next: off},
-  10 => let l = bytes_to_ints(bytes_slice(pl, off, off + 1))[0] in when l {
-    0 => {v: "0000-00-00", next: off + 1},
-    _ => {v: my_date_str(pl, off + 1), next: off + 5}
-  },
-  7 => my_dt_str(pl, off),
-  12 => my_dt_str(pl, off),
-  11 => my_time_str(pl, off),
-  t => let r = my_lstr(pl, off) in when r["s"] {
-    nil => {v: nil, next: r["next"]},
-    b => {v: bytes_to_text_lossy(b), next: r["next"]}
-  }
-}
+my_bin_val = (pl, off, col) => when col["type"] { 1 => (let v = bytes_to_ints(bytes_slice(pl, off, off + 1))[0] in {v: when col["unsigned"] { true => v, _ => when v >= 128 { true => v - 256, _ => v } }, next: off + 1}), 2 => (let v = my_u16le_at(pl, off) in {v: when col["unsigned"] { true => v, _ => when v >= 32768 { true => v - 65536, _ => v } }, next: off + 2}), 13 => {v: my_u16le_at(pl, off), next: off + 2}, 3 => (let v = my_u32le_at(pl, off) in {v: when col["unsigned"] { true => v, _ => when v >= 2147483648 { true => v - 4294967296, _ => v } }, next: off + 4}), 9 => (let v = my_u32le_at(pl, off) in {v: when col["unsigned"] { true => v, _ => when v >= 2147483648 { true => v - 4294967296, _ => v } }, next: off + 4}), 8 => {v: when col["unsigned"] { true => my_u64le_at(pl, off), _ => my_i64_at(pl, off) }, next: off + 8}, 4 => {v: my_f32_at(pl, off), next: off + 4}, 5 => {v: my_f64_at(pl, off), next: off + 8}, 6 => {v: nil, next: off}, 10 => (let l = bytes_to_ints(bytes_slice(pl, off, off + 1))[0] in when l { 0 => {v: "0000-00-00", next: off + 1}, _ => {v: my_date_str(pl, off + 1), next: off + 5} }), 7 => my_dt_str(pl, off), 12 => my_dt_str(pl, off), 11 => my_time_str(pl, off), t => (let r = my_lstr(pl, off) in when r["s"] { nil => {v: nil, next: r["next"]}, b => {v: bytes_to_text_lossy(b), next: r["next"]} }) }
 
-my_bin_row = (pl, cols) => let n = len(cols) in let bm_len = floor((n + 9) / 8) in let bm = bytes_to_ints(bytes_slice(pl, 1, 1 + bm_len)) in when loop_while([0, 1 + bm_len, []], fn(s) => s[0] < n, fn(s) => let col = cols[s[0]] in let bit = s[0] + 2 in let is_null = floor(bm[floor(bit / 8)] / my_bits[bit % 8]) % 2 == 1 in when is_null {
-  true => [s[0] + 1, s[1], flat_map([s[2], [nil]], fn(v) => v)],
-  _ => let r = my_bin_val(pl, s[1], col) in [s[0] + 1, r["next"], flat_map([s[2], [r["v"]]], fn(v) => v)]
-}) { s => s[2] }
+my_bin_row = (pl, cols) => (let n = len(cols) in (let bm_len = floor((n + 9) / 8) in (let bm = bytes_to_ints(bytes_slice(pl, 1, 1 + bm_len)) in when loop_while([0, 1 + bm_len, []], s => (s[0] < n), s => (let col = cols[s[0]] in (let bit = s[0] + 2 in (let is_null = floor(bm[floor(bit / 8)] / my_bits[bit % 8]) % 2 == 1 in when is_null { true => [s[0] + 1, s[1], flat_map([s[2], [nil]], v => (v))], _ => (let r = my_bin_val(pl, s[1], col) in [s[0] + 1, r["next"], flat_map([s[2], [r["v"]]], v => (v))]) })))) { s => s[2] })))
 
-my_read_rows = (h, tmo, cols, binary) => let n = len(cols) in when loop_while([], fn(s) => true, fn(s) => let p = my_read_packet(h, tmo) in let pl = p["payload"] in let first = bytes_to_ints(bytes_slice(pl, 0, 1))[0] in when first == 254 and len(pl) < 9 {
-  true => stop(s),
-  _ => when binary {
-    true => flat_map([s, [my_bin_row(pl, cols)]], fn(v) => v),
-    _ => flat_map([s, [my_text_row(pl, n)]], fn(v) => v)
-  }
-}) { s => s }
+my_read_rows = (h, tmo, cols, binary) => (let n = len(cols) in when loop_while([], s => (true), s => (let p = my_read_packet(h, tmo) in (let pl = p["payload"] in (let first = bytes_to_ints(bytes_slice(pl, 0, 1))[0] in when first == 254 && len(pl) < 9 { true => stop(s), _ => when binary { true => flat_map([s, [my_bin_row(pl, cols)]], v => (v)), _ => flat_map([s, [my_text_row(pl, n)]], v => (v)) } })))) { s => s })
 
-my_read_result = (h, tmo, binary) => when my_read_packet(h, tmo) {
-  p => let pl = p["payload"] in let first = bytes_to_ints(bytes_slice(pl, 0, 1))[0] in when first {
-    0 => my_parse_ok(pl),
-    255 => my_err(pl),
-    _ => let cr = my_lenenc_read(pl, 0) in let n = when cr["n"] { nil => fail("mysql: NULL column count", "mysql"), x => x } in let cols = my_read_cols(h, tmo, n) in let skip = when n > 0 { true => my_read_packet(h, tmo), _ => 0 } in let rows = my_read_rows(h, tmo, cols, binary) in {columns: map(cols, fn(c) => c["name"]), rows: rows, affected: 0, insert_id: 0}
-  }
-}
+my_read_result = (h, tmo, binary) => when my_read_packet(h, tmo) { p => (let pl = p["payload"] in (let first = bytes_to_ints(bytes_slice(pl, 0, 1))[0] in when first { 0 => my_parse_ok(pl), 255 => my_err(pl), _ => (let cr = my_lenenc_read(pl, 0) in (let n = when cr["n"] { nil => fail("mysql: NULL column count", "mysql"), x => x } in (let cols = my_read_cols(h, tmo, n) in (let skip = when n > 0 { true => my_read_packet(h, tmo), _ => 0 } in (let rows = my_read_rows(h, tmo, cols, binary) in {columns: map(cols, c => (c["name"])), rows: rows, affected: 0, insert_id: 0}))))) })) }
 
-mysql_query = (h, sql) => let tmo = 30000 in when my_write_packet(h, 0, bytes_concat(bytes_from_ints([3]), bytes_from_text(sql)), tmo) { _ => my_read_result(h, tmo, false) }
+mysql_query = (h, sql) => (let tmo = 30000 in when my_write_packet(h, 0, bytes_concat(bytes_from_ints([3]), bytes_from_text(sql)), tmo) { _ => my_read_result(h, tmo, false) })
 
-my_null_bitmap = params => let n = len(params) in let nb = floor((n + 7) / 8) in bytes_from_ints(map(range(nb), fn(bi) => fold(range(8), 0, fn(acc, bit) => let i = bi * 8 + bit in when i < n {
-  true => when params[i] { nil => acc + my_bits[bit], _ => acc },
-  _ => acc
-})))
+my_null_bitmap = params => (let n = len(params) in (let nb = floor((n + 7) / 8) in bytes_from_ints(map(range(nb), bi => (fold(range(8), 0, (acc, bit) => (let i = bi * 8 + bit in when i < n { true => when params[i] { nil => acc + my_bits[bit], _ => acc }, _ => acc })))))))
 
-my_param_values = params => fold(params, bytes_from_ints([]), fn(acc, v) => when v {
-  nil => acc,
-  b => bytes_concat(acc, my_lenenc_str(when type(b) { "bytes" => b, _ => bytes_from_text(str(b)) }))
-})
+my_param_values = params => (fold(params, bytes_from_ints([]), (acc, v) => when v { nil => acc, b => bytes_concat(acc, my_lenenc_str(when type(b) { "bytes" => b, _ => bytes_from_text(str(b)) })) }))
 
-mysql_exec = (h, sql, params) => let tmo = 30000 in let ps = my_write_packet(h, 0, bytes_concat(bytes_from_ints([22]), bytes_from_text(sql)), tmo) in let pr = my_read_packet(h, tmo) in let pl = pr["payload"] in let first = bytes_to_ints(bytes_slice(pl, 0, 1))[0] in when first {
-  0 => let stmt_id = my_u32le_at(pl, 1) in let ncols = my_u16le_at(pl, 5) in let nparams = my_u16le_at(pl, 7) in let i1 = when loop_while(0, fn(k) => k < nparams, fn(k) => when my_read_packet(h, tmo) { _ => k + 1 }) { k => k } in let e1 = when nparams > 0 { true => my_read_packet(h, tmo), _ => 0 } in let i2 = when loop_while(0, fn(k) => k < ncols, fn(k) => when my_read_packet(h, tmo) { _ => k + 1 }) { k => k } in let e2 = when ncols > 0 { true => my_read_packet(h, tmo), _ => 0 } in let n = len(params) in let types = my_bcat(map(range(n), fn(k) => bytes_from_ints([253, 0]))) in let body = bytes_concat(bytes_from_ints([23]), bytes_concat(my_u32le(stmt_id), bytes_concat(bytes_from_ints([0]), bytes_concat(my_u32le(1), bytes_concat(my_null_bitmap(params), bytes_concat(bytes_from_ints([1]), bytes_concat(types, my_param_values(params)))))))) in let res = when my_write_packet(h, 0, body, tmo) { _ => my_read_result(h, tmo, true) } in when my_write_packet(h, 0, bytes_concat(bytes_from_ints([25]), my_u32le(stmt_id)), tmo) { _ => res },
-  255 => my_err(pl),
-  _ => fail("mysql: unexpected prepare response " + str(first), "mysql")
-}
+mysql_exec = (h, sql, params) => (let tmo = 30000 in (let ps = my_write_packet(h, 0, bytes_concat(bytes_from_ints([22]), bytes_from_text(sql)), tmo) in (let pr = my_read_packet(h, tmo) in (let pl = pr["payload"] in (let first = bytes_to_ints(bytes_slice(pl, 0, 1))[0] in when first { 0 => (let stmt_id = my_u32le_at(pl, 1) in (let ncols = my_u16le_at(pl, 5) in (let nparams = my_u16le_at(pl, 7) in (let i1 = when loop_while(0, k => (k < nparams), k => when my_read_packet(h, tmo) { _ => k + 1 }) { k => k } in (let e1 = when nparams > 0 { true => my_read_packet(h, tmo), _ => 0 } in (let i2 = when loop_while(0, k => (k < ncols), k => when my_read_packet(h, tmo) { _ => k + 1 }) { k => k } in (let e2 = when ncols > 0 { true => my_read_packet(h, tmo), _ => 0 } in (let n = len(params) in (let types = my_bcat(map(range(n), k => (bytes_from_ints([253, 0])))) in (let body = bytes_concat(bytes_from_ints([23]), bytes_concat(my_u32le(stmt_id), bytes_concat(bytes_from_ints([0]), bytes_concat(my_u32le(1), bytes_concat(my_null_bitmap(params), bytes_concat(bytes_from_ints([1]), bytes_concat(types, my_param_values(params)))))))) in (let res = when my_write_packet(h, 0, body, tmo) { _ => my_read_result(h, tmo, true) } in when my_write_packet(h, 0, bytes_concat(bytes_from_ints([25]), my_u32le(stmt_id)), tmo) { _ => res }))))))))))), 255 => my_err(pl), _ => fail("mysql: unexpected prepare response " + str(first), "mysql") })))))
 
 mysql_close = h => when net_write(h, bytes_from_ints([1, 0, 0, 0, 1]), {timeout_ms: 5000}) { _ => net_close(h) }
 
@@ -226,53 +109,24 @@ mysql_close = h => when net_write(h, bytes_from_ints([1, 0, 0, 0, 1]), {timeout_
 # mysql_pool(cfg) -> {channel, size, cfg}    cfg["pool_size"] (default 4) connections opened up front
 #   Prefer mysql_pool_with(pool, fn(conn) => ...) — returns the connection even when the callback
 #   raises, and re-raises the error as E_MYSQL. Or use mysql_pool_acquire / mysql_pool_release.
-mysql_pool = cfg => let n = when cfg["pool_size"] { nil => 4, p => p } in let n = when n < 1 { true => fail("mysql: pool_size must be >= 1", "mysql"), _ => n } in let ch = channel(n) in let opened = map(range(n), fn(k) => mysql_connect(cfg)) in let queued = fold(opened, 0, fn(acc, c) => when send(ch, c) { _ => acc + 1 }) in {channel: ch, size: queued, cfg: cfg}
+mysql_pool = cfg => (let n = when cfg["pool_size"] { nil => 4, p => p } in (let n = when n < 1 { true => fail("mysql: pool_size must be >= 1", "mysql"), _ => n } in (let ch = channel(n) in (let opened = map(range(n), k => (mysql_connect(cfg))) in (let queued = fold(opened, 0, (acc, c) => when send(ch, c) { _ => acc + 1 }) in {channel: ch, size: queued, cfg: cfg})))))
 
-mysql_pool_acquire = pool => when recv(pool["channel"]) {
-  {value: c} => c,
-  nil => fail("mysql: pool is closed", "mysql")
-}
+mysql_pool_acquire = pool => when recv(pool["channel"]) { {value: c} => c, nil => fail("mysql: pool is closed", "mysql") }
 
 mysql_pool_release = (pool, c) => when send(pool["channel"], c) { _ => true }
 
-mysql_pool_with = (pool, f) => let c = mysql_pool_acquire(pool) in let r = attempt(fn() => {ok: true, value: f(c)}, e => {ok: false, error: e}) in let rel = mysql_pool_release(pool, c) in when r {
-  {ok: true, value: v} => v,
-  {ok: false, error: e} => fail(e["msg"], "mysql")
-}
+mysql_pool_with = (pool, f) => (let c = mysql_pool_acquire(pool) in (let r = attempt(fn() => ({ok: true, value: f(c)}), e => ({ok: false, error: e})) in (let rel = mysql_pool_release(pool, c) in when r { {ok: true, value: v} => v, {ok: false, error: e} => fail(e["msg"], "mysql") })))
 
-mysql_pool_close = pool => let ch = pool["channel"] in when close(ch) { _ => loop_while(0, fn(k) => true, fn(k) => when recv(ch) {
-  {value: c} => when mysql_close(c) { _ => k + 1 },
-  nil => stop(k)
-}) }
+mysql_pool_close = pool => (let ch = pool["channel"] in when close(ch) { _ => loop_while(0, k => (true), k => when recv(ch) { {value: c} => when mysql_close(c) { _ => k + 1 }, nil => stop(k) }) })
 
 # ---- migrations ----
 # Split a SQL script into statements on top-level ';' (single/double/backtick quotes and
 # backslash escapes are respected). Useful because COM_QUERY runs one statement at a time.
-my_split_sql = sql => let xs = bytes_to_ints(bytes_from_text(sql)) in when loop_while([0, 0, [], []], fn(s) => s[0] < len(xs), fn(s) => let c = xs[s[0]] in let q = s[1] in when q {
-  0 => when c {
-    39 => [s[0] + 1, 39, flat_map([s[2], [39]], fn(v) => v), s[3]],
-    34 => [s[0] + 1, 34, flat_map([s[2], [34]], fn(v) => v), s[3]],
-    96 => [s[0] + 1, 96, flat_map([s[2], [96]], fn(v) => v), s[3]],
-    59 => let st = trim(bytes_to_text(bytes_from_ints(s[2]))) in [s[0] + 1, 0, [], when len(st) > 0 { true => flat_map([s[3], [st]], fn(v) => v), _ => s[3] }],
-    _ => [s[0] + 1, 0, flat_map([s[2], [c]], fn(v) => v), s[3]]
-  },
-  _ => when c == q {
-    true => [s[0] + 1, 0, flat_map([s[2], [c]], fn(v) => v), s[3]],
-    _ => when c == 92 and q != 96 {
-      true => [s[0] + 2, q, flat_map([s[2], when s[0] + 1 < len(xs) { true => [92, xs[s[0] + 1]], _ => [92] }], fn(v) => v), s[3]],
-      _ => [s[0] + 1, q, flat_map([s[2], [c]], fn(v) => v), s[3]]
-    }
-  }
-}) { s => let tail = trim(bytes_to_text(bytes_from_ints(s[2]))) in when len(tail) > 0 { true => flat_map([s[3], [tail]], fn(v) => v), _ => s[3] } }
+my_split_sql = sql => (let xs = bytes_to_ints(bytes_from_text(sql)) in when loop_while([0, 0, [], []], s => (s[0] < len(xs)), s => (let c = xs[s[0]] in (let q = s[1] in when q { 0 => when c { 39 => [s[0] + 1, 39, flat_map([s[2], [39]], v => (v)), s[3]], 34 => [s[0] + 1, 34, flat_map([s[2], [34]], v => (v)), s[3]], 96 => [s[0] + 1, 96, flat_map([s[2], [96]], v => (v)), s[3]], 59 => (let st = trim(bytes_to_text(bytes_from_ints(s[2]))) in [s[0] + 1, 0, [], when len(st) > 0 { true => flat_map([s[3], [st]], v => (v)), _ => s[3] }]), _ => [s[0] + 1, 0, flat_map([s[2], [c]], v => (v)), s[3]] }, _ => when c == q { true => [s[0] + 1, 0, flat_map([s[2], [c]], v => (v)), s[3]], _ => when c == 92 && q != 96 { true => [s[0] + 2, q, flat_map([s[2], when s[0] + 1 < len(xs) { true => [92, xs[s[0] + 1]], _ => [92] }], v => (v)), s[3]], _ => [s[0] + 1, q, flat_map([s[2], [c]], v => (v)), s[3]] } } }))) { s => (let tail = trim(bytes_to_text(bytes_from_ints(s[2]))) in when len(tail) > 0 { true => flat_map([s[3], [tail]], v => (v)), _ => s[3] }) })
 
 # mysql_migrate(h, dir) -> list of versions applied by this call (file names minus ".sql", lexical order).
 # *.sql files are split into statements (my_split_sql) and run in order; the version is recorded in
 # schema_migrations only after every statement succeeded (BEGIN/COMMIT; note MySQL DDL implicitly
 # commits, so a partially applied DDL file may need manual cleanup before retrying). A failing file
 # raises E_MYSQL and is not recorded, so the next call retries it.
-mysql_migrate = (h, dir) => let q = sql => mysql_query(h, sql) in when q("CREATE TABLE IF NOT EXISTS schema_migrations (version varchar(255) PRIMARY KEY, applied_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP)") {
-  _ => let applied = map(q("SELECT version FROM schema_migrations ORDER BY version")["rows"], fn(row) => row[0]) in let files = filter(list_dir(dir), fn(name) => endswith(name, ".sql")) in let pending = filter(files, fn(name) => when any(applied, fn(v) => v == replace(name, ".sql", "")) { true => false, _ => true }) in fold(pending, [], fn(acc, name) => let version = replace(name, ".sql", "") in let stmts = my_split_sql(read_file(join_path(dir, name))) in let step = attempt(fn() => let b0 = q("BEGIN") in let rs = when len(stmts) == 0 { true => [], _ => seq(map(stmts, fn(st) => fn() => q(st))) } in let ins = mysql_exec(h, "INSERT INTO schema_migrations (version) VALUES (?)", [version]) in q("COMMIT"), e => {ok: false, error: e}) in when step {
-    {ok: false, error: e} => when attempt(fn() => q("ROLLBACK"), _ => "rollback-failed") { _ => fail("mysql: migration " + name + " failed: " + e["msg"], "mysql") },
-    _ => flat_map([acc, [version]], fn(v) => v)
-  })
-}
+mysql_migrate = (h, dir) => (let q = sql => (mysql_query(h, sql)) in when q("CREATE TABLE IF NOT EXISTS schema_migrations (version varchar(255) PRIMARY KEY, applied_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP)") { _ => (let applied = map(q("SELECT version FROM schema_migrations ORDER BY version")["rows"], row => (row[0])) in (let files = filter(list_dir(dir), name => (endswith(name, ".sql"))) in (let pending = filter(files, name => when any(applied, v => (v == replace(name, ".sql", ""))) { true => false, _ => true }) in fold(pending, [], (acc, name) => (let version = replace(name, ".sql", "") in (let stmts = my_split_sql(read_file(join_path(dir, name))) in (let step = attempt(fn() => (let b0 = q("BEGIN") in (let rs = when len(stmts) == 0 { true => [], _ => seq(map(stmts, st => (fn() => (q(st))))) } in (let ins = mysql_exec(h, "INSERT INTO schema_migrations (version) VALUES (?)", [version]) in q("COMMIT")))), e => ({ok: false, error: e})) in when step { {ok: false, error: e} => when attempt(fn() => (q("ROLLBACK")), _ => ("rollback-failed")) { _ => fail("mysql: migration " + name + " failed: " + e["msg"], "mysql") }, _ => flat_map([acc, [version]], v => (v)) }))))))) })

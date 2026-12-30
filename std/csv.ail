@@ -7,7 +7,7 @@
 # Mirrors the builtin csv_parse / csv_records / csv_write (opts: {header, delimiter, types, trim}).
 # Errors are `fail(..., "csv")` → E_CSV, catchable with attempt.
 
-csv_app = (xs, v) => flat_map([xs, [v]], x => x)
+csv_app = (xs, v) => (flat_map([xs, [v]], x => (x)))
 
 csv_opt = (opts, k, d) => when has(opts, k) { true => get(opts, k), _ => d }
 
@@ -15,114 +15,50 @@ csv_fin_row = (rows, row) => when row { [""] => rows, _ => vec_push(rows, row) }
 
 # ---------------- raw scanner: text -> list of rows (list of strings) ----------------
 
-csv_raw = (text, delim) => let bs = bytes_from_text(text) in let n = len(bs) in let d = bytes_from_text(delim)[0] in let i0 = when n >= 3 and bs[0] == 239 and bs[1] == 187 and bs[2] == 191 { true => 3, _ => 0 } in when loop_while([vec_new(), [], buf_new(0), i0, false, false], fn(st) => st[3] < n, fn(st) => when st {
-  [rows, row, field, i, iq, aq] => when [iq, aq] {
-    [true, _] => when bs[i] {
-      34 => when i + 1 < n and bs[i + 1] == 34 {
-        true => when buf_push(field, 34) { _ => [rows, row, field, i + 2, true, false] },
-        _ => [rows, row, field, i + 1, false, true]
-      },
-      c => when buf_push(field, c) { _ => [rows, row, field, i + 1, true, false] }
-    },
-    [false, true] => when bs[i] {
-      x if x == d => [rows, csv_app(row, bytes_to_text(buf_to_bytes(field))), buf_new(0), i + 1, false, false],
-      13 => [csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), [], buf_new(0), when i + 1 < n and bs[i + 1] == 10 { true => i + 2, _ => i + 1 }, false, false],
-      10 => [csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), [], buf_new(0), i + 1, false, false],
-      32 => [rows, row, field, i + 1, false, true],
-      9 => [rows, row, field, i + 1, false, true],
-      c => fail("csv: unexpected character after closing quote", "csv")
-    },
-    _ => when bs[i] {
-      34 => when len(buf_to_bytes(field)) == 0 { true => [rows, row, field, i + 1, true, false], _ => fail("csv: unexpected quote in unquoted field", "csv") },
-      x if x == d => [rows, csv_app(row, bytes_to_text(buf_to_bytes(field))), buf_new(0), i + 1, false, false],
-      13 => [csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), [], buf_new(0), when i + 1 < n and bs[i + 1] == 10 { true => i + 2, _ => i + 1 }, false, false],
-      10 => [csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), [], buf_new(0), i + 1, false, false],
-      c => when buf_push(field, c) { _ => [rows, row, field, i + 1, false, false] }
-    }
-  }
-}) {
-  [rows, row, field, i, iq, aq] => when iq {
-    true => fail("csv: unclosed quoted field", "csv"),
-    _ => vec_to_list(when aq or len(buf_to_bytes(field)) > 0 or len(row) > 0 {
-      true => csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))),
-      _ => rows
-    })
-  }
-}
+csv_raw = (text, delim) => (let bs = bytes_from_text(text) in (let n = len(bs) in (let d = bytes_from_text(delim)[0] in (let i0 = when n >= 3 && bs[0] == 239 && bs[1] == 187 && bs[2] == 191 { true => 3, _ => 0 } in when loop_while([vec_new(), [], buf_new(0), i0, false, false], st => (st[3] < n), st => when st { [rows, row, field, i, iq, aq] => when [iq, aq] { [true, _] => when bs[i] { 34 => when i + 1 < n && bs[i + 1] == 34 { true => when buf_push(field, 34) { _ => [rows, row, field, i + 2, true, false] }, _ => [rows, row, field, i + 1, false, true] }, c => when buf_push(field, c) { _ => [rows, row, field, i + 1, true, false] } }, [false, true] => when bs[i] { x if x == d => [rows, csv_app(row, bytes_to_text(buf_to_bytes(field))), buf_new(0), i + 1, false, false], 13 => [csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), [], buf_new(0), when i + 1 < n && bs[i + 1] == 10 { true => i + 2, _ => i + 1 }, false, false], 10 => [csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), [], buf_new(0), i + 1, false, false], 32 => [rows, row, field, i + 1, false, true], 9 => [rows, row, field, i + 1, false, true], c => fail("csv: unexpected character after closing quote", "csv") }, _ => when bs[i] { 34 => when len(buf_to_bytes(field)) == 0 { true => [rows, row, field, i + 1, true, false], _ => fail("csv: unexpected quote in unquoted field", "csv") }, x if x == d => [rows, csv_app(row, bytes_to_text(buf_to_bytes(field))), buf_new(0), i + 1, false, false], 13 => [csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), [], buf_new(0), when i + 1 < n && bs[i + 1] == 10 { true => i + 2, _ => i + 1 }, false, false], 10 => [csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), [], buf_new(0), i + 1, false, false], c => when buf_push(field, c) { _ => [rows, row, field, i + 1, false, false] } } } }) { [rows, row, field, i, iq, aq] => when iq { true => fail("csv: unclosed quoted field", "csv"), _ => vec_to_list(when aq || len(buf_to_bytes(field)) > 0 || len(row) > 0 { true => csv_fin_row(rows, csv_app(row, bytes_to_text(buf_to_bytes(field)))), _ => rows }) } }))))
 
 # ---------------- typed cells (opts.types = true) ----------------
 
-csv_digit = c => c >= 48 and c <= 57
+csv_digit = c => (c >= 48 && c <= 57)
 
-csv_int_ok = s => let bs = bytes_from_text(s) in let st = when len(bs) > 0 and bs[0] == 45 { true => 1, _ => 0 } in when len(bs) > st { true => loop_while(st, fn(i) => i < len(bs) and csv_digit(bs[i]), fn(i) => i + 1) == len(bs), _ => false }
+csv_int_ok = s => (let bs = bytes_from_text(s) in (let st = when len(bs) > 0 && bs[0] == 45 { true => 1, _ => 0 } in when len(bs) > st { true => loop_while(st, i => (i < len(bs) && csv_digit(bs[i])), i => (i + 1)) == len(bs), _ => false }))
 
-csv_float_ok = s => (contains(s, ".") or contains(s, "e") or contains(s, "E")) and not contains(s, " ")
+csv_float_ok = s => ((contains(s, ".") || contains(s, "e") || contains(s, "E")) && !contains(s, " "))
 
-csv_float = s => let neg = startswith(s, "-") in let body = when neg { true => bytes_to_text(bytes_slice(bytes_from_text(s), 1)), _ => s } in let ep = split(body, "e") in let ep2 = when len(ep) > 1 { true => ep, _ => split(body, "E") } in let base = ep2[0] in let exp = when len(ep2) > 1 { true => int(ep2[1]), _ => 0 } in let fp = split(base, ".") in let ip = fp[0] in let ipv = when ip == "" { true => 0, _ => int(ip) } in let frac = when len(fp) > 1 { true => fp[1], _ => "" } in let digits = len(frac) in let fracv = when digits > 0 { true => int(frac) / pow(10, digits), _ => 0 } in let scaled = (ipv + fracv) * pow(10, exp) in when neg { true => 0 - scaled, _ => scaled }
+csv_float = s => (let neg = startswith(s, "-") in (let body = when neg { true => bytes_to_text(bytes_slice(bytes_from_text(s), 1)), _ => s } in (let ep = split(body, "e") in (let ep2 = when len(ep) > 1 { true => ep, _ => split(body, "E") } in (let base = ep2[0] in (let exp = when len(ep2) > 1 { true => int(ep2[1]), _ => 0 } in (let fp = split(base, ".") in (let ip = fp[0] in (let ipv = when ip == "" { true => 0, _ => int(ip) } in (let frac = when len(fp) > 1 { true => fp[1], _ => "" } in (let digits = len(frac) in (let fracv = when digits > 0 { true => int(frac) / pow(10, digits), _ => 0 } in (let scaled = (ipv + fracv) * pow(10, exp) in when neg { true => 0 - scaled, _ => scaled })))))))))))))
 
-csv_float_safe = x => when attempt(fn() => csv_float(x), e => nil) { v => when v { nil => x, _ => v } }
+csv_float_safe = x => when attempt(fn() => (csv_float(x)), e => (nil)) { v => when v { nil => x, _ => v } }
 
-csv_typed = s => when s {
-  "" => nil,
-  "true" => true,
-  "false" => false,
-  x => when csv_int_ok(x) { true => int(x), _ => when csv_float_ok(x) { true => csv_float_safe(x), _ => x } }
-}
+csv_typed = s => when s { "" => nil, "true" => true, "false" => false, x => when csv_int_ok(x) { true => int(x), _ => when csv_float_ok(x) { true => csv_float_safe(x), _ => x } } }
 
-csv_conv = (s, do_trim, types) => let t = when do_trim { true => trim(s), _ => s } in when types { true => csv_typed(t), _ => t }
+csv_conv = (s, do_trim, types) => (let t = when do_trim { true => trim(s), _ => s } in when types { true => csv_typed(t), _ => t })
 
 # ---------------- public API ----------------
 
-csv_table = (text, opts) => let delim = csv_opt(opts, "delimiter", ",") in let header = csv_opt(opts, "header", true) in let types = csv_opt(opts, "types", false) in let do_trim = csv_opt(opts, "trim", false) in let raw = csv_raw(text, delim) in when len(raw) == 0 {
-  true => {headers: [], rows: []},
-  _ => when header {
-    true => {headers: map(raw[0], fn(h) => when do_trim { true => trim(h), _ => h }), rows: map(filter(range(len(raw)), fn(i) => i > 0), fn(i) => map(raw[i], fn(c) => csv_conv(c, do_trim, types)))},
-    _ => {headers: [], rows: map(raw, fn(r) => map(r, fn(c) => csv_conv(c, do_trim, types)))}
-  }
-}
+csv_table = (text, opts) => (let delim = csv_opt(opts, "delimiter", ",") in (let header = csv_opt(opts, "header", true) in (let types = csv_opt(opts, "types", false) in (let do_trim = csv_opt(opts, "trim", false) in (let raw = csv_raw(text, delim) in when len(raw) == 0 { true => {headers: [], rows: []}, _ => when header { true => {headers: map(raw[0], h => when do_trim { true => trim(h), _ => h }), rows: map(filter(range(len(raw)), i => (i > 0)), i => (map(raw[i], c => (csv_conv(c, do_trim, types)))))}, _ => {headers: [], rows: map(raw, r => (map(r, c => (csv_conv(c, do_trim, types)))))} } })))))
 
-csv_parse = text => csv_table(text, {})
+csv_parse = text => (csv_table(text, {}))
 
-csv_parse_opts = (text, opts) => csv_table(text, opts)
+csv_parse_opts = (text, opts) => (csv_table(text, opts))
 
-csv_row_map = (hs, r) => when len(r) > len(hs) {
-  true => fail("csv_records: row has more fields than header", "csv"),
-  _ => when loop_while([{}, 0], fn(st) => st[1] < len(hs), fn(st) => when st {
-    [m, i] => when put(m, hs[i], when i < len(r) { true => r[i], _ => nil }) { m2 => [m2, i + 1] }
-  }) { [m, _] => m }
-}
+csv_row_map = (hs, r) => when len(r) > len(hs) { true => fail("csv_records: row has more fields than header", "csv"), _ => when loop_while([{}, 0], st => (st[1] < len(hs)), st => when st { [m, i] => when put(m, hs[i], when i < len(r) { true => r[i], _ => nil }) { m2 => [m2, i + 1] } }) { [m, _] => m } }
 
-csv_records = text => csv_records_opts(text, {})
+csv_records = text => (csv_records_opts(text, {}))
 
-csv_records_opts = (text, opts) => when csv_table(text, opts) {
-  t => when get(t, "headers") { hs => when get(t, "rows") { rs => map(rs, fn(r) => csv_row_map(hs, r)) } }
-}
+csv_records_opts = (text, opts) => when csv_table(text, opts) { t => when get(t, "headers") { hs => when get(t, "rows") { rs => map(rs, r => (csv_row_map(hs, r))) } } }
 
 # ---------------- writer ----------------
 
-csv_cell_text = v => when type(v) {
-  "string" => v,
-  "nil" => "",
-  "bool" => when v { true => "true", _ => "false" },
-  "number" => str(v),
-  _ => json(v)
-}
+csv_cell_text = v => when type(v) { "string" => v, "nil" => "", "bool" => when v { true => "true", _ => "false" }, "number" => str(v), _ => json(v) }
 
-csv_quote = (s, delim) => when contains(s, delim) or contains(s, "\"") or contains(s, "\n") or contains(s, "\r") { true => "\"" + replace(s, "\"", "\"\"") + "\"", _ => s }
+csv_quote = (s, delim) => when contains(s, delim) || contains(s, "\"") || contains(s, "\n") || contains(s, "\r") { true => "\"" + replace(s, "\"", "\"\"") + "\"", _ => s }
 
-csv_line = (cells, delim) => join(delim, cells) + "\n"
+csv_line = (cells, delim) => (join(delim, cells) + "\n")
 
-csv_write = rows => csv_write_opts(rows, {})
+csv_write = rows => (csv_write_opts(rows, {}))
 
-csv_write_opts = (rows, opts) => let delim = csv_opt(opts, "delimiter", ",") in when len(rows) == 0 { true => "", _ => when all(rows, fn(r) => type(r) == "map") {
-  true => csv_write_maps(rows, opts, delim),
-  _ => csv_write_lists(rows, opts, delim)
-} }
+csv_write_opts = (rows, opts) => (let delim = csv_opt(opts, "delimiter", ",") in when len(rows) == 0 { true => "", _ => when all(rows, r => (type(r) == "map")) { true => csv_write_maps(rows, opts, delim), _ => csv_write_lists(rows, opts, delim) } })
 
-csv_write_maps = (rows, opts, delim) => let hm = when has(opts, "header") { true => get(opts, "header"), _ => nil } in let headers = when hm { h if type(h) == "list" => h, _ => keys(rows[0]) } in let head = when hm == false or len(headers) == 0 { true => "", _ => csv_line(map(headers, fn(h) => csv_quote(h, delim)), delim) } in head + when loop_while(["", 0], fn(st) => st[1] < len(rows), fn(st) => when st {
-  [out, i] => when out + csv_line(map(headers, fn(h) => csv_quote(csv_cell_text(get(rows[i], h)), delim)), delim) { o2 => [o2, i + 1] }
-}) { [out, _] => out }
+csv_write_maps = (rows, opts, delim) => (let hm = when has(opts, "header") { true => get(opts, "header"), _ => nil } in (let headers = when hm { h if type(h) == "list" => h, _ => keys(rows[0]) } in (let head = when hm == false || len(headers) == 0 { true => "", _ => csv_line(map(headers, h => (csv_quote(h, delim))), delim) } in head + (when loop_while(["", 0], st => (st[1] < len(rows)), st => when st { [out, i] => when out + csv_line(map(headers, h => (csv_quote(csv_cell_text(get(rows[i], h)), delim))), delim) { o2 => [o2, i + 1] } }) { [out, _] => out }))))
 
-csv_write_lists = (rows, opts, delim) => let hm = when has(opts, "header") { true => get(opts, "header"), _ => nil } in let head = when hm { hs if type(hs) == "list" => csv_line(map(hs, fn(h) => csv_quote(when type(h) == "string" { true => h, _ => "" }, delim)), delim), _ => "" } in head + when loop_while(["", 0], fn(st) => st[1] < len(rows), fn(st) => when st {
-  [out, i] => when out + csv_line(map(rows[i], fn(x) => csv_quote(csv_cell_text(x), delim)), delim) { o2 => [o2, i + 1] }
-}) { [out, _] => out }
+csv_write_lists = (rows, opts, delim) => (let hm = when has(opts, "header") { true => get(opts, "header"), _ => nil } in (let head = when hm { hs if type(hs) == "list" => csv_line(map(hs, h => (csv_quote(when type(h) == "string" { true => h, _ => "" }, delim))), delim), _ => "" } in head + (when loop_while(["", 0], st => (st[1] < len(rows)), st => when st { [out, i] => when out + csv_line(map(rows[i], x => (csv_quote(csv_cell_text(x), delim))), delim) { o2 => [o2, i + 1] } }) { [out, _] => out })))

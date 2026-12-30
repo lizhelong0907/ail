@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Tooling
+- `ail fmt` now preserves source comments (full-line comments stay above their statement, trailing
+  comments stay inline), keeps one blank line where the source had a blank line between statements,
+  and prints minimal parentheses by operator precedence instead of parenthesising every binary
+  expression. Accepts several files and directories (`std/`, `examples/` are canonical again);
+  CI gates `ail fmt --check std examples`.
+- `ail check` accepts several files and directories, keeps the single-file JSON shape and gains a
+  `warnings` array; multi-file output is `{"ok":…,"files":[…]}`. Advisory lint `W_UNUSED` reports
+  unused lambda parameters, `let` bindings and `when` pattern binds without failing the check.
+
+### AOT / build
+- `ail build` probes `rustc` (or `$AIL_RUSTC`) before writing anything and fails with an `E_AOT`
+  message naming the install hint (rustup.rs), `AIL_RUSTC`, and the `--emit-rs` escape hatch.
+
+### Runtime performance
+- Shared process-wide worker pool (`eval::par`, std-only) for parallel plan layers and `gather` in
+  both interpreter and generated AOT code; nested parallelism falls back to scoped threads so the
+  pool cannot deadlock. A panicking worker becomes `E_RUNTIME` instead of a process panic.
+- `map(list, x => {fields})` builds one flat `Recs` table; `fold` over `Recs` folds a numeric
+  column directly. `xs = map(range(0,1000000), i => str(i)); rows = map(xs, s => {v: s, n: len(s)});
+  fold(rows, 0, (acc, r) => acc + r["n"])`: interpreter 0.44 s → 0.24 s, AOT 0.26 s → 0.24 s.
+
+
 ## 0.1.0 — AIL prototype
 
 ### Dual-use apps (human + AI)

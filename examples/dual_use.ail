@@ -7,52 +7,12 @@
 #   ail build examples/dual_use.ail -o textkit && ./textkit --json slug '{"text": "Hello AIL"}'
 use "std/app" as app
 
-spec = {
-  name: "textkit",
-  version: "0.1.0",
-  description: "Tiny text toolkit: line/word/char counts and URL slugs.",
-  actions: [
-    {
-      name: "stats",
-      description: "Count lines, words and characters in text",
-      inputSchema: {
-        type: "object",
-        properties: {text: {type: "string", description: "Input text"}},
-        required: ["text"]
-      }
-    },
-    {
-      name: "slug",
-      description: "Turn a title into a lowercase URL slug",
-      inputSchema: {
-        type: "object",
-        properties: {text: {type: "string", description: "Title text"}},
-        required: ["text"]
-      }
-    }
-  ]
-}
+spec = {name: "textkit", version: "0.1.0", description: "Tiny text toolkit: line/word/char counts and URL slugs.", actions: [{name: "stats", description: "Count lines, words and characters in text", inputSchema: {type: "object", properties: {text: {type: "string", description: "Input text"}}, required: ["text"]}}, {name: "slug", description: "Turn a title into a lowercase URL slug", inputSchema: {type: "object", properties: {text: {type: "string", description: "Title text"}}, required: ["text"]}}]}
 
-text_of = payload => when payload {
-  m: map => when type(get_or(m, "text", nil)) {
-    "string" => m["text"],
-    _ => fail("payload must be {\"text\": \"...\"}", "args")
-  },
-  _ => fail("payload must be {\"text\": \"...\"}", "args")
-}
+text_of = payload => when payload { m: map => when type(get_or(m, "text", nil)) { "string" => m["text"], _ => fail("payload must be {\"text\": \"...\"}", "args") }, _ => fail("payload must be {\"text\": \"...\"}", "args") }
 
-words_of = text => filter(split(trim(text), " "), fn(w) => len(w) > 0)
+words_of = text => (filter(split(trim(text), " "), w => (len(w) > 0)))
 
-dispatch = (action, payload) => when action {
-  "stats" => (
-    let t = text_of(payload) in
-    {lines: len(split(t, "\n")), words: len(words_of(t)), chars: len(t)}
-  ),
-  "slug" => (
-    let t = lower(trim(text_of(payload))) in
-    replace(replace(t, " ", "-"), "_", "-")
-  ),
-  _ => fail("unknown action: " + str(action), "args")
-}
+dispatch = (action, payload) => when action { "stats" => (let t = text_of(payload) in {lines: len(split(t, "\n")), words: len(words_of(t)), chars: len(t)}), "slug" => (let t = lower(trim(text_of(payload))) in replace(replace(t, " ", "-"), "_", "-")), _ => fail("unknown action: " + str(action), "args") }
 
-app::app_main(spec, dispatch)
+_1 = app::app_main(spec, dispatch)

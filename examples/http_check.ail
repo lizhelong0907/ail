@@ -3,4 +3,4 @@
 r = sh("curl -fsSL --max-time 10 https://example.com")
 ok_status = verify(r["code"] == 0, "curl failed: " + r["err"])
 has_html = verify(contains(r["out"], "<html"), "response is not HTML")
-report = write_file("/tmp/ail-http-report.json", json({bytes: len(r["out"]), ok: r["code"] == 0}))
+report = write_file("/tmp/ail-http-report.json", json({"bytes": len(r["out"]), ok: r["code"] == 0}))

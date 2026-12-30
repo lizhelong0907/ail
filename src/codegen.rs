@@ -2276,11 +2276,10 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
             }
         } else {
             let vars: Vec<String> = layer.iter().map(|i| format!("__r_{i}")).collect();
-            let tuple_ty = format!("({})", vec!["(Value, u128)"; vars.len()].join(", "));
             let out_ty = format!("({})", vec!["Value"; layer.len()].join(", "));
             let mut lb = String::new();
             lb.push_str(&format!(
-                "    let ({}) = std::thread::scope(|__scope_{layer_idx}| -> Result<{tuple_ty}, eval::AilError> {{\n",
+                "    let ({}) = {{ let __jobs: Vec<Box<dyn FnOnce() -> Result<(Value, u128), eval::AilError> + Send + 'static>> = vec![\n",
                 vars.join(", ")
             ));
             let mut spawned = Vec::new();
@@ -2307,13 +2306,19 @@ pub fn generate(plan: &Plan, holes: &HashMap<String, Value>, sandbox_policy: Opt
                     ),
                     None => String::new(),
                 };
+                let dep_clones: String = deps.iter().map(|(_, v)| format!("let {v} = {v}.clone(); ")).collect();
                 lb.push_str(&format!(
-                    "        let {handle} = __scope_{layer_idx}.spawn(|| -> Result<(Value, u128), eval::AilError> {{ let __t = std::time::Instant::now(); let __v: Value = node_{idx}(holes{args}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?; {checks}Ok((__v, __t.elapsed().as_millis())) }});\n"
+                    "        Box::new({{ let __holes = holes.clone(); {dep_clones} move || -> Result<(Value, u128), eval::AilError> {{ let __t = std::time::Instant::now(); let __v: Value = node_{idx}(&__holes{args}).map_err(|e: eval::AilError| e.with_line({line}).with_deps({dcode}.clone()))?; {checks}Ok((__v, __t.elapsed().as_millis())) }} }}),\n"
                 ));
                 spawned.push(handle);
             }
-            let joined = spawned.iter().map(|h| format!("{h}.join().unwrap()?")).collect::<Vec<_>>().join(", ");
-            lb.push_str(&format!("        Ok(({joined}))\n    }})?;\n"));
+            lb.push_str("    ];\n    let mut __res = eval::par::run(__jobs).into_iter();\n");
+            for var in &vars {
+                lb.push_str(&format!(
+                    "    let {var} = __res.next().unwrap_or(None).ok_or_else(|| eval::AilError::new(\"E_RUNTIME\", \"parallel layer worker panicked\"))??;\n"
+                ));
+            }
+            lb.push_str(&format!("    ({})\n}};\n", vars.join(", ")));
             let mut outs: Vec<String> = Vec::new();
             for &idx in layer {
                 let node = &plan.nodes[idx];

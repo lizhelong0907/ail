@@ -27,6 +27,9 @@ jobs:
         run: |
           sudo timeout 180 apt-get update
           sudo timeout 300 apt-get install -y --no-install-recommends ffmpeg libmp3lame0 libopus0 libvorbis0a libvorbisenc2 libwebp7
+      - name: Formatting gate
+        if: ${{ !contains(github.event.head_commit.message || '', '[quick]') }}
+        run: ./target/release/ail fmt --check std examples
       - name: Unit tests
         run: cargo test --release --bin ail -- --test-threads=4
       - name: Integration tests (CLI)

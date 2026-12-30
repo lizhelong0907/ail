@@ -19,167 +19,26 @@
 #   dispatch = (action, payload) => when action { "add" => (payload["n"] + 1), _ => fail("unknown action " + str(action), "args") }
 #   app::app_main(spec, dispatch)
 
-app_manifest = spec => when spec {
-  m: map => merge(m, {
-    format: "ail.manifest.v1",
-    name: str(get_or(m, "name", "app")),
-    version: str(get_or(m, "version", "0.1.0")),
-    description: str(get_or(m, "description", "")),
-    actions: get_or(m, "actions", [])
-  }),
-  _ => fail("app_main: spec must be a map", "args")
-}
+app_manifest = spec => when spec { m: map => merge(m, {format: "ail.manifest.v1", name: str(get_or(m, "name", "app")), version: str(get_or(m, "version", "0.1.0")), description: str(get_or(m, "description", "")), actions: get_or(m, "actions", [])}), _ => fail("app_main: spec must be a map", "args") }
 
-app_describe = spec => json(app_manifest(spec))
+app_describe = spec => (json(app_manifest(spec)))
 
-app_usage = spec => (
-  let m = app_manifest(spec) in
-  let acts = get_or(m, "actions", []) in
-  let lines = map(acts, a => "  " + str(get_or(a, "name", "?")) + "  " + str(get_or(a, "description", ""))) in
-  "usage: " + str(m["name"]) + " --describe | --json <action> [payload-json] | --mcp | <action> [payload-json]"
-    + when len(lines) > 0 { true => "\nactions:\n" + join("\n", lines), false => "" }
-)
+app_usage = spec => (let m = app_manifest(spec) in (let acts = get_or(m, "actions", []) in (let lines = map(acts, a => ("  " + str(get_or(a, "name", "?")) + "  " + str(get_or(a, "description", "")))) in "usage: " + str(m["name"]) + " --describe | --json <action> [payload-json] | --mcp | <action> [payload-json]" + (when len(lines) > 0 { true => "\nactions:\n" + join("\n", lines), false => "" }))))
 
-_app_exit_code = e => when str(get_or(e, "code", "")) {
-  "E_VERIFY" => 10,
-  "E_CONTRACT" => 10,
-  "E_STATIC" => 15,
-  "E_EFFECT" => 15,
-  _ => 13
-}
+_app_exit_code = e => when str(get_or(e, "code", "")) { "E_VERIFY" => 10, "E_CONTRACT" => 10, "E_STATIC" => 15, "E_EFFECT" => 15, _ => 13 }
 
-_app_json_payload = raw => when raw == nil {
-  true => nil,
-  false => attempt(fn() => parse_json(raw), e => fail("invalid payload JSON: " + str(get_or(e, "msg", raw)), "args"))
-}
+_app_json_payload = raw => when raw == nil { true => nil, false => attempt(fn() => (parse_json(raw)), e => (fail("invalid payload JSON: " + str(get_or(e, "msg", raw)), "args"))) }
 
-_app_human_payload = raw => when raw == nil {
-  true => nil,
-  false => attempt(fn() => parse_json(raw), e => raw)
-}
+_app_human_payload = raw => when raw == nil { true => nil, false => attempt(fn() => (parse_json(raw)), e => (raw)) }
 
-_app_print_result = r => when type(r) {
-  "string" => print(r),
-  "nil" => print(""),
-  _ => print(json(r))
-}
+_app_print_result = r => when type(r) { "string" => print(r), "nil" => print(""), _ => print(json(r)) }
 
-_app_tool_list = manifest => map(get_or(manifest, "actions", []), a => {
-  name: str(get_or(a, "name", "")),
-  description: str(get_or(a, "description", "")),
-  inputSchema: get_or(a, "inputSchema", {type: "object", properties: {}, additionalProperties: true})
-})
+_app_tool_list = manifest => (map(get_or(manifest, "actions", []), a => ({name: str(get_or(a, "name", "")), description: str(get_or(a, "description", "")), inputSchema: get_or(a, "inputSchema", {type: "object", properties: {}, additionalProperties: true})})))
 
-_app_mcp_tool_result = v => (
-  let text = when type(v) { "string" => v, _ => json(v) } in
-  let base = {content: [{type: "text", text: text}], isError: false} in
-  when type(v) == "map" { true => put(base, "structuredContent", v), false => base }
-)
+_app_mcp_tool_result = v => (let text = when type(v) { "string" => v, _ => json(v) } in (let base = {content: [{type: "text", text: text}], isError: false} in when type(v) == "map" { true => put(base, "structuredContent", v), false => base }))
 
-_app_mcp_handle = (manifest, dispatch, line) => (
-  let req = attempt(fn() => parse_json(line), e => nil) in
-  when type(req) != "map" {
-    true => {jsonrpc: "2.0", id: nil, error: {code: -32700, message: "parse error"}},
-    false => (
-      let method = str(get_or(req, "method", "")) in
-      let id = get_or(req, "id", nil) in
-      when id == nil {
-        true => nil,
-        false => (
-          let params = get_or(req, "params", {}) in
-          let result = when method {
-            "initialize" => (
-              let pv = when type(params) == "map" { true => str(get_or(params, "protocolVersion", "2024-11-05")), false => "2024-11-05" } in
-              {protocolVersion: pv, capabilities: {tools: {listChanged: false}}, serverInfo: {name: str(manifest["name"]), version: str(manifest["version"])}}
-            ),
-            "ping" => {},
-            "tools/list" => {tools: _app_tool_list(manifest)},
-            "resources/list" => {resources: []},
-            "prompts/list" => {prompts: []},
-            "tools/call" => (
-              let pm = when type(params) == "map" { true => params, false => {} } in
-              let tname = str(get_or(pm, "name", "")) in
-              let args = get_or(pm, "arguments", {}) in
-              let wrapped = attempt(fn() => {ok: true, value: dispatch(tname, args)}, e => {ok: false, error: e}) in
-              when wrapped["ok"] {
-                true => _app_mcp_tool_result(wrapped["value"]),
-                false => {content: [{type: "text", text: json(wrapped["error"])}], isError: true}
-              }
-            ),
-            _ => nil
-          } in
-          when result == nil {
-            true => {jsonrpc: "2.0", id: id, error: {code: -32601, message: "method not found: " + method}},
-            false => {jsonrpc: "2.0", id: id, result: result}
-          }
-        )
-      }
-    )
-  }
-)
+_app_mcp_handle = (manifest, dispatch, line) => (let req = attempt(fn() => (parse_json(line)), e => (nil)) in when type(req) != "map" { true => {jsonrpc: "2.0", id: nil, error: {code: -32700, message: "parse error"}}, false => (let method = str(get_or(req, "method", "")) in (let id = get_or(req, "id", nil) in when id == nil { true => nil, false => (let params = get_or(req, "params", {}) in (let result = when method { "initialize" => (let pv = when type(params) == "map" { true => str(get_or(params, "protocolVersion", "2024-11-05")), false => "2024-11-05" } in {protocolVersion: pv, capabilities: {tools: {listChanged: false}}, serverInfo: {name: str(manifest["name"]), version: str(manifest["version"])}}), "ping" => {}, "tools/list" => {tools: _app_tool_list(manifest)}, "resources/list" => {resources: []}, "prompts/list" => {prompts: []}, "tools/call" => (let pm = when type(params) == "map" { true => params, false => {} } in (let tname = str(get_or(pm, "name", "")) in (let args = get_or(pm, "arguments", {}) in (let wrapped = attempt(fn() => ({ok: true, value: dispatch(tname, args)}), e => ({ok: false, error: e})) in when wrapped["ok"] { true => _app_mcp_tool_result(wrapped["value"]), false => {content: [{type: "text", text: json(wrapped["error"])}], isError: true} })))), _ => nil } in when result == nil { true => {jsonrpc: "2.0", id: id, error: {code: -32601, message: "method not found: " + method}}, false => {jsonrpc: "2.0", id: id, result: result} })) })) })
 
-app_mcp_serve = (spec, dispatch) => (
-  let manifest = app_manifest(spec) in
-  loop_while(true, fn(s) => s, fn(s) => (
-    let line = read_line() in
-    when line == nil {
-      true => stop(nil),
-      false => (
-        let resp = _app_mcp_handle(manifest, dispatch, line) in
-        when resp == nil { true => true, false => (let _ = print(json(resp)) in true) }
-      )
-    }
-  ))
-)
+app_mcp_serve = (spec, dispatch) => (let manifest = app_manifest(spec) in loop_while(true, s => (s), s => (let line = read_line() in when line == nil { true => stop(nil), false => (let resp = _app_mcp_handle(manifest, dispatch, line) in when resp == nil { true => true, false => (let _ = print(json(resp)) in true) }) })))
 
-app_main = (spec, dispatch) => (
-  let manifest = app_manifest(spec) in
-  let av = args() in
-  let argv = when av { xs: list => xs, _ => [] } in
-  let first = when len(argv) > 0 { true => argv[0], false => "" } in
-  when first == "--describe" or first == "--manifest" {
-    true => print(json(manifest)),
-    false => when first == "--mcp" {
-      true => app_mcp_serve(spec, dispatch),
-      false => when first == "--help" or first == "-h" or first == "" {
-      true => print(app_usage(manifest)),
-      false => when first == "--json" {
-        true => (
-          let action = when len(argv) > 1 { true => argv[1], false => "" } in
-          when action == "" {
-            true => (
-              let _ = print(json({ok: false, error: {code: "E_ARGS", msg: "--json requires <action> [payload-json]"}})) in
-              exit(13)
-            ),
-            false => (
-              let raw = when len(argv) > 2 { true => argv[2], false => nil } in
-              let wrapped = attempt(fn() => {ok: true, value: dispatch(action, _app_json_payload(raw))}, e => {ok: false, error: e}) in
-              when wrapped["ok"] {
-                true => print(attempt(fn() => json({ok: true, result: wrapped["value"]}), e => json({ok: false, error: e}))),
-                false => (
-                  let err = wrapped["error"] in
-                  let _ = print(json({ok: false, error: err})) in
-                  exit(_app_exit_code(err))
-                )
-              }
-            )
-          }
-        ),
-        false => (
-          let raw = when len(argv) > 1 { true => argv[1], false => nil } in
-          let payload = _app_human_payload(raw) in
-          let wrapped = attempt(fn() => {ok: true, value: dispatch(first, payload)}, e => {ok: false, error: e}) in
-          when wrapped["ok"] {
-            true => _app_print_result(wrapped["value"]),
-            false => (
-              let err = wrapped["error"] in
-              let _ = eprint(json({ok: false, error: err})) in
-              exit(_app_exit_code(err))
-            )
-          }
-        )
-      }
-    }
-  }
-  }
-)
+app_main = (spec, dispatch) => (let manifest = app_manifest(spec) in (let av = args() in (let argv = when av { xs: list => xs, _ => [] } in (let first = when len(argv) > 0 { true => argv[0], false => "" } in when first == "--describe" || first == "--manifest" { true => print(json(manifest)), false => when first == "--mcp" { true => app_mcp_serve(spec, dispatch), false => when first == "--help" || first == "-h" || first == "" { true => print(app_usage(manifest)), false => when first == "--json" { true => (let action = when len(argv) > 1 { true => argv[1], false => "" } in when action == "" { true => (let _ = print(json({ok: false, error: {code: "E_ARGS", msg: "--json requires <action> [payload-json]"}})) in exit(13)), false => (let raw = when len(argv) > 2 { true => argv[2], false => nil } in (let wrapped = attempt(fn() => ({ok: true, value: dispatch(action, _app_json_payload(raw))}), e => ({ok: false, error: e})) in when wrapped["ok"] { true => print(attempt(fn() => (json({ok: true, result: wrapped["value"]})), e => (json({ok: false, error: e})))), false => (let err = wrapped["error"] in (let _ = print(json({ok: false, error: err})) in exit(_app_exit_code(err)))) })) }), false => (let raw = when len(argv) > 1 { true => argv[1], false => nil } in (let payload = _app_human_payload(raw) in (let wrapped = attempt(fn() => ({ok: true, value: dispatch(first, payload)}), e => ({ok: false, error: e})) in when wrapped["ok"] { true => _app_print_result(wrapped["value"]), false => (let err = wrapped["error"] in (let _ = eprint(json({ok: false, error: err})) in exit(_app_exit_code(err)))) }))) } } } }))))

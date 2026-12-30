@@ -33,237 +33,63 @@
 
 # ---------------- byte / encoding helpers ----------------
 
-ssh_u32 = n => bytes_from_ints([floor(n / 16777216) % 256, floor(n / 65536) % 256, floor(n / 256) % 256, n % 256])
-ssh_u64 = n => bytes_concat(ssh_u32(floor(n / 4294967296)), ssh_u32(n % 4294967296))
-ssh_rd_u32 = (b, off) => when bytes_to_ints(bytes_slice(b, off, off + 4)) {
-  [a, c, d, e] => [a * 16777216 + c * 65536 + d * 256 + e, off + 4]
-}
-ssh_rd_u64 = (b, off) => when ssh_rd_u32(b, off) {
-  [hi, o1] => when ssh_rd_u32(b, o1) { [lo, o2] => [hi * 4294967296 + lo, o2] }
-}
-ssh_u8 = n => bytes_from_ints([n])
+ssh_u32 = n => (bytes_from_ints([floor(n / 16777216) % 256, floor(n / 65536) % 256, floor(n / 256) % 256, n % 256]))
+ssh_u64 = n => (bytes_concat(ssh_u32(floor(n / 4294967296)), ssh_u32(n % 4294967296)))
+ssh_rd_u32 = (b, off) => when bytes_to_ints(bytes_slice(b, off, off + 4)) { [a, c, d, e] => [a * 16777216 + c * 65536 + d * 256 + e, off + 4] }
+ssh_rd_u64 = (b, off) => when ssh_rd_u32(b, off) { [hi, o1] => when ssh_rd_u32(b, o1) { [lo, o2] => [hi * 4294967296 + lo, o2] } }
+ssh_u8 = n => (bytes_from_ints([n]))
 ssh_rd_u8 = (b, off) => when bytes_to_ints(bytes_slice(b, off, off + 1)) { [v] => [v, off + 1] }
 ssh_byte_at = (b, i) => when bytes_to_ints(bytes_slice(b, i, i + 1)) { [v] => v }
-ssh_str = b => bytes_concat(ssh_u32(len(b)), b)
+ssh_str = b => (bytes_concat(ssh_u32(len(b)), b))
 ssh_rd_str = (b, off) => when ssh_rd_u32(b, off) { [n, o1] => [bytes_slice(b, o1, o1 + n), o1 + n] }
 ssh_bool = x => when x { true => ssh_u8(1), _ => ssh_u8(0) }
-ssh_zeros = n => bytes_from_ints(map(range(n), fn(_k) => 0))
-ssh_hex = h => hex_decode_bytes(h)
-ssh_be64 = b => when bytes_to_ints(b) {
-  [a, c, d, e, f, g, h, i] => a * 72057594037927936 + c * 281474976710656 + d * 1099511627776 + e * 4294967296 + f * 16777216 + g * 65536 + h * 256 + i
-}
+ssh_zeros = n => (bytes_from_ints(map(range(n), _k => (0))))
+ssh_hex = h => (hex_decode_bytes(h))
+ssh_be64 = b => when bytes_to_ints(b) { [a, c, d, e, f, g, h, i] => a * 72057594037927936 + c * 281474976710656 + d * 1099511627776 + e * 4294967296 + f * 16777216 + g * 65536 + h * 256 + i }
 ssh_opt = (m, k, d) => when get_or(m, k, nil) { nil => d, v => v }
 ssh_names = s => when bytes_to_text_lossy(s) { "" => [], t => split(t, ",") }
-ssh_has = (xs, x) => fold(xs, false, fn(acc, v) => acc or v == x)
-ssh_pick = (ours, theirs) => when fold_while(ours, "", fn(acc, a) => when acc {
-  "" => when ssh_has(theirs, a) { true => stop(a), _ => acc },
-  _ => stop(acc)
-}) { "" => nil, x => x }
-ssh_pick_req = (ours, theirs, what) => when ssh_pick(ours, theirs) {
-  nil => fail("ssh: no common " + what + " algorithm", "ssh"),
-  x => x
-}
-ssh_rd_namelists = (b, off, n) => when n {
-  0 => [[], off],
-  _ => when ssh_rd_str(b, off) { [s, o1] => when ssh_rd_namelists(b, o1, n - 1) {
-    [rest, o2] => [flat_map([[s], rest], fn(x) => x), o2]
-  } }
-}
-ssh_buf_add = (b, data) => fold(bytes_to_ints(data), b, fn(acc, c) => let _ = buf_push(acc, c) in acc)
+ssh_has = (xs, x) => (fold(xs, false, (acc, v) => (acc || v == x)))
+ssh_pick = (ours, theirs) => when fold_while(ours, "", (acc, a) => when acc { "" => when ssh_has(theirs, a) { true => stop(a), _ => acc }, _ => stop(acc) }) { "" => nil, x => x }
+ssh_pick_req = (ours, theirs, what) => when ssh_pick(ours, theirs) { nil => fail("ssh: no common " + what + " algorithm", "ssh"), x => x }
+ssh_rd_namelists = (b, off, n) => when n { 0 => [[], off], _ => when ssh_rd_str(b, off) { [s, o1] => when ssh_rd_namelists(b, o1, n - 1) { [rest, o2] => [flat_map([[s], rest], x => (x)), o2] } } }
+ssh_buf_add = (b, data) => (fold(bytes_to_ints(data), b, (acc, c) => (let _ = buf_push(acc, c) in acc)))
 
 # mpint: minimal big-endian two's complement with a leading zero when the high bit is set.
-ssh_mpint_body = bs => (let ints = bytes_to_ints(bs) in let n = len(ints) in when n {
-  0 => bytes_from_ints([]),
-  _ => (let i = loop_while(0, fn(i) => i < n - 1 and ints[i] == 0, fn(i) => i + 1) in
-    when ints[i] {
-      0 => bytes_from_ints([]),
-      b => (let body = bytes_slice(bs, i, n) in
-        when b >= 128 { true => bytes_concat(ssh_u8(0), body), _ => body })
-    })
-})
-ssh_mpint = bs => ssh_str(ssh_mpint_body(bs))
-ssh_rd_mpint = (b, off) => when ssh_rd_str(b, off) { [raw, o1] =>
-  when len(raw) {
-    0 => [bytes_from_ints([]), o1],
-    _ => (let ints = bytes_to_ints(raw) in
-      let i = loop_while(0, fn(i) => i < len(ints) - 1 and ints[i] == 0, fn(i) => i + 1) in
-      [bytes_slice(raw, i, len(raw)), o1])
-  }
-}
+ssh_mpint_body = bs => (let ints = bytes_to_ints(bs) in (let n = len(ints) in when n { 0 => bytes_from_ints([]), _ => (let i = loop_while(0, i => (i < n - 1 && ints[i] == 0), i => (i + 1)) in when ints[i] { 0 => bytes_from_ints([]), b => (let body = bytes_slice(bs, i, n) in when b >= 128 { true => bytes_concat(ssh_u8(0), body), _ => body }) }) }))
+ssh_mpint = bs => (ssh_str(ssh_mpint_body(bs)))
+ssh_rd_mpint = (b, off) => when ssh_rd_str(b, off) { [raw, o1] => when len(raw) { 0 => [bytes_from_ints([]), o1], _ => (let ints = bytes_to_ints(raw) in (let i = loop_while(0, i => (i < len(ints) - 1 && ints[i] == 0), i => (i + 1)) in [bytes_slice(raw, i, len(raw)), o1])) } }
 
 # ---------------- OpenSSH key / host key helpers ----------------
 
-ssh_ed25519_pub_from_blob = blob => when ssh_rd_str(blob, 0) {
-  [alg, o1] => when bytes_to_text_lossy(alg) {
-    "ssh-ed25519" => when ssh_rd_str(blob, o1) { [pk, _o2] => when len(pk) { 32 => pk, _ => nil } },
-    _ => nil
-  }
-}
+ssh_ed25519_pub_from_blob = blob => when ssh_rd_str(blob, 0) { [alg, o1] => when bytes_to_text_lossy(alg) { "ssh-ed25519" => when ssh_rd_str(blob, o1) { [pk, _o2] => when len(pk) { 32 => pk, _ => nil } }, _ => nil } }
 
-ssh_key_blob_from_line = line => (let parts = filter(split(trim(line), " "), fn(x) => len(x) > 0) in
-  when len(parts) {
-    n if n >= 2 => attempt(fn() => b64_decode_bytes(parts[1]), _e => nil),
-    _ => nil
-  })
+ssh_key_blob_from_line = line => (let parts = filter(split(trim(line), " "), x => (len(x) > 0)) in when len(parts) { n if n >= 2 => attempt(fn() => (b64_decode_bytes(parts[1])), _e => (nil)), _ => nil })
 
-ssh_pem_body = text => join("", filter(split(text, "\n"), fn(l) => not startswith(l, "-----") and len(trim(l)) > 0))
+ssh_pem_body = text => (join("", filter(split(text, "\n"), l => (!startswith(l, "-----") && len(trim(l)) > 0))))
 
 # Parse an unencrypted OpenSSH private key file: returns {seed: bytes32, pub: bytes32}.
-ssh_openssh_key = text => (
-  let b = attempt(fn() => b64_decode_bytes(trim(ssh_pem_body(text))), _e => fail("ssh: private key is not valid base64", "ssh")) in
-  when bytes_to_text_lossy(bytes_slice(b, 0, 14)) {
-    "openssh-key-v1" => (
-      let r1 = ssh_rd_str(b, 15) in let cipher = r1[0] in let o1 = r1[1] in
-      let r2 = ssh_rd_str(b, o1) in let o2 = r2[1] in
-      let r3 = ssh_rd_str(b, o2) in let o3 = r3[1] in
-      let r4 = ssh_rd_u32(b, o3) in let o4 = r4[1] in
-      let r5 = ssh_rd_str(b, o4) in let o5 = r5[1] in
-      let r6 = ssh_rd_str(b, o5) in let priv = r6[0] in
-      when bytes_to_text_lossy(cipher) {
-        "none" => (
-          let p1 = ssh_rd_str(priv, 8) in let ktype = p1[0] in let off1 = p1[1] in
-          let p2 = ssh_rd_str(priv, off1) in let off2 = p2[1] in
-          let p3 = ssh_rd_str(priv, off2) in let sk = p3[0] in
-          when bytes_to_text_lossy(ktype) {
-            "ssh-ed25519" => when len(sk) {
-              64 => {seed: bytes_slice(sk, 0, 32), pub: bytes_slice(sk, 32, 64)},
-              _ => fail("ssh: bad ed25519 private key length", "ssh")
-            },
-            _ => fail("ssh: unsupported private key type " + bytes_to_text_lossy(ktype), "ssh")
-          }),
-        _ => fail("ssh: encrypted private keys are not supported (generate with ssh-keygen -N '')", "ssh")
-      }),
-    _ => fail("ssh: not an OpenSSH private key (ssh-ed25519 keys are supported)", "ssh")
-  })
+ssh_openssh_key = text => (let b = attempt(fn() => (b64_decode_bytes(trim(ssh_pem_body(text)))), _e => (fail("ssh: private key is not valid base64", "ssh"))) in when bytes_to_text_lossy(bytes_slice(b, 0, 14)) { "openssh-key-v1" => (let r1 = ssh_rd_str(b, 15) in (let cipher = r1[0] in (let o1 = r1[1] in (let r2 = ssh_rd_str(b, o1) in (let o2 = r2[1] in (let r3 = ssh_rd_str(b, o2) in (let o3 = r3[1] in (let r4 = ssh_rd_u32(b, o3) in (let o4 = r4[1] in (let r5 = ssh_rd_str(b, o4) in (let o5 = r5[1] in (let r6 = ssh_rd_str(b, o5) in (let priv = r6[0] in when bytes_to_text_lossy(cipher) { "none" => (let p1 = ssh_rd_str(priv, 8) in (let ktype = p1[0] in (let off1 = p1[1] in (let p2 = ssh_rd_str(priv, off1) in (let off2 = p2[1] in (let p3 = ssh_rd_str(priv, off2) in (let sk = p3[0] in when bytes_to_text_lossy(ktype) { "ssh-ed25519" => when len(sk) { 64 => {seed: bytes_slice(sk, 0, 32), pub: bytes_slice(sk, 32, 64)}, _ => fail("ssh: bad ed25519 private key length", "ssh") }, _ => fail("ssh: unsupported private key type " + bytes_to_text_lossy(ktype), "ssh") }))))))), _ => fail("ssh: encrypted private keys are not supported (generate with ssh-keygen -N '')", "ssh") }))))))))))))), _ => fail("ssh: not an OpenSSH private key (ssh-ed25519 keys are supported)", "ssh") })
 
 # ---------------- cipher layer ----------------
 
-ssh_cipher_key_len = name => when name {
-  "chacha20-poly1305@openssh.com" => 64,
-  "aes128-gcm@openssh.com" => 16,
-  "aes256-gcm@openssh.com" => 32,
-  "none" => 0,
-  _ => fail("ssh: unsupported cipher " + name, "ssh")
-}
-ssh_cipher_iv_len = name => when name {
-  "aes128-gcm@openssh.com" => 12,
-  "aes256-gcm@openssh.com" => 12,
-  _ => 0
-}
-ssh_cipher_block = name => when name {
-  "aes128-gcm@openssh.com" => 16,
-  "aes256-gcm@openssh.com" => 16,
-  _ => 8
-}
-ssh_new_cipher = (name, key, iv) => when name {
-  "none" => {kind: "none", name: "none"},
-  "chacha20-poly1305@openssh.com" => {kind: "chacha", name: name, key: key},
-  _ => (let r1 = ssh_rd_u32(iv, 4) in let r2 = ssh_rd_u32(iv, 8) in
-    {kind: "gcm", name: name, key: key, fixed: bytes_slice(iv, 0, 4), counter: {hi: r1[0], lo: r2[0]}})
-}
-ssh_gcm_nonce = c => (let ct = c["counter"] in
-  bytes_concat(bytes_concat(c["fixed"], ssh_u32(ct["hi"])), ssh_u32(ct["lo"])))
-ssh_gcm_bump = c => (let ct = c["counter"] in let lo = ct["lo"] + 1 in
-  when lo > 4294967295 {
-    true => put(c, "counter", {hi: ct["hi"] + 1, lo: 0}),
-    _ => put(c, "counter", {hi: ct["hi"], lo: lo})
-  })
+ssh_cipher_key_len = name => when name { "chacha20-poly1305@openssh.com" => 64, "aes128-gcm@openssh.com" => 16, "aes256-gcm@openssh.com" => 32, "none" => 0, _ => fail("ssh: unsupported cipher " + name, "ssh") }
+ssh_cipher_iv_len = name => when name { "aes128-gcm@openssh.com" => 12, "aes256-gcm@openssh.com" => 12, _ => 0 }
+ssh_cipher_block = name => when name { "aes128-gcm@openssh.com" => 16, "aes256-gcm@openssh.com" => 16, _ => 8 }
+ssh_new_cipher = (name, key, iv) => when name { "none" => {kind: "none", name: "none"}, "chacha20-poly1305@openssh.com" => {kind: "chacha", name: name, key: key}, _ => (let r1 = ssh_rd_u32(iv, 4) in (let r2 = ssh_rd_u32(iv, 8) in {kind: "gcm", name: name, key: key, fixed: bytes_slice(iv, 0, 4), counter: {hi: r1[0], lo: r2[0]}})) }
+ssh_gcm_nonce = c => (let ct = c["counter"] in bytes_concat(bytes_concat(c["fixed"], ssh_u32(ct["hi"])), ssh_u32(ct["lo"])))
+ssh_gcm_bump = c => (let ct = c["counter"] in (let lo = ct["lo"] + 1 in when lo > 4294967295 { true => put(c, "counter", {hi: ct["hi"] + 1, lo: 0}), _ => put(c, "counter", {hi: ct["hi"], lo: lo}) }))
 
-ssh_try_read_n = (h, n, tmo) => attempt(fn() => net_read_exact(h, n, {timeout_ms: tmo}), _e => nil)
-ssh_must_read = (h, n, tmo) => when ssh_try_read_n(h, n, tmo) {
-  nil => fail("ssh: connection closed or read timed out", "ssh"),
-  b => b
-}
-ssh_net_write = (h, data, tmo) => attempt(fn() => net_write(h, data, {timeout_ms: tmo}), e => fail("ssh: write failed: " + e["msg"], "ssh"))
+ssh_try_read_n = (h, n, tmo) => (attempt(fn() => (net_read_exact(h, n, {timeout_ms: tmo})), _e => (nil)))
+ssh_must_read = (h, n, tmo) => when ssh_try_read_n(h, n, tmo) { nil => fail("ssh: connection closed or read timed out", "ssh"), b => b }
+ssh_net_write = (h, data, tmo) => (attempt(fn() => (net_write(h, data, {timeout_ms: tmo})), e => (fail("ssh: write failed: " + e["msg"], "ssh"))))
 
-ssh_finish_read = (ctx, plaintext, seq) => (
-  let padn = ssh_byte_at(plaintext, 0) in
-  let payload = bytes_slice(plaintext, 1, len(plaintext) - padn) in
-  let _ = dict_set(ctx, "rx_seq", seq + 1) in payload)
+ssh_finish_read = (ctx, plaintext, seq) => (let padn = ssh_byte_at(plaintext, 0) in (let payload = bytes_slice(plaintext, 1, len(plaintext) - padn) in (let _ = dict_set(ctx, "rx_seq", seq + 1) in payload)))
 
-ssh_read_packet = ctx => (
-  let h = dict_get(ctx, "tcp") in let tmo = dict_get(ctx, "tmo") in
-  let c = dict_get(ctx, "rx") in let seq = dict_get(ctx, "rx_seq") in
-  let head = ssh_must_read(h, 4, tmo) in
-  when c["kind"] {
-    "none" => when ssh_rd_u32(head, 0) { [plen, _o] =>
-      (
-       let body = ssh_must_read(h, plen, tmo) in
-       ssh_finish_read(ctx, body, seq))
-    },
-    "chacha" => (
-      let k = c["key"] in let kp = bytes_slice(k, 0, 32) in let kl = bytes_slice(k, 32, 64) in
-      let nonce = bytes_concat(bytes_from_ints([0, 0, 0, 0]), ssh_u64(seq)) in
-      let len4 = chacha20_xor(kl, nonce, head, 0) in
-      when ssh_rd_u32(len4, 0) { [plen, _o] =>
-        (
-         let rest = ssh_must_read(h, plen + 16, tmo) in
-         let ct = bytes_slice(rest, 0, plen) in
-         let tag = bytes_slice(rest, plen, plen + 16) in
-         let pk = chacha20_xor(kp, nonce, ssh_zeros(32), 0) in
-         let want = poly1305(pk, bytes_concat(head, ct)) in
-         when ct_equal(want, tag) {
-           true => (let pt = chacha20_xor(kp, nonce, ct, 1) in ssh_finish_read(ctx, pt, seq)),
-           _ => fail("ssh: packet authentication failed", "ssh")
-         })
-      }),
-    _ => (
-      let nonce = ssh_gcm_nonce(c) in
-      when ssh_rd_u32(head, 0) { [plen, _o] =>
-        (let rest = ssh_must_read(h, plen + 16, tmo) in
-         let ct = bytes_slice(rest, 0, plen) in
-         let tag = bytes_slice(rest, plen, plen + 16) in
-         let pt = attempt(fn() => aes_gcm_decrypt(c["key"], nonce, ct, tag, head), _e => nil) in
-         when type(pt) {
-           "nil" => fail("ssh: packet authentication failed", "ssh"),
-           _ => (let _ = dict_set(ctx, "rx", ssh_gcm_bump(c)) in
-             ssh_finish_read(ctx, pt, seq))
-         })
-      })
-  })
+ssh_read_packet = ctx => (let h = dict_get(ctx, "tcp") in (let tmo = dict_get(ctx, "tmo") in (let c = dict_get(ctx, "rx") in (let seq = dict_get(ctx, "rx_seq") in (let head = ssh_must_read(h, 4, tmo) in when c["kind"] { "none" => when ssh_rd_u32(head, 0) { [plen, _o] => (let body = ssh_must_read(h, plen, tmo) in ssh_finish_read(ctx, body, seq)) }, "chacha" => (let k = c["key"] in (let kp = bytes_slice(k, 0, 32) in (let kl = bytes_slice(k, 32, 64) in (let nonce = bytes_concat(bytes_from_ints([0, 0, 0, 0]), ssh_u64(seq)) in (let len4 = chacha20_xor(kl, nonce, head, 0) in when ssh_rd_u32(len4, 0) { [plen, _o] => (let rest = ssh_must_read(h, plen + 16, tmo) in (let ct = bytes_slice(rest, 0, plen) in (let tag = bytes_slice(rest, plen, plen + 16) in (let pk = chacha20_xor(kp, nonce, ssh_zeros(32), 0) in (let want = poly1305(pk, bytes_concat(head, ct)) in when ct_equal(want, tag) { true => (let pt = chacha20_xor(kp, nonce, ct, 1) in ssh_finish_read(ctx, pt, seq)), _ => fail("ssh: packet authentication failed", "ssh") }))))) }))))), _ => (let nonce = ssh_gcm_nonce(c) in when ssh_rd_u32(head, 0) { [plen, _o] => (let rest = ssh_must_read(h, plen + 16, tmo) in (let ct = bytes_slice(rest, 0, plen) in (let tag = bytes_slice(rest, plen, plen + 16) in (let pt = attempt(fn() => (aes_gcm_decrypt(c["key"], nonce, ct, tag, head)), _e => (nil)) in when type(pt) { "nil" => fail("ssh: packet authentication failed", "ssh"), _ => (let _ = dict_set(ctx, "rx", ssh_gcm_bump(c)) in ssh_finish_read(ctx, pt, seq)) })))) }) })))))
 
-ssh_write_packet = (ctx, payload) => (
-  let h = dict_get(ctx, "tcp") in let tmo = dict_get(ctx, "tmo") in
-  let c = dict_get(ctx, "tx") in let seq = dict_get(ctx, "tx_seq") in
-  let block = ssh_cipher_block(c["name"]) in
-  let base = when c["kind"] { "none" => 5, _ => 1 } in
-  let pad = block - ((len(payload) + base) % block) in
-  let padn = when pad < 4 { true => pad + block, _ => pad } in
-  let plaintext = bytes_concat(bytes_concat(ssh_u8(padn), payload), random_bytes(padn)) in
-  let plen = len(plaintext) in
-  when c["kind"] {
-    "none" => (
-      let _ = ssh_net_write(h, bytes_concat(ssh_u32(plen), plaintext), tmo) in
-      dict_set(ctx, "tx_seq", seq + 1)),
-    "chacha" => (
-      let k = c["key"] in let kp = bytes_slice(k, 0, 32) in let kl = bytes_slice(k, 32, 64) in
-      let nonce = bytes_concat(bytes_from_ints([0, 0, 0, 0]), ssh_u64(seq)) in
-      let len4 = chacha20_xor(kl, nonce, ssh_u32(plen), 0) in
-      let pk = chacha20_xor(kp, nonce, ssh_zeros(32), 0) in
-      let ct = chacha20_xor(kp, nonce, plaintext, 1) in
-      let tag = poly1305(pk, bytes_concat(len4, ct)) in
-      let _ = ssh_net_write(h, bytes_concat(bytes_concat(len4, ct), tag), tmo) in
-      dict_set(ctx, "tx_seq", seq + 1)),
-    _ => (
-      let nonce = ssh_gcm_nonce(c) in
-      let enc = aes_gcm_encrypt(c["key"], plaintext, {nonce: nonce, aad: ssh_u32(plen)}) in
-      let wire = bytes_concat(bytes_concat(ssh_u32(plen), enc["ciphertext"]), enc["tag"]) in
-      let _ = ssh_net_write(h, wire, tmo) in
-      let _ = dict_set(ctx, "tx", ssh_gcm_bump(c)) in
-      dict_set(ctx, "tx_seq", seq + 1))
-  })
+ssh_write_packet = (ctx, payload) => (let h = dict_get(ctx, "tcp") in (let tmo = dict_get(ctx, "tmo") in (let c = dict_get(ctx, "tx") in (let seq = dict_get(ctx, "tx_seq") in (let block = ssh_cipher_block(c["name"]) in (let base = when c["kind"] { "none" => 5, _ => 1 } in (let pad = block - (len(payload) + base) % block in (let padn = when pad < 4 { true => pad + block, _ => pad } in (let plaintext = bytes_concat(bytes_concat(ssh_u8(padn), payload), random_bytes(padn)) in (let plen = len(plaintext) in when c["kind"] { "none" => (let _ = ssh_net_write(h, bytes_concat(ssh_u32(plen), plaintext), tmo) in dict_set(ctx, "tx_seq", seq + 1)), "chacha" => (let k = c["key"] in (let kp = bytes_slice(k, 0, 32) in (let kl = bytes_slice(k, 32, 64) in (let nonce = bytes_concat(bytes_from_ints([0, 0, 0, 0]), ssh_u64(seq)) in (let len4 = chacha20_xor(kl, nonce, ssh_u32(plen), 0) in (let pk = chacha20_xor(kp, nonce, ssh_zeros(32), 0) in (let ct = chacha20_xor(kp, nonce, plaintext, 1) in (let tag = poly1305(pk, bytes_concat(len4, ct)) in (let _ = ssh_net_write(h, bytes_concat(bytes_concat(len4, ct), tag), tmo) in dict_set(ctx, "tx_seq", seq + 1)))))))))), _ => (let nonce = ssh_gcm_nonce(c) in (let enc = aes_gcm_encrypt(c["key"], plaintext, {nonce: nonce, aad: ssh_u32(plen)}) in (let wire = bytes_concat(bytes_concat(ssh_u32(plen), enc["ciphertext"]), enc["tag"]) in (let _ = ssh_net_write(h, wire, tmo) in (let _ = dict_set(ctx, "tx", ssh_gcm_bump(c)) in dict_set(ctx, "tx_seq", seq + 1)))))) }))))))))))
 
-ssh_kdf = (kstr, hstr, sid, letter, need) => (
-  let k1 = ssh_hex(sha256(bytes_concat(bytes_concat(bytes_concat(kstr, hstr), ssh_u8(letter)), sid))) in
-  let out = when need {
-    n if n <= 32 => k1,
-    _ => (let k2 = ssh_hex(sha256(bytes_concat(bytes_concat(kstr, hstr), k1))) in
-      when need {
-        n if n <= 64 => bytes_concat(k1, k2),
-        _ => bytes_concat(bytes_concat(k1, k2), ssh_hex(sha256(bytes_concat(bytes_concat(bytes_concat(kstr, hstr), k1), k2))))
-      })
-  } in
-  bytes_slice(out, 0, need))
+ssh_kdf = (kstr, hstr, sid, letter, need) => (let k1 = ssh_hex(sha256(bytes_concat(bytes_concat(bytes_concat(kstr, hstr), ssh_u8(letter)), sid))) in (let out = when need { n if n <= 32 => k1, _ => (let k2 = ssh_hex(sha256(bytes_concat(bytes_concat(kstr, hstr), k1))) in when need { n if n <= 64 => bytes_concat(k1, k2), _ => bytes_concat(bytes_concat(k1, k2), ssh_hex(sha256(bytes_concat(bytes_concat(bytes_concat(kstr, hstr), k1), k2)))) }) } in bytes_slice(out, 0, need)))
 
 ssh_hello = bytes_from_ints([0, 0, 0, 0])
 
@@ -275,730 +101,86 @@ ssh_kex_client_list = "curve25519-sha256,curve25519-sha256@libssh.org"
 ssh_hostkey_client_list = "ssh-ed25519,rsa-sha2-256,ecdsa-sha2-nistp256"
 ssh_macs = "hmac-sha2-256,hmac-sha2-512"
 
-ssh_strs = s => ssh_str(bytes_from_text(s))
+ssh_strs = s => (ssh_str(bytes_from_text(s)))
 
 ssh_strip_cr = s => when endswith(s, "\r") { true => (let b = bytes_from_text(s) in bytes_to_text(bytes_slice(b, 0, len(b) - 1))), _ => s }
 
-ssh_read_line = (h, tmo) => when loop_while(buf_new(0), fn(b) => true, fn(b) => when net_read(h, 1, {timeout_ms: tmo}) {
-  raw => when len(raw) {
-    0 => stop("eof"),
-    _ => when bytes_to_ints(raw) {
-      [10] => stop(bytes_to_text(buf_to_bytes(b))),
-      [c] => continue(buf_push(b, c))
-    }
-  }
-}) { line => line }
+ssh_read_line = (h, tmo) => when loop_while(buf_new(0), b => (true), b => when net_read(h, 1, {timeout_ms: tmo}) { raw => when len(raw) { 0 => stop("eof"), _ => when bytes_to_ints(raw) { [10] => stop(bytes_to_text(buf_to_bytes(b))), [c] => continue(buf_push(b, c)) } } }) { line => line }
 
-ssh_read_ident = (h, tmo) => when ssh_read_line(h, tmo) {
-  "eof" => fail("ssh: connection closed before identification", "ssh"),
-  raw => (let s = ssh_strip_cr(raw) in
-    when startswith(s, "SSH-") { true => s, _ => ssh_read_ident(h, tmo) })
-}
+ssh_read_ident = (h, tmo) => when ssh_read_line(h, tmo) { "eof" => fail("ssh: connection closed before identification", "ssh"), raw => (let s = ssh_strip_cr(raw) in when startswith(s, "SSH-") { true => s, _ => ssh_read_ident(h, tmo) }) }
 
-ssh_kexinit_payload = (kex, hostkey, ciphers, macs) => (
-  let a1 = bytes_concat(ssh_u8(20), random_bytes(16)) in
-  let a2 = bytes_concat(a1, ssh_strs(kex)) in
-  let a3 = bytes_concat(a2, ssh_strs(hostkey)) in
-  let a4 = bytes_concat(a3, ssh_strs(ciphers)) in
-  let a5 = bytes_concat(a4, ssh_strs(ciphers)) in
-  let a6 = bytes_concat(a5, ssh_strs(macs)) in
-  let a7 = bytes_concat(a6, ssh_strs(macs)) in
-  let a8 = bytes_concat(a7, ssh_strs("none")) in
-  let a9 = bytes_concat(a8, ssh_strs("none")) in
-  let a10 = bytes_concat(a9, ssh_strs("")) in
-  let a11 = bytes_concat(a10, ssh_strs("")) in
-  let a12 = bytes_concat(a11, ssh_bool(false)) in
-  bytes_concat(a12, ssh_u32(0)))
+ssh_kexinit_payload = (kex, hostkey, ciphers, macs) => (let a1 = bytes_concat(ssh_u8(20), random_bytes(16)) in (let a2 = bytes_concat(a1, ssh_strs(kex)) in (let a3 = bytes_concat(a2, ssh_strs(hostkey)) in (let a4 = bytes_concat(a3, ssh_strs(ciphers)) in (let a5 = bytes_concat(a4, ssh_strs(ciphers)) in (let a6 = bytes_concat(a5, ssh_strs(macs)) in (let a7 = bytes_concat(a6, ssh_strs(macs)) in (let a8 = bytes_concat(a7, ssh_strs("none")) in (let a9 = bytes_concat(a8, ssh_strs("none")) in (let a10 = bytes_concat(a9, ssh_strs("")) in (let a11 = bytes_concat(a10, ssh_strs("")) in (let a12 = bytes_concat(a11, ssh_bool(false)) in bytes_concat(a12, ssh_u32(0))))))))))))))
 
-ssh_parse_kexinit = payload => (
-  let r = ssh_rd_namelists(payload, 17, 10) in
-  let raw = r[0] in
-  {kex: ssh_names(raw[0]), hostkey: ssh_names(raw[1]), enc_c2s: ssh_names(raw[2]), enc_s2c: ssh_names(raw[3]),
-   mac_c2s: ssh_names(raw[4]), mac_s2c: ssh_names(raw[5]), comp_c2s: ssh_names(raw[6]), comp_s2c: ssh_names(raw[7])})
+ssh_parse_kexinit = payload => (let r = ssh_rd_namelists(payload, 17, 10) in (let raw = r[0] in {kex: ssh_names(raw[0]), hostkey: ssh_names(raw[1]), enc_c2s: ssh_names(raw[2]), enc_s2c: ssh_names(raw[3]), mac_c2s: ssh_names(raw[4]), mac_s2c: ssh_names(raw[5]), comp_c2s: ssh_names(raw[6]), comp_s2c: ssh_names(raw[7])}))
 
-ssh_next_packet = ctx => loop_while(nil, fn(x) => x == nil, fn(x) => (
-  let p = ssh_read_packet(ctx) in
-  when ssh_byte_at(p, 0) { 2 => nil, 4 => nil, 7 => nil, _ => p }))
+ssh_next_packet = ctx => (loop_while(nil, x => (x == nil), x => (let p = ssh_read_packet(ctx) in when ssh_byte_at(p, 0) { 2 => nil, 4 => nil, 7 => nil, _ => p })))
 
-ssh_host_key_verify = (ks, sigblob, h) => (
-  let kr = ssh_rd_str(ks, 0) in let kalg = bytes_to_text_lossy(kr[0]) in let ko = kr[1] in
-  let sr = ssh_rd_str(sigblob, 0) in let salg = bytes_to_text_lossy(sr[0]) in
-  let sr2 = ssh_rd_str(sigblob, sr[1]) in let so = sr2[0] in
-  when kalg {
-    "ssh-ed25519" => (
-      let pk = ssh_ed25519_pub_from_blob(ks) in
-      when type(pk) {
-        "nil" => fail("ssh: bad ed25519 host key blob", "ssh"),
-        _ => when salg {
-          "ssh-ed25519" => when ed25519_verify(pk, h, so) {
-            true => nil,
-            _ => fail("ssh: host key signature verification failed", "ssh")
-          },
-          _ => fail("ssh: unexpected host key signature algorithm " + salg, "ssh")
-        }
-      }),
-    "ssh-rsa" => (
-      let er = ssh_rd_mpint(ks, ko) in let e = er[0] in let o1 = er[1] in
-      let nr = ssh_rd_mpint(ks, o1) in let n = nr[0] in
-      when salg {
-        "rsa-sha2-256" => when rsa_verify_sha256(n, e, h, so) {
-          true => nil,
-          _ => fail("ssh: RSA host key signature verification failed", "ssh")
-        },
-        _ => fail("ssh: unexpected RSA signature algorithm " + salg, "ssh")
-      }),
-    "ecdsa-sha2-nistp256" => (
-      let cr = ssh_rd_str(ks, ko) in let curve = bytes_to_text_lossy(cr[0]) in let o1 = cr[1] in
-      let qr = ssh_rd_str(ks, o1) in let q = qr[0] in
-      when salg {
-        "ecdsa-sha2-nistp256" => (
-          let rr = ssh_rd_mpint(so, 0) in let rv = rr[0] in let o2 = rr[1] in
-          let sres = ssh_rd_mpint(so, o2) in let sv = sres[0] in
-          when len(q) {
-            65 => (let x = bytes_slice(q, 1, 33) in let y = bytes_slice(q, 33, 65) in
-              when curve {
-                "nistp256" => when ecdsa_p256_verify(x, y, h, rv, sv) {
-                  true => nil,
-                  _ => fail("ssh: ECDSA host key signature verification failed", "ssh")
-                },
-                _ => fail("ssh: unsupported ECDSA curve " + curve, "ssh")
-              }),
-            _ => fail("ssh: bad ECDSA host key point", "ssh")
-          }),
-        _ => fail("ssh: unexpected ECDSA signature algorithm " + salg, "ssh")
-      }),
-    _ => fail("ssh: unsupported host key type " + kalg, "ssh")
-  })
+ssh_host_key_verify = (ks, sigblob, h) => (let kr = ssh_rd_str(ks, 0) in (let kalg = bytes_to_text_lossy(kr[0]) in (let ko = kr[1] in (let sr = ssh_rd_str(sigblob, 0) in (let salg = bytes_to_text_lossy(sr[0]) in (let sr2 = ssh_rd_str(sigblob, sr[1]) in (let so = sr2[0] in when kalg { "ssh-ed25519" => (let pk = ssh_ed25519_pub_from_blob(ks) in when type(pk) { "nil" => fail("ssh: bad ed25519 host key blob", "ssh"), _ => when salg { "ssh-ed25519" => when ed25519_verify(pk, h, so) { true => nil, _ => fail("ssh: host key signature verification failed", "ssh") }, _ => fail("ssh: unexpected host key signature algorithm " + salg, "ssh") } }), "ssh-rsa" => (let er = ssh_rd_mpint(ks, ko) in (let e = er[0] in (let o1 = er[1] in (let nr = ssh_rd_mpint(ks, o1) in (let n = nr[0] in when salg { "rsa-sha2-256" => when rsa_verify_sha256(n, e, h, so) { true => nil, _ => fail("ssh: RSA host key signature verification failed", "ssh") }, _ => fail("ssh: unexpected RSA signature algorithm " + salg, "ssh") }))))), "ecdsa-sha2-nistp256" => (let cr = ssh_rd_str(ks, ko) in (let curve = bytes_to_text_lossy(cr[0]) in (let o1 = cr[1] in (let qr = ssh_rd_str(ks, o1) in (let q = qr[0] in when salg { "ecdsa-sha2-nistp256" => (let rr = ssh_rd_mpint(so, 0) in (let rv = rr[0] in (let o2 = rr[1] in (let sres = ssh_rd_mpint(so, o2) in (let sv = sres[0] in when len(q) { 65 => (let x = bytes_slice(q, 1, 33) in (let y = bytes_slice(q, 33, 65) in when curve { "nistp256" => when ecdsa_p256_verify(x, y, h, rv, sv) { true => nil, _ => fail("ssh: ECDSA host key signature verification failed", "ssh") }, _ => fail("ssh: unsupported ECDSA curve " + curve, "ssh") })), _ => fail("ssh: bad ECDSA host key point", "ssh") }))))), _ => fail("ssh: unexpected ECDSA signature algorithm " + salg, "ssh") }))))), _ => fail("ssh: unsupported host key type " + kalg, "ssh") })))))))
 
-ssh_known_hosts_match = (text, ks) => fold(split(text, "\n"), false, fn(acc, line) => (
-  let t = trim(line) in
-  when len(t) {
-    0 => acc,
-    _ => (let parts = filter(split(t, " "), fn(x) => len(x) > 0) in
-      when len(parts) {
-        n if n >= 3 => (let b = attempt(fn() => b64_decode_bytes(parts[2]), _e => nil) in
-          when type(b) { "nil" => acc, _ => acc or b == ks }),
-        _ => acc
-      })
-  }))
+ssh_known_hosts_match = (text, ks) => (fold(split(text, "\n"), false, (acc, line) => (let t = trim(line) in when len(t) { 0 => acc, _ => (let parts = filter(split(t, " "), x => (len(x) > 0)) in when len(parts) { n if n >= 3 => (let b = attempt(fn() => (b64_decode_bytes(parts[2])), _e => (nil)) in when type(b) { "nil" => acc, _ => acc || b == ks }), _ => acc }) })))
 
-ssh_host_key_pin = (cfg, ks) => (
-  let hk = ssh_opt(cfg, "host_key", nil) in
-  let kh = ssh_opt(cfg, "known_hosts", nil) in
-  let insecure = ssh_opt(cfg, "insecure", false) in
-  when hk {
-    nil => when kh {
-      nil => when insecure {
-        true => nil,
-        _ => fail("ssh: unknown host key (pass host_key, known_hosts, or insecure: true)", "ssh")
-      },
-      path => (let ok = ssh_known_hosts_match(read_file(path), ks) in
-        when ok { true => nil, _ => fail("ssh: host key not in known_hosts " + path, "ssh") })
-    },
-    line => (
-      let blob = when type(line) { "bytes" => line, _ => ssh_key_blob_from_line(line) } in
-      when type(blob) {
-        "nil" => fail("ssh: bad host_key value", "ssh"),
-        _ => when blob == ks { true => nil, _ => fail("ssh: host key mismatch", "ssh") }
-      })
-  })
+ssh_host_key_pin = (cfg, ks) => (let hk = ssh_opt(cfg, "host_key", nil) in (let kh = ssh_opt(cfg, "known_hosts", nil) in (let insecure = ssh_opt(cfg, "insecure", false) in when hk { nil => when kh { nil => when insecure { true => nil, _ => fail("ssh: unknown host key (pass host_key, known_hosts, or insecure: true)", "ssh") }, path => (let ok = ssh_known_hosts_match(read_file(path), ks) in when ok { true => nil, _ => fail("ssh: host key not in known_hosts " + path, "ssh") }) }, line => (let blob = when type(line) { "bytes" => line, _ => ssh_key_blob_from_line(line) } in when type(blob) { "nil" => fail("ssh: bad host_key value", "ssh"), _ => when blob == ks { true => nil, _ => fail("ssh: host key mismatch", "ssh") } }) })))
 
-ssh_client_kex = (ctx, cfg, ic, is) => (
-  let priv = random_bytes(32) in
-  let qc = x25519(priv) in
-  let _ = ssh_write_packet(ctx, bytes_concat(ssh_u8(30), ssh_str(qc))) in
-  let p = ssh_next_packet(ctx) in
-  when ssh_byte_at(p, 0) {
-    31 => (
-      let r1 = ssh_rd_str(p, 1) in let ks = r1[0] in let o1 = r1[1] in
-      let r2 = ssh_rd_str(p, o1) in let qs = r2[0] in let o2 = r2[1] in
-      let r3 = ssh_rd_str(p, o2) in let sigblob = r3[0] in
-      let shared = x25519(priv, qs) in
-      when fold(bytes_to_ints(shared), 0, fn(acc, b) => acc + b) {
-        0 => fail("ssh: x25519 shared secret is zero", "ssh"),
-        _ => (
-          let kbody = ssh_mpint_body(shared) in
-          let kstr = ssh_str(kbody) in
-          let vc = bytes_from_text(dict_get(ctx, "version_c")) in
-          let vs = bytes_from_text(dict_get(ctx, "version_s")) in
-          let c1 = bytes_concat(ssh_str(vc), ssh_str(vs)) in
-          let c2 = bytes_concat(c1, ssh_str(ic)) in
-          let c3 = bytes_concat(c2, ssh_str(is)) in
-          let c4 = bytes_concat(c3, ssh_str(ks)) in
-          let c5 = bytes_concat(c4, ssh_str(qc)) in
-          let c6 = bytes_concat(c5, ssh_str(qs)) in
-          let c7 = bytes_concat(c6, kstr) in
-          let h = ssh_hex(sha256(c7)) in
-          let _ = ssh_host_key_verify(ks, sigblob, h) in
-          let _ = ssh_host_key_pin(cfg, ks) in
-          let _ = dict_set(ctx, "session_id", h) in
-          let _ = ssh_write_packet(ctx, ssh_u8(21)) in
-          let np = ssh_next_packet(ctx) in
-          when ssh_byte_at(np, 0) {
-            21 => (
-              let hstr = h in
-              let sid = h in
-              let enc_c2s = dict_get(ctx, "enc_c2s") in
-              let enc_s2c = dict_get(ctx, "enc_s2c") in
-              let k_c2s = ssh_kdf(kstr, hstr, sid, 67, ssh_cipher_key_len(enc_c2s)) in
-              let k_s2c = ssh_kdf(kstr, hstr, sid, 68, ssh_cipher_key_len(enc_s2c)) in
-              let iv_c2s = when ssh_cipher_iv_len(enc_c2s) { 0 => bytes_from_ints([]), n => ssh_kdf(kstr, hstr, sid, 65, n) } in
-              let iv_s2c = when ssh_cipher_iv_len(enc_s2c) { 0 => bytes_from_ints([]), n => ssh_kdf(kstr, hstr, sid, 66, n) } in
-              let _ = dict_set(ctx, "tx", ssh_new_cipher(enc_c2s, k_c2s, iv_c2s)) in
-              let _ = dict_set(ctx, "rx", ssh_new_cipher(enc_s2c, k_s2c, iv_s2c)) in
-              nil),
-            m => fail("ssh: expected SSH_MSG_NEWKEYS, got " + str(m), "ssh")
-          })
-      }),
-    m => fail("ssh: expected SSH_MSG_KEX_ECDH_REPLY, got msg " + str(m), "ssh")
-  })
+ssh_client_kex = (ctx, cfg, ic, is) => (let priv = random_bytes(32) in (let qc = x25519(priv) in (let _ = ssh_write_packet(ctx, bytes_concat(ssh_u8(30), ssh_str(qc))) in (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 31 => (let r1 = ssh_rd_str(p, 1) in (let ks = r1[0] in (let o1 = r1[1] in (let r2 = ssh_rd_str(p, o1) in (let qs = r2[0] in (let o2 = r2[1] in (let r3 = ssh_rd_str(p, o2) in (let sigblob = r3[0] in (let shared = x25519(priv, qs) in when fold(bytes_to_ints(shared), 0, (acc, b) => (acc + b)) { 0 => fail("ssh: x25519 shared secret is zero", "ssh"), _ => (let kbody = ssh_mpint_body(shared) in (let kstr = ssh_str(kbody) in (let vc = bytes_from_text(dict_get(ctx, "version_c")) in (let vs = bytes_from_text(dict_get(ctx, "version_s")) in (let c1 = bytes_concat(ssh_str(vc), ssh_str(vs)) in (let c2 = bytes_concat(c1, ssh_str(ic)) in (let c3 = bytes_concat(c2, ssh_str(is)) in (let c4 = bytes_concat(c3, ssh_str(ks)) in (let c5 = bytes_concat(c4, ssh_str(qc)) in (let c6 = bytes_concat(c5, ssh_str(qs)) in (let c7 = bytes_concat(c6, kstr) in (let h = ssh_hex(sha256(c7)) in (let _ = ssh_host_key_verify(ks, sigblob, h) in (let _ = ssh_host_key_pin(cfg, ks) in (let _ = dict_set(ctx, "session_id", h) in (let _ = ssh_write_packet(ctx, ssh_u8(21)) in (let np = ssh_next_packet(ctx) in when ssh_byte_at(np, 0) { 21 => (let hstr = h in (let sid = h in (let enc_c2s = dict_get(ctx, "enc_c2s") in (let enc_s2c = dict_get(ctx, "enc_s2c") in (let k_c2s = ssh_kdf(kstr, hstr, sid, 67, ssh_cipher_key_len(enc_c2s)) in (let k_s2c = ssh_kdf(kstr, hstr, sid, 68, ssh_cipher_key_len(enc_s2c)) in (let iv_c2s = when ssh_cipher_iv_len(enc_c2s) { 0 => bytes_from_ints([]), n => ssh_kdf(kstr, hstr, sid, 65, n) } in (let iv_s2c = when ssh_cipher_iv_len(enc_s2c) { 0 => bytes_from_ints([]), n => ssh_kdf(kstr, hstr, sid, 66, n) } in (let _ = dict_set(ctx, "tx", ssh_new_cipher(enc_c2s, k_c2s, iv_c2s)) in (let _ = dict_set(ctx, "rx", ssh_new_cipher(enc_s2c, k_s2c, iv_s2c)) in nil)))))))))), m => fail("ssh: expected SSH_MSG_NEWKEYS, got " + str(m), "ssh") }))))))))))))))))) }))))))))), m => fail("ssh: expected SSH_MSG_KEX_ECDH_REPLY, got msg " + str(m), "ssh") }))))
 
-ssh_auth_reply = ctx => (
-  let p = ssh_next_packet(ctx) in
-  when ssh_byte_at(p, 0) {
-    52 => nil,
-    51 => fail("ssh: authentication failed", "ssh"),
-    53 => ssh_auth_reply(ctx),
-    60 => ssh_auth_reply(ctx),
-    m => fail("ssh: unexpected auth reply msg " + str(m), "ssh")
-  })
+ssh_auth_reply = ctx => (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 52 => nil, 51 => fail("ssh: authentication failed", "ssh"), 53 => ssh_auth_reply(ctx), 60 => ssh_auth_reply(ctx), m => fail("ssh: unexpected auth reply msg " + str(m), "ssh") })
 
-ssh_auth = (ctx, cfg) => (
-  let user = ssh_opt(cfg, "user", nil) in
-  when user {
-    nil => fail("ssh: user is required", "ssh"),
-    user => (
-      let _ = ssh_write_packet(ctx, bytes_concat(ssh_u8(5), ssh_strs("ssh-userauth"))) in
-      let sa = ssh_next_packet(ctx) in
-      when ssh_byte_at(sa, 0) {
-        6 => (
-          let pw = ssh_opt(cfg, "password", nil) in
-          let kf = ssh_opt(cfg, "key_file", nil) in
-          when pw {
-            nil => when kf {
-              nil => fail("ssh: password or key_file is required", "ssh"),
-              path => (
-                let key = ssh_openssh_key(read_file(path)) in
-                let pubblob = bytes_concat(ssh_strs("ssh-ed25519"), ssh_str(key["pub"])) in
-                let sid = dict_get(ctx, "session_id") in
-                let s1 = bytes_concat(ssh_str(sid), ssh_u8(50)) in
-                let s2 = bytes_concat(s1, ssh_strs(user)) in
-                let s3 = bytes_concat(s2, ssh_strs("ssh-connection")) in
-                let s4 = bytes_concat(s3, ssh_strs("publickey")) in
-                let s5 = bytes_concat(s4, ssh_bool(true)) in
-                let s6 = bytes_concat(s5, ssh_strs("ssh-ed25519")) in
-                let signed = bytes_concat(s6, ssh_str(pubblob)) in
-                let sig = ed25519_sign(key["seed"], signed) in
-                let sigblob = bytes_concat(ssh_strs("ssh-ed25519"), ssh_str(sig)) in
-                let q1 = bytes_concat(ssh_u8(50), ssh_strs(user)) in
-                let q2 = bytes_concat(q1, ssh_strs("ssh-connection")) in
-                let q3 = bytes_concat(q2, ssh_strs("publickey")) in
-                let q4 = bytes_concat(q3, ssh_bool(true)) in
-                let q5 = bytes_concat(q4, ssh_strs("ssh-ed25519")) in
-                let q6 = bytes_concat(q5, ssh_str(pubblob)) in
-                let req = bytes_concat(q6, ssh_str(sigblob)) in
-                let _ = ssh_write_packet(ctx, req) in
-                ssh_auth_reply(ctx)),
-              _ => (
-                let q1 = bytes_concat(ssh_u8(50), ssh_strs(user)) in
-                let q2 = bytes_concat(q1, ssh_strs("ssh-connection")) in
-                let q3 = bytes_concat(q2, ssh_strs("password")) in
-                let q4 = bytes_concat(q3, ssh_bool(false)) in
-                let req = bytes_concat(q4, ssh_str(bytes_from_text(pw))) in
-                let _ = ssh_write_packet(ctx, req) in
-                ssh_auth_reply(ctx))
-            },
-            pw => (
-              let q1 = bytes_concat(ssh_u8(50), ssh_strs(user)) in
-              let q2 = bytes_concat(q1, ssh_strs("ssh-connection")) in
-              let q3 = bytes_concat(q2, ssh_strs("password")) in
-              let q4 = bytes_concat(q3, ssh_bool(false)) in
-              let req = bytes_concat(q4, ssh_str(bytes_from_text(pw))) in
-              let _ = ssh_write_packet(ctx, req) in
-              ssh_auth_reply(ctx))
-          }),
-        m => fail("ssh: expected SERVICE_ACCEPT, got " + str(m), "ssh")
-      })
-  })
+ssh_auth = (ctx, cfg) => (let user = ssh_opt(cfg, "user", nil) in when user { nil => fail("ssh: user is required", "ssh"), user => (let _ = ssh_write_packet(ctx, bytes_concat(ssh_u8(5), ssh_strs("ssh-userauth"))) in (let sa = ssh_next_packet(ctx) in when ssh_byte_at(sa, 0) { 6 => (let pw = ssh_opt(cfg, "password", nil) in (let kf = ssh_opt(cfg, "key_file", nil) in when pw { nil => when kf { nil => fail("ssh: password or key_file is required", "ssh"), path => (let key = ssh_openssh_key(read_file(path)) in (let pubblob = bytes_concat(ssh_strs("ssh-ed25519"), ssh_str(key["pub"])) in (let sid = dict_get(ctx, "session_id") in (let s1 = bytes_concat(ssh_str(sid), ssh_u8(50)) in (let s2 = bytes_concat(s1, ssh_strs(user)) in (let s3 = bytes_concat(s2, ssh_strs("ssh-connection")) in (let s4 = bytes_concat(s3, ssh_strs("publickey")) in (let s5 = bytes_concat(s4, ssh_bool(true)) in (let s6 = bytes_concat(s5, ssh_strs("ssh-ed25519")) in (let signed = bytes_concat(s6, ssh_str(pubblob)) in (let sig = ed25519_sign(key["seed"], signed) in (let sigblob = bytes_concat(ssh_strs("ssh-ed25519"), ssh_str(sig)) in (let q1 = bytes_concat(ssh_u8(50), ssh_strs(user)) in (let q2 = bytes_concat(q1, ssh_strs("ssh-connection")) in (let q3 = bytes_concat(q2, ssh_strs("publickey")) in (let q4 = bytes_concat(q3, ssh_bool(true)) in (let q5 = bytes_concat(q4, ssh_strs("ssh-ed25519")) in (let q6 = bytes_concat(q5, ssh_str(pubblob)) in (let req = bytes_concat(q6, ssh_str(sigblob)) in (let _ = ssh_write_packet(ctx, req) in ssh_auth_reply(ctx))))))))))))))))))))), _ => (let q1 = bytes_concat(ssh_u8(50), ssh_strs(user)) in (let q2 = bytes_concat(q1, ssh_strs("ssh-connection")) in (let q3 = bytes_concat(q2, ssh_strs("password")) in (let q4 = bytes_concat(q3, ssh_bool(false)) in (let req = bytes_concat(q4, ssh_str(bytes_from_text(pw))) in (let _ = ssh_write_packet(ctx, req) in ssh_auth_reply(ctx))))))) }, pw => (let q1 = bytes_concat(ssh_u8(50), ssh_strs(user)) in (let q2 = bytes_concat(q1, ssh_strs("ssh-connection")) in (let q3 = bytes_concat(q2, ssh_strs("password")) in (let q4 = bytes_concat(q3, ssh_bool(false)) in (let req = bytes_concat(q4, ssh_str(bytes_from_text(pw))) in (let _ = ssh_write_packet(ctx, req) in ssh_auth_reply(ctx))))))) })), m => fail("ssh: expected SERVICE_ACCEPT, got " + str(m), "ssh") })) })
 
-ssh_connect = cfg => (
-  let host = ssh_opt(cfg, "host", nil) in
-  let port = ssh_opt(cfg, "port", 22) in
-  let tmo = ssh_opt(cfg, "timeout_ms", 15000) in
-  when host {
-    nil => fail("ssh: host is required", "ssh"),
-    host => (
-      let tcp = attempt(fn() => net_tcp_connect(host, port, {timeout_ms: tmo}), e => fail("ssh: connect " + host + ":" + str(port) + ": " + e["msg"], "ssh")) in
-      let ctx = dict_new() in
-      let _ = dict_set(ctx, "tcp", tcp) in
-      let _ = dict_set(ctx, "tmo", tmo) in
-      let _ = dict_set(ctx, "tx_seq", 0) in let _ = dict_set(ctx, "rx_seq", 0) in
-      let _ = dict_set(ctx, "tx", {kind: "none", name: "none"}) in
-      let _ = dict_set(ctx, "rx", {kind: "none", name: "none"}) in
-      let _ = dict_set(ctx, "version_c", ssh_ver) in
-      let _ = ssh_net_write(tcp, bytes_from_text(ssh_ver + "\r\n"), tmo) in
-      let v_s = ssh_read_ident(tcp, tmo) in
-      let _ = dict_set(ctx, "version_s", v_s) in
-      when startswith(v_s, "SSH-2.0-") or startswith(v_s, "SSH-1.99-") {
-        false => fail("ssh: incompatible server version " + v_s, "ssh"),
-        true => (
-          let ic = ssh_kexinit_payload(ssh_kex_client_list, ssh_hostkey_client_list, ssh_ciphers_client, ssh_macs) in
-          let _ = ssh_write_packet(ctx, ic) in
-          let p = ssh_next_packet(ctx) in
-          when ssh_byte_at(p, 0) {
-            20 => (
-              let is = p in
-              let s = ssh_parse_kexinit(is) in
-              let kex_alg = ssh_pick_req(["curve25519-sha256", "curve25519-sha256@libssh.org"], s["kex"], "key exchange") in
-              let hk_alg = ssh_pick_req(["ssh-ed25519", "rsa-sha2-256", "ecdsa-sha2-nistp256"], s["hostkey"], "host key") in
-              let enc_c2s = ssh_pick_req(["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com"], s["enc_c2s"], "c2s cipher") in
-              let enc_s2c = ssh_pick_req(["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com"], s["enc_s2c"], "s2c cipher") in
-              when ssh_has(s["comp_c2s"], "none") and ssh_has(s["comp_s2c"], "none") {
-                false => fail("ssh: server requires unsupported compression", "ssh"),
-                true => (
-                  let _ = dict_set(ctx, "kex_alg", kex_alg) in
-                  let _ = dict_set(ctx, "hostkey_alg", hk_alg) in
-                  let _ = dict_set(ctx, "enc_c2s", enc_c2s) in
-                  let _ = dict_set(ctx, "enc_s2c", enc_s2c) in
-                  let _ = ssh_client_kex(ctx, cfg, ic, is) in
-                  let _ = ssh_auth(ctx, cfg) in
-                  ctx)
-              }),
-            m => fail("ssh: expected SSH_MSG_KEXINIT, got " + str(m), "ssh")
-          })
-      })
-  })
+ssh_connect = cfg => (let host = ssh_opt(cfg, "host", nil) in (let port = ssh_opt(cfg, "port", 22) in (let tmo = ssh_opt(cfg, "timeout_ms", 15000) in when host { nil => fail("ssh: host is required", "ssh"), host => (let tcp = attempt(fn() => (net_tcp_connect(host, port, {timeout_ms: tmo})), e => (fail("ssh: connect " + host + ":" + str(port) + ": " + e["msg"], "ssh"))) in (let ctx = dict_new() in (let _ = dict_set(ctx, "tcp", tcp) in (let _ = dict_set(ctx, "tmo", tmo) in (let _ = dict_set(ctx, "tx_seq", 0) in (let _ = dict_set(ctx, "rx_seq", 0) in (let _ = dict_set(ctx, "tx", {kind: "none", name: "none"}) in (let _ = dict_set(ctx, "rx", {kind: "none", name: "none"}) in (let _ = dict_set(ctx, "version_c", ssh_ver) in (let _ = ssh_net_write(tcp, bytes_from_text(ssh_ver + "\r\n"), tmo) in (let v_s = ssh_read_ident(tcp, tmo) in (let _ = dict_set(ctx, "version_s", v_s) in when startswith(v_s, "SSH-2.0-") || startswith(v_s, "SSH-1.99-") { false => fail("ssh: incompatible server version " + v_s, "ssh"), true => (let ic = ssh_kexinit_payload(ssh_kex_client_list, ssh_hostkey_client_list, ssh_ciphers_client, ssh_macs) in (let _ = ssh_write_packet(ctx, ic) in (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 20 => (let is = p in (let s = ssh_parse_kexinit(is) in (let kex_alg = ssh_pick_req(["curve25519-sha256", "curve25519-sha256@libssh.org"], s["kex"], "key exchange") in (let hk_alg = ssh_pick_req(["ssh-ed25519", "rsa-sha2-256", "ecdsa-sha2-nistp256"], s["hostkey"], "host key") in (let enc_c2s = ssh_pick_req(["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com"], s["enc_c2s"], "c2s cipher") in (let enc_s2c = ssh_pick_req(["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com"], s["enc_s2c"], "s2c cipher") in when ssh_has(s["comp_c2s"], "none") && ssh_has(s["comp_s2c"], "none") { false => fail("ssh: server requires unsupported compression", "ssh"), true => (let _ = dict_set(ctx, "kex_alg", kex_alg) in (let _ = dict_set(ctx, "hostkey_alg", hk_alg) in (let _ = dict_set(ctx, "enc_c2s", enc_c2s) in (let _ = dict_set(ctx, "enc_s2c", enc_s2c) in (let _ = ssh_client_kex(ctx, cfg, ic, is) in (let _ = ssh_auth(ctx, cfg) in ctx)))))) })))))), m => fail("ssh: expected SSH_MSG_KEXINIT, got " + str(m), "ssh") }))) })))))))))))) })))
 
-ssh_close = ctx => attempt(fn() => net_close(dict_get(ctx, "tcp")), _e => false)
+ssh_close = ctx => (attempt(fn() => (net_close(dict_get(ctx, "tcp"))), _e => (false)))
 
 # ---------------- client channels + exec ----------------
 
-ssh_window_adjust = (ctx, n) => (
-  let ch = dict_get(ctx, "ch") in
-  attempt(fn() => ssh_write_packet(ctx, bytes_concat(bytes_concat(ssh_u8(93), ssh_u32(ch["remote"])), ssh_u32(n))), _e => nil))
+ssh_window_adjust = (ctx, n) => (let ch = dict_get(ctx, "ch") in attempt(fn() => (ssh_write_packet(ctx, bytes_concat(bytes_concat(ssh_u8(93), ssh_u32(ch["remote"])), ssh_u32(n)))), _e => (nil)))
 
-ssh_channel_open = ctx => (
-  let p0 = bytes_concat(ssh_u8(90), ssh_strs("session")) in
-  let p1 = bytes_concat(p0, ssh_u32(0)) in
-  let p2 = bytes_concat(p1, ssh_u32(1048576)) in
-  let req = bytes_concat(p2, ssh_u32(32768)) in
-  let _ = ssh_write_packet(ctx, req) in
-  let p = ssh_next_packet(ctx) in
-  when ssh_byte_at(p, 0) {
-    91 => (
-      let r1 = ssh_rd_u32(p, 1) in let o1 = r1[1] in
-      let r2 = ssh_rd_u32(p, o1) in let remote = r2[0] in let o2 = r2[1] in
-      let r3 = ssh_rd_u32(p, o2) in let win = r3[0] in let o3 = r3[1] in
-      let r4 = ssh_rd_u32(p, o3) in let rmax = r4[0] in
-      let _ = dict_set(ctx, "ch", {local: 0, remote: remote, rwin: win, rmax: rmax}) in
-      let _ = dict_set(ctx, "out_buf", buf_new(0)) in
-      let _ = dict_set(ctx, "err_buf", buf_new(0)) in
-      let _ = dict_set(ctx, "exit_status", nil) in
-      nil),
-    m => fail("ssh: channel open failed (msg " + str(m) + ")", "ssh")
-  })
+ssh_channel_open = ctx => (let p0 = bytes_concat(ssh_u8(90), ssh_strs("session")) in (let p1 = bytes_concat(p0, ssh_u32(0)) in (let p2 = bytes_concat(p1, ssh_u32(1048576)) in (let req = bytes_concat(p2, ssh_u32(32768)) in (let _ = ssh_write_packet(ctx, req) in (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 91 => (let r1 = ssh_rd_u32(p, 1) in (let o1 = r1[1] in (let r2 = ssh_rd_u32(p, o1) in (let remote = r2[0] in (let o2 = r2[1] in (let r3 = ssh_rd_u32(p, o2) in (let win = r3[0] in (let o3 = r3[1] in (let r4 = ssh_rd_u32(p, o3) in (let rmax = r4[0] in (let _ = dict_set(ctx, "ch", {local: 0, remote: remote, rwin: win, rmax: rmax}) in (let _ = dict_set(ctx, "out_buf", buf_new(0)) in (let _ = dict_set(ctx, "err_buf", buf_new(0)) in (let _ = dict_set(ctx, "exit_status", nil) in nil)))))))))))))), m => fail("ssh: channel open failed (msg " + str(m) + ")", "ssh") }))))))
 
-ssh_channel_request = (ctx, rtype, extra) => (
-  let ch = dict_get(ctx, "ch") in
-  let p0 = bytes_concat(ssh_u8(98), ssh_u32(ch["remote"])) in
-  let p1 = bytes_concat(p0, ssh_strs(rtype)) in
-  let req = bytes_concat(bytes_concat(p1, ssh_bool(true)), extra) in
-  let _ = ssh_write_packet(ctx, req) in
-  let p = ssh_next_packet(ctx) in
-  when ssh_byte_at(p, 0) {
-    99 => nil,
-    100 => fail("ssh: channel request " + rtype + " refused", "ssh"),
-    m => fail("ssh: unexpected reply " + str(m) + " to " + rtype, "ssh")
-  })
+ssh_channel_request = (ctx, rtype, extra) => (let ch = dict_get(ctx, "ch") in (let p0 = bytes_concat(ssh_u8(98), ssh_u32(ch["remote"])) in (let p1 = bytes_concat(p0, ssh_strs(rtype)) in (let req = bytes_concat(bytes_concat(p1, ssh_bool(true)), extra) in (let _ = ssh_write_packet(ctx, req) in (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 99 => nil, 100 => fail("ssh: channel request " + rtype + " refused", "ssh"), m => fail("ssh: unexpected reply " + str(m) + " to " + rtype, "ssh") }))))))
 
-ssh_exec = (ctx, cmd) => (
-  let _ = ssh_channel_open(ctx) in
-  let _ = ssh_channel_request(ctx, "exec", ssh_strs(cmd)) in
-  let st = loop_while({closed: false}, fn(s) => not s["closed"], fn(s) => (
-    let p = ssh_next_packet(ctx) in
-    when ssh_byte_at(p, 0) {
-      94 => (
-        let r1 = ssh_rd_u32(p, 1) in let r2 = ssh_rd_str(p, r1[1]) in let data = r2[0] in
-        let _ = ssh_window_adjust(ctx, len(data)) in
-        let _ = ssh_buf_add(dict_get(ctx, "out_buf"), data) in
-        {closed: false}),
-      95 => (
-        let r1 = ssh_rd_u32(p, 1) in let r2 = ssh_rd_u32(p, r1[1]) in let r3 = ssh_rd_str(p, r2[1]) in let data = r3[0] in
-        let _ = ssh_window_adjust(ctx, len(data)) in
-        let _ = ssh_buf_add(dict_get(ctx, "err_buf"), data) in
-        {closed: false}),
-      98 => (
-        let r1 = ssh_rd_u32(p, 1) in let r2 = ssh_rd_str(p, r1[1]) in let rtype = r2[0] in let o2 = r2[1] in
-        let r3 = ssh_rd_u8(p, o2) in let want = r3[0] in let o3 = r3[1] in
-        when bytes_to_text_lossy(rtype) {
-          "exit-status" => (let r4 = ssh_rd_u32(p, o3) in let _ = dict_set(ctx, "exit_status", r4[0]) in {closed: false}),
-          _ => when want { 1 => (let ch = dict_get(ctx, "ch") in let _ = ssh_write_packet(ctx, bytes_concat(ssh_u8(99), ssh_u32(ch["remote"]))) in {closed: false}), _ => {closed: false} }
-        }),
-      97 => {closed: true},
-      _ => {closed: false}
-    }
-  )) in
-  let ch = dict_get(ctx, "ch") in
-  let _ = attempt(fn() => ssh_write_packet(ctx, bytes_concat(ssh_u8(97), ssh_u32(ch["remote"]))), _e => nil) in
-  {status: dict_get(ctx, "exit_status"), stdout: bytes_to_text_lossy(buf_to_bytes(dict_get(ctx, "out_buf"))), stderr: bytes_to_text_lossy(buf_to_bytes(dict_get(ctx, "err_buf")))})
+ssh_exec = (ctx, cmd) => (let _ = ssh_channel_open(ctx) in (let _ = ssh_channel_request(ctx, "exec", ssh_strs(cmd)) in (let st = loop_while({closed: false}, s => (!s["closed"]), s => (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 94 => (let r1 = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_str(p, r1[1]) in (let data = r2[0] in (let _ = ssh_window_adjust(ctx, len(data)) in (let _ = ssh_buf_add(dict_get(ctx, "out_buf"), data) in {closed: false}))))), 95 => (let r1 = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_u32(p, r1[1]) in (let r3 = ssh_rd_str(p, r2[1]) in (let data = r3[0] in (let _ = ssh_window_adjust(ctx, len(data)) in (let _ = ssh_buf_add(dict_get(ctx, "err_buf"), data) in {closed: false})))))), 98 => (let r1 = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_str(p, r1[1]) in (let rtype = r2[0] in (let o2 = r2[1] in (let r3 = ssh_rd_u8(p, o2) in (let want = r3[0] in (let o3 = r3[1] in when bytes_to_text_lossy(rtype) { "exit-status" => (let r4 = ssh_rd_u32(p, o3) in (let _ = dict_set(ctx, "exit_status", r4[0]) in {closed: false})), _ => when want { 1 => (let ch = dict_get(ctx, "ch") in (let _ = ssh_write_packet(ctx, bytes_concat(ssh_u8(99), ssh_u32(ch["remote"]))) in {closed: false})), _ => {closed: false} } }))))))), 97 => {closed: true}, _ => {closed: false} })) in (let ch = dict_get(ctx, "ch") in (let _ = attempt(fn() => (ssh_write_packet(ctx, bytes_concat(ssh_u8(97), ssh_u32(ch["remote"])))), _e => (nil)) in {status: dict_get(ctx, "exit_status"), stdout: bytes_to_text_lossy(buf_to_bytes(dict_get(ctx, "out_buf"))), stderr: bytes_to_text_lossy(buf_to_bytes(dict_get(ctx, "err_buf")))})))))
 
-ssh_channel_write = (ctx, data) => (
-  let ch = dict_get(ctx, "ch") in
-  let n = len(data) in
-  let final = loop_while(0, fn(off) => off < n, fn(off) => (
-    let cand = off + 16384 in let end = when cand > n { true => n, _ => cand } in
-    let chunk = bytes_slice(data, off, end) in
-    let p0 = bytes_concat(ssh_u8(94), ssh_u32(ch["remote"])) in
-    let _ = ssh_write_packet(ctx, bytes_concat(p0, ssh_str(chunk))) in
-    end)) in
-  final)
+ssh_channel_write = (ctx, data) => (let ch = dict_get(ctx, "ch") in (let n = len(data) in (let final = loop_while(0, off => (off < n), off => (let cand = off + 16384 in (let end = when cand > n { true => n, _ => cand } in (let chunk = bytes_slice(data, off, end) in (let p0 = bytes_concat(ssh_u8(94), ssh_u32(ch["remote"])) in (let _ = ssh_write_packet(ctx, bytes_concat(p0, ssh_str(chunk))) in end)))))) in final)))
 
-ssh_channel_read = ctx => (
-  let st = loop_while({data: bytes_from_ints([]), done: false}, fn(s) => not s["done"] and len(s["data"]) == 0, fn(s) => (
-    let p = ssh_read_packet(ctx) in
-    when ssh_byte_at(p, 0) {
-      94 => (
-        let r1 = ssh_rd_u32(p, 1) in let r2 = ssh_rd_str(p, r1[1]) in let data = r2[0] in
-        let _ = ssh_window_adjust(ctx, len(data)) in
-        when len(data) { 0 => {data: bytes_from_ints([]), done: false}, _ => {data: data, done: false} }),
-      95 => (
-        let r1 = ssh_rd_u32(p, 1) in let r2 = ssh_rd_u32(p, r1[1]) in let r3 = ssh_rd_str(p, r2[1]) in let data = r3[0] in
-        let _ = ssh_window_adjust(ctx, len(data)) in
-        let _ = ssh_buf_add(dict_get(ctx, "err_buf"), data) in
-        {data: bytes_from_ints([]), done: false}),
-      96 => {data: bytes_from_ints([]), done: true},
-      97 => (let _ = ssh_srv_send_close(ctx) in {data: bytes_from_ints([]), done: true}),
-      98 => {data: bytes_from_ints([]), done: false},
-      93 => {data: bytes_from_ints([]), done: false},
-      1 => {data: bytes_from_ints([]), done: true},
-      _ => {data: bytes_from_ints([]), done: false}
-    })) in
-  st["data"])
+ssh_channel_read = ctx => (let st = loop_while({data: bytes_from_ints([]), done: false}, s => (!s["done"] && len(s["data"]) == 0), s => (let p = ssh_read_packet(ctx) in when ssh_byte_at(p, 0) { 94 => (let r1 = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_str(p, r1[1]) in (let data = r2[0] in (let _ = ssh_window_adjust(ctx, len(data)) in when len(data) { 0 => {data: bytes_from_ints([]), done: false}, _ => {data: data, done: false} })))), 95 => (let r1 = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_u32(p, r1[1]) in (let r3 = ssh_rd_str(p, r2[1]) in (let data = r3[0] in (let _ = ssh_window_adjust(ctx, len(data)) in (let _ = ssh_buf_add(dict_get(ctx, "err_buf"), data) in {data: bytes_from_ints([]), done: false})))))), 96 => {data: bytes_from_ints([]), done: true}, 97 => (let _ = ssh_srv_send_close(ctx) in {data: bytes_from_ints([]), done: true}), 98 => {data: bytes_from_ints([]), done: false}, 93 => {data: bytes_from_ints([]), done: false}, 1 => {data: bytes_from_ints([]), done: true}, _ => {data: bytes_from_ints([]), done: false} })) in st["data"])
 
-ssh_channel_close = ctx => attempt(fn() => (
-  let ch = dict_get(ctx, "ch") in
-  ssh_write_packet(ctx, bytes_concat(ssh_u8(97), ssh_u32(ch["remote"])))), _e => nil)
+ssh_channel_close = ctx => (attempt(fn() => (let ch = dict_get(ctx, "ch") in ssh_write_packet(ctx, bytes_concat(ssh_u8(97), ssh_u32(ch["remote"])))), _e => (nil)))
 
 # ---------------- SSH server ----------------
 
-ssh_prepare_server = opts => (
-  let seed = when ssh_opt(opts, "host_key_seed", nil) {
-    nil => when ssh_opt(opts, "host_key_file", nil) {
-      nil => random_bytes(32),
-      path => ssh_openssh_key(read_file(path))["seed"]
-    },
-    s => s
-  } in
-  let pub = ed25519_public(seed) in
-  let blob = bytes_concat(ssh_strs("ssh-ed25519"), ssh_str(pub)) in
-  let ak_raw = ssh_opt(opts, "authorized_keys", []) in
-  let lines = when type(ak_raw) {
-    "string" => split(read_file(ak_raw), "\n"),
-    _ => ak_raw
-  } in
-  let keyblobs = filter(map(lines, fn(l) => ssh_key_blob_from_line(l)), fn(b) => b != nil) in
-  {seed: seed, host_blob: blob, auth_keys: keyblobs, password: ssh_opt(opts, "password", nil), exec: ssh_opt(opts, "exec", nil),
-   sftp: ssh_opt(opts, "sftp", false), sftp_root: ssh_opt(opts, "sftp_root", cwd()), tmo: ssh_opt(opts, "timeout_ms", 15000),
-   host: ssh_opt(opts, "host", "127.0.0.1")})
+ssh_prepare_server = opts => (let seed = when ssh_opt(opts, "host_key_seed", nil) { nil => when ssh_opt(opts, "host_key_file", nil) { nil => random_bytes(32), path => ssh_openssh_key(read_file(path))["seed"] }, s => s } in (let pub = ed25519_public(seed) in (let blob = bytes_concat(ssh_strs("ssh-ed25519"), ssh_str(pub)) in (let ak_raw = ssh_opt(opts, "authorized_keys", []) in (let lines = when type(ak_raw) { "string" => split(read_file(ak_raw), "\n"), _ => ak_raw } in (let keyblobs = filter(map(lines, l => (ssh_key_blob_from_line(l))), b => (b != nil)) in {seed: seed, host_blob: blob, auth_keys: keyblobs, password: ssh_opt(opts, "password", nil), exec: ssh_opt(opts, "exec", nil), sftp: ssh_opt(opts, "sftp", false), sftp_root: ssh_opt(opts, "sftp_root", cwd()), tmo: ssh_opt(opts, "timeout_ms", 15000), host: ssh_opt(opts, "host", "127.0.0.1")}))))))
 
 ssh_to_bytes = v => when type(v) { "bytes" => v, _ => bytes_from_text(str(v)) }
 
-ssh_srv_send_channel = (ctx, mtype, data) => (
-  let ch = dict_get(ctx, "ch") in
-  ssh_write_packet(ctx, bytes_concat(bytes_concat(ssh_u8(mtype), ssh_u32(ch["remote"])), data)))
+ssh_srv_send_channel = (ctx, mtype, data) => (let ch = dict_get(ctx, "ch") in ssh_write_packet(ctx, bytes_concat(bytes_concat(ssh_u8(mtype), ssh_u32(ch["remote"])), data)))
 
-ssh_srv_send_data = (ctx, data) => (
-  let n = len(data) in
-  loop_while(0, fn(off) => off < n, fn(off) => (
-    let cand = off + 16384 in let end = when cand > n { true => n, _ => cand } in
-    let _ = ssh_srv_send_channel(ctx, 94, ssh_str(bytes_slice(data, off, end))) in
-    end)))
+ssh_srv_send_data = (ctx, data) => (let n = len(data) in loop_while(0, off => (off < n), off => (let cand = off + 16384 in (let end = when cand > n { true => n, _ => cand } in (let _ = ssh_srv_send_channel(ctx, 94, ssh_str(bytes_slice(data, off, end))) in end)))))
 
-ssh_srv_send_ext = (ctx, dtype, data) => (
-  let n = len(data) in
-  loop_while(0, fn(off) => off < n, fn(off) => (
-    let cand = off + 16384 in let end = when cand > n { true => n, _ => cand } in
-    let payload = bytes_concat(bytes_concat(ssh_u32(dtype), ssh_str(bytes_slice(data, off, end))), bytes_from_ints([])) in
-    let _ = ssh_srv_send_channel(ctx, 95, payload) in
-    end)))
+ssh_srv_send_ext = (ctx, dtype, data) => (let n = len(data) in loop_while(0, off => (off < n), off => (let cand = off + 16384 in (let end = when cand > n { true => n, _ => cand } in (let payload = bytes_concat(bytes_concat(ssh_u32(dtype), ssh_str(bytes_slice(data, off, end))), bytes_from_ints([])) in (let _ = ssh_srv_send_channel(ctx, 95, payload) in end))))))
 
-ssh_srv_send_req = (ctx, rtype, payload) => (
-  let body = bytes_concat(bytes_concat(ssh_strs(rtype), ssh_bool(false)), payload) in
-  ssh_srv_send_channel(ctx, 98, body))
+ssh_srv_send_req = (ctx, rtype, payload) => (let body = bytes_concat(bytes_concat(ssh_strs(rtype), ssh_bool(false)), payload) in ssh_srv_send_channel(ctx, 98, body))
 
-ssh_srv_wait_close = (ctx, n) => when n {
-  0 => nil,
-  _ => (let p = attempt(fn() => ssh_next_packet(ctx), _e => nil) in
-    when type(p) {
-      "nil" => nil,
-      _ => when ssh_byte_at(p, 0) { 97 => nil, 1 => nil, 96 => ssh_srv_wait_close(ctx, n - 1), _ => ssh_srv_wait_close(ctx, n - 1) }
-    })
-}
-ssh_srv_send_eof = ctx => ssh_srv_send_channel(ctx, 96, bytes_from_ints([]))
-ssh_srv_send_close = ctx => ssh_srv_send_channel(ctx, 97, bytes_from_ints([]))
-ssh_srv_reply = (ctx, ok) => ssh_srv_send_channel(ctx, when ok { true => 99, _ => 100 }, bytes_from_ints([]))
+ssh_srv_wait_close = (ctx, n) => when n { 0 => nil, _ => (let p = attempt(fn() => (ssh_next_packet(ctx)), _e => (nil)) in when type(p) { "nil" => nil, _ => when ssh_byte_at(p, 0) { 97 => nil, 1 => nil, 96 => ssh_srv_wait_close(ctx, n - 1), _ => ssh_srv_wait_close(ctx, n - 1) } }) }
+ssh_srv_send_eof = ctx => (ssh_srv_send_channel(ctx, 96, bytes_from_ints([])))
+ssh_srv_send_close = ctx => (ssh_srv_send_channel(ctx, 97, bytes_from_ints([])))
+ssh_srv_reply = (ctx, ok) => (ssh_srv_send_channel(ctx, when ok { true => 99, _ => 100 }, bytes_from_ints([])))
 
-ssh_srv_channel_read = ctx => (
-  let st = loop_while({data: bytes_from_ints([]), done: false}, fn(s) => not s["done"] and len(s["data"]) == 0, fn(s) => (
-    let p = ssh_next_packet(ctx) in
-    when ssh_byte_at(p, 0) {
-      94 => (
-        let r1 = ssh_rd_u32(p, 1) in let r2 = ssh_rd_str(p, r1[1]) in let data = r2[0] in
-        let _ = ssh_srv_send_channel(ctx, 93, ssh_u32(len(data))) in
-        when len(data) { 0 => {data: bytes_from_ints([]), done: false}, _ => {data: data, done: false} }),
-      95 => {data: bytes_from_ints([]), done: false},
-      96 => {data: bytes_from_ints([]), done: false},
-      97 => (let _ = ssh_srv_send_close(ctx) in {data: bytes_from_ints([]), done: true}),
-      98 => {data: bytes_from_ints([]), done: false},
-      93 => {data: bytes_from_ints([]), done: false},
-      _ => {data: bytes_from_ints([]), done: false}
-    })) in
-  st["data"])
+ssh_srv_channel_read = ctx => (let st = loop_while({data: bytes_from_ints([]), done: false}, s => (!s["done"] && len(s["data"]) == 0), s => (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 94 => (let r1 = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_str(p, r1[1]) in (let data = r2[0] in (let _ = ssh_srv_send_channel(ctx, 93, ssh_u32(len(data))) in when len(data) { 0 => {data: bytes_from_ints([]), done: false}, _ => {data: data, done: false} })))), 95 => {data: bytes_from_ints([]), done: false}, 96 => {data: bytes_from_ints([]), done: false}, 97 => (let _ = ssh_srv_send_close(ctx) in {data: bytes_from_ints([]), done: true}), 98 => {data: bytes_from_ints([]), done: false}, 93 => {data: bytes_from_ints([]), done: false}, _ => {data: bytes_from_ints([]), done: false} })) in st["data"])
 
-ssh_server_auth_fail = ctx => ssh_write_packet(ctx, bytes_concat(bytes_concat(ssh_u8(51), ssh_strs("publickey,password")), ssh_bool(false)))
+ssh_server_auth_fail = ctx => (ssh_write_packet(ctx, bytes_concat(bytes_concat(ssh_u8(51), ssh_strs("publickey,password")), ssh_bool(false))))
 
-ssh_server_auth_loop = (ctx, cfg, attempts) => (
-  when attempts >= 20 { true => fail("ssh: too many authentication attempts", "ssh"), _ => (
-    let p = ssh_next_packet(ctx) in
-    when ssh_byte_at(p, 0) {
-      50 => (
-        let r1 = ssh_rd_str(p, 1) in let user_b = r1[0] in let o1 = r1[1] in
-        let r2 = ssh_rd_str(p, o1) in let service = r2[0] in let o2 = r2[1] in
-        let r3 = ssh_rd_str(p, o2) in let method = r3[0] in let o3 = r3[1] in
-        let user = bytes_to_text_lossy(user_b) in
-        when bytes_to_text_lossy(method) {
-          "password" => (
-            let r4 = ssh_rd_u8(p, o3) in let o4 = r4[1] in
-            let r5 = ssh_rd_str(p, o4) in let pw = bytes_to_text_lossy(r5[0]) in
-            let pwopt = cfg["password"] in
-            let ok = when pwopt {
-              nil => false,
-              expected => when type(expected) {
-                "fn" => (when expected(user, pw) { true => true, _ => false }),
-                _ => expected == pw
-              }
-            } in
-            when ok {
-              true => (let _ = ssh_write_packet(ctx, ssh_u8(52)) in let _ = dict_set(ctx, "user", user) in nil),
-              _ => (let _ = ssh_server_auth_fail(ctx) in ssh_server_auth_loop(ctx, cfg, attempts + 1))
-            }),
-          "publickey" => (
-            let r4 = ssh_rd_u8(p, o3) in let has_sig = r4[0] in let o4 = r4[1] in
-            let r5 = ssh_rd_str(p, o4) in let alg = r5[0] in let o5 = r5[1] in
-            let r6 = ssh_rd_str(p, o5) in let keyblob = r6[0] in let o6 = r6[1] in
-            let authorized = fold(cfg["auth_keys"], false, fn(acc, kb) => acc or kb == keyblob) in
-            when bytes_to_text_lossy(alg) == "ssh-ed25519" and authorized {
-              true => when has_sig {
-                0 => (let _ = ssh_write_packet(ctx, bytes_concat(bytes_concat(ssh_u8(60), ssh_strs("ssh-ed25519")), ssh_str(keyblob))) in ssh_server_auth_loop(ctx, cfg, attempts + 1)),
-                _ => (
-                  let r7 = ssh_rd_str(p, o6) in let sigblob = r7[0] in
-                  let pub = ssh_ed25519_pub_from_blob(keyblob) in
-                  let sr = ssh_rd_str(sigblob, 0) in let salg = sr[0] in
-                  let sr2 = ssh_rd_str(sigblob, sr[1]) in let sig = sr2[0] in
-                  let sid = dict_get(ctx, "session_id") in
-                  let s1 = bytes_concat(ssh_str(sid), ssh_u8(50)) in
-                  let s2 = bytes_concat(s1, ssh_str(user_b)) in
-                  let s3 = bytes_concat(s2, ssh_str(service)) in
-                  let s4 = bytes_concat(s3, ssh_strs("publickey")) in
-                  let s5 = bytes_concat(s4, ssh_bool(true)) in
-                  let s6 = bytes_concat(s5, ssh_strs("ssh-ed25519")) in
-                  let signed = bytes_concat(s6, ssh_str(keyblob)) in
-                  let ok = when type(pub) {
-                    "nil" => false,
-                    _ => when bytes_to_text_lossy(salg) == "ssh-ed25519" { true => ed25519_verify(pub, signed, sig), _ => false }
-                  } in
-                  when ok {
-                    true => (let _ = ssh_write_packet(ctx, ssh_u8(52)) in let _ = dict_set(ctx, "user", user) in nil),
-                    _ => (let _ = ssh_server_auth_fail(ctx) in ssh_server_auth_loop(ctx, cfg, attempts + 1))
-                  })
-              },
-              _ => (let _ = ssh_server_auth_fail(ctx) in ssh_server_auth_loop(ctx, cfg, attempts + 1))
-            }),
-          _ => (let _ = ssh_server_auth_fail(ctx) in ssh_server_auth_loop(ctx, cfg, attempts + 1))
-        }),
-      m => fail("ssh: expected USERAUTH_REQUEST, got " + str(m), "ssh")
-    })})
+ssh_server_auth_loop = (ctx, cfg, attempts) => when attempts >= 20 { true => fail("ssh: too many authentication attempts", "ssh"), _ => (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 50 => (let r1 = ssh_rd_str(p, 1) in (let user_b = r1[0] in (let o1 = r1[1] in (let r2 = ssh_rd_str(p, o1) in (let service = r2[0] in (let o2 = r2[1] in (let r3 = ssh_rd_str(p, o2) in (let method = r3[0] in (let o3 = r3[1] in (let user = bytes_to_text_lossy(user_b) in when bytes_to_text_lossy(method) { "password" => (let r4 = ssh_rd_u8(p, o3) in (let o4 = r4[1] in (let r5 = ssh_rd_str(p, o4) in (let pw = bytes_to_text_lossy(r5[0]) in (let pwopt = cfg["password"] in (let ok = when pwopt { nil => false, expected => when type(expected) { "fn" => when expected(user, pw) { true => true, _ => false }, _ => expected == pw } } in when ok { true => (let _ = ssh_write_packet(ctx, ssh_u8(52)) in (let _ = dict_set(ctx, "user", user) in nil)), _ => (let _ = ssh_server_auth_fail(ctx) in ssh_server_auth_loop(ctx, cfg, attempts + 1)) })))))), "publickey" => (let r4 = ssh_rd_u8(p, o3) in (let has_sig = r4[0] in (let o4 = r4[1] in (let r5 = ssh_rd_str(p, o4) in (let alg = r5[0] in (let o5 = r5[1] in (let r6 = ssh_rd_str(p, o5) in (let keyblob = r6[0] in (let o6 = r6[1] in (let authorized = fold(cfg["auth_keys"], false, (acc, kb) => (acc || kb == keyblob)) in when bytes_to_text_lossy(alg) == "ssh-ed25519" && authorized { true => when has_sig { 0 => (let _ = ssh_write_packet(ctx, bytes_concat(bytes_concat(ssh_u8(60), ssh_strs("ssh-ed25519")), ssh_str(keyblob))) in ssh_server_auth_loop(ctx, cfg, attempts + 1)), _ => (let r7 = ssh_rd_str(p, o6) in (let sigblob = r7[0] in (let pub = ssh_ed25519_pub_from_blob(keyblob) in (let sr = ssh_rd_str(sigblob, 0) in (let salg = sr[0] in (let sr2 = ssh_rd_str(sigblob, sr[1]) in (let sig = sr2[0] in (let sid = dict_get(ctx, "session_id") in (let s1 = bytes_concat(ssh_str(sid), ssh_u8(50)) in (let s2 = bytes_concat(s1, ssh_str(user_b)) in (let s3 = bytes_concat(s2, ssh_str(service)) in (let s4 = bytes_concat(s3, ssh_strs("publickey")) in (let s5 = bytes_concat(s4, ssh_bool(true)) in (let s6 = bytes_concat(s5, ssh_strs("ssh-ed25519")) in (let signed = bytes_concat(s6, ssh_str(keyblob)) in (let ok = when type(pub) { "nil" => false, _ => when bytes_to_text_lossy(salg) == "ssh-ed25519" { true => ed25519_verify(pub, signed, sig), _ => false } } in when ok { true => (let _ = ssh_write_packet(ctx, ssh_u8(52)) in (let _ = dict_set(ctx, "user", user) in nil)), _ => (let _ = ssh_server_auth_fail(ctx) in ssh_server_auth_loop(ctx, cfg, attempts + 1)) })))))))))))))))) }, _ => (let _ = ssh_server_auth_fail(ctx) in ssh_server_auth_loop(ctx, cfg, attempts + 1)) })))))))))), _ => (let _ = ssh_server_auth_fail(ctx) in ssh_server_auth_loop(ctx, cfg, attempts + 1)) })))))))))), m => fail("ssh: expected USERAUTH_REQUEST, got " + str(m), "ssh") }) }
 
-ssh_server_auth = (ctx, cfg) => (
-  let srv = ssh_next_packet(ctx) in
-  when ssh_byte_at(srv, 0) {
-    5 => (
-      let r = ssh_rd_str(srv, 1) in let svc = r[0] in
-      let _ = ssh_write_packet(ctx, bytes_concat(ssh_u8(6), ssh_str(svc))) in
-      ssh_server_auth_loop(ctx, cfg, 0)),
-    m => fail("ssh: expected SERVICE_REQUEST, got " + str(m), "ssh")
-  })
+ssh_server_auth = (ctx, cfg) => (let srv = ssh_next_packet(ctx) in when ssh_byte_at(srv, 0) { 5 => (let r = ssh_rd_str(srv, 1) in (let svc = r[0] in (let _ = ssh_write_packet(ctx, bytes_concat(ssh_u8(6), ssh_str(svc))) in ssh_server_auth_loop(ctx, cfg, 0)))), m => fail("ssh: expected SERVICE_REQUEST, got " + str(m), "ssh") })
 
-ssh_server_kex = (ctx, cfg, ic, is) => (
-  let p = ssh_next_packet(ctx) in
-  when ssh_byte_at(p, 0) {
-    30 => (
-      let r = ssh_rd_str(p, 1) in let qc = r[0] in
-      let priv = random_bytes(32) in
-      let qs = x25519(priv) in
-      let shared = x25519(priv, qc) in
-      when fold(bytes_to_ints(shared), 0, fn(acc, b) => acc + b) {
-        0 => fail("ssh: x25519 shared secret is zero", "ssh"),
-        _ => (
-          let kbody = ssh_mpint_body(shared) in
-          let kstr = ssh_str(kbody) in
-          let vc = bytes_from_text(dict_get(ctx, "version_c")) in
-          let vs = bytes_from_text(dict_get(ctx, "version_s")) in
-          let c1 = bytes_concat(ssh_str(vc), ssh_str(vs)) in
-          let c2 = bytes_concat(c1, ssh_str(ic)) in
-          let c3 = bytes_concat(c2, ssh_str(is)) in
-          let c4 = bytes_concat(c3, ssh_str(cfg["host_blob"])) in
-          let c5 = bytes_concat(c4, ssh_str(qc)) in
-          let c6 = bytes_concat(c5, ssh_str(qs)) in
-          let c7 = bytes_concat(c6, kstr) in
-          let h = ssh_hex(sha256(c7)) in
-          let sig = ed25519_sign(cfg["seed"], h) in
-          let sigblob = bytes_concat(ssh_strs("ssh-ed25519"), ssh_str(sig)) in
-          let rep = bytes_concat(bytes_concat(bytes_concat(ssh_u8(31), ssh_str(cfg["host_blob"])), ssh_str(qs)), ssh_str(sigblob)) in
-          let _ = dict_set(ctx, "session_id", h) in
-          let _ = ssh_write_packet(ctx, rep) in
-          let _ = ssh_write_packet(ctx, ssh_u8(21)) in
-          let np = ssh_next_packet(ctx) in
-          when ssh_byte_at(np, 0) {
-            21 => (
-              let hstr = h in let sid = h in
-              let enc_c2s = dict_get(ctx, "enc_c2s") in let enc_s2c = dict_get(ctx, "enc_s2c") in
-              let k_c2s = ssh_kdf(kstr, hstr, sid, 67, ssh_cipher_key_len(enc_c2s)) in
-              let k_s2c = ssh_kdf(kstr, hstr, sid, 68, ssh_cipher_key_len(enc_s2c)) in
-              let iv_c2s = when ssh_cipher_iv_len(enc_c2s) { 0 => bytes_from_ints([]), n => ssh_kdf(kstr, hstr, sid, 65, n) } in
-              let iv_s2c = when ssh_cipher_iv_len(enc_s2c) { 0 => bytes_from_ints([]), n => ssh_kdf(kstr, hstr, sid, 66, n) } in
-              let _ = dict_set(ctx, "rx", ssh_new_cipher(enc_c2s, k_c2s, iv_c2s)) in
-              let _ = dict_set(ctx, "tx", ssh_new_cipher(enc_s2c, k_s2c, iv_s2c)) in
-              nil),
-            m => fail("ssh: expected client NEWKEYS, got " + str(m), "ssh")
-          })
-      }),
-    m => fail("ssh: expected KEX_ECDH_INIT, got " + str(m), "ssh")
-  })
+ssh_server_kex = (ctx, cfg, ic, is) => (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 30 => (let r = ssh_rd_str(p, 1) in (let qc = r[0] in (let priv = random_bytes(32) in (let qs = x25519(priv) in (let shared = x25519(priv, qc) in when fold(bytes_to_ints(shared), 0, (acc, b) => (acc + b)) { 0 => fail("ssh: x25519 shared secret is zero", "ssh"), _ => (let kbody = ssh_mpint_body(shared) in (let kstr = ssh_str(kbody) in (let vc = bytes_from_text(dict_get(ctx, "version_c")) in (let vs = bytes_from_text(dict_get(ctx, "version_s")) in (let c1 = bytes_concat(ssh_str(vc), ssh_str(vs)) in (let c2 = bytes_concat(c1, ssh_str(ic)) in (let c3 = bytes_concat(c2, ssh_str(is)) in (let c4 = bytes_concat(c3, ssh_str(cfg["host_blob"])) in (let c5 = bytes_concat(c4, ssh_str(qc)) in (let c6 = bytes_concat(c5, ssh_str(qs)) in (let c7 = bytes_concat(c6, kstr) in (let h = ssh_hex(sha256(c7)) in (let sig = ed25519_sign(cfg["seed"], h) in (let sigblob = bytes_concat(ssh_strs("ssh-ed25519"), ssh_str(sig)) in (let rep = bytes_concat(bytes_concat(bytes_concat(ssh_u8(31), ssh_str(cfg["host_blob"])), ssh_str(qs)), ssh_str(sigblob)) in (let _ = dict_set(ctx, "session_id", h) in (let _ = ssh_write_packet(ctx, rep) in (let _ = ssh_write_packet(ctx, ssh_u8(21)) in (let np = ssh_next_packet(ctx) in when ssh_byte_at(np, 0) { 21 => (let hstr = h in (let sid = h in (let enc_c2s = dict_get(ctx, "enc_c2s") in (let enc_s2c = dict_get(ctx, "enc_s2c") in (let k_c2s = ssh_kdf(kstr, hstr, sid, 67, ssh_cipher_key_len(enc_c2s)) in (let k_s2c = ssh_kdf(kstr, hstr, sid, 68, ssh_cipher_key_len(enc_s2c)) in (let iv_c2s = when ssh_cipher_iv_len(enc_c2s) { 0 => bytes_from_ints([]), n => ssh_kdf(kstr, hstr, sid, 65, n) } in (let iv_s2c = when ssh_cipher_iv_len(enc_s2c) { 0 => bytes_from_ints([]), n => ssh_kdf(kstr, hstr, sid, 66, n) } in (let _ = dict_set(ctx, "rx", ssh_new_cipher(enc_c2s, k_c2s, iv_c2s)) in (let _ = dict_set(ctx, "tx", ssh_new_cipher(enc_s2c, k_s2c, iv_s2c)) in nil)))))))))), m => fail("ssh: expected client NEWKEYS, got " + str(m), "ssh") }))))))))))))))))))) }))))), m => fail("ssh: expected KEX_ECDH_INIT, got " + str(m), "ssh") })
 
-ssh_server_loop = (ctx, cfg) => (
-  let st = loop_while({stop: false}, fn(s) => not s["stop"], fn(s) => (
-    let p = ssh_next_packet(ctx) in
-    when ssh_byte_at(p, 0) {
-      90 => (
-        let r1 = ssh_rd_str(p, 1) in let ctype = bytes_to_text_lossy(r1[0]) in let o1 = r1[1] in
-        let r2 = ssh_rd_u32(p, o1) in let remote = r2[0] in let o2 = r2[1] in
-        let r3 = ssh_rd_u32(p, o2) in let win = r3[0] in let o3 = r3[1] in
-        let r4 = ssh_rd_u32(p, o3) in let rmax = r4[0] in
-        when ctype {
-          "session" => (
-            let _ = dict_set(ctx, "ch", {local: 0, remote: remote, rwin: win, rmax: rmax}) in
-            let p0 = bytes_concat(ssh_u8(91), ssh_u32(remote)) in
-            let p1 = bytes_concat(p0, ssh_u32(0)) in
-            let p2 = bytes_concat(p1, ssh_u32(1048576)) in
-            let _ = ssh_write_packet(ctx, bytes_concat(p2, ssh_u32(32768))) in
-            {stop: false}),
-          _ => (
-            let p0 = bytes_concat(ssh_u8(92), ssh_u32(remote)) in
-            let p1 = bytes_concat(p0, ssh_u32(3)) in
-            let p2 = bytes_concat(p1, ssh_strs("unsupported channel type " + ctype)) in
-            let _ = ssh_write_packet(ctx, bytes_concat(p2, ssh_strs("en"))) in
-            {stop: false})
-        }),
-      98 => (
-        let r1 = ssh_rd_u32(p, 1) in let o1 = r1[1] in
-        let r2 = ssh_rd_str(p, o1) in let rtype = bytes_to_text_lossy(r2[0]) in let o2 = r2[1] in
-        let r3 = ssh_rd_u8(p, o2) in let want = r3[0] in let o3 = r3[1] in
-        when rtype {
-          "exec" => (
-            when cfg["exec"] {
-              nil => (let _ = when want { 1 => ssh_srv_reply(ctx, false), _ => nil } in {stop: false}),
-              handler => (
-                let r4 = ssh_rd_str(p, o3) in let cmd = bytes_to_text_lossy(r4[0]) in
-                let _ = when want { 1 => ssh_srv_reply(ctx, true), _ => nil } in
-                let res = handler(cmd) in
-                let out = ssh_to_bytes(ssh_opt(res, "stdout", "")) in
-                let err = ssh_to_bytes(ssh_opt(res, "stderr", "")) in
-                let status = ssh_opt(res, "status", 0) in
-                let _ = ssh_srv_send_data(ctx, out) in
-                let _ = ssh_srv_send_ext(ctx, 1, err) in
-                let _ = ssh_srv_send_req(ctx, "exit-status", ssh_u32(status)) in
-                let _ = ssh_srv_send_eof(ctx) in
-                let _ = ssh_srv_send_close(ctx) in
-                let _ = ssh_srv_wait_close(ctx, 4) in
-                {stop: true})
-            }),
-          "subsystem" => (
-            let r4 = ssh_rd_str(p, o3) in let name = bytes_to_text_lossy(r4[0]) in
-            when name == "sftp" and cfg["sftp"] {
-              true => (
-                let _ = when want { 1 => ssh_srv_reply(ctx, true), _ => nil } in
-                let _ = attempt(fn() => sftp_server_run(ctx, cfg["sftp_root"]), _e => nil) in
-                let _ = attempt(fn() => ssh_srv_send_eof(ctx), _e => nil) in
-                let _ = attempt(fn() => ssh_srv_send_close(ctx), _e => nil) in
-                let _ = ssh_srv_wait_close(ctx, 4) in
-                {stop: true}),
-              _ => (let _ = when want { 1 => ssh_srv_reply(ctx, false), _ => nil } in {stop: false})
-            }),
-          t if t == "env" or t == "pty-req" or t == "window-change" => (
-            let _ = when want { 1 => ssh_srv_reply(ctx, true), _ => nil } in {stop: false}),
-          _ => (let _ = when want { 1 => ssh_srv_reply(ctx, false), _ => nil } in {stop: false})
-        }),
-      97 => (let _ = attempt(fn() => ssh_srv_send_close(ctx), _e => nil) in {stop: true}),
-      1 => {stop: true},
-      _ => {stop: false}
-    })) in st["stop"])
+ssh_server_loop = (ctx, cfg) => (let st = loop_while({stop: false}, s => (!s["stop"]), s => (let p = ssh_next_packet(ctx) in when ssh_byte_at(p, 0) { 90 => (let r1 = ssh_rd_str(p, 1) in (let ctype = bytes_to_text_lossy(r1[0]) in (let o1 = r1[1] in (let r2 = ssh_rd_u32(p, o1) in (let remote = r2[0] in (let o2 = r2[1] in (let r3 = ssh_rd_u32(p, o2) in (let win = r3[0] in (let o3 = r3[1] in (let r4 = ssh_rd_u32(p, o3) in (let rmax = r4[0] in when ctype { "session" => (let _ = dict_set(ctx, "ch", {local: 0, remote: remote, rwin: win, rmax: rmax}) in (let p0 = bytes_concat(ssh_u8(91), ssh_u32(remote)) in (let p1 = bytes_concat(p0, ssh_u32(0)) in (let p2 = bytes_concat(p1, ssh_u32(1048576)) in (let _ = ssh_write_packet(ctx, bytes_concat(p2, ssh_u32(32768))) in {stop: false}))))), _ => (let p0 = bytes_concat(ssh_u8(92), ssh_u32(remote)) in (let p1 = bytes_concat(p0, ssh_u32(3)) in (let p2 = bytes_concat(p1, ssh_strs("unsupported channel type " + ctype)) in (let _ = ssh_write_packet(ctx, bytes_concat(p2, ssh_strs("en"))) in {stop: false})))) }))))))))))), 98 => (let r1 = ssh_rd_u32(p, 1) in (let o1 = r1[1] in (let r2 = ssh_rd_str(p, o1) in (let rtype = bytes_to_text_lossy(r2[0]) in (let o2 = r2[1] in (let r3 = ssh_rd_u8(p, o2) in (let want = r3[0] in (let o3 = r3[1] in when rtype { "exec" => when cfg["exec"] { nil => (let _ = when want { 1 => ssh_srv_reply(ctx, false), _ => nil } in {stop: false}), handler => (let r4 = ssh_rd_str(p, o3) in (let cmd = bytes_to_text_lossy(r4[0]) in (let _ = when want { 1 => ssh_srv_reply(ctx, true), _ => nil } in (let res = handler(cmd) in (let out = ssh_to_bytes(ssh_opt(res, "stdout", "")) in (let err = ssh_to_bytes(ssh_opt(res, "stderr", "")) in (let status = ssh_opt(res, "status", 0) in (let _ = ssh_srv_send_data(ctx, out) in (let _ = ssh_srv_send_ext(ctx, 1, err) in (let _ = ssh_srv_send_req(ctx, "exit-status", ssh_u32(status)) in (let _ = ssh_srv_send_eof(ctx) in (let _ = ssh_srv_send_close(ctx) in (let _ = ssh_srv_wait_close(ctx, 4) in {stop: true}))))))))))))) }, "subsystem" => (let r4 = ssh_rd_str(p, o3) in (let name = bytes_to_text_lossy(r4[0]) in when name == "sftp" && cfg["sftp"] { true => (let _ = when want { 1 => ssh_srv_reply(ctx, true), _ => nil } in (let _ = attempt(fn() => (sftp_server_run(ctx, cfg["sftp_root"])), _e => (nil)) in (let _ = attempt(fn() => (ssh_srv_send_eof(ctx)), _e => (nil)) in (let _ = attempt(fn() => (ssh_srv_send_close(ctx)), _e => (nil)) in (let _ = ssh_srv_wait_close(ctx, 4) in {stop: true}))))), _ => (let _ = when want { 1 => ssh_srv_reply(ctx, false), _ => nil } in {stop: false}) })), t if t == "env" || t == "pty-req" || t == "window-change" => (let _ = when want { 1 => ssh_srv_reply(ctx, true), _ => nil } in {stop: false}), _ => (let _ = when want { 1 => ssh_srv_reply(ctx, false), _ => nil } in {stop: false}) })))))))), 97 => (let _ = attempt(fn() => (ssh_srv_send_close(ctx)), _e => (nil)) in {stop: true}), 1 => {stop: true}, _ => {stop: false} })) in st["stop"])
 
-ssh_server_session = (h, cfg) => (
-  let tmo = cfg["tmo"] in
-  let ctx = dict_new() in
-  let _ = dict_set(ctx, "tcp", h) in
-  let _ = dict_set(ctx, "tmo", tmo) in
-  let _ = dict_set(ctx, "tx_seq", 0) in let _ = dict_set(ctx, "rx_seq", 0) in
-  let _ = dict_set(ctx, "tx", {kind: "none", name: "none"}) in
-  let _ = dict_set(ctx, "rx", {kind: "none", name: "none"}) in
-  let _ = dict_set(ctx, "version_s", ssh_ver) in
-  let _ = ssh_net_write(h, bytes_from_text(ssh_ver + "\r\n"), tmo) in
-  let v_c = ssh_read_ident(h, tmo) in
-  let _ = dict_set(ctx, "version_c", v_c) in
-  let cp = ssh_next_packet(ctx) in
-  when ssh_byte_at(cp, 0) {
-    20 => (
-      let ic = cp in
-      let s = ssh_parse_kexinit(ic) in
-      let kex_alg = ssh_pick_req(s["kex"], ["curve25519-sha256", "curve25519-sha256@libssh.org"], "key exchange") in
-      let hk_alg = ssh_pick_req(s["hostkey"], ["ssh-ed25519"], "host key") in
-      let enc_c2s = ssh_pick_req(s["enc_c2s"], ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com"], "c2s cipher") in
-      let enc_s2c = ssh_pick_req(s["enc_s2c"], ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com"], "s2c cipher") in
-      let is = ssh_kexinit_payload(ssh_kex_client_list, "ssh-ed25519", ssh_ciphers_client, ssh_macs) in
-      let _ = ssh_write_packet(ctx, is) in
-      let _ = dict_set(ctx, "kex_alg", kex_alg) in
-      let _ = dict_set(ctx, "hostkey_alg", hk_alg) in
-      let _ = dict_set(ctx, "enc_c2s", enc_c2s) in
-      let _ = dict_set(ctx, "enc_s2c", enc_s2c) in
-      let _ = ssh_server_kex(ctx, cfg, ic, is) in
-      let _ = ssh_server_auth(ctx, cfg) in
-      let _ = ssh_server_loop(ctx, cfg) in
-      let _ = attempt(fn() => net_close(h), _e => false) in
-      nil),
-    m => fail("ssh: expected client KEXINIT, got " + str(m), "ssh")
-  })
+ssh_server_session = (h, cfg) => (let tmo = cfg["tmo"] in (let ctx = dict_new() in (let _ = dict_set(ctx, "tcp", h) in (let _ = dict_set(ctx, "tmo", tmo) in (let _ = dict_set(ctx, "tx_seq", 0) in (let _ = dict_set(ctx, "rx_seq", 0) in (let _ = dict_set(ctx, "tx", {kind: "none", name: "none"}) in (let _ = dict_set(ctx, "rx", {kind: "none", name: "none"}) in (let _ = dict_set(ctx, "version_s", ssh_ver) in (let _ = ssh_net_write(h, bytes_from_text(ssh_ver + "\r\n"), tmo) in (let v_c = ssh_read_ident(h, tmo) in (let _ = dict_set(ctx, "version_c", v_c) in (let cp = ssh_next_packet(ctx) in when ssh_byte_at(cp, 0) { 20 => (let ic = cp in (let s = ssh_parse_kexinit(ic) in (let kex_alg = ssh_pick_req(s["kex"], ["curve25519-sha256", "curve25519-sha256@libssh.org"], "key exchange") in (let hk_alg = ssh_pick_req(s["hostkey"], ["ssh-ed25519"], "host key") in (let enc_c2s = ssh_pick_req(s["enc_c2s"], ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com"], "c2s cipher") in (let enc_s2c = ssh_pick_req(s["enc_s2c"], ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes128-gcm@openssh.com"], "s2c cipher") in (let is = ssh_kexinit_payload(ssh_kex_client_list, "ssh-ed25519", ssh_ciphers_client, ssh_macs) in (let _ = ssh_write_packet(ctx, is) in (let _ = dict_set(ctx, "kex_alg", kex_alg) in (let _ = dict_set(ctx, "hostkey_alg", hk_alg) in (let _ = dict_set(ctx, "enc_c2s", enc_c2s) in (let _ = dict_set(ctx, "enc_s2c", enc_s2c) in (let _ = ssh_server_kex(ctx, cfg, ic, is) in (let _ = ssh_server_auth(ctx, cfg) in (let _ = ssh_server_loop(ctx, cfg) in (let _ = attempt(fn() => (net_close(h)), _e => (false)) in nil)))))))))))))))), m => fail("ssh: expected client KEXINIT, got " + str(m), "ssh") })))))))))))))
 
-ssh_serve = (port, opts) => (
-  let cfg = ssh_prepare_server(opts) in
-  let host = cfg["host"] in
-  let maxconn = ssh_opt(opts, "max_connections", 0) in
-  let listener = attempt(fn() => net_tcp_listen(host, port), e => fail("ssh: listen " + host + ":" + str(port) + ": " + e["msg"], "ssh")) in
-  let actual = net_local(listener)["port"] in
-  let errs = dict_new() in
-  let _ = dict_set(errs, "last_error", nil) in
-  let _ = dict_set(errs, "errors", 0) in
-  let conns = loop_while(0, fn(c) => maxconn == 0 or c < maxconn, fn(c) => (
-    let h = net_accept(listener) in
-    when type(h) {
-      "nil" => c,
-      _ => (let r = attempt(fn() => ssh_server_session(h, cfg), e => e) in
-        let _ = when type(r) { "map" => (let _ = dict_set(errs, "last_error", r["msg"]) in dict_set(errs, "errors", dict_get(errs, "errors") + 1)), _ => nil } in
-        c + 1)
-    })) in
-  let _ = attempt(fn() => net_close(listener), _e => false) in
-  {port: actual, connections: conns, host: host, errors: dict_get(errs, "errors"), last_error: dict_get(errs, "last_error")})
-
+ssh_serve = (port, opts) => (let cfg = ssh_prepare_server(opts) in (let host = cfg["host"] in (let maxconn = ssh_opt(opts, "max_connections", 0) in (let listener = attempt(fn() => (net_tcp_listen(host, port)), e => (fail("ssh: listen " + host + ":" + str(port) + ": " + e["msg"], "ssh"))) in (let actual = net_local(listener)["port"] in (let errs = dict_new() in (let _ = dict_set(errs, "last_error", nil) in (let _ = dict_set(errs, "errors", 0) in (let conns = loop_while(0, c => (maxconn == 0 || c < maxconn), c => (let h = net_accept(listener) in when type(h) { "nil" => c, _ => (let r = attempt(fn() => (ssh_server_session(h, cfg)), e => (e)) in (let _ = when type(r) { "map" => (let _ = dict_set(errs, "last_error", r["msg"]) in dict_set(errs, "errors", dict_get(errs, "errors") + 1)), _ => nil } in c + 1)) })) in (let _ = attempt(fn() => (net_close(listener)), _e => (false)) in {port: actual, connections: conns, host: host, errors: dict_get(errs, "errors"), last_error: dict_get(errs, "last_error")}))))))))))
 
 # ---------------- SFTP v3: attrs, framing, client ----------------
 
@@ -1006,373 +188,66 @@ sftp_empty_attrs = ssh_u32(0)
 
 sftp_perm_of = is_dir => when is_dir { true => 16877, _ => 33188 }
 
-sftp_attrs_bytes = (size, perm, mtime) => (
-  let f = 13 in
-  bytes_concat(bytes_concat(bytes_concat(bytes_concat(ssh_u32(f), ssh_u64(size)), ssh_u32(perm)), ssh_u32(mtime)), ssh_u32(mtime)))
+sftp_attrs_bytes = (size, perm, mtime) => (let f = 13 in bytes_concat(bytes_concat(bytes_concat(bytes_concat(ssh_u32(f), ssh_u64(size)), ssh_u32(perm)), ssh_u32(mtime)), ssh_u32(mtime)))
 
-sftp_parse_attrs = (b, off) => (
-  let r = ssh_rd_u32(b, off) in let flags = r[0] in let o1 = r[1] in
-  let has_size = floor(flags / 1) % 2 == 1 in
-  let has_ug = floor(flags / 2) % 2 == 1 in
-  let has_perm = floor(flags / 4) % 2 == 1 in
-  let has_time = floor(flags / 8) % 2 == 1 in
-  let rs = when has_size { true => ssh_rd_u64(b, o1), _ => [0, o1] } in let size = rs[0] in let o2 = rs[1] in
-  let ru = when has_ug { true => (let a = ssh_rd_u32(b, o2) in let c = ssh_rd_u32(b, a[1]) in [{uid: a[0], gid: c[0]}, c[1]]), _ => [{uid: 0, gid: 0}, o2] } in let o3 = ru[1] in
-  let rp = when has_perm { true => ssh_rd_u32(b, o3), _ => [0, o3] } in let perm = rp[0] in let o4 = rp[1] in
-  let rt = when has_time { true => (let a = ssh_rd_u32(b, o4) in let c = ssh_rd_u32(b, a[1]) in [{atime: a[0], mtime: c[0]}, c[1]]), _ => [{atime: 0, mtime: 0}, o4] } in let o5 = rt[1] in
-  let kmode = floor(perm / 4096) % 16 in
-  let kind = when kmode { 8 => "file", 4 => "dir", 10 => "symlink", _ => "other" } in
-  {attrs: {size: size, perm: perm % 4096, type: kind, mtime: rt[0]["mtime"], atime: rt[0]["atime"], uid: ru[0]["uid"], gid: ru[0]["gid"]}, off: o5, flags: flags})
+sftp_parse_attrs = (b, off) => (let r = ssh_rd_u32(b, off) in (let flags = r[0] in (let o1 = r[1] in (let has_size = floor(flags / 1) % 2 == 1 in (let has_ug = floor(flags / 2) % 2 == 1 in (let has_perm = floor(flags / 4) % 2 == 1 in (let has_time = floor(flags / 8) % 2 == 1 in (let rs = when has_size { true => ssh_rd_u64(b, o1), _ => [0, o1] } in (let size = rs[0] in (let o2 = rs[1] in (let ru = when has_ug { true => (let a = ssh_rd_u32(b, o2) in (let c = ssh_rd_u32(b, a[1]) in [{uid: a[0], gid: c[0]}, c[1]])), _ => [{uid: 0, gid: 0}, o2] } in (let o3 = ru[1] in (let rp = when has_perm { true => ssh_rd_u32(b, o3), _ => [0, o3] } in (let perm = rp[0] in (let o4 = rp[1] in (let rt = when has_time { true => (let a = ssh_rd_u32(b, o4) in (let c = ssh_rd_u32(b, a[1]) in [{atime: a[0], mtime: c[0]}, c[1]])), _ => [{atime: 0, mtime: 0}, o4] } in (let o5 = rt[1] in (let kmode = floor(perm / 4096) % 16 in (let kind = when kmode { 8 => "file", 4 => "dir", 10 => "symlink", _ => "other" } in {attrs: {size: size, perm: perm % 4096, type: kind, mtime: rt[0]["mtime"], atime: rt[0]["atime"], uid: ru[0]["uid"], gid: ru[0]["gid"]}, off: o5, flags: flags})))))))))))))))))))
 
-sftp_send_raw_ctx = (ctx, body) => ssh_channel_write(ctx, bytes_concat(ssh_u32(len(body)), body))
+sftp_send_raw_ctx = (ctx, body) => (ssh_channel_write(ctx, bytes_concat(ssh_u32(len(body)), body)))
 
-sftp_fill = (sf, need) => (
-  let rx = loop_while(dict_get(sf, "rx"), fn(rx) => len(rx) < need, fn(rx) => (
-    let c = ssh_channel_read(dict_get(sf, "ctx")) in
-    when len(c) {
-      0 => fail("sftp: connection closed", "sftp"),
-      _ => (let nr = bytes_concat(rx, c) in let _ = dict_set(sf, "rx", nr) in nr)
-    })) in
-  rx)
+sftp_fill = (sf, need) => (let rx = loop_while(dict_get(sf, "rx"), rx => (len(rx) < need), rx => (let c = ssh_channel_read(dict_get(sf, "ctx")) in when len(c) { 0 => fail("sftp: connection closed", "sftp"), _ => (let nr = bytes_concat(rx, c) in (let _ = dict_set(sf, "rx", nr) in nr)) })) in rx)
 
-sftp_read_packet = sf => (
-  let r0 = sftp_fill(sf, 4) in
-  let lr = ssh_rd_u32(r0, 0) in let plen = lr[0] in
-  let r1 = sftp_fill(sf, 4 + plen) in
-  let body = bytes_slice(r1, 4, 4 + plen) in
-  let _ = dict_set(sf, "rx", bytes_slice(r1, 4 + plen, len(r1))) in
-  body)
+sftp_read_packet = sf => (let r0 = sftp_fill(sf, 4) in (let lr = ssh_rd_u32(r0, 0) in (let plen = lr[0] in (let r1 = sftp_fill(sf, 4 + plen) in (let body = bytes_slice(r1, 4, 4 + plen) in (let _ = dict_set(sf, "rx", bytes_slice(r1, 4 + plen, len(r1))) in body))))))
 
-sftp_send_packet = (sf, body) => sftp_send_raw_ctx(dict_get(sf, "ctx"), body)
+sftp_send_packet = (sf, body) => (sftp_send_raw_ctx(dict_get(sf, "ctx"), body))
 
-sftp_request = (sf, mtype, payload) => (
-  let id = dict_get(sf, "id") in
-  let _ = dict_set(sf, "id", id + 1) in
-  let body = bytes_concat(bytes_concat(ssh_u8(mtype), ssh_u32(id)), payload) in
-  let _ = sftp_send_packet(sf, body) in
-  let pkt = sftp_read_packet(sf) in
-  pkt)
+sftp_request = (sf, mtype, payload) => (let id = dict_get(sf, "id") in (let _ = dict_set(sf, "id", id + 1) in (let body = bytes_concat(bytes_concat(ssh_u8(mtype), ssh_u32(id)), payload) in (let _ = sftp_send_packet(sf, body) in (let pkt = sftp_read_packet(sf) in pkt)))))
 
 sftp_reply_id = pkt => (let r = ssh_rd_u32(pkt, 1) in r)
 
-sftp_status_fail = (what, pkt) => (
-  let r = ssh_rd_u32(pkt, 1) in
-  let r2 = ssh_rd_u32(pkt, r[1]) in let code = r2[0] in
-  let r3 = ssh_rd_str(pkt, r2[1]) in
-  fail("sftp " + what + ": " + bytes_to_text_lossy(r3[0]) + " (status " + str(code) + ")", "sftp"))
+sftp_status_fail = (what, pkt) => (let r = ssh_rd_u32(pkt, 1) in (let r2 = ssh_rd_u32(pkt, r[1]) in (let code = r2[0] in (let r3 = ssh_rd_str(pkt, r2[1]) in fail("sftp " + what + ": " + bytes_to_text_lossy(r3[0]) + " (status " + str(code) + ")", "sftp")))))
 
-sftp_expect_status_ok = (pkt, what) => when ssh_byte_at(pkt, 0) {
-  101 => (let r = ssh_rd_u32(pkt, 1) in let r2 = ssh_rd_u32(pkt, r[1]) in
-    when r2[0] { 0 => true, _ => sftp_status_fail(what, pkt) }),
-  t => fail("sftp " + what + ": unexpected reply type " + str(t), "sftp")
-}
+sftp_expect_status_ok = (pkt, what) => when ssh_byte_at(pkt, 0) { 101 => (let r = ssh_rd_u32(pkt, 1) in (let r2 = ssh_rd_u32(pkt, r[1]) in when r2[0] { 0 => true, _ => sftp_status_fail(what, pkt) })), t => fail("sftp " + what + ": unexpected reply type " + str(t), "sftp") }
 
-sftp_expect_handle = (pkt, what) => when ssh_byte_at(pkt, 0) {
-  102 => (let r = ssh_rd_u32(pkt, 1) in let r2 = ssh_rd_str(pkt, r[1]) in r2[0]),
-  101 => sftp_status_fail(what, pkt),
-  t => fail("sftp " + what + ": unexpected reply type " + str(t), "sftp")
-}
+sftp_expect_handle = (pkt, what) => when ssh_byte_at(pkt, 0) { 102 => (let r = ssh_rd_u32(pkt, 1) in (let r2 = ssh_rd_str(pkt, r[1]) in r2[0])), 101 => sftp_status_fail(what, pkt), t => fail("sftp " + what + ": unexpected reply type " + str(t), "sftp") }
 
-sftp_name_list = pkt => (
-  let r = ssh_rd_u32(pkt, 1) in
-  let r2 = ssh_rd_u32(pkt, r[1]) in let count = r2[0] in let off0 = r2[1] in
-  let st = fold(range(count), {off: off0, out: []}, fn(st, _k) => (
-    let rn = ssh_rd_str(pkt, st["off"]) in let name = bytes_to_text_lossy(rn[0]) in
-    let rl = ssh_rd_str(pkt, rn[1]) in
-    let ra = sftp_parse_attrs(pkt, rl[1]) in
-    {off: ra["off"], out: flat_map([st["out"], [put(ra["attrs"], "name", name)]], fn(x) => x)})) in
-  st["out"])
+sftp_name_list = pkt => (let r = ssh_rd_u32(pkt, 1) in (let r2 = ssh_rd_u32(pkt, r[1]) in (let count = r2[0] in (let off0 = r2[1] in (let st = fold(range(count), {off: off0, out: []}, (st, _k) => (let rn = ssh_rd_str(pkt, st["off"]) in (let name = bytes_to_text_lossy(rn[0]) in (let rl = ssh_rd_str(pkt, rn[1]) in (let ra = sftp_parse_attrs(pkt, rl[1]) in {off: ra["off"], out: flat_map([st["out"], [put(ra["attrs"], "name", name)]], x => (x))}))))) in st["out"])))))
 
-sftp_connect = sess => (
-  let _ = ssh_channel_open(sess) in
-  let _ = ssh_channel_request(sess, "subsystem", ssh_strs("sftp")) in
-  let sf = dict_new() in
-  let _ = dict_set(sf, "ctx", sess) in
-  let _ = dict_set(sf, "rx", bytes_from_ints([])) in
-  let _ = dict_set(sf, "id", 1) in
-  let _ = sftp_send_packet(sf, bytes_concat(ssh_u8(1), ssh_u32(3))) in
-  let pkt = sftp_read_packet(sf) in
-  when ssh_byte_at(pkt, 0) {
-    2 => (let r = ssh_rd_u32(pkt, 1) in when r[0] { n if n >= 3 => sf, v => fail("sftp: server speaks version " + str(v) + " (need >= 3)", "sftp") }),
-    t => fail("sftp: expected VERSION, got " + str(t), "sftp")
-  })
+sftp_connect = sess => (let _ = ssh_channel_open(sess) in (let _ = ssh_channel_request(sess, "subsystem", ssh_strs("sftp")) in (let sf = dict_new() in (let _ = dict_set(sf, "ctx", sess) in (let _ = dict_set(sf, "rx", bytes_from_ints([])) in (let _ = dict_set(sf, "id", 1) in (let _ = sftp_send_packet(sf, bytes_concat(ssh_u8(1), ssh_u32(3))) in (let pkt = sftp_read_packet(sf) in when ssh_byte_at(pkt, 0) { 2 => (let r = ssh_rd_u32(pkt, 1) in when r[0] { n if n >= 3 => sf, v => fail("sftp: server speaks version " + str(v) + " (need >= 3)", "sftp") }), t => fail("sftp: expected VERSION, got " + str(t), "sftp") }))))))))
 
-sftp_realpath = (sf, path) => (
-  let pkt = sftp_request(sf, 16, ssh_str(bytes_from_text(path))) in
-  when ssh_byte_at(pkt, 0) {
-    104 => (let names = sftp_name_list(pkt) in when len(names) { 0 => fail("sftp realpath: empty reply", "sftp"), _ => names[0]["name"] }),
-    101 => sftp_status_fail("realpath " + path, pkt),
-    t => fail("sftp realpath: unexpected reply " + str(t), "sftp")
-  })
+sftp_realpath = (sf, path) => (let pkt = sftp_request(sf, 16, ssh_str(bytes_from_text(path))) in when ssh_byte_at(pkt, 0) { 104 => (let names = sftp_name_list(pkt) in when len(names) { 0 => fail("sftp realpath: empty reply", "sftp"), _ => names[0]["name"] }), 101 => sftp_status_fail("realpath " + path, pkt), t => fail("sftp realpath: unexpected reply " + str(t), "sftp") })
 
-sftp_stat = (sf, path) => (
-  let pkt = sftp_request(sf, 17, ssh_str(bytes_from_text(path))) in
-  when ssh_byte_at(pkt, 0) {
-    105 => (let r = ssh_rd_u32(pkt, 1) in sftp_parse_attrs(pkt, r[1])["attrs"]),
-    101 => sftp_status_fail("stat " + path, pkt),
-    t => fail("sftp stat: unexpected reply " + str(t), "sftp")
-  })
+sftp_stat = (sf, path) => (let pkt = sftp_request(sf, 17, ssh_str(bytes_from_text(path))) in when ssh_byte_at(pkt, 0) { 105 => (let r = ssh_rd_u32(pkt, 1) in sftp_parse_attrs(pkt, r[1])["attrs"]), 101 => sftp_status_fail("stat " + path, pkt), t => fail("sftp stat: unexpected reply " + str(t), "sftp") })
 
-sftp_close_handle = (sf, handle) => (
-  let pkt = sftp_request(sf, 4, ssh_str(handle)) in
-  sftp_expect_status_ok(pkt, "close"))
+sftp_close_handle = (sf, handle) => (let pkt = sftp_request(sf, 4, ssh_str(handle)) in sftp_expect_status_ok(pkt, "close"))
 
-sftp_readdir = (sf, path) => (
-  let pkt = sftp_request(sf, 11, ssh_str(bytes_from_text(path))) in
-  let handle = sftp_expect_handle(pkt, "opendir " + path) in
-  let st = loop_while({done: false, out: []}, fn(s) => not s["done"], fn(s) => (
-    let p = sftp_request(sf, 12, ssh_str(handle)) in
-    when ssh_byte_at(p, 0) {
-      104 => (let names = sftp_name_list(p) in {done: len(names) == 0, out: flat_map([s["out"], names], fn(x) => x)}),
-      101 => (let r = ssh_rd_u32(p, 1) in let r2 = ssh_rd_u32(p, r[1]) in
-        when r2[0] { 1 => {done: true, out: s["out"]}, _ => sftp_status_fail("readdir " + path, p) }),
-      t => fail("sftp readdir: unexpected reply " + str(t), "sftp")
-    })) in
-  let _ = sftp_close_handle(sf, handle) in
-  filter(st["out"], fn(e) => e["name"] != "." and e["name"] != ".."))
+sftp_readdir = (sf, path) => (let pkt = sftp_request(sf, 11, ssh_str(bytes_from_text(path))) in (let handle = sftp_expect_handle(pkt, "opendir " + path) in (let st = loop_while({done: false, out: []}, s => (!s["done"]), s => (let p = sftp_request(sf, 12, ssh_str(handle)) in when ssh_byte_at(p, 0) { 104 => (let names = sftp_name_list(p) in {done: len(names) == 0, out: flat_map([s["out"], names], x => (x))}), 101 => (let r = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_u32(p, r[1]) in when r2[0] { 1 => {done: true, out: s["out"]}, _ => sftp_status_fail("readdir " + path, p) })), t => fail("sftp readdir: unexpected reply " + str(t), "sftp") })) in (let _ = sftp_close_handle(sf, handle) in filter(st["out"], e => (e["name"] != "." && e["name"] != ".."))))))
 
-sftp_read_file = (sf, path) => (
-  let payload = bytes_concat(bytes_concat(ssh_str(bytes_from_text(path)), ssh_u32(1)), sftp_empty_attrs) in
-  let pkt = sftp_request(sf, 3, payload) in
-  let handle = sftp_expect_handle(pkt, "open " + path) in
-  let out = buf_new(0) in
-  let st = loop_while({off: 0, done: false}, fn(s) => not s["done"], fn(s) => (
-    let req = bytes_concat(bytes_concat(ssh_str(handle), ssh_u64(s["off"])), ssh_u32(32768)) in
-    let p = sftp_request(sf, 5, req) in
-    when ssh_byte_at(p, 0) {
-      103 => (let r = ssh_rd_u32(p, 1) in let r2 = ssh_rd_str(p, r[1]) in let data = r2[0] in
-        let _ = ssh_buf_add(out, data) in {off: s["off"] + len(data), done: len(data) == 0}),
-      101 => (let r = ssh_rd_u32(p, 1) in let r2 = ssh_rd_u32(p, r[1]) in
-        when r2[0] { 1 => {off: s["off"], done: true}, _ => sftp_status_fail("read " + path, p) }),
-      t => fail("sftp read: unexpected reply " + str(t), "sftp")
-    })) in
-  let _ = sftp_close_handle(sf, handle) in
-  buf_to_bytes(out))
+sftp_read_file = (sf, path) => (let payload = bytes_concat(bytes_concat(ssh_str(bytes_from_text(path)), ssh_u32(1)), sftp_empty_attrs) in (let pkt = sftp_request(sf, 3, payload) in (let handle = sftp_expect_handle(pkt, "open " + path) in (let out = buf_new(0) in (let st = loop_while({off: 0, done: false}, s => (!s["done"]), s => (let req = bytes_concat(bytes_concat(ssh_str(handle), ssh_u64(s["off"])), ssh_u32(32768)) in (let p = sftp_request(sf, 5, req) in when ssh_byte_at(p, 0) { 103 => (let r = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_str(p, r[1]) in (let data = r2[0] in (let _ = ssh_buf_add(out, data) in {off: s["off"] + len(data), done: len(data) == 0})))), 101 => (let r = ssh_rd_u32(p, 1) in (let r2 = ssh_rd_u32(p, r[1]) in when r2[0] { 1 => {off: s["off"], done: true}, _ => sftp_status_fail("read " + path, p) })), t => fail("sftp read: unexpected reply " + str(t), "sftp") }))) in (let _ = sftp_close_handle(sf, handle) in buf_to_bytes(out)))))))
 
-sftp_write_file = (sf, path, data) => (
-  let payload = bytes_concat(bytes_concat(ssh_str(bytes_from_text(path)), ssh_u32(26)), sftp_empty_attrs) in
-  let pkt = sftp_request(sf, 3, payload) in
-  let handle = sftp_expect_handle(pkt, "open(w) " + path) in
-  let n = len(data) in
-  let final = loop_while(0, fn(off) => off < n, fn(off) => (
-    let cand = off + 32768 in let end = when cand > n { true => n, _ => cand } in
-    let chunk = bytes_slice(data, off, end) in
-    let req = bytes_concat(bytes_concat(bytes_concat(ssh_str(handle), ssh_u64(off)), ssh_str(chunk)), bytes_from_ints([])) in
-    let p = sftp_request(sf, 6, req) in
-    let _ = sftp_expect_status_ok(p, "write " + path) in
-    end)) in
-  let _ = sftp_close_handle(sf, handle) in
-  final)
+sftp_write_file = (sf, path, data) => (let payload = bytes_concat(bytes_concat(ssh_str(bytes_from_text(path)), ssh_u32(26)), sftp_empty_attrs) in (let pkt = sftp_request(sf, 3, payload) in (let handle = sftp_expect_handle(pkt, "open(w) " + path) in (let n = len(data) in (let final = loop_while(0, off => (off < n), off => (let cand = off + 32768 in (let end = when cand > n { true => n, _ => cand } in (let chunk = bytes_slice(data, off, end) in (let req = bytes_concat(bytes_concat(bytes_concat(ssh_str(handle), ssh_u64(off)), ssh_str(chunk)), bytes_from_ints([])) in (let p = sftp_request(sf, 6, req) in (let _ = sftp_expect_status_ok(p, "write " + path) in end))))))) in (let _ = sftp_close_handle(sf, handle) in final))))))
 
-sftp_mkdir = (sf, path) => (
-  let pkt = sftp_request(sf, 14, bytes_concat(ssh_str(bytes_from_text(path)), sftp_empty_attrs)) in
-  sftp_expect_status_ok(pkt, "mkdir " + path))
+sftp_mkdir = (sf, path) => (let pkt = sftp_request(sf, 14, bytes_concat(ssh_str(bytes_from_text(path)), sftp_empty_attrs)) in sftp_expect_status_ok(pkt, "mkdir " + path))
 
-sftp_rmdir = (sf, path) => (
-  let pkt = sftp_request(sf, 15, ssh_str(bytes_from_text(path))) in
-  sftp_expect_status_ok(pkt, "rmdir " + path))
+sftp_rmdir = (sf, path) => (let pkt = sftp_request(sf, 15, ssh_str(bytes_from_text(path))) in sftp_expect_status_ok(pkt, "rmdir " + path))
 
-sftp_remove = (sf, path) => (
-  let pkt = sftp_request(sf, 13, ssh_str(bytes_from_text(path))) in
-  sftp_expect_status_ok(pkt, "remove " + path))
+sftp_remove = (sf, path) => (let pkt = sftp_request(sf, 13, ssh_str(bytes_from_text(path))) in sftp_expect_status_ok(pkt, "remove " + path))
 
-sftp_rename = (sf, old, new) => (
-  let pkt = sftp_request(sf, 18, bytes_concat(ssh_str(bytes_from_text(old)), ssh_str(bytes_from_text(new)))) in
-  sftp_expect_status_ok(pkt, "rename " + old))
+sftp_rename = (sf, old, new) => (let pkt = sftp_request(sf, 18, bytes_concat(ssh_str(bytes_from_text(old)), ssh_str(bytes_from_text(new)))) in sftp_expect_status_ok(pkt, "rename " + old))
 
-sftp_close = sf => (let _ = attempt(fn() => ssh_channel_close(dict_get(sf, "ctx")), _e => nil) in nil)
+sftp_close = sf => (let _ = attempt(fn() => (ssh_channel_close(dict_get(sf, "ctx"))), _e => (nil)) in nil)
 
 # ---------------- SFTP v3 server ----------------
 
-sftp_norm_parts = p => fold(split(p, "/"), [], fn(acc, part) => when part {
-  "" => acc,
-  "." => acc,
-  ".." => when len(acc) { 0 => acc, n => slice(acc, 0, n - 1) },
-  _ => flat_map([acc, [part]], fn(x) => x)
-})
-sftp_norm = p => "/" + join("/", sftp_norm_parts(p))
+sftp_norm_parts = p => (fold(split(p, "/"), [], (acc, part) => when part { "" => acc, "." => acc, ".." => when len(acc) { 0 => acc, n => slice(acc, 0, n - 1) }, _ => flat_map([acc, [part]], x => (x)) }))
+sftp_norm = p => ("/" + join("/", sftp_norm_parts(p)))
 
-sftp_fs_path = (root, p) => (
-  let base = when root {
-    "/" => "",
-    _ => when endswith(root, "/") { true => (let b = bytes_from_text(root) in bytes_to_text(bytes_slice(b, 0, len(b) - 1))), _ => root }
-  } in
-  let np = sftp_norm(p) in
-  when np { "/" => (when root { "/" => "/", _ => root }), _ => base + np })
+sftp_fs_path = (root, p) => (let base = when root { "/" => "", _ => when endswith(root, "/") { true => (let b = bytes_from_text(root) in bytes_to_text(bytes_slice(b, 0, len(b) - 1))), _ => root } } in (let np = sftp_norm(p) in when np { "/" => when root { "/" => "/", _ => root }, _ => base + np }))
 
-sftp_srv_send = (ctx, body) => sftp_send_raw_ctx(ctx, body)
-sftp_srv_status = (ctx, id, code, msg) => (
-  let body = bytes_concat(bytes_concat(bytes_concat(bytes_concat(ssh_u8(101), ssh_u32(id)), ssh_u32(code)), ssh_str(bytes_from_text(msg))), ssh_str(bytes_from_text(""))) in
-  sftp_srv_send(ctx, body))
-sftp_srv_attrs_reply = (ctx, mtype, id, size, perm, mtime) => (
-  let body = bytes_concat(bytes_concat(ssh_u8(mtype), ssh_u32(id)), sftp_attrs_bytes(size, perm, mtime)) in
-  sftp_srv_send(ctx, body))
-sftp_srv_name1 = (ctx, id, name, size, perm, mtime) => (
-  let nb = bytes_from_text(name) in
-  let entry = bytes_concat(bytes_concat(bytes_concat(ssh_str(nb), ssh_str(nb)), sftp_attrs_bytes(size, perm, mtime)), bytes_from_ints([])) in
-  let body = bytes_concat(bytes_concat(bytes_concat(ssh_u8(104), ssh_u32(id)), ssh_u32(1)), entry) in
-  sftp_srv_send(ctx, body))
-sftp_srv_longname = (name, is_dir, size) => (
-  let perms = when is_dir { true => "drwxr-xr-x", _ => "-rw-r--r--" } in
-  perms + " 1 0 0 " + str(size) + " Jan  1 00:00 " + name)
-sftp_srv_stat_attrs = (fsp) => attempt(fn() => (
-  let st = file_stat(fsp) in
-  when st["exists"] {
-    false => nil,
-    _ => (let mt = when st["mtime_ms"] { nil => 0, v => floor(v / 1000) } in
-      {size: st["size"], perm: sftp_perm_of(st["is_dir"]), mtime: mt, is_dir: st["is_dir"]})
-  }), _e => nil)
+sftp_srv_send = (ctx, body) => (sftp_send_raw_ctx(ctx, body))
+sftp_srv_status = (ctx, id, code, msg) => (let body = bytes_concat(bytes_concat(bytes_concat(bytes_concat(ssh_u8(101), ssh_u32(id)), ssh_u32(code)), ssh_str(bytes_from_text(msg))), ssh_str(bytes_from_text(""))) in sftp_srv_send(ctx, body))
+sftp_srv_attrs_reply = (ctx, mtype, id, size, perm, mtime) => (let body = bytes_concat(bytes_concat(ssh_u8(mtype), ssh_u32(id)), sftp_attrs_bytes(size, perm, mtime)) in sftp_srv_send(ctx, body))
+sftp_srv_name1 = (ctx, id, name, size, perm, mtime) => (let nb = bytes_from_text(name) in (let entry = bytes_concat(bytes_concat(bytes_concat(ssh_str(nb), ssh_str(nb)), sftp_attrs_bytes(size, perm, mtime)), bytes_from_ints([])) in (let body = bytes_concat(bytes_concat(bytes_concat(ssh_u8(104), ssh_u32(id)), ssh_u32(1)), entry) in sftp_srv_send(ctx, body))))
+sftp_srv_longname = (name, is_dir, size) => (let perms = when is_dir { true => "drwxr-xr-x", _ => "-rw-r--r--" } in perms + " 1 0 0 " + str(size) + " Jan  1 00:00 " + name)
+sftp_srv_stat_attrs = fsp => (attempt(fn() => (let st = file_stat(fsp) in when st["exists"] { false => nil, _ => (let mt = when st["mtime_ms"] { nil => 0, v => floor(v / 1000) } in {size: st["size"], perm: sftp_perm_of(st["is_dir"]), mtime: mt, is_dir: st["is_dir"]}) }), _e => (nil)))
 
-sftp_server_run = (ctx, root) => (
-  let sf = dict_new() in
-  let handles = dict_new() in
-  let _ = dict_set(sf, "ctx", ctx) in
-  let _ = dict_set(sf, "rx", bytes_from_ints([])) in
-  let _ = dict_set(sf, "handles", handles) in
-  let _ = dict_set(sf, "next", 1) in
-  let st = loop_while({done: false}, fn(s) => not s["done"], fn(s) => (
-    let pkt = sftp_read_packet(sf) in
-    let mtype = ssh_byte_at(pkt, 0) in
-    let r0 = ssh_rd_u32(pkt, 1) in
-    let id = r0[0] in let off0 = r0[1] in
-    when mtype {
-      1 => (let _ = sftp_srv_send(ctx, bytes_concat(ssh_u8(2), ssh_u32(3))) in {done: false}),
-      16 => (let r = ssh_rd_str(pkt, off0) in let np = sftp_norm(bytes_to_text_lossy(r[0])) in
-        let _ = sftp_srv_name1(ctx, id, np, 0, 16877, 0) in {done: false}),
-      17 => (let r = ssh_rd_str(pkt, off0) in let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in
-        let a = sftp_srv_stat_attrs(fsp) in
-        let _ = when type(a) { "nil" => sftp_srv_status(ctx, id, 2, "no such file"), _ => sftp_srv_attrs_reply(ctx, 105, id, a["size"], a["perm"], a["mtime"]) } in
-        {done: false}),
-      7 => (let r = ssh_rd_str(pkt, off0) in let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in
-        let a = sftp_srv_stat_attrs(fsp) in
-        let _ = when type(a) { "nil" => sftp_srv_status(ctx, id, 2, "no such file"), _ => sftp_srv_attrs_reply(ctx, 105, id, a["size"], a["perm"], a["mtime"]) } in
-        {done: false}),
-      8 => (let r = ssh_rd_str(pkt, off0) in let h = dict_get(handles, bytes_to_text_lossy(r[0])) in
-        let _ = when type(h) { "nil" => sftp_srv_status(ctx, id, 4, "bad handle"), _ => (
-          let a = sftp_srv_stat_attrs(h["path"]) in
-          when type(a) { "nil" => sftp_srv_status(ctx, id, 2, "no such file"), _ => sftp_srv_attrs_reply(ctx, 105, id, a["size"], a["perm"], a["mtime"]) }) } in
-        {done: false}),
-      3 => (
-        let r = ssh_rd_str(pkt, off0) in let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in
-        let r2 = ssh_rd_u32(pkt, r[1]) in let pflags = r2[0] in
-        let exists = file_exists(fsp) in
-        let want_creat = floor(pflags / 8) % 2 == 1 in
-        let want_trunc = floor(pflags / 16) % 2 == 1 in
-        let want_excl = floor(pflags / 32) % 2 == 1 in
-        when want_excl and exists {
-          true => (let _ = sftp_srv_status(ctx, id, 4, "file exists") in {done: false}),
-          _ => when exists or want_creat {
-            false => (let _ = sftp_srv_status(ctx, id, 2, "no such file") in {done: false}),
-            _ => (
-              let prep = when want_trunc or (want_creat and not exists) {
-                true => attempt(fn() => write_bytes(fsp, bytes_from_ints([])), _e => nil),
-                _ => "ok"
-              } in
-              when type(prep) { "nil" => (let _ = sftp_srv_status(ctx, id, 4, "cannot create file") in {done: false}), _ => (
-                let hid = str(dict_get(sf, "next")) in
-                let _ = dict_set(sf, "next", dict_get(sf, "next") + 1) in
-                let _ = dict_set(handles, hid, {path: fsp}) in
-                let body = bytes_concat(bytes_concat(ssh_u8(102), ssh_u32(id)), ssh_str(bytes_from_text(hid))) in
-                let _ = sftp_srv_send(ctx, body) in
-                {done: false}) })
-          }
-        }),
-      4 => (let r = ssh_rd_str(pkt, off0) in let hid = bytes_to_text_lossy(r[0]) in
-        let _ = when dict_has(handles, hid) { true => dict_del(handles, hid), _ => nil } in
-        let _ = sftp_srv_status(ctx, id, 0, "") in {done: false}),
-      5 => (
-        let r = ssh_rd_str(pkt, off0) in let hid = bytes_to_text_lossy(r[0]) in
-        let h = dict_get(handles, hid) in
-        when type(h) {
-          "nil" => (let _ = sftp_srv_status(ctx, id, 4, "bad handle") in {done: false}),
-          _ => (
-            let r2 = ssh_rd_u64(pkt, r[1]) in let roff = r2[0] in let r3 = ssh_rd_u32(pkt, r2[1]) in let lenb = r3[0] in
-            let data = attempt(fn() => read_bytes_range(h["path"], roff, lenb), _e => nil) in
-            when type(data) {
-              "nil" => (let _ = sftp_srv_status(ctx, id, 2, "read failed") in {done: false}),
-              _ => when len(data) {
-                0 => (let _ = sftp_srv_status(ctx, id, 1, "eof") in {done: false}),
-                _ => (let body = bytes_concat(bytes_concat(ssh_u8(103), ssh_u32(id)), ssh_str(data)) in
-                  let _ = sftp_srv_send(ctx, body) in {done: false})
-              }
-            })
-        }),
-      6 => (
-        let r = ssh_rd_str(pkt, off0) in let hid = bytes_to_text_lossy(r[0]) in
-        let h = dict_get(handles, hid) in
-        when type(h) {
-          "nil" => (let _ = sftp_srv_status(ctx, id, 4, "bad handle") in {done: false}),
-          _ => (
-            let r2 = ssh_rd_u64(pkt, r[1]) in let roff = r2[0] in let r3 = ssh_rd_str(pkt, r2[1]) in let data = r3[0] in
-            let w = attempt(fn() => write_bytes_at(h["path"], roff, data), _e => nil) in
-            let _ = when type(w) { "nil" => sftp_srv_status(ctx, id, 4, "write failed"), _ => sftp_srv_status(ctx, id, 0, "") } in
-            {done: false})
-        }),
-      11 => (
-        let r = ssh_rd_str(pkt, off0) in let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in
-        let a = sftp_srv_stat_attrs(fsp) in
-        when type(a) {
-          "nil" => (let _ = sftp_srv_status(ctx, id, 2, "no such dir") in {done: false}),
-          _ => when a["is_dir"] {
-            false => (let _ = sftp_srv_status(ctx, id, 4, "not a directory") in {done: false}),
-            true => (
-              let hid = str(dict_get(sf, "next")) in
-              let _ = dict_set(sf, "next", dict_get(sf, "next") + 1) in
-              let _ = dict_set(handles, hid, {path: fsp, kind: "dir", pos: 0}) in
-              let body = bytes_concat(bytes_concat(ssh_u8(102), ssh_u32(id)), ssh_str(bytes_from_text(hid))) in
-              let _ = sftp_srv_send(ctx, body) in
-              {done: false})
-          }
-        }),
-      12 => (
-        let r = ssh_rd_str(pkt, off0) in let hid = bytes_to_text_lossy(r[0]) in
-        let h = dict_get(handles, hid) in
-        when type(h) {
-          "nil" => (let _ = sftp_srv_status(ctx, id, 4, "bad handle") in {done: false}),
-          _ => (
-            let entries = attempt(fn() => list_dir(h["path"]), _e => []) in
-            let all = flat_map([["."], [".."], entries], fn(x) => x) in
-            let pos = h["pos"] in
-            let total = len(all) in
-            when pos >= total {
-              true => (let _ = sftp_srv_status(ctx, id, 1, "eof") in {done: false}),
-              _ => (
-                let cand = pos + 32 in let endp = when cand > total { true => total, _ => cand } in
-                let page = slice(all, pos, endp) in
-                let _ = dict_set(handles, hid, put(h, "pos", endp)) in
-                let entries_b = fold(page, {bytes: bytes_from_ints([]), n: 0}, fn(st2, nm) => (
-                  let child = when nm { "." => h["path"], ".." => (let np = sftp_norm_parts(h["path"]) in (when len(np) { 0 => h["path"], _ => h["path"] + "/.." })), _ => h["path"] + "/" + nm } in
-                  let a = sftp_srv_stat_attrs(child) in
-                  let size = when type(a) { "nil" => 0, _ => a["size"] } in
-                  let perm = when type(a) { "nil" => 16877, _ => a["perm"] } in
-                  let mt = when type(a) { "nil" => 0, _ => a["mtime"] } in
-                  let isd = when type(a) { "nil" => nm == "." or nm == "..", _ => a["is_dir"] } in
-                  let nb = bytes_from_text(nm) in
-                  let lb = bytes_from_text(sftp_srv_longname(nm, isd, size)) in
-                  let entry = bytes_concat(bytes_concat(bytes_concat(ssh_str(nb), ssh_str(lb)), sftp_attrs_bytes(size, perm, mt)), bytes_from_ints([])) in
-                  {bytes: bytes_concat(st2["bytes"], entry), n: st2["n"] + 1})) in
-                let body = bytes_concat(bytes_concat(bytes_concat(ssh_u8(104), ssh_u32(id)), ssh_u32(entries_b["n"])), entries_b["bytes"]) in
-                let _ = sftp_srv_send(ctx, body) in
-                {done: false})
-            })
-        }),
-      13 => (let r = ssh_rd_str(pkt, off0) in let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in
-        let w = attempt(fn() => remove_file(fsp), _e => nil) in
-        let _ = when type(w) { "nil" => sftp_srv_status(ctx, id, 2, "remove failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false}),
-      14 => (let r = ssh_rd_str(pkt, off0) in let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in
-        let w = attempt(fn() => mkdir(fsp), _e => nil) in
-        let _ = when type(w) { "nil" => sftp_srv_status(ctx, id, 4, "mkdir failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false}),
-      15 => (let r = ssh_rd_str(pkt, off0) in let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in
-        let ok = attempt(fn() => (
-          let a = sftp_srv_stat_attrs(fsp) in
-          when type(a) { "nil" => nil, _ => when a["is_dir"] and len(list_dir(fsp)) == 0 { true => remove_dir_all(fsp), _ => nil } }), _e => nil) in
-        let _ = when type(ok) { "nil" => sftp_srv_status(ctx, id, 4, "rmdir failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false}),
-      18 => (let r = ssh_rd_str(pkt, off0) in let oldp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in
-        let r2 = ssh_rd_str(pkt, r[1]) in let newp = sftp_fs_path(root, bytes_to_text_lossy(r2[0])) in
-        let w = attempt(fn() => rename(oldp, newp), _e => nil) in
-        let _ = when type(w) { "nil" => sftp_srv_status(ctx, id, 4, "rename failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false}),
-      9 => (let _ = sftp_srv_status(ctx, id, 0, "") in {done: false}),
-      10 => (let _ = sftp_srv_status(ctx, id, 0, "") in {done: false}),
-      _ => (let _ = sftp_srv_status(ctx, id, 8, "unsupported") in {done: false})
-    })) in
-  st["done"])
+sftp_server_run = (ctx, root) => (let sf = dict_new() in (let handles = dict_new() in (let _ = dict_set(sf, "ctx", ctx) in (let _ = dict_set(sf, "rx", bytes_from_ints([])) in (let _ = dict_set(sf, "handles", handles) in (let _ = dict_set(sf, "next", 1) in (let st = loop_while({done: false}, s => (!s["done"]), s => (let pkt = sftp_read_packet(sf) in (let mtype = ssh_byte_at(pkt, 0) in (let r0 = ssh_rd_u32(pkt, 1) in (let id = r0[0] in (let off0 = r0[1] in when mtype { 1 => (let _ = sftp_srv_send(ctx, bytes_concat(ssh_u8(2), ssh_u32(3))) in {done: false}), 16 => (let r = ssh_rd_str(pkt, off0) in (let np = sftp_norm(bytes_to_text_lossy(r[0])) in (let _ = sftp_srv_name1(ctx, id, np, 0, 16877, 0) in {done: false}))), 17 => (let r = ssh_rd_str(pkt, off0) in (let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in (let a = sftp_srv_stat_attrs(fsp) in (let _ = when type(a) { "nil" => sftp_srv_status(ctx, id, 2, "no such file"), _ => sftp_srv_attrs_reply(ctx, 105, id, a["size"], a["perm"], a["mtime"]) } in {done: false})))), 7 => (let r = ssh_rd_str(pkt, off0) in (let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in (let a = sftp_srv_stat_attrs(fsp) in (let _ = when type(a) { "nil" => sftp_srv_status(ctx, id, 2, "no such file"), _ => sftp_srv_attrs_reply(ctx, 105, id, a["size"], a["perm"], a["mtime"]) } in {done: false})))), 8 => (let r = ssh_rd_str(pkt, off0) in (let h = dict_get(handles, bytes_to_text_lossy(r[0])) in (let _ = when type(h) { "nil" => sftp_srv_status(ctx, id, 4, "bad handle"), _ => (let a = sftp_srv_stat_attrs(h["path"]) in when type(a) { "nil" => sftp_srv_status(ctx, id, 2, "no such file"), _ => sftp_srv_attrs_reply(ctx, 105, id, a["size"], a["perm"], a["mtime"]) }) } in {done: false}))), 3 => (let r = ssh_rd_str(pkt, off0) in (let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in (let r2 = ssh_rd_u32(pkt, r[1]) in (let pflags = r2[0] in (let exists = file_exists(fsp) in (let want_creat = floor(pflags / 8) % 2 == 1 in (let want_trunc = floor(pflags / 16) % 2 == 1 in (let want_excl = floor(pflags / 32) % 2 == 1 in when want_excl && exists { true => (let _ = sftp_srv_status(ctx, id, 4, "file exists") in {done: false}), _ => when exists || want_creat { false => (let _ = sftp_srv_status(ctx, id, 2, "no such file") in {done: false}), _ => (let prep = when want_trunc || want_creat && !exists { true => attempt(fn() => (write_bytes(fsp, bytes_from_ints([]))), _e => (nil)), _ => "ok" } in when type(prep) { "nil" => (let _ = sftp_srv_status(ctx, id, 4, "cannot create file") in {done: false}), _ => (let hid = str(dict_get(sf, "next")) in (let _ = dict_set(sf, "next", dict_get(sf, "next") + 1) in (let _ = dict_set(handles, hid, {path: fsp}) in (let body = bytes_concat(bytes_concat(ssh_u8(102), ssh_u32(id)), ssh_str(bytes_from_text(hid))) in (let _ = sftp_srv_send(ctx, body) in {done: false}))))) }) } })))))))), 4 => (let r = ssh_rd_str(pkt, off0) in (let hid = bytes_to_text_lossy(r[0]) in (let _ = when dict_has(handles, hid) { true => dict_del(handles, hid), _ => nil } in (let _ = sftp_srv_status(ctx, id, 0, "") in {done: false})))), 5 => (let r = ssh_rd_str(pkt, off0) in (let hid = bytes_to_text_lossy(r[0]) in (let h = dict_get(handles, hid) in when type(h) { "nil" => (let _ = sftp_srv_status(ctx, id, 4, "bad handle") in {done: false}), _ => (let r2 = ssh_rd_u64(pkt, r[1]) in (let roff = r2[0] in (let r3 = ssh_rd_u32(pkt, r2[1]) in (let lenb = r3[0] in (let data = attempt(fn() => (read_bytes_range(h["path"], roff, lenb)), _e => (nil)) in when type(data) { "nil" => (let _ = sftp_srv_status(ctx, id, 2, "read failed") in {done: false}), _ => when len(data) { 0 => (let _ = sftp_srv_status(ctx, id, 1, "eof") in {done: false}), _ => (let body = bytes_concat(bytes_concat(ssh_u8(103), ssh_u32(id)), ssh_str(data)) in (let _ = sftp_srv_send(ctx, body) in {done: false})) } }))))) }))), 6 => (let r = ssh_rd_str(pkt, off0) in (let hid = bytes_to_text_lossy(r[0]) in (let h = dict_get(handles, hid) in when type(h) { "nil" => (let _ = sftp_srv_status(ctx, id, 4, "bad handle") in {done: false}), _ => (let r2 = ssh_rd_u64(pkt, r[1]) in (let roff = r2[0] in (let r3 = ssh_rd_str(pkt, r2[1]) in (let data = r3[0] in (let w = attempt(fn() => (write_bytes_at(h["path"], roff, data)), _e => (nil)) in (let _ = when type(w) { "nil" => sftp_srv_status(ctx, id, 4, "write failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false})))))) }))), 11 => (let r = ssh_rd_str(pkt, off0) in (let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in (let a = sftp_srv_stat_attrs(fsp) in when type(a) { "nil" => (let _ = sftp_srv_status(ctx, id, 2, "no such dir") in {done: false}), _ => when a["is_dir"] { false => (let _ = sftp_srv_status(ctx, id, 4, "not a directory") in {done: false}), true => (let hid = str(dict_get(sf, "next")) in (let _ = dict_set(sf, "next", dict_get(sf, "next") + 1) in (let _ = dict_set(handles, hid, {path: fsp, kind: "dir", pos: 0}) in (let body = bytes_concat(bytes_concat(ssh_u8(102), ssh_u32(id)), ssh_str(bytes_from_text(hid))) in (let _ = sftp_srv_send(ctx, body) in {done: false}))))) } }))), 12 => (let r = ssh_rd_str(pkt, off0) in (let hid = bytes_to_text_lossy(r[0]) in (let h = dict_get(handles, hid) in when type(h) { "nil" => (let _ = sftp_srv_status(ctx, id, 4, "bad handle") in {done: false}), _ => (let entries = attempt(fn() => (list_dir(h["path"])), _e => ([])) in (let all = flat_map([["."], [".."], entries], x => (x)) in (let pos = h["pos"] in (let total = len(all) in when pos >= total { true => (let _ = sftp_srv_status(ctx, id, 1, "eof") in {done: false}), _ => (let cand = pos + 32 in (let endp = when cand > total { true => total, _ => cand } in (let page = slice(all, pos, endp) in (let _ = dict_set(handles, hid, put(h, "pos", endp)) in (let entries_b = fold(page, {"bytes": bytes_from_ints([]), n: 0}, (st2, nm) => (let child = when nm { "." => h["path"], ".." => (let np = sftp_norm_parts(h["path"]) in when len(np) { 0 => h["path"], _ => h["path"] + "/.." }), _ => h["path"] + "/" + nm } in (let a = sftp_srv_stat_attrs(child) in (let size = when type(a) { "nil" => 0, _ => a["size"] } in (let perm = when type(a) { "nil" => 16877, _ => a["perm"] } in (let mt = when type(a) { "nil" => 0, _ => a["mtime"] } in (let isd = when type(a) { "nil" => nm == "." || nm == "..", _ => a["is_dir"] } in (let nb = bytes_from_text(nm) in (let lb = bytes_from_text(sftp_srv_longname(nm, isd, size)) in (let entry = bytes_concat(bytes_concat(bytes_concat(ssh_str(nb), ssh_str(lb)), sftp_attrs_bytes(size, perm, mt)), bytes_from_ints([])) in {"bytes": bytes_concat(st2["bytes"], entry), n: st2["n"] + 1})))))))))) in (let body = bytes_concat(bytes_concat(bytes_concat(ssh_u8(104), ssh_u32(id)), ssh_u32(entries_b["n"])), entries_b["bytes"]) in (let _ = sftp_srv_send(ctx, body) in {done: false}))))))) })))) }))), 13 => (let r = ssh_rd_str(pkt, off0) in (let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in (let w = attempt(fn() => (remove_file(fsp)), _e => (nil)) in (let _ = when type(w) { "nil" => sftp_srv_status(ctx, id, 2, "remove failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false})))), 14 => (let r = ssh_rd_str(pkt, off0) in (let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in (let w = attempt(fn() => (mkdir(fsp)), _e => (nil)) in (let _ = when type(w) { "nil" => sftp_srv_status(ctx, id, 4, "mkdir failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false})))), 15 => (let r = ssh_rd_str(pkt, off0) in (let fsp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in (let ok = attempt(fn() => (let a = sftp_srv_stat_attrs(fsp) in when type(a) { "nil" => nil, _ => when a["is_dir"] && len(list_dir(fsp)) == 0 { true => remove_dir_all(fsp), _ => nil } }), _e => (nil)) in (let _ = when type(ok) { "nil" => sftp_srv_status(ctx, id, 4, "rmdir failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false})))), 18 => (let r = ssh_rd_str(pkt, off0) in (let oldp = sftp_fs_path(root, bytes_to_text_lossy(r[0])) in (let r2 = ssh_rd_str(pkt, r[1]) in (let newp = sftp_fs_path(root, bytes_to_text_lossy(r2[0])) in (let w = attempt(fn() => (rename(oldp, newp)), _e => (nil)) in (let _ = when type(w) { "nil" => sftp_srv_status(ctx, id, 4, "rename failed"), _ => sftp_srv_status(ctx, id, 0, "") } in {done: false})))))), 9 => (let _ = sftp_srv_status(ctx, id, 0, "") in {done: false}), 10 => (let _ = sftp_srv_status(ctx, id, 0, "") in {done: false}), _ => (let _ = sftp_srv_status(ctx, id, 8, "unsupported") in {done: false}) })))))) in st["done"])))))))

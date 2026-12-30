@@ -21,106 +21,18 @@
 
 _ts_opt = (opts, key, default) => when opts { m: map => get_or(m, key, default), _ => default }
 
-_ts_cap = (deadline, cap) => when deadline {
-  d: number => when d > 0 {
-    true => when (d - now_ms()) < cap { true => max([1, d - now_ms()]), false => cap },
-    false => cap
-  },
-  _ => cap
-}
+_ts_cap = (deadline, cap) => when deadline { d: number => when d > 0 { true => when d - now_ms() < cap { true => max([1, d - now_ms()]), false => cap }, false => cap }, _ => cap }
 
-_ts_running = (st, deadline, max_conns) => (
-  (when max_conns { m: number => when m > 0 { true => st["conns"] < m, false => true }, _ => true })
-  and (when deadline { d: number => when d > 0 { true => now_ms() < d, false => true }, _ => true })
-)
+_ts_running = (st, deadline, max_conns) => ((when max_conns { m: number => when m > 0 { true => st["conns"] < m, false => true }, _ => true }) && (when deadline { d: number => when d > 0 { true => now_ms() < d, false => true }, _ => true }))
 
-_ts_record = (st, r) => (
-  let ok = get_or(r, "ok", true) in
-  {
-    conns: st["conns"],
-    errors: st["errors"] + when ok { true => 0, false => 1 },
-    last_error: when ok { true => st["last_error"], false => get_or(r, "error", "handler failed") },
-    pending: slice(st["pending"], 1, len(st["pending"]))
-  }
-)
+_ts_record = (st, r) => (let ok = get_or(r, "ok", true) in {conns: st["conns"], errors: st["errors"] + (when ok { true => 0, false => 1 }), last_error: when ok { true => st["last_error"], false => get_or(r, "error", "handler failed") }, pending: slice(st["pending"], 1, len(st["pending"]))})
 
-_ts_spawn = (conn, handler) => task(fn() => attempt(
-  fn() => {ok: true, value: handler(conn)},
-  e => {ok: false, error: e["msg"], code: e["code"]}
-))
+_ts_spawn = (conn, handler) => (task(fn() => (attempt(fn() => ({ok: true, value: handler(conn)}), e => ({ok: false, error: e["msg"], code: e["code"]})))))
 
-_ts_make_room = (st, max_workers) => when max_workers {
-  m: number => when m > 0 {
-    true => when len(st["pending"]) >= m { true => _ts_record(st, await(st["pending"][0])), false => st },
-    false => st
-  },
-  _ => st
-}
+_ts_make_room = (st, max_workers) => when max_workers { m: number => when m > 0 { true => when len(st["pending"]) >= m { true => _ts_record(st, await(st["pending"][0])), false => st }, false => st }, _ => st }
 
-_ts_accept_one = (listen, st, handler, deadline, max_workers) => (
-  let room = _ts_make_room(st, max_workers) in
-  let conn = net_accept(listen, {timeout_ms: _ts_cap(deadline, 100)}) in
-  when conn {
-    n: number => {
-      conns: room["conns"] + 1,
-      errors: room["errors"],
-      last_error: room["last_error"],
-      pending: flat_map([room["pending"], [_ts_spawn(n, handler)]], fn(x) => x)
-    },
-    _ => room
-  }
-)
+_ts_accept_one = (listen, st, handler, deadline, max_workers) => (let room = _ts_make_room(st, max_workers) in (let conn = net_accept(listen, {timeout_ms: _ts_cap(deadline, 100)}) in when conn { n: number => {conns: room["conns"] + 1, errors: room["errors"], last_error: room["last_error"], pending: flat_map([room["pending"], [_ts_spawn(n, handler)]], x => (x))}, _ => room }))
 
-_ts_count = (acc, r) => (
-  let ok = get_or(r, "ok", true) in
-  {
-    conns: acc["conns"],
-    errors: acc["errors"] + when ok { true => 0, false => 1 },
-    last_error: when ok { true => acc["last_error"], false => get_or(r, "error", "handler failed") }
-  }
-)
+_ts_count = (acc, r) => (let ok = get_or(r, "ok", true) in {conns: acc["conns"], errors: acc["errors"] + (when ok { true => 0, false => 1 }), last_error: when ok { true => acc["last_error"], false => get_or(r, "error", "handler failed") }})
 
-tcp_serve = (port, handler, opts) => (
-  let host = _ts_opt(opts, "host", "127.0.0.1") in
-  let max_conns = _ts_opt(opts, "max_connections", 0) in
-  let max_workers = _ts_opt(opts, "max_workers", 16) in
-  let timeout_ms = _ts_opt(opts, "timeout_ms", 30000) in
-  let deadline = when timeout_ms { t: number => when t > 0 { true => now_ms() + t, false => 0 }, _ => now_ms() + 30000 } in
-  let listen = net_tcp_listen(host, port) in
-  let local = net_local(listen) in
-  let out = attempt(
-    fn() => {stopped: true, state: loop_while(
-      {conns: 0, errors: 0, last_error: nil, pending: []},
-      fn(s) => _ts_running(s, deadline, max_conns),
-      fn(s) => _ts_accept_one(listen, s, handler, deadline, max_workers)
-    )},
-    e => {stopped: false, error: get_or(e, "msg", "tcp_serve failed"), code: get_or(e, "code", "E_NET")}
-  ) in
-  let closed = net_close(listen) in
-  when out {
-    ok: map => (
-      let st = ok["state"] in
-      let final = fold(st["pending"], {conns: st["conns"], errors: st["errors"], last_error: st["last_error"]}, fn(acc, h) => _ts_count(acc, await(h))) in
-      {
-        host: host,
-        port: get_or(local, "port", port),
-        connections: final["conns"],
-        errors: final["errors"],
-        last_error: final["last_error"],
-        stopped: ok["stopped"]
-      }
-    ),
-    _ => (
-      let final = when out { m: map => fold(m["pending"], {conns: m["conns"], errors: m["errors"], last_error: m["last_error"]}, fn(acc, h) => _ts_count(acc, await(h))), _ => {conns: 0, errors: 0, last_error: nil} } in
-      {
-        host: host,
-        port: get_or(local, "port", port),
-        connections: final["conns"],
-        errors: final["errors"],
-        last_error: when out { m: map => m["error"], _ => "tcp_serve failed" },
-        code: when out { m: map => m["code"], _ => "E_NET" },
-        stopped: false
-      }
-    )
-  }
-)
+tcp_serve = (port, handler, opts) => (let host = _ts_opt(opts, "host", "127.0.0.1") in (let max_conns = _ts_opt(opts, "max_connections", 0) in (let max_workers = _ts_opt(opts, "max_workers", 16) in (let timeout_ms = _ts_opt(opts, "timeout_ms", 30000) in (let deadline = when timeout_ms { t: number => when t > 0 { true => now_ms() + t, false => 0 }, _ => now_ms() + 30000 } in (let listen = net_tcp_listen(host, port) in (let local = net_local(listen) in (let out = attempt(fn() => ({stopped: true, state: loop_while({conns: 0, errors: 0, last_error: nil, pending: []}, s => (_ts_running(s, deadline, max_conns)), s => (_ts_accept_one(listen, s, handler, deadline, max_workers)))}), e => ({stopped: false, error: get_or(e, "msg", "tcp_serve failed"), code: get_or(e, "code", "E_NET")})) in (let closed = net_close(listen) in when out { ok: map => (let st = ok["state"] in (let final = fold(st["pending"], {conns: st["conns"], errors: st["errors"], last_error: st["last_error"]}, (acc, h) => (_ts_count(acc, await(h)))) in {host: host, port: get_or(local, "port", port), connections: final["conns"], errors: final["errors"], last_error: final["last_error"], stopped: ok["stopped"]})), _ => (let final = when out { m: map => fold(m["pending"], {conns: m["conns"], errors: m["errors"], last_error: m["last_error"]}, (acc, h) => (_ts_count(acc, await(h)))), _ => {conns: 0, errors: 0, last_error: nil} } in {host: host, port: get_or(local, "port", port), connections: final["conns"], errors: final["errors"], last_error: when out { m: map => m["error"], _ => "tcp_serve failed" }, code: when out { m: map => m["code"], _ => "E_NET" }, stopped: false}) })))))))))

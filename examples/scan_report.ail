@@ -2,9 +2,9 @@
 # Every line is a graph node; dependencies come from names used in the expression.
 dir = trim(sh("d=$(mktemp -d); printf 'alpha\nbeta\n' > $d/a.txt; printf 'gamma\n' > $d/b.txt; echo $d")["out"])
 files: list<string> = glob("**/*.txt", {root: dir})
-rows: list<record{file: string, lines: number}> = map(files, fn(f) => {file: f, lines: len(lines(read_file(f)))})
+rows: list<record{file: string, lines: number}> = map(files, f => ({file: f, lines: len(lines(read_file(f)))}))
 report = write_file(join_path(dir, "report.json"), json(rows))
 back = parse_json(read_file(report))
-total: number = fold(map(back, fn(r) => r["lines"]), 0, fn(acc, x) => acc + x)
+total: number = fold(map(back, r => (r["lines"])), 0, (acc, x) => (acc + x))
 count_ok = verify(len(back) == 2, "expected 2 txt files")
 lines_ok = verify(total == 3, "expected 3 lines in total")

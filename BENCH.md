@@ -107,6 +107,23 @@ Median of 5–7 runs, process-inclusive ms (C -O2 reference builds flat arrays/s
 
 Map→fold rows/nested/floats now match or beat the C flat-array reference because fusion eliminates the intermediate list and projection simplification reduces field/index access to arithmetic. When a pure `map` node is also consumed elsewhere (`fold(rows, ...)` + `len`/indexing), the optimizer fuses a cloned map into the fold while keeping the map node for the other consumers, so the fold never materializes rows: 16.2→2.2 ms AOT / 22.3→3.1 ms interp. Unfused `map(range, record literal)` / `map(range, list literal)` builds are now single flat table allocations (`Recs`/`Matrix`) at 1.5–1.8× C's flat array instead of one `Arc` per row. String lists (`lines`/`split`/`glob`/`map(range, str)`) now use a contiguous `StrsData` table (one string buffer + offsets `Vec`, instead of one `Arc` per string); `map(range, i => str(expr))` and concatenation templates (`"item-" + str(i)`) are built directly in both interpreter and AOT: 2.07/2.60 ms AOT for 100k (vs 11.0 ms before), faster than the malloc/snprintf C reference. Arbitrary shapes outside the literal-record/list/str range builders still allocate per element. Compact `Value` alone (before the fusion pass) already sped these workloads 1.2–2.5×.
 
+## `map(list, x => {field: ...})` flat-table path + Recs column fold (2026-12-30)
+
+`map(xs, x => {k: expr, ...})` with a literal record body now compiles each field once and fills
+one flat `Recs` table (sorted keys, no per-element map allocation); `fold(rows, init, (acc, r) =>
+acc <op> r["field"])` over a `Recs` table folds the column directly instead of materialising rows.
+Other `fold`/list consumers fall back to the existing materialised path.
+
+Workload (`/tmp/perf1.ail`, WSL2 Linux release build; `xs = map(range(0, 1000000), i => str(i))`,
+`rows = map(xs, s => {v: s, n: len(s)})`, `total = fold(rows, 0, (acc, r) => acc + r["n"])`, answer 5888890):
+
+| | before | after |
+|---|---:|---:|
+| interpreter, whole plan (`ail run`) | 0.44 s | **0.24 s** |
+| AOT binary, whole plan | 0.26 s | **0.24 s** |
+| node `rows` (interpreter trace) | 292 ms | 222 ms |
+| node `total` (interpreter trace) | 90 ms | **2 ms** |
+
 ## Event loop (`poll_*` + non-blocking sockets)
 
 Single AIL thread, non-blocking listener + `poll_wait` + `net_accept`/`net_read`/`net_write`, Python

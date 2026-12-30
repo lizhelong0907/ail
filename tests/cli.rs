@@ -1987,7 +1987,34 @@ fn cli_test_fmt_repl_deps_and_aot_trace_work() {
     fs::write(&fmt_in, src).unwrap();
     let (code, formatted, err) = run(&["fmt", fmt_in.to_str().unwrap()]);
     assert_eq!(code, 0, "fmt stderr: {err}");
-    assert!(formatted.contains("a: number = (1 + 2)") && formatted.contains("\"Content-Type\": \"text/plain\""), "formatted: {formatted}");
+    assert!(formatted.contains("a: number = 1 + 2") && formatted.contains("\"Content-Type\": \"text/plain\""), "formatted: {formatted}");
+    // comments, blank lines and trailing comments survive formatting; minimal parens keep precedence
+    let csrc = "# top comment\nx = 1  # trailing\ny = x + 2\n\n# section\nz = (y * 3) + (1 * 2)\nw = map([1,2,3], i => (i + 1) * 2)\n# tail\n";
+    let cfile = dir.join("fmt_comments.ail");
+    fs::write(&cfile, csrc).unwrap();
+    let (code, cformatted, err) = run(&["fmt", cfile.to_str().unwrap()]);
+    assert_eq!(code, 0, "fmt comments: {err}");
+    for needle in ["# top comment", "x = 1  # trailing", "\n\n# section\n", "z = y * 3 + 1 * 2", "w = map([1, 2, 3], i => ((i + 1) * 2))", "# tail\n"] {
+        assert!(cformatted.contains(needle), "comment fmt missing {needle:?} in:\n{cformatted}");
+    }
+    fs::write(&cfile, &cformatted).unwrap();
+    let (code, _, err) = run(&["fmt", "--check", cfile.to_str().unwrap()]);
+    assert_eq!(code, 0, "comment fmt idempotent: {err}");
+    let (code, _, err) = run(&["check", cfile.to_str().unwrap()]);
+    assert_eq!(code, 0, "comment fmt check: {err}");
+    // fmt accepts several files and directories; --check reports every noncanonical file
+    let fdir = dir.join("fmtdir");
+    fs::create_dir_all(fdir.join("sub")).unwrap();
+    fs::write(fdir.join("a.ail"), "a = 1\n").unwrap();
+    fs::write(fdir.join("sub/b.ail"), "b=2+3\n").unwrap();
+    let (code, _, err) = run(&["fmt", "--check", fdir.to_str().unwrap()]);
+    assert_eq!(code, 1, "dir fmt check should fail: {err}");
+    assert!(err.contains("sub/b.ail") || err.contains("b.ail"), "dir fmt check names file: {err}");
+    let (code, _, err) = run(&["fmt", "-w", fdir.to_str().unwrap()]);
+    assert_eq!(code, 0, "dir fmt write: {err}");
+    let (code, _, err) = run(&["fmt", "--check", fdir.to_str().unwrap()]);
+    assert_eq!(code, 0, "dir fmt check after write: {err}");
+    assert_eq!(fs::read_to_string(fdir.join("sub/b.ail")).unwrap(), "b = 2 + 3\n");
     let fmt_out = dir.join("fmt_out.ail");
     fs::write(&fmt_out, &formatted).unwrap();
     let (code, chk, err) = run(&["check", fmt_out.to_str().unwrap()]);
@@ -10048,4 +10075,89 @@ write_json("__OUT__", gui::gui_state(final))
         let st = fs::read_to_string(&nout).unwrap();
         assert!(st.contains("\"n\":1"), "native final state: {st}");
     }
+}
+
+#[test]
+fn check_accepts_several_files_and_directories_and_reports_lint_warnings() {
+    let dir = tmp_dir("checkmulti");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("good.ail"), "a = 1\nb = a + 1\n").unwrap();
+    fs::write(dir.join("sub/bad.ail"), "c = unknown_thing + 1\n").unwrap();
+    // single file: old shape plus a warnings array; unused binding is a warning, not an error
+    let warn = dir.join("warn.ail");
+    fs::write(&warn, "f = (x, y) => x + 1\ng = (let a = 1 in let b = 2 in a)\nh = when [1] { [p] => 5, _ => 0 }\n").unwrap();
+    let (code, out, err) = run(&["check", warn.to_str().unwrap()]);
+    assert_eq!(code, 0, "lint warnings must not fail check: {out} {err}");
+    assert!(out.contains("\"ok\":true") && out.contains("\"warnings\":["), "check warnings json: {out}");
+    assert!(out.contains("unused lambda parameter `y`") && out.contains("unused let binding `b`") && out.contains("unused `when` binding `p`"), "lint msgs: {out}");
+    assert!(!out.contains("unused lambda parameter `x`") && !out.contains("unused let binding `a`"), "used names must not warn: {out}");
+    // directory: every file reported, bad file makes ok false and exit 15
+    let (code, out, _) = run(&["check", dir.to_str().unwrap()]);
+    assert_eq!(code, 15, "dir check exit: {out}");
+    assert!(out.contains("\"ok\":false") && out.contains("\"files\":[") && out.contains("sub/bad.ail") && out.contains("good.ail") && out.contains("unknown_thing"), "dir check json: {out}");
+    // several explicit files
+    let (code, out, _) = run(&["check", dir.join("good.ail").to_str().unwrap(), warn.to_str().unwrap()]);
+    assert_eq!(code, 0, "multi check exit: {out}");
+    assert!(out.contains("\"ok\":true") && out.contains("\"files\":["), "multi check json: {out}");
+    // directory with no .ail files is an error, not a usage dump
+    let empty = dir.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let (code, _out, err) = run(&["check", empty.to_str().unwrap()]);
+    assert_eq!(code, 13, "empty dir exit: {err}");
+    assert!(err.contains("no .ail files found"), "empty dir msg: {err}");
+}
+
+#[test]
+fn build_reports_missing_rustc_with_actionable_error() {
+    let dir = tmp_dir("norustc");
+    let plan = dir.join("p.ail");
+    fs::write(&plan, "a = 1 + 2\n").unwrap();
+    let out_path = dir.join("p_bin");
+    let out = Command::new(bin())
+        .args(["build", plan.to_str().unwrap(), "-o", out_path.to_str().unwrap()])
+        .env("AIL_RUSTC", "/nonexistent/definitely-not-rustc")
+        .output()
+        .expect("spawn ail");
+    let code = out.status.code().unwrap_or(-1);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_ne!(code, 0, "missing rustc must fail the build");
+    assert!(err.contains("E_AOT") && err.contains("rustup.rs") && err.contains("AIL_RUSTC") && err.contains("--emit-rs"), "missing rustc stderr: {err}");
+}
+
+#[test]
+fn map_record_literal_builds_flat_table_matching_boxed_semantics() {
+    let dir = tmp_dir("maprecs");
+    // fast path: map over a string list producing records, consumed via len/get/fold/json
+    let plan = dir.join("rows.ail");
+    fs::write(&plan, r#"xs = map(range(0, 2000), i => "item-" + str(i))
+rows = map(xs, s => {n: len(s), v: s})
+a = len(rows)
+b = get(rows, 5)["v"]
+c = rows[7]["n"]
+d = fold(rows, 0, (acc, r) => acc + r["n"])
+e = type(rows)
+j = json(get(rows, 0))
+verify(a == 2000 && b == "item-5" && c == 6 && e == "list" && j == "{\"n\":6,\"v\":\"item-0\"}", "recs table")
+verify(d == fold(map(xs, s => len(s)), 0, (acc, n) => acc + n), "fold column equals fold of lengths")
+"#).unwrap();
+    let (code, out, err) = run(&["run", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "interp: {out} {err}");
+    let (code, _, err) = run(&["check", plan.to_str().unwrap()]);
+    assert_eq!(code, 0, "check: {err}");
+    // fallback: non-int column values still behave like boxed rows (float fold)
+    let fl = dir.join("floatrows.ail");
+    fs::write(&fl, "xs = [\"a\", \"bb\", \"ccc\"]\nrows = map(xs, s => {n: len(s), v: s})\nt = fold(rows, 0.5, (acc, r) => acc + r[\"n\"])\nverify(t == 6.5, \"float fold\")\n").unwrap();
+    let (code, out, err) = run(&["run", fl.to_str().unwrap()]);
+    assert_eq!(code, 0, "float fallback: {out} {err}");
+    // fallback: key present but value non-int → same as boxed (error or arithmetic)
+    let bad = dir.join("badrows.ail");
+    fs::write(&bad, "xs = [1, 2]\nrows = map(xs, s => {v: s})\nt = fold(rows, 0, (acc, r) => acc + r[\"v\"])\nverify(t == 3, \"int values\")\n").unwrap();
+    let (code, out, err) = run(&["run", bad.to_str().unwrap()]);
+    assert_eq!(code, 0, "int column fallback: {out} {err}");
+    // AOT binary agrees
+    let binp = dir.join("rows_bin");
+    let (code, _, err) = run(&["build", plan.to_str().unwrap(), "-o", binp.to_str().unwrap()]);
+    assert_eq!(code, 0, "build: {err}");
+    let o = Command::new(&binp).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "aot stderr: {}", String::from_utf8_lossy(&o.stderr));
 }

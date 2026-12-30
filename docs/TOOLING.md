@@ -168,13 +168,32 @@ unit with the builtin `systemd_unit` and writes `<dir>/<name>.service` (default
 `--now` also `enable --now`, reporting failures in JSON (`reloaded`, `reload_error`,
 `started`, `start_error`) without failing the command.
 
-## `ail fmt [--write|-w] [--check] <file.ail>`
+## `ail check <file-or-dir>...`
 
-Canonical AST printer. Default prints canonical source to stdout; `-w` rewrites
-the file; `--check` exits 0 only if the file is already canonical (else 1 and an
-`E_FMT` error on stderr). It normalizes whitespace, parenthesizes operators,
-quotes tricky map keys and strings, and drops comments (the AST does not keep
-them). The output parses and runs identically.
+Parses and runs the static checks; several files and directories (recursively
+matching `*.ail`) are accepted. One file prints
+`{"ok":bool,"diagnostics":[...],"warnings":[...]}`; several print
+`{"ok":bool,"files":[{"file":...,"ok":...,"diagnostics":[...],"warnings":[...]}, ...]}`.
+Errors exit with the error's code (e.g. `E_STATIC` = 15, `E_IO` = 13); warnings
+never fail the check. Warnings are advisory lint (`W_UNUSED`): an unused lambda
+parameter, `let` binding or `when` pattern binding (names starting with `_` are
+ignored).
+
+## `ail fmt [--write|-w] [--check] <file-or-dir>...`
+
+Canonical printer. Default prints canonical source to stdout (exactly one file);
+`-w` rewrites every file; `--check` exits 0 only if every file is already
+canonical (else 1 and one `E_FMT` error per file on stderr). Directories are
+walked recursively for `*.ail`.
+
+Formatting is a deterministic function of the source: one statement per line,
+minimal parentheses (operators keep their precedence, `&&`/`||`/`!` for
+`and`/`or`/`not`), canonical `{key: value}` quoting. Unlike the old AST dump it
+keeps the source's comments: full-line comments stay above the statement they
+precede, a trailing comment stays inline on its statement's line, and blank
+lines between statements collapse to at most one; comments after the last
+statement stay at the end. The output parses and runs identically and is
+idempotent. CI gates `std/` and `examples/` with `ail fmt --check std examples`.
 
 ## `ail repl`
 

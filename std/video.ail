@@ -9,258 +9,37 @@
 # Runtime dependency: system ffmpeg/ffprobe (probed by invocation; missing tool or bad data
 # raises E_VIDEO). Temp files live in temp_dir() with uuid names and are cleaned on success/error.
 
-_vid_tmp = suffix => join_path(temp_dir(), "ail_video_" + uuid() + suffix)
+_vid_tmp = suffix => (join_path(temp_dir(), "ail_video_" + uuid() + suffix))
 
-_vid_cleanup = paths => fold(paths, nil, fn(acc, p) => (let _ = attempt(fn() => remove_file(p), fn(_) => nil) in acc))
+_vid_cleanup = paths => (fold(paths, nil, (acc, p) => (let _ = attempt(fn() => (remove_file(p)), _ => (nil)) in acc)))
 
-_vid_exec = (who, prog, args, cleanup, read_out) => (
-  let r = attempt(fn() => (
-    let x = exec(prog, args) in
-    when x["code"] == 0 {
-      true => read_out(x),
-      false => fail(who + ": " + prog + " exited " + str(x["code"]) + ": " + trim(x["err"]), "video")
-    }
-  ), e => {__err__: e}) in
-  let _ = _vid_cleanup(cleanup) in
-  when r {
-    m: map => when has(m, "__err__") {
-      true => (
-        let e = m["__err__"] in
-        when e["code"] == "E_IO" {
-          true => fail(who + ": cannot run " + prog + " (install ffmpeg): " + e["msg"], "video"),
-          false => fail(e["msg"], {code: e["code"], data: e["data"]})
-        }
-      ),
-      false => r
-    },
-    _ => r
-  }
-)
+_vid_exec = (who, prog, args, cleanup, read_out) => (let r = attempt(fn() => (let x = exec(prog, args) in when x["code"] == 0 { true => read_out(x), false => fail(who + ": " + prog + " exited " + str(x["code"]) + ": " + trim(x["err"]), "video") }), e => ({__err__: e})) in (let _ = _vid_cleanup(cleanup) in when r { m: map => when has(m, "__err__") { true => (let e = m["__err__"] in when e["code"] == "E_IO" { true => fail(who + ": cannot run " + prog + " (install ffmpeg): " + e["msg"], "video"), false => fail(e["msg"], {code: e["code"], data: e["data"]}) }), false => r }, _ => r }))
 
-_vid_bytes = (b, who) => when type(b) == "bytes" {
-  true => when len(b) < 4 { true => fail(who + ": empty or truncated media data", "video"), false => b },
-  false => fail(who + ": bytes required", "video")
-}
+_vid_bytes = (b, who) => when type(b) == "bytes" { true => when len(b) < 4 { true => fail(who + ": empty or truncated media data", "video"), false => b }, false => fail(who + ": bytes required", "video") }
 
-_vid_num = v => when v {
-  n: number => n,
-  s: string => attempt(fn() => parse_json(s), fn(_) => 0),
-  _ => 0
-}
+_vid_num = v => when v { n: number => n, s: string => attempt(fn() => (parse_json(s)), _ => (0)), _ => 0 }
 
-_vid_fps = s => when type(s) == "string" {
-  true => (
-    let parts = split(s, "/") in
-    when len(parts) == 2 {
-      true => (
-        let a = _vid_num(parts[0]) in
-        let b = _vid_num(parts[1]) in
-        when b > 0 { true => a / b, false => 0 }
-      ),
-      false => _vid_num(s)
-    }
-  ),
-  false => 0
-}
+_vid_fps = s => when type(s) == "string" { true => (let parts = split(s, "/") in when len(parts) == 2 { true => (let a = _vid_num(parts[0]) in (let b = _vid_num(parts[1]) in when b > 0 { true => a / b, false => 0 })), false => _vid_num(s) }), false => 0 }
 
-_vid_parse_probe = (who, out) => (
-  let j = attempt(fn() => parse_json(out), fn(_) => fail(who + ": ffprobe returned invalid JSON", "video")) in
-  let fmt = get_or(j, "format", {}) in
-  let sts = get_or(j, "streams", []) in
-  let streams = map(sts, fn(st) => {
-    index: get_or(st, "index", 0),
-    codec_type: get_or(st, "codec_type", ""),
-    codec: get_or(st, "codec_name", ""),
-    width: get_or(st, "width", nil),
-    height: get_or(st, "height", nil),
-    fps: _vid_fps(get_or(st, "avg_frame_rate", get_or(st, "r_frame_rate", "0/0"))),
-    sample_rate: get_or(st, "sample_rate", nil),
-    channels: get_or(st, "channels", nil),
-    duration_ms: floor(_vid_num(get_or(st, "duration", 0)) * 1000 + 0.5)
-  }) in
-  let vs = filter(streams, fn(st) => st["codec_type"] == "video") in
-  let v = when len(vs) > 0 { true => vs[0], false => nil } in
-  let dsec = get_or(fmt, "duration", nil) in
-  let dur = when dsec {
-    nil => when v == nil { true => 0, false => v["duration_ms"] },
-    _ => floor(_vid_num(dsec) * 1000 + 0.5)
-  } in
-  {
-    format: get_or(fmt, "format_name", ""),
-    duration_ms: dur,
-    streams: streams,
-    width: when v == nil { true => nil, false => v["width"] },
-    height: when v == nil { true => nil, false => v["height"] },
-    fps: when v == nil { true => nil, false => v["fps"] },
-    codec: when v == nil { true => when len(streams) > 0 { true => streams[0]["codec"], false => nil }, false => v["codec"] }
-  }
-)
+_vid_parse_probe = (who, out) => (let j = attempt(fn() => (parse_json(out)), _ => (fail(who + ": ffprobe returned invalid JSON", "video"))) in (let fmt = get_or(j, "format", {}) in (let sts = get_or(j, "streams", []) in (let streams = map(sts, st => ({index: get_or(st, "index", 0), codec_type: get_or(st, "codec_type", ""), codec: get_or(st, "codec_name", ""), width: get_or(st, "width", nil), height: get_or(st, "height", nil), fps: _vid_fps(get_or(st, "avg_frame_rate", get_or(st, "r_frame_rate", "0/0"))), sample_rate: get_or(st, "sample_rate", nil), channels: get_or(st, "channels", nil), duration_ms: floor(_vid_num(get_or(st, "duration", 0)) * 1000 + 0.5)})) in (let vs = filter(streams, st => (st["codec_type"] == "video")) in (let v = when len(vs) > 0 { true => vs[0], false => nil } in (let dsec = get_or(fmt, "duration", nil) in (let dur = when dsec { nil => when v == nil { true => 0, false => v["duration_ms"] }, _ => floor(_vid_num(dsec) * 1000 + 0.5) } in {format: get_or(fmt, "format_name", ""), duration_ms: dur, streams: streams, width: when v == nil { true => nil, false => v["width"] }, height: when v == nil { true => nil, false => v["height"] }, fps: when v == nil { true => nil, false => v["fps"] }, codec: when v == nil { true => when len(streams) > 0 { true => streams[0]["codec"], false => nil }, false => v["codec"] }}))))))))
 
-video_probe = bytes => (
-  let b = _vid_bytes(bytes, "video_probe") in
-  let inp = _vid_tmp(".probe") in
-  let _ = write_bytes(inp, b) in
-  let args = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", inp] in
-  _vid_exec("video_probe", "ffprobe", args, [inp], fn(run) => _vid_parse_probe("video_probe", run["out"]))
-)
+video_probe = bytes => (let b = _vid_bytes(bytes, "video_probe") in (let inp = _vid_tmp(".probe") in (let _ = write_bytes(inp, b) in (let args = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", inp] in _vid_exec("video_probe", "ffprobe", args, [inp], run => (_vid_parse_probe("video_probe", run["out"])))))))
 
 # Internal probe with caller-managed input path (no cleanup of path).
-_vid_probe_file = (who, inp) => (
-  let args = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", inp] in
-  let out = attempt(fn() => exec("ffprobe", args), e => {__err__: e}) in
-  when out {
-    m: map => when has(m, "__err__") {
-      true => (
-        let e = m["__err__"] in
-        when e["code"] == "E_IO" { true => fail(who + ": cannot run ffprobe (install ffmpeg): " + e["msg"], "video"), false => fail(e["msg"], {code: e["code"], data: e["data"]}) }
-      ),
-      false => when m["code"] == 0 {
-        true => _vid_parse_probe(who, m["out"]),
-        false => fail(who + ": ffprobe exited " + str(m["code"]) + ": " + trim(m["err"]), "video")
-      }
-    },
-    _ => fail(who + ": ffprobe failed", "video")
-  }
-)
+_vid_probe_file = (who, inp) => (let args = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", inp] in (let out = attempt(fn() => (exec("ffprobe", args)), e => ({__err__: e})) in when out { m: map => when has(m, "__err__") { true => (let e = m["__err__"] in when e["code"] == "E_IO" { true => fail(who + ": cannot run ffprobe (install ffmpeg): " + e["msg"], "video"), false => fail(e["msg"], {code: e["code"], data: e["data"]}) }), false => when m["code"] == 0 { true => _vid_parse_probe(who, m["out"]), false => fail(who + ": ffprobe exited " + str(m["code"]) + ": " + trim(m["err"]), "video") } }, _ => fail(who + ": ffprobe failed", "video") }))
 
-video_decode = (bytes, opts) => (
-  let b = _vid_bytes(bytes, "video_decode") in
-  let o = when opts { nil => {}, m: map => m, _ => fail("video_decode: opts must be a map", "video") } in
-  let maxf = get_or(o, "max_frames", nil) in
-  let okmax = when maxf { nil => true, n: number => n >= 1 and floor(n) == n, _ => false } in
-  let _ = when okmax { true => nil, false => fail("video_decode: max_frames must be a positive integer", "video") } in
-  let inp1 = _vid_tmp(".probe") in
-  let _ = write_bytes(inp1, b) in
-  let pr = attempt(fn() => _vid_probe_file("video_decode", inp1), e => {__err__: e}) in
-  let _ = _vid_cleanup([inp1]) in
-  let p = when pr {
-    m: map => when has(m, "__err__") { true => fail(m["__err__"]["msg"], {code: m["__err__"]["code"], data: m["__err__"]["data"]}), false => m },
-    _ => pr
-  } in
-  let _ = when p["width"] == nil or p["height"] == nil or p["width"] <= 0 or p["height"] <= 0 {
-    true => fail("video_decode: no decodable video stream", "video"),
-    false => nil
-  } in
-  let inp = _vid_tmp(".in") in
-  let outp = _vid_tmp(".raw") in
-  let _ = write_bytes(inp, b) in
-  let base = ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-an"] in
-  let args = when maxf == nil {
-    true => ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-vsync", "0", outp],
-    false => ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-an", "-frames:v", str(floor(maxf)), "-f", "rawvideo", "-pix_fmt", "rgba", "-vsync", "0", outp]
-  } in
-  let raw = _vid_exec("video_decode", "ffmpeg", args, [inp, outp], fn(_run) => when file_exists(outp) {
-    true => read_bytes(outp),
-    false => fail("video_decode: ffmpeg produced no frames", "video")
-  }) in
-  let w = p["width"] in
-  let h = p["height"] in
-  let fsz = w * h * 4 in
-  let _ = when fsz < 1 or len(raw) % fsz != 0 {
-    true => fail("video_decode: raw frame size mismatch (" + str(len(raw)) + " bytes for " + str(w) + "x" + str(h) + ")", "video"),
-    false => nil
-  } in
-  let nf = floor(len(raw) / fsz) in
-  let frames = map(range(nf), fn(i) => bytes_slice(raw, i * fsz, (i + 1) * fsz)) in
-  {width: w, height: h, fps: p["fps"], duration_ms: p["duration_ms"], frames: frames}
-)
+video_decode = (bytes, opts) => (let b = _vid_bytes(bytes, "video_decode") in (let o = when opts { nil => {}, m: map => m, _ => fail("video_decode: opts must be a map", "video") } in (let maxf = get_or(o, "max_frames", nil) in (let okmax = when maxf { nil => true, n: number => n >= 1 && floor(n) == n, _ => false } in (let _ = when okmax { true => nil, false => fail("video_decode: max_frames must be a positive integer", "video") } in (let inp1 = _vid_tmp(".probe") in (let _ = write_bytes(inp1, b) in (let pr = attempt(fn() => (_vid_probe_file("video_decode", inp1)), e => ({__err__: e})) in (let _ = _vid_cleanup([inp1]) in (let p = when pr { m: map => when has(m, "__err__") { true => fail(m["__err__"]["msg"], {code: m["__err__"]["code"], data: m["__err__"]["data"]}), false => m }, _ => pr } in (let _ = when p["width"] == nil || p["height"] == nil || p["width"] <= 0 || p["height"] <= 0 { true => fail("video_decode: no decodable video stream", "video"), false => nil } in (let inp = _vid_tmp(".in") in (let outp = _vid_tmp(".raw") in (let _ = write_bytes(inp, b) in (let base = ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-an"] in (let args = when maxf == nil { true => ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-vsync", "0", outp], false => ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-an", "-frames:v", str(floor(maxf)), "-f", "rawvideo", "-pix_fmt", "rgba", "-vsync", "0", outp] } in (let raw = _vid_exec("video_decode", "ffmpeg", args, [inp, outp], _run => when file_exists(outp) { true => read_bytes(outp), false => fail("video_decode: ffmpeg produced no frames", "video") }) in (let w = p["width"] in (let h = p["height"] in (let fsz = w * h * 4 in (let _ = when fsz < 1 || len(raw) % fsz != 0 { true => fail("video_decode: raw frame size mismatch (" + str(len(raw)) + " bytes for " + str(w) + "x" + str(h) + ")", "video"), false => nil } in (let nf = floor(len(raw) / fsz) in (let frames = map(range(nf), i => (bytes_slice(raw, i * fsz, (i + 1) * fsz))) in {width: w, height: h, fps: p["fps"], duration_ms: p["duration_ms"], frames: frames})))))))))))))))))))))))
 
-_vid_has_encoder = (name) => (
-  let r = attempt(fn() => exec("ffmpeg", ["-hide_banner", "-encoders"]), e => {__err__: e}) in
-  when r {
-    m: map => when has(m, "__err__") { true => false, false => when m["code"] == 0 { true => contains(m["out"], name), false => false } },
-    _ => false
-  }
-)
+_vid_has_encoder = name => (let r = attempt(fn() => (exec("ffmpeg", ["-hide_banner", "-encoders"])), e => ({__err__: e})) in when r { m: map => when has(m, "__err__") { true => false, false => when m["code"] == 0 { true => contains(m["out"], name), false => false } }, _ => false })
 
-video_encode = (video, opts) => (
-  let _ = when type(video) != "map" { true => fail("video_encode: video map {width,height,fps,frames} required", "video"), false => nil } in
-  let o = when opts { nil => {}, m: map => m, _ => fail("video_encode: opts must be a map", "video") } in
-  let w = when get(video, "width") { n: number => n, _ => fail("video_encode: width must be a positive integer", "video") } in
-  let h = when get(video, "height") { n: number => n, _ => fail("video_encode: height must be a positive integer", "video") } in
-  let fps = when get(video, "fps") { n: number => n, _ => fail("video_encode: fps must be a positive number", "video") } in
-  let _ = when w < 1 or h < 1 or floor(w) != w or floor(h) != h { true => fail("video_encode: width/height must be positive integers", "video"), false => nil } in
-  let _ = when fps <= 0 { true => fail("video_encode: fps must be > 0", "video"), false => nil } in
-  let frames = when get(video, "frames") { xs: list => xs, _ => fail("video_encode: frames must be a non-empty list of RGBA bytes", "video") } in
-  let _ = when len(frames) < 1 { true => fail("video_encode: frames must be non-empty", "video"), false => nil } in
-  let fsz = w * h * 4 in
-  let i = 0 in
-  let _ = loop_while({i: 0}, fn(s) => s["i"] < len(frames), fn(s) => (
-    let fr = frames[s["i"]] in
-    let _ = when type(fr) != "bytes" or len(fr) != fsz {
-      true => fail("video_encode: frame " + str(s["i"]) + " must be bytes of length " + str(fsz), "video"),
-      false => nil
-    } in
-    {i: s["i"] + 1}
-  )) in
-  let req = get_or(o, "codec", nil) in
-  let codec = when req {
-    nil => when _vid_has_encoder("libx264") { true => "libx264", false => "mpeg4" },
-    s: string => s,
-    _ => fail("video_encode: codec must be a string", "video")
-  } in
-  let _ = when len(codec) < 1 { true => fail("video_encode: codec must be non-empty", "video"), false => nil } in
-  let container = get_or(o, "container", "mp4") in
-  let _ = when type(container) != "string" or len(container) < 1 or contains(container, "/") or contains(container, "..") {
-    true => fail("video_encode: container must be a simple name like \"mp4\"", "video"),
-    false => nil
-  } in
-  let rawp = _vid_tmp(".rgba") in
-  let outp = _vid_tmp("." + container) in
-  let _ = write_bytes(rawp, frames[0]) in
-  let _ = fold(range(1, len(frames)), nil, fn(acc, j) => (let _ = append_bytes(rawp, frames[j]) in acc)) in
-  let pix = when w % 2 == 0 and h % 2 == 0 { true => "yuv420p", false => "yuv444p" } in
-  let args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", str(w) + "x" + str(h), "-r", str(fps), "-i", rawp, "-an", "-c:v", codec, "-pix_fmt", pix, outp] in
-  _vid_exec("video_encode", "ffmpeg", args, [rawp, outp], fn(_run) => when file_exists(outp) {
-    true => read_bytes(outp),
-    false => fail("video_encode: ffmpeg produced no output", "video")
-  })
-)
+video_encode = (video, opts) => (let _ = when type(video) != "map" { true => fail("video_encode: video map {width,height,fps,frames} required", "video"), false => nil } in (let o = when opts { nil => {}, m: map => m, _ => fail("video_encode: opts must be a map", "video") } in (let w = when get(video, "width") { n: number => n, _ => fail("video_encode: width must be a positive integer", "video") } in (let h = when get(video, "height") { n: number => n, _ => fail("video_encode: height must be a positive integer", "video") } in (let fps = when get(video, "fps") { n: number => n, _ => fail("video_encode: fps must be a positive number", "video") } in (let _ = when w < 1 || h < 1 || floor(w) != w || floor(h) != h { true => fail("video_encode: width/height must be positive integers", "video"), false => nil } in (let _ = when fps <= 0 { true => fail("video_encode: fps must be > 0", "video"), false => nil } in (let frames = when get(video, "frames") { xs: list => xs, _ => fail("video_encode: frames must be a non-empty list of RGBA bytes", "video") } in (let _ = when len(frames) < 1 { true => fail("video_encode: frames must be non-empty", "video"), false => nil } in (let fsz = w * h * 4 in (let i = 0 in (let _ = loop_while({i: 0}, s => (s["i"] < len(frames)), s => (let fr = frames[s["i"]] in (let _ = when type(fr) != "bytes" || len(fr) != fsz { true => fail("video_encode: frame " + str(s["i"]) + " must be bytes of length " + str(fsz), "video"), false => nil } in {i: s["i"] + 1}))) in (let req = get_or(o, "codec", nil) in (let codec = when req { nil => when _vid_has_encoder("libx264") { true => "libx264", false => "mpeg4" }, s: string => s, _ => fail("video_encode: codec must be a string", "video") } in (let _ = when len(codec) < 1 { true => fail("video_encode: codec must be non-empty", "video"), false => nil } in (let container = get_or(o, "container", "mp4") in (let _ = when type(container) != "string" || len(container) < 1 || contains(container, "/") || contains(container, "..") { true => fail("video_encode: container must be a simple name like \"mp4\"", "video"), false => nil } in (let rawp = _vid_tmp(".rgba") in (let outp = _vid_tmp("." + container) in (let _ = write_bytes(rawp, frames[0]) in (let _ = fold(range(1, len(frames)), nil, (acc, j) => (let _ = append_bytes(rawp, frames[j]) in acc)) in (let pix = when w % 2 == 0 && h % 2 == 0 { true => "yuv420p", false => "yuv444p" } in (let args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", str(w) + "x" + str(h), "-r", str(fps), "-i", rawp, "-an", "-c:v", codec, "-pix_fmt", pix, outp] in _vid_exec("video_encode", "ffmpeg", args, [rawp, outp], _run => when file_exists(outp) { true => read_bytes(outp), false => fail("video_encode: ffmpeg produced no output", "video") }))))))))))))))))))))))))
 
-_vid_rd_u16 = (bs, off) => bs[off] + bs[off + 1] * 256
+_vid_rd_u16 = (bs, off) => (bs[off] + bs[off + 1] * 256)
 
-_vid_rd_u32 = (bs, off) => bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 + bs[off + 3] * 16777216
+_vid_rd_u32 = (bs, off) => (bs[off] + bs[off + 1] * 256 + bs[off + 2] * 65536 + bs[off + 3] * 16777216)
 
 _vid_rd_i16 = (bs, off) => (let v = _vid_rd_u16(bs, off) in when v >= 32768 { true => v - 65536, false => v })
 
-_vid_wav16_decode = (bytes, who) => (
-  let bs = bytes_to_ints(bytes) in
-  let _ = when len(bs) < 12 or bytes_to_text(bytes_slice(bytes, 0, 4)) != "RIFF" or bytes_to_text(bytes_slice(bytes, 8, 12)) != "WAVE" {
-    true => fail(who + ": ffmpeg produced invalid WAV", "video"),
-    false => nil
-  } in
-  let st = loop_while({off: 12, rate: 0, ch: 0, bits: 0, data: nil}, fn(s) => s["off"] + 8 <= len(bs), fn(s) => (
-    let off = s["off"] in
-    let id = bytes_to_text(bytes_from_ints(slice(bs, off, off + 4))) in
-    let sz = _vid_rd_u32(bs, off + 4) in
-    let p = off + 8 in
-    let avail = len(bs) - p in
-    let sz2 = when sz > avail { true => fail(who + ": truncated WAV chunk " + id, "video"), false => sz } in
-    let next = p + sz2 + (when sz2 % 2 == 1 { true => 1, false => 0 }) in
-    when id {
-      "fmt " => {off: next, rate: _vid_rd_u32(bs, p + 4), ch: _vid_rd_u16(bs, p + 2), bits: _vid_rd_u16(bs, p + 14), data: s["data"]},
-      "data" => {off: next, rate: s["rate"], ch: s["ch"], bits: s["bits"], data: slice(bs, p, p + sz2)},
-      _ => {off: next, rate: s["rate"], ch: s["ch"], bits: s["bits"], data: s["data"]}
-    }
-  )) in
-  let _ = when st["bits"] != 16 or st["data"] == nil or st["ch"] < 1 or st["rate"] < 1 {
-    true => fail(who + ": ffmpeg produced no 16-bit PCM audio", "video"),
-    false => nil
-  } in
-  let data = st["data"] in
-  let n = floor(len(data) / 2) in
-  let samples = map(range(n), fn(j) => _vid_rd_i16(data, j * 2) / 32768.0) in
-  {rate: st["rate"], channels: st["ch"], bits: 16, samples: samples}
-)
+_vid_wav16_decode = (bytes, who) => (let bs = bytes_to_ints(bytes) in (let _ = when len(bs) < 12 || bytes_to_text(bytes_slice(bytes, 0, 4)) != "RIFF" || bytes_to_text(bytes_slice(bytes, 8, 12)) != "WAVE" { true => fail(who + ": ffmpeg produced invalid WAV", "video"), false => nil } in (let st = loop_while({off: 12, rate: 0, ch: 0, bits: 0, data: nil}, s => (s["off"] + 8 <= len(bs)), s => (let off = s["off"] in (let id = bytes_to_text(bytes_from_ints(slice(bs, off, off + 4))) in (let sz = _vid_rd_u32(bs, off + 4) in (let p = off + 8 in (let avail = len(bs) - p in (let sz2 = when sz > avail { true => fail(who + ": truncated WAV chunk " + id, "video"), false => sz } in (let next = p + sz2 + (when sz2 % 2 == 1 { true => 1, false => 0 }) in when id { "fmt " => {off: next, rate: _vid_rd_u32(bs, p + 4), ch: _vid_rd_u16(bs, p + 2), bits: _vid_rd_u16(bs, p + 14), data: s["data"]}, "data" => {off: next, rate: s["rate"], ch: s["ch"], bits: s["bits"], data: slice(bs, p, p + sz2)}, _ => {off: next, rate: s["rate"], ch: s["ch"], bits: s["bits"], data: s["data"]} })))))))) in (let _ = when st["bits"] != 16 || st["data"] == nil || st["ch"] < 1 || st["rate"] < 1 { true => fail(who + ": ffmpeg produced no 16-bit PCM audio", "video"), false => nil } in (let data = st["data"] in (let n = floor(len(data) / 2) in (let samples = map(range(n), j => (_vid_rd_i16(data, j * 2) / 32768.0)) in {rate: st["rate"], channels: st["ch"], bits: 16, samples: samples})))))))
 
-video_extract_audio = bytes => (
-  let b = _vid_bytes(bytes, "video_extract_audio") in
-  let inp = _vid_tmp(".in") in
-  let outp = _vid_tmp(".wav") in
-  let _ = write_bytes(inp, b) in
-  let args = ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-vn", "-f", "wav", "-acodec", "pcm_s16le", outp] in
-  _vid_exec("video_extract_audio", "ffmpeg", args, [inp, outp], fn(_run) => when file_exists(outp) {
-    true => _vid_wav16_decode(read_bytes(outp), "video_extract_audio"),
-    false => fail("video_extract_audio: no audio stream or ffmpeg produced no output", "video")
-  })
-)
+video_extract_audio = bytes => (let b = _vid_bytes(bytes, "video_extract_audio") in (let inp = _vid_tmp(".in") in (let outp = _vid_tmp(".wav") in (let _ = write_bytes(inp, b) in (let args = ["-hide_banner", "-loglevel", "error", "-y", "-i", inp, "-vn", "-f", "wav", "-acodec", "pcm_s16le", outp] in _vid_exec("video_extract_audio", "ffmpeg", args, [inp, outp], _run => when file_exists(outp) { true => _vid_wav16_decode(read_bytes(outp), "video_extract_audio"), false => fail("video_extract_audio: no audio stream or ffmpeg produced no output", "video") }))))))

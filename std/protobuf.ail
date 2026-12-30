@@ -13,125 +13,47 @@
 # Errors: fail(..., "protobuf") -> E_PROTOBUF. AIL ints are signed 64-bit: unsigned values above
 # 2^63-1 read back as negative (use raw bytes / double for those).
 
-pb_varint = n => when n < 0 {
-  true => fail("protobuf: pb_varint expects n >= 0 (use int64/sint for negatives)", "protobuf"),
-  _ => let st = loop_while({v: n, out: buf_new(0)}, fn(s) => s["v"] >= 128, fn(s) => {v: floor(s["v"] / 128), out: buf_push(s["out"], (s["v"] % 128) + 128)}) in buf_to_bytes(buf_push(st["out"], st["v"]))
-}
+pb_varint = n => when n < 0 { true => fail("protobuf: pb_varint expects n >= 0 (use int64/sint for negatives)", "protobuf"), _ => (let st = loop_while({v: n, out: buf_new(0)}, s => (s["v"] >= 128), s => ({v: floor(s["v"] / 128), out: buf_push(s["out"], s["v"] % 128 + 128)})) in buf_to_bytes(buf_push(st["out"], st["v"]))) }
 
-pb_u32_pair = n => let lo = n % 4294967296 in let lo2 = when lo < 0 { true => lo + 4294967296, _ => lo } in let hi = floor((n - lo2) / 4294967296) in let hi2 = when hi < 0 { true => hi + 4294967296, _ => hi } in {hi: hi2, lo: lo2}
+pb_u32_pair = n => (let lo = n % 4294967296 in (let lo2 = when lo < 0 { true => lo + 4294967296, _ => lo } in (let hi = floor((n - lo2) / 4294967296) in (let hi2 = when hi < 0 { true => hi + 4294967296, _ => hi } in {hi: hi2, lo: lo2}))))
 
-pb_varint_any = n => when n < 0 {
-  true => let p = pb_u32_pair(n) in let st = loop_while({hi: p["hi"], lo: p["lo"], out: buf_new(0)}, fn(s) => s["hi"] > 0 or s["lo"] >= 128, fn(s) => let d = s["lo"] % 128 in let nh = floor(s["hi"] / 128) in let nl = floor(s["lo"] / 128) + (s["hi"] % 128) * 33554432 in {hi: nh, lo: nl, out: buf_push(s["out"], d + 128)}) in buf_to_bytes(buf_push(st["out"], st["lo"])),
-  _ => pb_varint(n)
-}
+pb_varint_any = n => when n < 0 { true => (let p = pb_u32_pair(n) in (let st = loop_while({hi: p["hi"], lo: p["lo"], out: buf_new(0)}, s => (s["hi"] > 0 || s["lo"] >= 128), s => (let d = s["lo"] % 128 in (let nh = floor(s["hi"] / 128) in (let nl = floor(s["lo"] / 128) + s["hi"] % 128 * 33554432 in {hi: nh, lo: nl, out: buf_push(s["out"], d + 128)})))) in buf_to_bytes(buf_push(st["out"], st["lo"])))), _ => pb_varint(n) }
 
 pb_zigzag = n => when n >= 0 { true => n * 2, _ => (0 - n) * 2 - 1 }
 pb_unzigzag = n => when n % 2 == 0 { true => n / 2, _ => (0 - (n + 1)) / 2 }
 
-pb_tag = (f, w) => pb_varint(f * 8 + w)
+pb_tag = (f, w) => (pb_varint(f * 8 + w))
 
-pb_le_bytes = (x, n) => let st = loop_while({v: x, left: n, out: buf_new(0)}, fn(s) => s["left"] > 0, fn(s) => {v: floor(s["v"] / 256), left: s["left"] - 1, out: buf_push(s["out"], s["v"] % 256)}) in buf_to_bytes(st["out"])
+pb_le_bytes = (x, n) => (let st = loop_while({v: x, left: n, out: buf_new(0)}, s => (s["left"] > 0), s => ({v: floor(s["v"] / 256), left: s["left"] - 1, out: buf_push(s["out"], s["v"] % 256)})) in buf_to_bytes(st["out"]))
 
-pb_le64 = x => let p = pb_u32_pair(x) in bytes_concat(pb_le_bytes(p["lo"], 4), pb_le_bytes(p["hi"], 4))
+pb_le64 = x => (let p = pb_u32_pair(x) in bytes_concat(pb_le_bytes(p["lo"], 4), pb_le_bytes(p["hi"], 4)))
 
-pb_le32 = (raw, off) => loop_while({i: 0, mult: 1, acc: 0}, fn(s) => s["i"] < 4, fn(s) => {i: s["i"] + 1, mult: s["mult"] * 256, acc: s["acc"] + raw[off + s["i"]] * s["mult"]})["acc"]
+pb_le32 = (raw, off) => (loop_while({i: 0, mult: 1, acc: 0}, s => (s["i"] < 4), s => ({i: s["i"] + 1, mult: s["mult"] * 256, acc: s["acc"] + raw[off + s["i"]] * s["mult"]}))["acc"])
 
-pb_le_int = raw => when len(raw) == 8 {
-  true => let lo = pb_le32(raw, 0) in let hi = pb_le32(raw, 4) in when hi >= 2147483648 { true => (hi - 4294967296) * 4294967296 + lo, _ => hi * 4294967296 + lo },
-  _ => loop_while({i: 0, mult: 1, acc: 0}, fn(s) => s["i"] < len(raw), fn(s) => {i: s["i"] + 1, mult: s["mult"] * 256, acc: s["acc"] + raw[s["i"]] * s["mult"]})["acc"]
-}
+pb_le_int = raw => when len(raw) == 8 { true => (let lo = pb_le32(raw, 0) in (let hi = pb_le32(raw, 4) in when hi >= 2147483648 { true => (hi - 4294967296) * 4294967296 + lo, _ => hi * 4294967296 + lo })), _ => loop_while({i: 0, mult: 1, acc: 0}, s => (s["i"] < len(raw)), s => ({i: s["i"] + 1, mult: s["mult"] * 256, acc: s["acc"] + raw[s["i"]] * s["mult"]}))["acc"] }
 
-pb_le_signed = raw => let u = pb_le_int(raw) in when len(raw) == 4 { true => when u >= 2147483648 { true => u - 4294967296, _ => u }, _ => u }
+pb_le_signed = raw => (let u = pb_le_int(raw) in when len(raw) == 4 { true => when u >= 2147483648 { true => u - 4294967296, _ => u }, _ => u })
 
-pb_mul_sum = (digits, k) => (loop_while({i: 0, mult: 1, acc: 0}, fn(s) => s["i"] < k, fn(s) => {i: s["i"] + 1, mult: s["mult"] * 128, acc: s["acc"] + digits[s["i"]] * s["mult"]}))["acc"]
+pb_mul_sum = (digits, k) => (loop_while({i: 0, mult: 1, acc: 0}, s => (s["i"] < k), s => ({i: s["i"] + 1, mult: s["mult"] * 128, acc: s["acc"] + digits[s["i"]] * s["mult"]}))["acc"])
 
-pb_read_varint = (bs, pos) => let st = loop_while({pos: pos, digits: vec_new(), done: false}, fn(s) => s["done"] == false, fn(s) => when s["pos"] >= len(bs) {
-  true => fail("protobuf: truncated varint", "protobuf"),
-  _ => let b = bs[s["pos"]] in let v = vec_push(s["digits"], b % 128) in when b < 128 {
-    true => {pos: s["pos"] + 1, digits: v, done: true},
-    _ => when vec_len(v) >= 10 { true => fail("protobuf: varint exceeds 10 bytes", "protobuf"), _ => {pos: s["pos"] + 1, digits: v, done: false} }
-  }
-}) in let digits = vec_to_list(st["digits"]) in let k = len(digits) in let last = digits[k - 1] in let v = when k == 10 {
-  true => when last == 1 {
-    true => pb_mul_sum(digits, 9) - 9223372036854775807 - 1,
-    _ => when last == 0 { true => pb_mul_sum(digits, 9), _ => fail("protobuf: varint exceeds 64 bits", "protobuf") }
-  },
-  _ => pb_mul_sum(digits, k)
-} in {v: v, pos: st["pos"], raw: bytes_slice(bs, pos, st["pos"])}
+pb_read_varint = (bs, pos) => (let st = loop_while({pos: pos, digits: vec_new(), done: false}, s => (s["done"] == false), s => when s["pos"] >= len(bs) { true => fail("protobuf: truncated varint", "protobuf"), _ => (let b = bs[s["pos"]] in (let v = vec_push(s["digits"], b % 128) in when b < 128 { true => {pos: s["pos"] + 1, digits: v, done: true}, _ => when vec_len(v) >= 10 { true => fail("protobuf: varint exceeds 10 bytes", "protobuf"), _ => {pos: s["pos"] + 1, digits: v, done: false} } })) }) in (let digits = vec_to_list(st["digits"]) in (let k = len(digits) in (let last = digits[k - 1] in (let v = when k == 10 { true => when last == 1 { true => pb_mul_sum(digits, 9) - 9223372036854775807 - 1, _ => when last == 0 { true => pb_mul_sum(digits, 9), _ => fail("protobuf: varint exceeds 64 bits", "protobuf") } }, _ => pb_mul_sum(digits, k) } in {v: v, pos: st["pos"], raw: bytes_slice(bs, pos, st["pos"])})))))
 
-pb_join = chunks => let total = fold(chunks, 0, fn(acc, c) => acc + len(c)) in let b = buf_new(total) in let off = fold(chunks, 0, fn(acc, c) => let l = len(c) in let dst = buf_copy(b, acc, c, 0, l) in acc + l) in buf_to_bytes(b)
+pb_join = chunks => (let total = fold(chunks, 0, (acc, c) => (acc + len(c))) in (let b = buf_new(total) in (let off = fold(chunks, 0, (acc, c) => (let l = len(c) in (let dst = buf_copy(b, acc, c, 0, l) in acc + l))) in buf_to_bytes(b))))
 
-pb_len_field = (f, bs) => bytes_concat(pb_tag(f, 2), bytes_concat(pb_varint(len(bs)), bs))
+pb_len_field = (f, bs) => (bytes_concat(pb_tag(f, 2), bytes_concat(pb_varint(len(bs)), bs)))
 
-pb_enc_field = fld => let f = fld["f"] in let t = fld["t"] in let v = fld["v"] in when t {
-  "varint" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)),
-  "int64" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)),
-  "int32" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)),
-  "uint64" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)),
-  "uint32" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)),
-  "enum" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)),
-  "sint" => bytes_concat(pb_tag(f, 0), pb_varint(pb_zigzag(v))),
-  "sint32" => bytes_concat(pb_tag(f, 0), pb_varint(pb_zigzag(v))),
-  "sint64" => bytes_concat(pb_tag(f, 0), pb_varint(pb_zigzag(v))),
-  "bool" => bytes_concat(pb_tag(f, 0), pb_varint(when v == true { true => 1, _ => 0 })),
-  "string" => pb_len_field(f, bytes_from_text(v)),
-  "bytes" => pb_len_field(f, v),
-  "msg" => pb_len_field(f, v),
-  "double" => bytes_concat(pb_tag(f, 1), bytes_from_f64(v)),
-  "float" => bytes_concat(pb_tag(f, 5), bytes_from_f32(v)),
-  "fixed32" => bytes_concat(pb_tag(f, 5), pb_le_bytes(pb_u32_pair(v)["lo"], 4)),
-  "sfixed32" => bytes_concat(pb_tag(f, 5), pb_le_bytes(pb_u32_pair(v)["lo"], 4)),
-  "fixed64" => bytes_concat(pb_tag(f, 1), pb_le64(v)),
-  "sfixed64" => bytes_concat(pb_tag(f, 1), pb_le64(v)),
-  _ => fail("protobuf: unknown field type `" + str(t) + "`", "protobuf")
-}
+pb_enc_field = fld => (let f = fld["f"] in (let t = fld["t"] in (let v = fld["v"] in when t { "varint" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)), "int64" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)), "int32" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)), "uint64" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)), "uint32" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)), "enum" => bytes_concat(pb_tag(f, 0), pb_varint_any(v)), "sint" => bytes_concat(pb_tag(f, 0), pb_varint(pb_zigzag(v))), "sint32" => bytes_concat(pb_tag(f, 0), pb_varint(pb_zigzag(v))), "sint64" => bytes_concat(pb_tag(f, 0), pb_varint(pb_zigzag(v))), "bool" => bytes_concat(pb_tag(f, 0), pb_varint(when v == true { true => 1, _ => 0 })), "string" => pb_len_field(f, bytes_from_text(v)), "bytes" => pb_len_field(f, v), "msg" => pb_len_field(f, v), "double" => bytes_concat(pb_tag(f, 1), bytes_from_f64(v)), "float" => bytes_concat(pb_tag(f, 5), bytes_from_f32(v)), "fixed32" => bytes_concat(pb_tag(f, 5), pb_le_bytes(pb_u32_pair(v)["lo"], 4)), "sfixed32" => bytes_concat(pb_tag(f, 5), pb_le_bytes(pb_u32_pair(v)["lo"], 4)), "fixed64" => bytes_concat(pb_tag(f, 1), pb_le64(v)), "sfixed64" => bytes_concat(pb_tag(f, 1), pb_le64(v)), _ => fail("protobuf: unknown field type `" + str(t) + "`", "protobuf") })))
 
-pb_encode = fields => pb_join(map(filter(fields, fn(x) => x["v"] != nil), pb_enc_field))
+pb_encode = fields => (pb_join(map(filter(fields, x => (x["v"] != nil)), pb_enc_field)))
 
-pb_field_step = (bs, s) => let kr = pb_read_varint(bs, s["pos"]) in let f = floor(kr["v"] / 8) in let w = kr["v"] % 8 in when w {
-  0 => let vr = pb_read_varint(bs, kr["pos"]) in {pos: vr["pos"], out: vec_push(s["out"], {f: f, w: 0, v: vr["v"], raw: vr["raw"]})},
-  1 => let raw = bytes_slice(bs, kr["pos"], kr["pos"] + 8) in {pos: kr["pos"] + 8, out: vec_push(s["out"], {f: f, w: 1, v: pb_le_int(raw), raw: raw})},
-  2 => let lr = pb_read_varint(bs, kr["pos"]) in let l = lr["v"] in when lr["pos"] + l > len(bs) {
-    true => fail("protobuf: truncated length-delimited field", "protobuf"),
-    _ => let raw = bytes_slice(bs, lr["pos"], lr["pos"] + l) in {pos: lr["pos"] + l, out: vec_push(s["out"], {f: f, w: 2, raw: raw})}
-  },
-  5 => let raw = bytes_slice(bs, kr["pos"], kr["pos"] + 4) in {pos: kr["pos"] + 4, out: vec_push(s["out"], {f: f, w: 5, v: pb_le_int(raw), raw: raw})},
-  _ => fail("protobuf: unsupported wire type " + str(w), "protobuf")
-}
+pb_field_step = (bs, s) => (let kr = pb_read_varint(bs, s["pos"]) in (let f = floor(kr["v"] / 8) in (let w = kr["v"] % 8 in when w { 0 => (let vr = pb_read_varint(bs, kr["pos"]) in {pos: vr["pos"], out: vec_push(s["out"], {f: f, w: 0, v: vr["v"], raw: vr["raw"]})}), 1 => (let raw = bytes_slice(bs, kr["pos"], kr["pos"] + 8) in {pos: kr["pos"] + 8, out: vec_push(s["out"], {f: f, w: 1, v: pb_le_int(raw), raw: raw})}), 2 => (let lr = pb_read_varint(bs, kr["pos"]) in (let l = lr["v"] in when lr["pos"] + l > len(bs) { true => fail("protobuf: truncated length-delimited field", "protobuf"), _ => (let raw = bytes_slice(bs, lr["pos"], lr["pos"] + l) in {pos: lr["pos"] + l, out: vec_push(s["out"], {f: f, w: 2, raw: raw})}) })), 5 => (let raw = bytes_slice(bs, kr["pos"], kr["pos"] + 4) in {pos: kr["pos"] + 4, out: vec_push(s["out"], {f: f, w: 5, v: pb_le_int(raw), raw: raw})}), _ => fail("protobuf: unsupported wire type " + str(w), "protobuf") })))
 
-pb_fields = bs => let st = loop_while({pos: 0, out: vec_new()}, fn(s) => s["pos"] < len(bs), fn(s) => pb_field_step(bs, s)) in vec_to_list(st["out"])
+pb_fields = bs => (let st = loop_while({pos: 0, out: vec_new()}, s => (s["pos"] < len(bs)), s => (pb_field_step(bs, s))) in vec_to_list(st["out"]))
 
-pb_get = (fields, f) => let hit = find(fields, fn(x) => x["f"] == f) in when hit { nil => nil, e => get_or(e, "v", get_or(e, "raw", nil)) }
+pb_get = (fields, f) => (let hit = find(fields, x => (x["f"] == f)) in when hit { nil => nil, e => get_or(e, "v", get_or(e, "raw", nil)) })
 
-pb_all = (fields, f) => map(filter(fields, fn(x) => x["f"] == f), fn(e) => get_or(e, "v", get_or(e, "raw", nil)))
+pb_all = (fields, f) => (map(filter(fields, x => (x["f"] == f)), e => (get_or(e, "v", get_or(e, "raw", nil)))))
 
-pb_dec_value = (t, raw, v) => when t {
-  "varint" => v,
-  "int64" => v,
-  "int32" => v,
-  "uint64" => v,
-  "uint32" => v,
-  "enum" => v,
-  "sint" => pb_unzigzag(v),
-  "sint32" => pb_unzigzag(v),
-  "sint64" => pb_unzigzag(v),
-  "bool" => v != 0,
-  "string" => bytes_to_text_lossy(raw),
-  "bytes" => raw,
-  "msg" => raw,
-  "double" => bytes_to_f64(raw),
-  "float" => bytes_to_f32(raw),
-  "fixed32" => pb_le_int(raw),
-  "sfixed32" => pb_le_signed(raw),
-  "fixed64" => pb_le_int(raw),
-  "sfixed64" => pb_le_signed(raw),
-  _ => fail("protobuf: unknown field type `" + str(t) + "`", "protobuf")
-}
+pb_dec_value = (t, raw, v) => when t { "varint" => v, "int64" => v, "int32" => v, "uint64" => v, "uint32" => v, "enum" => v, "sint" => pb_unzigzag(v), "sint32" => pb_unzigzag(v), "sint64" => pb_unzigzag(v), "bool" => v != 0, "string" => bytes_to_text_lossy(raw), "bytes" => raw, "msg" => raw, "double" => bytes_to_f64(raw), "float" => bytes_to_f32(raw), "fixed32" => pb_le_int(raw), "sfixed32" => pb_le_signed(raw), "fixed64" => pb_le_int(raw), "sfixed64" => pb_le_signed(raw), _ => fail("protobuf: unknown field type `" + str(t) + "`", "protobuf") }
 
-pb_decode = (bs, spec) => let sm = fold(spec, {}, fn(acc, e) => put(acc, str(e["f"]), e)) in fold(pb_fields(bs), {}, fn(acc, fld) => let key = str(fld["f"]) in when get(sm, key) {
-  nil => acc,
-  e => let val = pb_dec_value(e["t"], get_or(fld, "raw", bytes_from_text("")), get_or(fld, "v", 0)) in let name = get_or(e, "name", key) in when get_or(e, "rep", false) {
-    true => put(acc, name, flat_map([get_or(acc, name, []), [val]], fn(x) => x)),
-    _ => put(acc, name, val)
-  }
-})
+pb_decode = (bs, spec) => (let sm = fold(spec, {}, (acc, e) => (put(acc, str(e["f"]), e))) in fold(pb_fields(bs), {}, (acc, fld) => (let key = str(fld["f"]) in when get(sm, key) { nil => acc, e => (let val = pb_dec_value(e["t"], get_or(fld, "raw", bytes_from_text("")), get_or(fld, "v", 0)) in (let name = get_or(e, "name", key) in when get_or(e, "rep", false) { true => put(acc, name, flat_map([get_or(acc, name, []), [val]], x => (x))), _ => put(acc, name, val) })) })))

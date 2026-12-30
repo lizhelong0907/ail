@@ -3,6 +3,6 @@
 count = 3
 items = range(0, count)
 secret: number = ?{number}
-sum_items: number = fold(items, 0, fn(acc, x) => acc + x)
+sum_items: number = fold(items, 0, (acc, x) => (acc + x))
 total: number = sum_items + secret
 ok = verify(total == 45, "3 + secret must be 45")

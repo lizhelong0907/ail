@@ -26,10 +26,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const COMMAND_USAGE: &[(&str, &str)] = &[
     ("run", "ail run <file.ail> [--holes holes.json] [--resolve-cmd CMD] [--sandbox POLICY] [--trace trace.jsonl] [--show] [--debug [--step] [--break a,b] [--no-break-on-error]] [-- script-args...]"),
-    ("check", "ail check <file.ail>"),
+    ("check", "ail check <file-or-dir>..."),
     ("build", "ail build <file.ail> -o <out> [--holes holes.json] [--sandbox POLICY] [--opt-level 0..3|--fast] [--target TRIPLE] [--windows-subsystem|--gui] [--icon FILE.ico] [--emit-rs FILE]   (AOT: generate Rust and compile with rustc)"),
     ("test", "ail test <file-or-dir>... [--sandbox POLICY]   run plans, print JSON summary"),
-    ("fmt", "ail fmt [--write|-w] [--check] <file.ail>"),
+    ("fmt", "ail fmt [--write|-w] [--check] <file-or-dir>..."),
     ("repl", "ail repl                             interactive/pipe expression + assignment REPL"),
     ("profile", "ail profile <trace.jsonl> [-n N] [--json]   summarize node timings from --trace / AIL_TRACE"),
     ("add", "ail add <alias> <file-or-dir|url|name[@version]> [--sha256 HEX] [--registry URL]"),
@@ -496,20 +496,60 @@ fn main() {
     match args[1].as_str() {
         "--version" | "-V" => { println!("ail {VERSION}"); exit(0); }
         "check" => {
-            if args.len() != 3 { usage(); }
-            let plan = match load_plan(Path::new(&args[2]), &mut Vec::new(), &mut std::collections::HashSet::new()) {
-                Ok(p) => p,
-                Err(e) => fail(&e),
-            };
-            let errors = static_check(&plan);
-            if errors.is_empty() {
-                println!("{{\"ok\":true,\"diagnostics\":[]}}");
-                exit(0);
-            } else {
-                let items: Vec<String> = errors.iter().map(|e| e.to_json()).collect();
-                println!("{{\"ok\":false,\"diagnostics\":[{}]}}", items.join(","));
-                exit(15);
+            let mut files: Vec<String> = Vec::new();
+            for a in &args[2..] {
+                if a == "-h" || a == "--help" { usage(); }
+                if a.starts_with('-') { fail(&AilError::new("E_ARGS", format!("unknown option for check: {a}"))); }
+                files.push(a.clone());
             }
+            if files.is_empty() { usage(); }
+            let mut paths: Vec<PathBuf> = Vec::new();
+            for f in &files {
+                let p = PathBuf::from(f);
+                if p.is_dir() { collect_ail_files(&p, &mut paths); }
+                else { paths.push(p); }
+            }
+            paths.sort();
+            paths.dedup();
+            if paths.is_empty() { fail(&AilError::new("E_IO", "no .ail files found")); }
+            let single = paths.len() == 1;
+            let mut entries: Vec<String> = Vec::new();
+            let mut any_err = false;
+            let mut first_code = 0i32;
+            for p in &paths {
+                let fname = p.to_string_lossy().to_string();
+                let outcome: Result<(Vec<AilError>, Vec<eval::LintWarning>), AilError> = (|| {
+                    let plan = load_plan(p, &mut Vec::new(), &mut std::collections::HashSet::new())?;
+                    Ok((static_check(&plan), eval::lint_plan(&plan)))
+                })();
+                match outcome {
+                    Ok((errs, warns)) => {
+                        let ok = errs.is_empty();
+                        if !ok {
+                            any_err = true;
+                            if first_code == 0 { first_code = errs[0].exit_code(); }
+                        }
+                        let diags: Vec<String> = errs.iter().map(|e| e.to_json()).collect();
+                        let ws: Vec<String> = warns.iter().map(|w| w.to_json()).collect();
+                        if single {
+                            println!("{{\"ok\":{},\"diagnostics\":[{}],\"warnings\":[{}]}}", ok, diags.join(","), ws.join(","));
+                        } else {
+                            entries.push(format!("{{\"file\":{},\"ok\":{},\"diagnostics\":[{}],\"warnings\":[{}]}}",
+                                value::json_quote(&fname), ok, diags.join(","), ws.join(",")));
+                        }
+                    }
+                    Err(e) => {
+                        if single { fail(&e); }
+                        any_err = true;
+                        if first_code == 0 { first_code = e.exit_code(); }
+                        entries.push(format!("{{\"file\":{},\"ok\":false,\"error\":{}}}", value::json_quote(&fname), e.to_json()));
+                    }
+                }
+            }
+            if !single {
+                println!("{{\"ok\":{},\"files\":[{}]}}", !any_err, entries.join(","));
+            }
+            exit(if any_err { first_code.max(15) } else { 0 });
         }
         "lsp" => { exit(lsp::run_lsp()); }
         "doc" => { exit(lsp::run_doc(&args[2..])); }
@@ -697,6 +737,18 @@ fn main() {
                 }
             }
             let rustc = std::env::var("AIL_RUSTC").unwrap_or_else(|_| "rustc".to_string());
+            match Command::new(&rustc).arg("--version").output() {
+                Ok(o) if o.status.success() => {}
+                probe => {
+                    let why = match probe {
+                        Err(e) => format!("cannot run `{rustc} --version`: {e}"),
+                        Ok(o) => format!("`{rustc} --version` exited with {}", o.status),
+                    };
+                    fail(&AilError::new("E_AOT", format!(
+                        "AOT build needs a Rust compiler on PATH ({why}). Install one from https://rustup.rs (or set AIL_RUSTC to an existing rustc), then retry. To only inspect the generated Rust without compiling: ail build <file> --emit-rs out.rs -o out"
+                    )));
+                }
+            }
             // Runtime rlib: compiled once per runtime hash into a cache dir, then linked.
             let cache_dir = std::env::var("AIL_CACHE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| {
                 std::env::var("XDG_CACHE_HOME").map(|d| std::path::PathBuf::from(d).join("ail"))
@@ -1301,39 +1353,55 @@ fn main() {
         "fmt" => {
             let mut write = false;
             let mut check = false;
-            let mut file: Option<String> = None;
+            let mut files: Vec<String> = Vec::new();
             for a in &args[2..] {
                 match a.as_str() {
                     "--write" | "-w" => write = true,
                     "--check" => check = true,
                     other if other.starts_with('-') => { eprintln!("unknown option: {other}"); usage(); }
-                    other => file = Some(other.to_string()),
+                    other => files.push(other.to_string()),
                 }
             }
-            let file = match file { Some(f) => f, None => usage() };
-            let src = match std::fs::read_to_string(&file) {
-                Ok(s) => s,
-                Err(e) => fail(&AilError::new("E_IO", format!("cannot read {file}: {e}"))),
-            };
-            let plan = match parser::parse(&src) {
-                Ok(p) => p,
-                Err(msg) => fail(&AilError::new("E_PARSE", format!("{file}: {msg}"))),
-            };
-            let formatted = ast::format_plan(&plan);
-            if check {
-                if formatted == src {
-                    exit(0);
+            if files.is_empty() { usage(); }
+            if !write && !check && files.len() > 1 {
+                fail(&AilError::new("E_ARGS", "ail fmt prints one file to stdout; use --write for several"));
+            }
+            let mut paths: Vec<PathBuf> = Vec::new();
+            for f in &files {
+                let p = PathBuf::from(f);
+                if p.is_dir() { collect_ail_files(&p, &mut paths); }
+                else if p.extension().and_then(|x| x.to_str()) == Some("ail") { paths.push(p); }
+                else { fail(&AilError::new("E_ARGS", format!("not a .ail file or directory: {f}"))); }
+            }
+            paths.sort();
+            paths.dedup();
+            if paths.is_empty() { fail(&AilError::new("E_IO", "no .ail files found")); }
+            let mut bad = 0usize;
+            for p in &paths {
+                let file = p.to_string_lossy().to_string();
+                let src = match std::fs::read_to_string(p) {
+                    Ok(s) => s,
+                    Err(e) => fail(&AilError::new("E_IO", format!("cannot read {file}: {e}"))),
+                };
+                let plan = match parser::parse(&src) {
+                    Ok(p) => p,
+                    Err(msg) => fail(&AilError::new("E_PARSE", format!("{file}: {msg}"))),
+                };
+                let formatted = ast::format_plan_with_comments(&plan, &src);
+                if check {
+                    if formatted != src {
+                        eprintln!("{}", AilError::new("E_FMT", format!("{file} is not canonically formatted")).to_json());
+                        bad += 1;
+                    }
+                    continue;
+                }
+                if write {
+                    if let Err(e) = std::fs::write(p, &formatted) { fail(&AilError::new("E_IO", format!("write {file}: {e}"))); }
                 } else {
-                    eprintln!("{}", AilError::new("E_FMT", format!("{file} is not canonically formatted")).to_json());
-                    exit(1);
+                    print!("{formatted}");
                 }
             }
-            if write {
-                if let Err(e) = std::fs::write(&file, &formatted) { fail(&AilError::new("E_IO", format!("write {file}: {e}"))); }
-            } else {
-                print!("{formatted}");
-            }
-            exit(0);
+            exit(if bad > 0 { 1 } else { 0 });
         }
         "errors" => {
             let mut json_out = false;
