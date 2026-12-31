@@ -498,7 +498,21 @@ fn bundled_rustc() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+#[cfg(unix)]
+fn default_sigpipe() {
+    // Rust ignores SIGPIPE at startup, so a closed pipe (`ail errors | head`) makes the next println! panic.
+    // Restore the default disposition so the process exits quietly on a broken pipe, as other CLI tools do.
+    extern "C" { fn signal(signum: i32, handler: usize) -> usize; }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    unsafe { signal(SIGPIPE, SIG_DFL); }
+}
+
+#[cfg(not(unix))]
+fn default_sigpipe() {}
+
 fn main() {
+    default_sigpipe();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { usage(); }
     if args[1] == "--help" || args[1] == "-h" { print_usage(); exit(0); }
