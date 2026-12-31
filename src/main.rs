@@ -498,21 +498,24 @@ fn bundled_rustc() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-#[cfg(unix)]
-fn default_sigpipe() {
-    // Rust ignores SIGPIPE at startup, so a closed pipe (`ail errors | head`) makes the next println! panic.
-    // Restore the default disposition so the process exits quietly on a broken pipe, as other CLI tools do.
-    extern "C" { fn signal(signum: i32, handler: usize) -> usize; }
-    const SIGPIPE: i32 = 13;
-    const SIG_DFL: usize = 0;
-    unsafe { signal(SIGPIPE, SIG_DFL); }
+// Rust ignores SIGPIPE, so `ail errors | head` makes the next println! panic with a message.
+// Leave SIGPIPE alone (child processes inherit "ignored", which `--resolve-cmd` and exec_stream rely on)
+// and instead exit quietly when printing to a closed stdout/stderr fails.
+fn quiet_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info.payload().downcast_ref::<String>().map(|s| s.as_str())
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if msg.starts_with("failed printing to stdout") || msg.starts_with("failed printing to stderr") {
+            exit(0);
+        }
+        default(info);
+    }));
 }
 
-#[cfg(not(unix))]
-fn default_sigpipe() {}
-
 fn main() {
-    default_sigpipe();
+    quiet_broken_pipe();
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 { usage(); }
     if args[1] == "--help" || args[1] == "-h" { print_usage(); exit(0); }
